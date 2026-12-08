@@ -14,6 +14,7 @@ const ALLOWED_RELEASES_PREFIX: &str = "https://github.com/Bytehaven-dev/PixelPen
 #[serde(rename_all = "camelCase")]
 pub(crate) enum InstallKind {
     Nsis,
+    AppBundle,
     Portable,
     Dev,
 }
@@ -27,7 +28,8 @@ pub(crate) struct InstallInfo {
     pub releases_url: String,
 }
 
-fn detect_install_kind(exe_dir: Option<&Path>, is_debug: bool) -> InstallKind {
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn detect_windows_install_kind(exe_dir: Option<&Path>, is_debug: bool) -> InstallKind {
     if is_debug {
         return InstallKind::Dev;
     }
@@ -36,6 +38,38 @@ fn detect_install_kind(exe_dir: Option<&Path>, is_debug: bool) -> InstallKind {
     } else {
         InstallKind::Portable
     }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn detect_macos_install_kind(exe_path: Option<&Path>, is_debug: bool) -> InstallKind {
+    if is_debug {
+        return InstallKind::Dev;
+    }
+    if exe_path.is_some_and(is_macos_app_bundle) {
+        InstallKind::AppBundle
+    } else {
+        InstallKind::Portable
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_macos_app_bundle(exe_path: &Path) -> bool {
+    let Some(macos_dir) = exe_path.parent() else {
+        return false;
+    };
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    let Some(app_dir) = contents_dir.parent() else {
+        return false;
+    };
+    macos_dir.file_name().is_some_and(|name| name == "MacOS")
+        && contents_dir
+            .file_name()
+            .is_some_and(|name| name == "Contents")
+        && app_dir
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
 }
 
 fn validate_release_url(url: Option<&str>) -> Result<String, String> {
@@ -61,12 +95,16 @@ fn validate_release_url(url: Option<&str>) -> Result<String, String> {
 #[tauri::command]
 pub(crate) fn update_install_info(app: AppHandle) -> InstallInfo {
     let exe_path = env::current_exe().ok();
-    let exe_dir = exe_path.as_deref().and_then(Path::parent);
-    let install_kind = detect_install_kind(exe_dir, cfg!(debug_assertions));
+    #[cfg(target_os = "macos")]
+    let install_kind = detect_macos_install_kind(exe_path.as_deref(), cfg!(debug_assertions));
+    #[cfg(not(target_os = "macos"))]
+    let install_kind =
+        detect_windows_install_kind(exe_path.as_deref().and_then(Path::parent), cfg!(debug_assertions));
+
     InstallInfo {
         current_version: app.package_info().version.to_string(),
         install_kind,
-        can_self_update: install_kind == InstallKind::Nsis,
+        can_self_update: matches!(install_kind, InstallKind::Nsis | InstallKind::AppBundle),
         releases_url: RELEASES_URL.to_owned(),
     }
 }
@@ -104,20 +142,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn install_kind_distinguishes_dev_nsis_and_portable() {
+    fn windows_install_kind_distinguishes_dev_nsis_and_portable() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(detect_install_kind(Some(dir.path()), true), InstallKind::Dev);
         assert_eq!(
-            detect_install_kind(Some(dir.path()), false),
+            detect_windows_install_kind(Some(dir.path()), true),
+            InstallKind::Dev
+        );
+        assert_eq!(
+            detect_windows_install_kind(Some(dir.path()), false),
             InstallKind::Portable
         );
         fs::write(dir.path().join("uninstall.exe"), b"nsis").unwrap();
         assert_eq!(
-            detect_install_kind(Some(dir.path()), false),
+            detect_windows_install_kind(Some(dir.path()), false),
             InstallKind::Nsis
         );
-        assert_eq!(detect_install_kind(Some(dir.path()), true), InstallKind::Dev);
-        assert_eq!(detect_install_kind(None, false), InstallKind::Portable);
+        assert_eq!(
+            detect_windows_install_kind(Some(dir.path()), true),
+            InstallKind::Dev
+        );
+        assert_eq!(
+            detect_windows_install_kind(None, false),
+            InstallKind::Portable
+        );
+    }
+
+    #[test]
+    fn macos_install_kind_distinguishes_dev_app_bundle_and_portable() {
+        let app_exe = Path::new("/Applications/PixelPen.app/Contents/MacOS/pixelpen");
+        let standalone = Path::new("/usr/local/bin/pixelpen");
+        assert_eq!(
+            detect_macos_install_kind(Some(app_exe), true),
+            InstallKind::Dev
+        );
+        assert_eq!(
+            detect_macos_install_kind(Some(app_exe), false),
+            InstallKind::AppBundle
+        );
+        assert_eq!(
+            detect_macos_install_kind(Some(standalone), false),
+            InstallKind::Portable
+        );
+        assert_eq!(detect_macos_install_kind(None, false), InstallKind::Portable);
     }
 
     #[test]
