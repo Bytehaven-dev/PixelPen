@@ -7,7 +7,7 @@
 **A native pixel art, 2D animation, and game-engine pipeline studio for indie developers**
 
 [![Release](https://img.shields.io/github/v/release/Bytehaven-dev/PixelPen?style=flat-square&color=a3e635&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-38bdf8?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20Apple%20Silicon-38bdf8?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
 [![Tauri](https://img.shields.io/badge/Tauri-2.x-f59e0b?style=flat-square&labelColor=181e26)](https://tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-2024-f97316?style=flat-square&labelColor=181e26)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61dafb?style=flat-square&labelColor=181e26)](https://react.dev/)
@@ -217,10 +217,15 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 
 ## 🚀 Download
 
-Grab the portable Windows binary (`PixelPen.exe`) or NSIS installer (`PixelPen_<version>_x64-setup.exe`) from [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases).
+Download the latest release package for your platform from [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases):
 
-- Uses the built-in Windows **WebView2 Runtime** (pre-installed on Windows 11) and works completely offline.
-- The NSIS installer registers the `.pxp` file association and includes built-in GitHub Releases auto-updating with Minisign signature verification (**Help → Check for updates** or **Preferences**; portable builds notify you and link to Releases).
+- **Windows (x64)**: **NSIS installer (`PixelPen_<version>_x64-setup.exe`)** (recommended; registers `.pxp` file association and supports in-app auto-updates) or **portable executable (`PixelPen.exe`)**. Runs offline using the built-in Windows WebView2 Runtime.
+- **macOS (Apple Silicon / M1–M4)**: **Disk image (`PixelPen_<version>_aarch64.dmg`)**. Drag `PixelPen.app` into Applications; supports Minisign-verified in-app updates.
+  - Because this open-source build is not notarized with a paid Apple Developer certificate, if macOS Gatekeeper warns that the app is unverified or damaged on first launch, run once in Terminal:
+    ```bash
+    xattr -cr /Applications/PixelPen.app
+    ```
+- Manage updates anytime from **Help → Check for updates** or **Preferences** (Windows portable builds notify you and link to Releases).
 
 ---
 
@@ -253,7 +258,7 @@ npm run tauri -- build --bundles nsis
 
 Build outputs are generated in `dist/` and `src-tauri/target/release/` (NSIS installer under `src-tauri/target/release/bundle/nsis/`).
 
-> **Single-source versioning & signed releases**: Root `package.json` is the single source of truth (`src-tauri/tauri.conf.json` points to `../package.json`, and Vite injects the version into the UI). To cut a release, run `npm version 1.0.2` (or edit `package.json` and run `npm run version:sync` to sync `Cargo.toml`) and push the `v*` tag—[`.github/workflows/release.yml`](.github/workflows/release.yml) will automatically test, sign the NSIS bundle, publish `latest.json`, and attach the portable binary and engine plugins.
+> **Single-source versioning & multi-platform releases**: Root `package.json` is the single source of truth (`src-tauri/tauri.conf.json` points to `../package.json`, and Vite injects the version into the UI). To cut a release, run `npm version 1.0.2` (or edit `package.json` and run `npm run version:sync` to sync `Cargo.toml`) and push the `v*` tag—[`.github/workflows/release.yml`](.github/workflows/release.yml) automatically tests and builds both **Windows x64** and **macOS Apple Silicon**, merges a unified `latest.json`, and publishes the release.
 
 ### Tests & Cross-Runtime Verification
 

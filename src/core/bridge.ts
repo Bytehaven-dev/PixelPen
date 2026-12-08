@@ -307,7 +307,7 @@ export const loadSettings = (): Promise<Settings> => invoke<Settings>("load_sett
 export const saveSettings = (settings: Settings): Promise<void> => invoke<void>("save_settings", { settings });
 export const readBinaryFile = (path: string): Promise<ArrayBuffer> => invoke<ArrayBuffer>("read_binary_file", { path });
 
-export type InstallKind = "nsis" | "portable" | "dev";
+export type InstallKind = "nsis" | "appBundle" | "portable" | "dev";
 export type InstallInfo = {
   currentVersion: string;
   installKind: InstallKind;

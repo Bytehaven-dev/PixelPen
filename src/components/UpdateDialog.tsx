@@ -19,6 +19,7 @@ export type UpdateDialogProps = {
 
 function installKindLabel(kind: InstallInfo["installKind"], english: boolean): string {
   if (kind === "nsis") return english ? "Installer (NSIS)" : "NSIS 安装版";
+  if (kind === "appBundle") return english ? "macOS App" : "macOS 应用";
   if (kind === "portable") return english ? "Portable" : "便携版";
   return english ? "Dev build" : "开发构建";
 }
