@@ -221,8 +221,8 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 
 前往 [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases) 下载对应平台的发布包：
 
-- **Windows (x64)**：**NSIS 安装包 (`PixelPen_<version>_x64-setup.exe`)**（推荐，自动注册 `.pxp` 关联并支持应用内自动更新）或 **便携版 (`PixelPen.exe`)**。依赖 Windows 内置 WebView2 运行时，完全离线运行。
-- **macOS (Apple Silicon / M1–M4)**：**磁盘镜像 (`PixelPen_<version>_aarch64.dmg`)**，将 `PixelPen.app` 拖入「应用程序」即可使用，并支持基于 Minisign 公钥验签的应用内自动更新。
+- **Windows (x64)**：**NSIS 安装包 (`PixelPen_<version>_x64-setup.exe`)**（推荐）或 **便携版 (`PixelPen.exe`)**。依赖 Windows 内置 WebView2 运行时，完全离线运行。
+- **macOS (Apple Silicon / M1 及以上)**：**磁盘镜像 (`PixelPen_<version>_aarch64.dmg`)**，将 `PixelPen.app` 拖入「应用程序」即可使用。
   - 由于开源版本暂未购买 Apple 开发者证书，首次打开若遇到系统提示「无法验证开发者」或「已损坏」，在终端执行一次以下命令放行即可：
     ```bash
     xattr -cr /Applications/PixelPen.app
