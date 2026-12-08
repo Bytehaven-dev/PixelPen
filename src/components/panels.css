@@ -385,3 +385,58 @@
 .pp-check { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11px; }
 .pp-motion-footer { display: flex; justify-content: flex-end; border-block-start: 1px solid var(--rule); padding-block-start: 5px; }
 .pp-motion-error { max-block-size: 45px; overflow: auto; font-size: 11px; overflow-wrap: anywhere; }
+
+.pp-update-settings { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.pp-update-settings label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); }
+.pp-update-dialog .pp-dialog-actions button { display: inline-flex; align-items: center; gap: 5px; }
+.pp-update-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  margin-block-end: 8px;
+  background: var(--well);
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.pp-update-meta strong { color: var(--text); font-family: var(--mono); }
+.pp-update-badge {
+  padding: 1px 6px;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--text);
+  background: var(--top);
+}
+.pp-update-body { display: grid; gap: 8px; min-block-size: 54px; }
+.pp-update-status { margin: 8px 0; font-size: 13px; color: var(--text); }
+.pp-update-version-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px; font-size: 13px; }
+.pp-update-notes {
+  margin: 0;
+  padding: 8px;
+  max-block-size: min(210px, 38dvh);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12px/1.5 var(--mono);
+  color: var(--text);
+  background: var(--well);
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  scrollbar-width: thin;
+}
+.pp-update-callout {
+  margin: 0;
+  padding: 7px 8px;
+  font-size: 12px;
+  color: #e5c687;
+  background: color-mix(in srgb, #e5ae75 10%, var(--well));
+  border: 1px solid color-mix(in srgb, #e5ae75 35%, var(--rule));
+  border-radius: 5px;
+}
+.pp-update-progress { display: grid; gap: 6px; padding-block: 6px; font-size: 12px; }
+.pp-progress-bar { inline-size: 100%; block-size: 8px; accent-color: var(--accent); }
+.pp-update-error { margin: 4px 0; font-size: 12px; overflow-wrap: anywhere; }

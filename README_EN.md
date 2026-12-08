@@ -220,7 +220,7 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 Grab the portable Windows binary (`PixelPen.exe`) or NSIS installer (`PixelPen_1.0.0_x64-setup.exe`) from [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases).
 
 - Uses the built-in Windows **WebView2 Runtime** (pre-installed on Windows 11) and works completely offline.
-- The installer automatically registers the `.pxp` file association.
+- The NSIS installer registers the `.pxp` file association and includes built-in GitHub Releases auto-updating with Minisign signature verification (**Help → Check for updates** or **Preferences**; portable builds notify you and link to Releases).
 
 ---
 
@@ -252,6 +252,8 @@ npm run tauri -- build --bundles nsis
 ```
 
 Build outputs are generated in `dist/` and `src-tauri/target/release/` (NSIS installer under `src-tauri/target/release/bundle/nsis/`).
+
+> **Signed releases & auto-update**: Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which runs the full test suite, signs the NSIS updater bundle with `src-tauri/tauri.release.conf.json` and the `TAURI_SIGNING_PRIVATE_KEY` repository secret, generates `latest.json`, and uploads the portable binary and engine plugin archive alongside it.
 
 ### Tests & Cross-Runtime Verification
 

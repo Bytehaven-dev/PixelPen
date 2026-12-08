@@ -16,6 +16,7 @@ export type ShortcutEditorProps = {
   settings: Settings;
   commands: readonly ShortcutEditorCommand[];
   onSettingsChange: (settings: Settings) => void;
+  onCheckUpdates?: () => void;
   onClose: () => void;
 };
 
@@ -80,7 +81,7 @@ function IntegerSetting({ label, value, min, max, onChange }: {
   </label>;
 }
 
-export function ShortcutEditor({ settings, commands, onSettingsChange, onClose }: ShortcutEditorProps) {
+export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUpdates, onClose }: ShortcutEditorProps) {
   const english = settings.locale === "en-US";
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -179,6 +180,19 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onClose }
             onChange={(value) => updateCanvas("height", value)} />
           <IntegerSetting label={english ? "Frames per second" : "帧率"} value={canvas.fps} min={1} max={MAX_U32}
             onChange={(value) => updateCanvas("fps", value)} />
+        </div>
+      </fieldset>
+      <fieldset className="pp-fieldset" style={{ marginBlockStart: 8 }}>
+        <legend>{english ? "Software updates" : "软件更新"}</legend>
+        <div className="pp-update-settings">
+          <label>
+            <input type="checkbox" checked={settings.autoCheckUpdates}
+              onChange={(event) => onSettingsChange({ ...settings, autoCheckUpdates: event.currentTarget.checked })} />
+            {english ? "Check GitHub Releases automatically on startup" : "启动时自动检查 GitHub 更新"}
+          </label>
+          {onCheckUpdates && <button type="button" className="pp-button" onClick={onCheckUpdates}>
+            {english ? "Check now" : "立即检查更新"}
+          </button>}
         </div>
       </fieldset>
     </div>
