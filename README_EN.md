@@ -10,7 +10,8 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20Apple%20Silicon-38bdf8?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
 [![Tauri](https://img.shields.io/badge/Tauri-2.x-f59e0b?style=flat-square&labelColor=181e26)](https://tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-2024-f97316?style=flat-square&labelColor=181e26)](https://www.rust-lang.org/)
-[![React](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61dafb?style=flat-square&labelColor=181e26)](https://react.dev/)
+[![Vite](https://img.shields.io/badge/Vite-8%20%28Rolldown%29-646cff?style=flat-square&labelColor=181e26)](https://vite.dev/)
+[![React](https://img.shields.io/badge/React-19%20%2B%20TS%207-61dafb?style=flat-square&labelColor=181e26)](https://react.dev/)
 [![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square&labelColor=181e26)](LICENSE)
 
 [![Godot](https://img.shields.io/badge/Godot-4.3%2B-478cbf?style=flat-square&logo=godotengine&logoColor=white)](plugins/godot/addons/pixelpen_runtime/README.md)
@@ -234,10 +235,9 @@ Download the latest release package for your platform from [GitHub Releases](htt
 
 ### Prerequisites
 
-- **OS**: Windows 10 / 11 (x64) + WebView2 Runtime
-- **Node.js**: LTS (v20+ recommended)
-- **Rust**: 1.85+ with MSVC toolchain (`stable-x86_64-pc-windows-msvc`)
-- **Visual Studio C++ Build Tools** (Desktop development with C++)
+- **OS**: Windows 10 / 11 (x64) + WebView2 Runtime, or macOS 11+ (Apple Silicon / M1+)
+- **Node.js**: 26 LTS (`v26.14+` recommended; `v24+` minimum)
+- **Rust**: 1.85+ (Edition 2024); on Windows, MSVC toolchain (`stable-x86_64-pc-windows-msvc`) and Visual Studio C++ Build Tools
 
 ### Develop & Bundle
 

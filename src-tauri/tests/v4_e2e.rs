@@ -88,7 +88,7 @@ fn zip_data(input: impl Read + std::io::Seek) -> BTreeMap<String, Vec<u8>> {
             let mut entry = zip.by_index(index).unwrap();
             let mut bytes = Vec::new();
             entry.read_to_end(&mut bytes).unwrap();
-            (entry.name().to_owned(), bytes)
+            (entry.name().unwrap().into_owned(), bytes)
         })
         .collect()
 }
