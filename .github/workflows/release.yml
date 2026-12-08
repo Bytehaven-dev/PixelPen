@@ -30,12 +30,8 @@ jobs:
             throw "Missing GitHub Actions secret TAURI_SIGNING_PRIVATE_KEY. Generate a keypair via 'npm run tauri -- signer generate' and add the private key to repository secrets."
           }
           $pkg = Get-Content -Raw package.json | ConvertFrom-Json
-          $tauri = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
-          if ($pkg.version -ne $tauri.version) {
-            throw "Version mismatch: package.json ($($pkg.version)) != src-tauri/tauri.conf.json ($($tauri.version))."
-          }
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$($pkg.version)") {
-            throw "Git tag ($env:GITHUB_REF_NAME) must match package version (v$($pkg.version))."
+            throw "Git tag ($env:GITHUB_REF_NAME) must match package.json version (v$($pkg.version))."
           }
           "APP_VERSION=$($pkg.version)" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -44,6 +40,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
+
+      - name: Verify single-source version sync
+        run: node scripts/sync-version.mjs --check
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable

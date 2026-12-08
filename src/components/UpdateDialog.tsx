@@ -54,7 +54,8 @@ export function UpdateDialog({
     return () => element.close();
   }, []);
 
-  const currentVersion = installInfo?.currentVersion ?? (state.kind === "available" ? state.currentVersion : "1.0.0");
+  const fallbackVersion = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.0.0";
+  const currentVersion = installInfo?.currentVersion ?? (state.kind === "available" ? state.currentVersion : fallbackVersion);
   const releaseUrl = state.kind === "available"
     ? releaseTagUrl(state.version, installInfo?.releasesUrl)
     : installInfo?.releasesUrl;
