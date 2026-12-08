@@ -6,7 +6,7 @@
 
 **A native pixel art, 2D animation, and game-engine pipeline studio for indie developers**
 
-[![Version](https://img.shields.io/badge/version-1.0.0-a3e635?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
+[![Release](https://img.shields.io/github/v/release/Bytehaven-dev/PixelPen?style=flat-square&color=a3e635&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-38bdf8?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
 [![Tauri](https://img.shields.io/badge/Tauri-2.x-f59e0b?style=flat-square&labelColor=181e26)](https://tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-2024-f97316?style=flat-square&labelColor=181e26)](https://www.rust-lang.org/)
@@ -217,7 +217,7 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 
 ## 🚀 Download
 
-Grab the portable Windows binary (`PixelPen.exe`) or NSIS installer (`PixelPen_1.0.0_x64-setup.exe`) from [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases).
+Grab the portable Windows binary (`PixelPen.exe`) or NSIS installer (`PixelPen_<version>_x64-setup.exe`) from [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases).
 
 - Uses the built-in Windows **WebView2 Runtime** (pre-installed on Windows 11) and works completely offline.
 - The NSIS installer registers the `.pxp` file association and includes built-in GitHub Releases auto-updating with Minisign signature verification (**Help → Check for updates** or **Preferences**; portable builds notify you and link to Releases).
@@ -253,7 +253,7 @@ npm run tauri -- build --bundles nsis
 
 Build outputs are generated in `dist/` and `src-tauri/target/release/` (NSIS installer under `src-tauri/target/release/bundle/nsis/`).
 
-> **Signed releases & auto-update**: Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which runs the full test suite, signs the NSIS updater bundle with `src-tauri/tauri.release.conf.json` and the `TAURI_SIGNING_PRIVATE_KEY` repository secret, generates `latest.json`, and uploads the portable binary and engine plugin archive alongside it.
+> **Single-source versioning & signed releases**: Root `package.json` is the single source of truth (`src-tauri/tauri.conf.json` points to `../package.json`, and Vite injects the version into the UI). To cut a release, run `npm version 1.0.2` (or edit `package.json` and run `npm run version:sync` to sync `Cargo.toml`) and push the `v*` tag—[`.github/workflows/release.yml`](.github/workflows/release.yml) will automatically test, sign the NSIS bundle, publish `latest.json`, and attach the portable binary and engine plugins.
 
 ### Tests & Cross-Runtime Verification
 

@@ -5,6 +5,7 @@ use std::{
 };
 
 use serde::Serialize;
+use tauri::AppHandle;
 
 pub(crate) const RELEASES_URL: &str = "https://github.com/Bytehaven-dev/PixelPen/releases/latest";
 const ALLOWED_RELEASES_PREFIX: &str = "https://github.com/Bytehaven-dev/PixelPen/releases";
@@ -58,12 +59,12 @@ fn validate_release_url(url: Option<&str>) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub(crate) fn update_install_info() -> InstallInfo {
+pub(crate) fn update_install_info(app: AppHandle) -> InstallInfo {
     let exe_path = env::current_exe().ok();
     let exe_dir = exe_path.as_deref().and_then(Path::parent);
     let install_kind = detect_install_kind(exe_dir, cfg!(debug_assertions));
     InstallInfo {
-        current_version: env!("CARGO_PKG_VERSION").to_owned(),
+        current_version: app.package_info().version.to_string(),
         install_kind,
         can_self_update: install_kind == InstallKind::Nsis,
         releases_url: RELEASES_URL.to_owned(),

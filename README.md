@@ -6,7 +6,7 @@
 
 **面向独立游戏开发者的原生像素艺术、2D 动画与游戏引擎管线工作台**
 
-[![Version](https://img.shields.io/badge/version-1.0.0-a3e635?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
+[![Release](https://img.shields.io/github/v/release/Bytehaven-dev/PixelPen?style=flat-square&color=a3e635&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-38bdf8?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
 [![Tauri](https://img.shields.io/badge/Tauri-2.x-f59e0b?style=flat-square&labelColor=181e26)](https://tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-2024-f97316?style=flat-square&labelColor=181e26)](https://www.rust-lang.org/)
@@ -219,7 +219,7 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 
 ### 直接使用（Windows）
 
-前往 [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases) 下载最新版的 **便携版 (`PixelPen.exe`)** 或 **NSIS 安装包 (`PixelPen_1.0.0_x64-setup.exe`)**。
+前往 [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases) 下载最新版的 **便携版 (`PixelPen.exe`)** 或 **NSIS 安装包 (`PixelPen_<version>_x64-setup.exe`)**。
 
 - 依赖 Windows 内置的 **WebView2 运行时**（Windows 11 默认自带），完全本地离线运行。
 - 安装包会自动注册 `.pxp` 文件关联，并内置基于 GitHub Releases 与 Minisign 公钥验签的自动更新模块（可在 **帮助 → 检查更新** 或 **偏好设置** 中管理；便携版发现新版本时会引导前往 Releases 下载）。
@@ -255,7 +255,7 @@ npm run tauri -- build --bundles nsis
 
 构建产物默认输出在 `dist/` 与 `src-tauri/target/release/`（安装包位于 `src-tauri/target/release/bundle/nsis/`）。
 
-> **发布签名与自动更新**：推送 `v*` 版本标签后，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会自动运行全部测试、使用 `src-tauri/tauri.release.conf.json` 与仓库 Secret `TAURI_SIGNING_PRIVATE_KEY` 签名构建 NSIS 安装包、生成 `latest.json` 并附带上传便携版与引擎插件包。
+> **版本号单一数据源与自动发版**：版本号统一由根目录 `package.json` 管理（`src-tauri/tauri.conf.json` 直接引用 `../package.json`，前端通过 Vite 自动注入）。发版时只需运行 `npm version 1.0.2`（或修改 `package.json` 后执行 `npm run version:sync` 同步 `Cargo.toml`），推送 `v*` 标签即可由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 自动完成测试、签名打包、生成 `latest.json` 与发布。
 
 ### 运行测试与跨端校验
 
