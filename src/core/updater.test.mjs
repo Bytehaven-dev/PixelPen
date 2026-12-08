@@ -2,9 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   advanceDownloadProgress,
+  extractChangelogNotes,
   formatBytes,
   friendlyUpdateError,
   INITIAL_DOWNLOAD_PROGRESS,
+  parseChangelogBlocks,
+  parseInlineSpans,
   releaseTagUrl,
 } from "./updater.ts";
 
@@ -65,4 +68,37 @@ test("friendlyUpdateError localizes manifest, signature, and network failures", 
   assert.match(friendlyUpdateError(new Error("Could not fetch a valid release JSON"), false), /latest\.json/);
   assert.match(friendlyUpdateError(new Error("Invalid signature"), true), /signature/i);
   assert.match(friendlyUpdateError(new Error("request timed out"), false), /网络/);
+});
+
+test("extractChangelogNotes keeps only the Changelog section and drops Downloads", () => {
+  const full = [
+    "## PixelPen v1.0.2",
+    "",
+    "### 📝 Changelog",
+    "- Added **macOS Apple Silicon** support",
+    "- Fixed `latest.json` URLs",
+    "",
+    "### 📦 Downloads",
+    "- PixelPen_1.0.2_x64-setup.exe",
+  ].join("\n");
+
+  const extracted = extractChangelogNotes(full);
+  assert.equal(extracted, "- Added **macOS Apple Silicon** support\n- Fixed `latest.json` URLs");
+  assert.equal(extractChangelogNotes("### 📦 Downloads\n- setup.exe"), "");
+  assert.equal(extractChangelogNotes("- Standalone bullet"), "- Standalone bullet");
+});
+
+test("parseChangelogBlocks and parseInlineSpans produce structured UI items", () => {
+  const blocks = parseChangelogBlocks("#### Features\n- Added **macOS** `dmg`\nPlain line");
+  assert.deepEqual(blocks, [
+    { kind: "heading", text: "Features" },
+    { kind: "bullet", text: "Added **macOS** `dmg`" },
+    { kind: "text", text: "Plain line" },
+  ]);
+  assert.deepEqual(parseInlineSpans("Added **macOS** `dmg`"), [
+    { kind: "text", text: "Added " },
+    { kind: "strong", text: "macOS" },
+    { kind: "text", text: " " },
+    { kind: "code", text: "dmg" },
+  ]);
 });
