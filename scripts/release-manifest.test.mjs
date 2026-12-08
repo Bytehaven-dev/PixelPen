@@ -1,11 +1,51 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildLatestManifest } from "./release-manifest.mjs";
+import {
+  buildLatestManifest,
+  extractChangelogSection,
+  extractVersionChangelog,
+} from "./release-manifest.mjs";
 
-test("buildLatestManifest merges Windows NSIS and macOS Apple Silicon entries with canonical tag URLs", () => {
+test("extractChangelogSection isolates only the Changelog section from release notes", () => {
+  const releaseBody = [
+    "## PixelPen v1.0.2",
+    "",
+    "### 📝 Changelog",
+    "- Added macOS Apple Silicon (M1+) build",
+    "- Added macOS .app bundle auto-update detection",
+    "",
+    "### 📦 Downloads",
+    "- **`PixelPen_1.0.2_x64-setup.exe`** — Windows installer",
+  ].join("\n");
+
+  assert.equal(
+    extractChangelogSection(releaseBody),
+    "- Added macOS Apple Silicon (M1+) build\n- Added macOS .app bundle auto-update detection",
+  );
+  assert.equal(extractChangelogSection("### 📦 Downloads\n- file.exe"), "");
+  assert.equal(extractChangelogSection("- Plain note"), "- Plain note");
+});
+
+test("extractVersionChangelog reads a matching section from CHANGELOG.md", () => {
+  const md = [
+    "# Changelog",
+    "",
+    "## [1.0.3] - 2026-12-09",
+    "- Improved brush preview",
+    "",
+    "## [1.0.2] - 2026-12-08",
+    "- Added macOS support",
+  ].join("\n");
+
+  assert.equal(extractVersionChangelog(md, "1.0.3"), "- Improved brush preview");
+  assert.equal(extractVersionChangelog(md, "v1.0.2"), "- Added macOS support");
+  assert.equal(extractVersionChangelog(md, "9.9.9"), "");
+});
+
+test("buildLatestManifest merges Windows NSIS and macOS Apple Silicon entries with canonical tag URLs and changelog-only notes", () => {
   const manifest = buildLatestManifest({
     version: "1.0.2",
-    notes: "Release notes",
+    notes: "## PixelPen v1.0.2\n\n### 📝 Changelog\n- Added macOS build\n\n### 📦 Downloads\n- installer",
     pubDate: "2026-12-08T15:30:00.000Z",
     repo: "Bytehaven-dev/PixelPen",
     tag: "v1.0.2",
@@ -38,6 +78,7 @@ test("buildLatestManifest merges Windows NSIS and macOS Apple Silicon entries wi
   });
 
   assert.equal(manifest.version, "1.0.2");
+  assert.equal(manifest.notes, "- Added macOS build");
   assert.equal(manifest.pub_date, "2026-12-08T15:30:00.000Z");
   assert.deepEqual(manifest.platforms["windows-x86_64"], {
     url: "https://github.com/Bytehaven-dev/PixelPen/releases/download/v1.0.2/PixelPen_1.0.2_x64-setup.exe",

@@ -24,6 +24,91 @@ export const INITIAL_DOWNLOAD_PROGRESS: DownloadProgress = {
 };
 
 const OFFICIAL_RELEASES_BASE = "https://github.com/Bytehaven-dev/PixelPen/releases";
+const CHANGELOG_HEADING_RE = /^(#{1,6})\s+(?:[^\p{L}\p{N}]*\s*)?(?:changelog|更新日志)\b/iu;
+const DOWNLOADS_HEADING_RE = /^(#{1,6})\s+(?:[^\p{L}\p{N}]*\s*)?(?:downloads?|下载(?:说明)?)\b/iu;
+const ANY_HEADING_RE = /^(#{1,6})\s+/;
+
+export type ChangelogBlock =
+  | { kind: "heading"; text: string }
+  | { kind: "bullet"; text: string }
+  | { kind: "text"; text: string };
+
+export type InlineSpan =
+  | { kind: "text"; text: string }
+  | { kind: "strong"; text: string }
+  | { kind: "code"; text: string };
+
+/**
+ * Extracts only the Changelog section from release notes so in-app update dialogs
+ * never display GitHub download tables or installation instructions.
+ */
+export function extractChangelogNotes(body?: string): string {
+  if (!body || !body.trim()) return "";
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  let start = -1;
+  let headingLevel = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const match = CHANGELOG_HEADING_RE.exec(lines[i].trim());
+    if (match) {
+      start = i + 1;
+      headingLevel = match[1].length;
+      break;
+    }
+  }
+
+  if (start === -1) {
+    return lines.some((line) => DOWNLOADS_HEADING_RE.test(line.trim())) ? "" : body.trim();
+  }
+
+  const collected: string[] = [];
+  for (let i = start; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    const heading = ANY_HEADING_RE.exec(trimmed);
+    if (heading && heading[1].length <= headingLevel) break;
+    if (/^-{3,}$/.test(trimmed)) {
+      const nextNonEmpty = lines.slice(i + 1).find((line) => line.trim() !== "");
+      if (!nextNonEmpty || ANY_HEADING_RE.test(nextNonEmpty.trim())) break;
+    }
+    collected.push(lines[i]);
+  }
+  return collected.join("\n").trim();
+}
+
+export function parseChangelogBlocks(notes: string): ChangelogBlock[] {
+  const blocks: ChangelogBlock[] = [];
+  for (const raw of notes.replace(/\r\n/g, "\n").split("\n")) {
+    const line = raw.trim();
+    if (!line || /^-{3,}$/.test(line)) continue;
+    const heading = /^#{1,6}\s+(.+)$/.exec(line);
+    if (heading) {
+      blocks.push({ kind: "heading", text: heading[1].trim() });
+      continue;
+    }
+    const bullet = /^[-*•]\s+(.+)$/.exec(line);
+    if (bullet) {
+      blocks.push({ kind: "bullet", text: bullet[1].trim() });
+      continue;
+    }
+    blocks.push({ kind: "text", text: line });
+  }
+  return blocks;
+}
+
+export function parseInlineSpans(text: string): InlineSpan[] {
+  const spans: InlineSpan[] = [];
+  const tokenRe = /\*\*([^*]+)\*\*|`([^`]+)`/g;
+  let last = 0;
+  for (const match of text.matchAll(tokenRe)) {
+    const index = match.index ?? 0;
+    if (index > last) spans.push({ kind: "text", text: text.slice(last, index) });
+    if (match[1] !== undefined) spans.push({ kind: "strong", text: match[1] });
+    else if (match[2] !== undefined) spans.push({ kind: "code", text: match[2] });
+    last = index + match[0].length;
+  }
+  if (last < text.length) spans.push({ kind: "text", text: text.slice(last) });
+  return spans;
+}
 
 export function advanceDownloadProgress(previous: DownloadProgress, event: DownloadEvent): DownloadProgress {
   if (event.event === "Started") {

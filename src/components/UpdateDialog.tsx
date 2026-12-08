@@ -3,8 +3,8 @@ import { Download, ExternalLink, RefreshCw, X } from "lucide-react";
 import type { InstallInfo } from "../core/bridge";
 import { t } from "../core/i18n";
 import type { Locale } from "../core/settings";
-import { formatBytes, releaseTagUrl } from "../core/updater";
-import type { UpdateDialogState } from "../core/updater";
+import { extractChangelogNotes, formatBytes, parseChangelogBlocks, parseInlineSpans, releaseTagUrl } from "../core/updater";
+import type { ChangelogBlock, UpdateDialogState } from "../core/updater";
 import "./panels.css";
 
 export type UpdateDialogProps = {
@@ -33,6 +33,47 @@ function formatDate(raw: string | undefined, english: boolean): string | null {
     month: "short",
     day: "numeric",
   });
+}
+
+function InlineMarkdown({ text }: { text: string }) {
+  return <>{parseInlineSpans(text).map((span, index) => {
+    if (span.kind === "strong") return <strong key={index}>{span.text}</strong>;
+    if (span.kind === "code") return <code key={index}>{span.text}</code>;
+    return <span key={index}>{span.text}</span>;
+  })}</>;
+}
+
+function ChangelogNotes({ body, emptyLabel }: { body?: string; emptyLabel: string }) {
+  const extracted = extractChangelogNotes(body);
+  const blocks = extracted ? parseChangelogBlocks(extracted) : [];
+  if (!blocks.length) {
+    return <div className="pp-update-notes"><p className="pp-update-notes-empty">{emptyLabel}</p></div>;
+  }
+
+  const groups: Array<{ kind: "list"; items: string[] } | Exclude<ChangelogBlock, { kind: "bullet" }>> = [];
+  for (const block of blocks) {
+    if (block.kind === "bullet") {
+      const last = groups.at(-1);
+      if (last?.kind === "list") last.items.push(block.text);
+      else groups.push({ kind: "list", items: [block.text] });
+    } else {
+      groups.push(block);
+    }
+  }
+
+  return <div className="pp-update-notes">
+    {groups.map((group, index) => {
+      if (group.kind === "list") {
+        return <ul key={index} className="pp-update-list">
+          {group.items.map((item, itemIndex) => <li key={itemIndex}><InlineMarkdown text={item} /></li>)}
+        </ul>;
+      }
+      if (group.kind === "heading") {
+        return <h4 key={index} className="pp-update-subheading"><InlineMarkdown text={group.text} /></h4>;
+      }
+      return <p key={index} className="pp-update-paragraph"><InlineMarkdown text={group.text} /></p>;
+    })}
+  </div>;
 }
 
 export function UpdateDialog({
@@ -89,7 +130,7 @@ export function UpdateDialog({
           <strong>{t("update.available")} · v{state.currentVersion} → v{state.version}</strong>
           {formatDate(state.date, english) && <span className="pp-muted">{formatDate(state.date, english)}</span>}
         </div>
-        <pre className="pp-update-notes">{state.body?.trim() || t("update.noNotes")}</pre>
+        <ChangelogNotes body={state.body} emptyLabel={t("update.noNotes")} />
         {installInfo && !installInfo.canSelfUpdate && <p className="pp-update-callout">
           {installInfo.installKind === "portable" ? t("update.portableNotice") : t("update.devNotice")}
         </p>}
