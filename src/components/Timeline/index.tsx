@@ -1,0 +1,641 @@
+
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent, ReactNode } from "react";
+import { AudioLines, ChevronLeft, ChevronRight, Copy, Film, Link2, Pause, Play, Plus, Trash2 } from "lucide-react";
+import { MAX_FRAMES } from "../../core/types";
+import type { AnimationTag, CelId, LayerId, PixelDocument } from "../../core/types";
+import type { OnionSettings } from "../../core/timeline/onion";
+import {
+  clearCels, copyCels, countCelReferences, deleteFrame, duplicateFrame, getCelId, insertFrame, linkSelectedCels,
+  moveCels, moveFrame, pasteCels, removeTag, reverseFrames, saveTag, setFrameDurations, setTimelineFps, unlinkSelectedCels,
+} from "../../core/timeline/ops";
+import type { CelAddress, CelClipboard, TagDraft } from "../../core/timeline/ops";
+import { normalizeDurationMs } from "../../core/timeline/playback";
+import { AudioTrack } from "./AudioTrack";
+import { ContextMenu, DurationForm, InlineNumber, OnionControls, TAG_COLOR, TagForm, TimelineIcon } from "./controls";
+import type { Menu, MenuItem } from "./controls";
+import "./timeline.css";
+
+export type TimelineProps = {
+  doc: PixelDocument;
+  frameIndex: number;
+  activeLayerId: LayerId;
+  playing: boolean;
+  selectedTagId: string | null;
+  projectPath?: string | null;
+  onionEnabled: boolean;
+  onionSettings: OnionSettings;
+  height?: number;
+  onHeightChange?(height: number): void;
+  /** Does not create a history command. A cell pick may update both indices at once. */
+  onSelect(frameIndex: number, layerId?: LayerId): void;
+  onPlayingChange(playing: boolean): void;
+  onSelectedTagChange(tagId: string | null): void;
+  onOnionChange(enabled: boolean, settings: OnionSettings): void;
+  /** Commit one undoable edit and adopt the returned active indices. */
+  onDocumentChange(doc: PixelDocument, label: string): void;
+  renderThumbnail(frameIndex: number): ReactNode;
+};
+
+type CellPoint = { row: number; frame: number };
+type DragBase = { pointerId: number; x: number; y: number; originX: number; originY: number; moved: boolean };
+type FrameDrag = DragBase & { kind: "frame"; from: number; shift: boolean };
+type CellDrag = DragBase & {
+  kind: "cell";
+  start: CellPoint;
+  end: CellPoint;
+  base: ReadonlySet<number>;
+};
+type Gesture = FrameDrag | CellDrag;
+type Clipboard =
+  | { kind: "copy"; content: CelClipboard }
+  | { kind: "move"; addresses: CelAddress[]; frames: PixelDocument["frames"]; layers: PixelDocument["layers"] };
+
+const STRIP_COLUMN = 84;
+const MATRIX_COLUMN = 54;
+const LAYER_COLUMN = 105;
+const ROW_HEIGHT = 25;
+const MIN_HEIGHT = 116;
+const MAX_HEIGHT = 420;
+const matrixKey = ({ row, frame }: CellPoint) => row * MAX_FRAMES + frame;
+const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+const sameCell = (a: CellPoint, b: CellPoint) => a.row === b.row && a.frame === b.frame;
+const frameLabel = (index: number) => String(index + 1).padStart(2, "0");
+
+function tagTracks(tags: readonly AnimationTag[]) {
+  const ends: number[] = [];
+  const tracks = [...tags].sort((a, b) => a.from - b.from || a.to - b.to).map((tag) => {
+    let lane = ends.findIndex((last) => last < tag.from);
+    if (lane < 0) lane = ends.length;
+    ends[lane] = tag.to;
+    return { tag, lane };
+  });
+  return { tracks, height: Math.max(1, ends.length) * 21 };
+}
+
+/** Nonadjacent references get a line below the intervening cells. */
+function linkGaps(frames: PixelDocument["frames"]): Map<LayerId, { from: number; to: number }[]> {
+  const previous = new Map<LayerId, Map<CelId, number>>();
+  const gaps = new Map<LayerId, { from: number; to: number }[]>();
+  frames.forEach((frame, to) => {
+    for (const [layerId, id] of Object.entries(frame.cels)) {
+      const row = previous.get(layerId) ?? new Map<CelId, number>();
+      const from = row.get(id);
+      row.set(id, to);
+      previous.set(layerId, row);
+      if (from === undefined || to === from + 1) continue;
+      const lines = gaps.get(layerId) ?? [];
+      lines.push({ from, to });
+      gaps.set(layerId, lines);
+    }
+  });
+  return gaps;
+}
+
+export function Timeline(props: TimelineProps) {
+  const { doc, frameIndex, activeLayerId, playing, selectedTagId, onSelect, onPlayingChange, onSelectedTagChange } = props;
+  const total = doc.frames.length;
+  const [matrix, setMatrix] = useState(false);
+  const [audioOpen, setAudioOpen] = useState(false);
+  const [localHeight, setLocalHeight] = useState<number>();
+  const [viewport, setViewport] = useState({ left: 0, width: 480 });
+  const [frameSpan, setFrameSpan] = useState<[number, number] | null>(null);
+  const [cellSelection, setCellSelection] = useState<ReadonlySet<number>>(new Set());
+  const [tagEditor, setTagEditor] = useState<TagDraft | null>(null);
+  const [durationEditor, setDurationEditor] = useState<readonly number[] | null>(null);
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const [clipboard, setClipboard] = useState<Clipboard | null>(null);
+  const [feedback, setFeedback] = useState("");
+  const [slot, setSlot] = useState<number | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const scroller = useRef<HTMLDivElement>(null);
+  const matrixRows = useRef<HTMLDivElement>(null);
+  const gesture = useRef<Gesture | null>(null);
+  const frameAnchor = useRef(frameIndex);
+  const cellAnchor = useRef<CellPoint | null>(null);
+  const resize = useRef<{ pointerId: number; startY: number; height: number } | null>(null);
+  const selectedTag = doc.tags.find((tag) => tag.id === selectedTagId);
+  const latestProps = useRef(props);
+  const column = matrix ? MATRIX_COLUMN : STRIP_COLUMN;
+  const gutter = matrix ? LAYER_COLUMN : 0;
+  const height = props.height ?? localHeight ?? (matrix ? 210 : 150);
+  const { tracks, height: trackHeight } = useMemo(() => tagTracks(doc.tags), [doc.tags]);
+  const usage = useMemo(() => matrix ? countCelReferences(doc) : null,
+    [doc.frames, doc.layers, doc.normalMap, doc.materialMaps, doc.customBrushes, matrix]);
+  const gaps = useMemo(() => matrix ? linkGaps(doc.frames) : null, [doc.frames, matrix]);
+  const firstColumn = clamp(Math.floor(viewport.left / column) - 1, 0, Math.max(0, total - 1));
+  const lastColumn = clamp(Math.ceil((viewport.left + viewport.width - gutter) / column) + 1, firstColumn, total);
+  const columns = Array.from({ length: lastColumn - firstColumn }, (_, index) => firstColumn + index);
+  const contentWidth = Math.max(gutter + column * total, viewport.width);
+  const structure = useMemo(() => JSON.stringify([doc.frames.map(({ id }) => id), doc.layers.map(({ id }) => id)]),
+    [doc.frames, doc.layers]);
+  useLayoutEffect(() => { latestProps.current = props; }, [props]);
+
+  useEffect(() => {
+    if (selectedTagId && !selectedTag) onSelectedTagChange(null);
+  }, [selectedTag, selectedTagId, onSelectedTagChange]);
+
+  useEffect(() => {
+    setFrameSpan(null);
+    setCellSelection(new Set());
+    setMenu(null);
+    setTagEditor(null);
+    setDurationEditor(null);
+    cellAnchor.current = null;
+  }, [structure]);
+
+  useLayoutEffect(() => {
+    const scroll = scroller.current!;
+    const measure = () => setViewport({ left: scroll.scrollLeft, width: scroll.clientWidth });
+    const observer = new ResizeObserver(measure);
+    observer.observe(scroll);
+    measure();
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    const scroll = scroller.current!;
+    const left = frameIndex * column;
+    if (left < scroll.scrollLeft) scroll.scrollLeft = left;
+    else if (left + gutter + column > scroll.scrollLeft + scroll.clientWidth) {
+      scroll.scrollLeft = left + gutter + column - scroll.clientWidth;
+    }
+  }, [column, frameIndex, gutter]);
+
+  useEffect(() => {
+    if (matrix) return;
+    const scroll = scroller.current!;
+    function wheel(event: WheelEvent) {
+      if (!event.deltaY || Math.abs(event.deltaX) >= Math.abs(event.deltaY)
+        || scroll.scrollWidth <= scroll.clientWidth || scroll.scrollHeight > scroll.clientHeight) return;
+      event.preventDefault();
+      scroll.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 24 : 1);
+    }
+    scroll.addEventListener("wheel", wheel, { passive: false });
+    return () => scroll.removeEventListener("wheel", wheel);
+  }, [matrix]);
+
+  const dismissMenu = useCallback(() => setMenu(null), []);
+
+  function pause() {
+    const current = latestProps.current;
+    if (current.playing) current.onPlayingChange(false);
+  }
+
+  function edit(action: (base: PixelDocument) => PixelDocument, label: string) {
+    pause();
+    setFeedback("");
+    const { doc: current, frameIndex: activeFrame, activeLayerId: layerId, onDocumentChange } = latestProps.current;
+    const activeLayer = current.layers.findIndex(({ id }) => id === layerId);
+    const base = current.activeFrame === activeFrame && (activeLayer < 0 || current.activeLayer === activeLayer)
+      ? current : { ...current, activeFrame, activeLayer: activeLayer < 0 ? current.activeLayer : activeLayer };
+    const next = action(base);
+    if (next === base) return false;
+    onDocumentChange(next, label);
+    return true;
+  }
+
+  function chooseFrame(index: number, extend = false, layerId?: LayerId) {
+    pause();
+    setFeedback("");
+    if (extend) {
+      const anchor = clamp(frameAnchor.current, 0, total - 1);
+      setFrameSpan([Math.min(anchor, index), Math.max(anchor, index)]);
+    } else {
+      frameAnchor.current = index;
+      setFrameSpan(null);
+    }
+    onSelect(index, layerId);
+  }
+
+  function setHeight(value: number) {
+    const next = clamp(value, MIN_HEIGHT, MAX_HEIGHT);
+    setLocalHeight(next);
+    props.onHeightChange?.(next);
+  }
+
+  function openMenu(event: MouseEvent<HTMLElement>, items: MenuItem[]) {
+    event.preventDefault();
+    event.stopPropagation();
+    pause();
+    setMenu({ x: event.clientX, y: event.clientY, items });
+  }
+
+  function selectedFrames(fallback: number): readonly number[] {
+    if (matrix && cellSelection.size) {
+      const indices = [...new Set([...cellSelection].map((key) => key % MAX_FRAMES))].sort((a, b) => a - b);
+      if (indices.includes(fallback)) return indices;
+    }
+    if (frameSpan && fallback >= frameSpan[0] && fallback <= frameSpan[1]) {
+      return Array.from({ length: frameSpan[1] - frameSpan[0] + 1 }, (_, index) => frameSpan[0] + index);
+    }
+    return [fallback];
+  }
+
+  function newTag(indices: readonly number[], immediate: boolean) {
+    const names = new Set(doc.tags.map(({ name }) => name));
+    let suffix = 1;
+    while (names.has("tag_" + suffix)) suffix++;
+    const draft: TagDraft = {
+      name: "tag_" + suffix, from: Math.min(...indices), to: Math.max(...indices),
+      direction: "forward", loop: true, color: TAG_COLOR,
+    };
+    if (immediate) edit((base) => saveTag(base, draft), "新建动画 Tag");
+    else { pause(); setTagEditor(draft); }
+  }
+
+  function openFrameMenu(event: MouseEvent<HTMLElement>, index: number) {
+    const indices = selectedFrames(index);
+    const from = indices[0];
+    const to = indices[indices.length - 1];
+    if (indices.length === 1) chooseFrame(index);
+    openMenu(event, [
+      { label: "从所选帧新建 Tag", run: () => newTag(indices, true) },
+      { label: "修改所选帧时长", run: () => setDurationEditor(indices) },
+      { label: "全部帧沿用 FPS", run: () => edit(
+        (base) => setFrameDurations(base, base.frames.map((_, i) => i), 1000 / base.fps), "按 FPS 同步时长",
+      ) },
+      { label: "反转所选帧区间", disabled: from === to, run: () => edit((base) => reverseFrames(base, from, to), "反转帧序") },
+      { label: "复制此帧", disabled: total >= MAX_FRAMES, run: () => duplicate(index) },
+      { label: "删除此帧", disabled: total === 1, run: () => edit((base) => deleteFrame(base, index), "删除帧") },
+    ]);
+  }
+
+  function duplicate(index: number) {
+    if (!edit((base) => duplicateFrame(base, index), "复制帧")) setFeedback("已达到工程容量上限");
+  }
+
+  function addresses(selection: ReadonlySet<number>): CelAddress[] {
+    return [...selection].flatMap((key) => {
+      const layer = doc.layers[Math.floor(key / MAX_FRAMES)];
+      const index = key % MAX_FRAMES;
+      return layer?.kind === "raster" && index < total ? [{ layerId: layer.id, frameIndex: index }] : [];
+    });
+  }
+
+  function copySelection(cells: CelAddress[], move = false) {
+    const content = copyCels(doc, cells);
+    if (!content) return;
+    setFeedback("");
+    setClipboard(move ? { kind: "move", addresses: cells, frames: doc.frames, layers: doc.layers } : { kind: "copy", content });
+  }
+
+  function pasteSelection(target: CelAddress) {
+    if (!clipboard) return;
+    if (clipboard.kind === "move" && (clipboard.frames !== doc.frames || clipboard.layers !== doc.layers)) {
+      setClipboard(null);
+      setFeedback("原单元格已变动，请重新选择");
+      return;
+    }
+    const next = clipboard.kind === "copy"
+      ? edit((base) => pasteCels(base, clipboard.content, target), "粘贴单元格")
+      : edit((base) => moveCels(base, clipboard.addresses, target), "移动单元格");
+    if (next && clipboard.kind === "move") setClipboard(null);
+    if (!next) setFeedback("目标单元格不可用");
+  }
+
+  function openCellMenu(event: MouseEvent<HTMLElement>, point: CellPoint) {
+    const current: CelAddress = { layerId: doc.layers[point.row].id, frameIndex: point.frame };
+    const selection = cellSelection.has(matrixKey(point)) ? addresses(cellSelection) : [current];
+    if (!cellSelection.has(matrixKey(point))) {
+      setCellSelection(new Set([matrixKey(point)]));
+      cellAnchor.current = point;
+      chooseFrame(point.frame, false, current.layerId);
+    }
+    const rowCounts = new Map<LayerId, number>();
+    const writable = selection.filter(({ layerId }) => !doc.layers.find(({ id }) => id === layerId)?.locked);
+    for (const cell of writable) rowCounts.set(cell.layerId, (rowCounts.get(cell.layerId) ?? 0) + 1);
+    const canUnlink = writable.some(({ layerId, frameIndex: frame }) => {
+      const id = getCelId(doc.frames[frame], layerId);
+      return id !== null && (usage?.get(id) ?? 0) > 1;
+    });
+    const indices = [...new Set(selection.map((cell) => cell.frameIndex))].sort((a, b) => a - b);
+    openMenu(event, [
+      { label: "关联选中单元格", disabled: ![...rowCounts.values()].some((count) => count >= 2), run: () => {
+        if (!edit((base) => linkSelectedCels(base, selection), "关联单元格")) setFeedback("单元格已关联或已达到工程容量上限");
+      } },
+      { label: "解除关联", disabled: !canUnlink, run: () => {
+        if (!edit((base) => unlinkSelectedCels(base, selection), "解除关联")) setFeedback("已达到工程容量上限");
+      } },
+      { label: "复制单元格", run: () => copySelection(selection) },
+      { label: "剪切单元格", disabled: writable.length !== selection.length, run: () => copySelection(selection, true) },
+      { label: "粘贴到此处", disabled: !clipboard || doc.layers[point.row].locked, run: () => pasteSelection(current) },
+      { label: "清空单元格", disabled: !writable.length, run: () => edit((base) => clearCels(base, selection), "清空单元格") },
+      { label: "从所选帧新建 Tag", run: () => newTag(indices, true) },
+      { label: "反转所选帧区间", disabled: indices.length < 2, run: () =>
+        edit((base) => reverseFrames(base, indices[0], indices[indices.length - 1]), "反转帧序") },
+    ]);
+  }
+
+  function rectangleSelection(from: CellPoint, to: CellPoint, base: ReadonlySet<number>): Set<number> {
+    const selected = new Set(base);
+    for (let row = Math.min(from.row, to.row); row <= Math.max(from.row, to.row); row++) {
+      if (doc.layers[row]?.kind !== "raster") continue;
+      for (let frame = Math.min(from.frame, to.frame); frame <= Math.max(from.frame, to.frame); frame++) {
+        selected.add(matrixKey({ row, frame }));
+      }
+    }
+    return selected;
+  }
+
+  function begin(event: PointerEvent<HTMLButtonElement>, next: Gesture) {
+    if (event.button !== 0 || gesture.current) return false;
+    event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
+    pause();
+    gesture.current = next;
+    scroller.current!.setPointerCapture(event.pointerId);
+    setDragging(true);
+    return true;
+  }
+
+  function dragBase(event: PointerEvent<HTMLButtonElement>): DragBase {
+    const { pointerId, clientX: x, clientY: y } = event;
+    return { pointerId, x, y, originX: x, originY: y, moved: false };
+  }
+
+  function startCell(event: PointerEvent<HTMLButtonElement>, point: CellPoint) {
+    const toggle = event.ctrlKey || event.metaKey;
+    const start = event.shiftKey && cellAnchor.current ? cellAnchor.current : point;
+    const base = toggle ? cellSelection : new Set<number>();
+    if (!begin(event, { ...dragBase(event), kind: "cell", start, end: point, base })) return;
+    if (!event.shiftKey) cellAnchor.current = point;
+    const selection = rectangleSelection(start, point, base);
+    if (toggle && sameCell(start, point) && base.has(matrixKey(point))) selection.delete(matrixKey(point));
+    setCellSelection(selection);
+  }
+
+  function pointAt(x: number, y: number): CellPoint {
+    const rect = matrixRows.current!.getBoundingClientRect();
+    return {
+      frame: clamp(Math.floor((x - rect.left - gutter) / column), 0, total - 1),
+      row: clamp(Math.floor((y - rect.top) / ROW_HEIGHT), 0, doc.layers.length - 1),
+    };
+  }
+
+  function dropSlot(x: number): number {
+    const scroll = scroller.current!;
+    return clamp(Math.round((x - scroll.getBoundingClientRect().left + scroll.scrollLeft - gutter) / column), 0, total);
+  }
+
+  function track(drag: Gesture) {
+    if (drag.kind === "frame") {
+      setSlot(dropSlot(drag.x));
+    } else {
+      const end = pointAt(drag.x, drag.y);
+      if (sameCell(end, drag.end)) return;
+      drag.end = end;
+      setCellSelection(rectangleSelection(drag.start, end, drag.base));
+    }
+  }
+
+  useEffect(() => {
+    if (!dragging) return;
+    let requestId = 0;
+    function scrollWhileDragging() {
+      const drag = gesture.current;
+      const scroll = scroller.current;
+      if (drag?.moved && scroll) {
+        const rect = scroll.getBoundingClientRect();
+        const dx = drag.x < rect.left + gutter + 16 ? -9 : drag.x > rect.right - 16 ? 9 : 0;
+        const dy = drag.kind === "cell" ? drag.y < rect.top + 16 ? -7 : drag.y > rect.bottom - 16 ? 7 : 0 : 0;
+        const { scrollLeft, scrollTop } = scroll;
+        if (dx) scroll.scrollLeft += dx;
+        if (dy) scroll.scrollTop += dy;
+        if (scroll.scrollLeft !== scrollLeft || scroll.scrollTop !== scrollTop) track(drag);
+      }
+      requestId = requestAnimationFrame(scrollWhileDragging);
+    }
+    requestId = requestAnimationFrame(scrollWhileDragging);
+    return () => cancelAnimationFrame(requestId);
+  }, [dragging, column, gutter, structure]);
+
+  function move(event: PointerEvent<HTMLDivElement>) {
+    const drag = gesture.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    drag.moved ||= Math.abs(drag.x - drag.originX) >= 4 || Math.abs(drag.y - drag.originY) >= 4;
+    if (drag.moved) track(drag);
+  }
+
+  function end(event: PointerEvent<HTMLDivElement>, cancelled = false) {
+    const drag = gesture.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    gesture.current = null;
+    setDragging(false);
+    setSlot(null);
+    if (cancelled) return;
+    if (drag.kind === "cell") {
+      if (drag.moved) {
+        drag.x = event.clientX;
+        drag.y = event.clientY;
+        track(drag);
+      }
+      const { row, frame } = drag.end;
+      if (doc.layers[row]?.kind === "raster") chooseFrame(frame, false, doc.layers[row].id);
+      return;
+    }
+    if (!drag.moved) {
+      chooseFrame(drag.from, drag.shift);
+      return;
+    }
+    const rect = scroller.current!.getBoundingClientRect();
+    if (event.clientY < rect.top || event.clientY > rect.bottom) return;
+    const to = dropSlot(event.clientX);
+    edit((base) => moveFrame(base, drag.from, to > drag.from ? to - 1 : to), "调整帧序");
+  }
+
+  function keyboard(event: KeyboardEvent<HTMLElement>) {
+    if (menu || tagEditor || durationEditor || (event.target as Element).closest("input, select, textarea, [contenteditable]")) return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      event.stopPropagation();
+      chooseFrame(clamp(frameIndex + (event.key === "ArrowLeft" ? -1 : 1), 0, total - 1), event.shiftKey);
+      return;
+    }
+    if (!matrix) return;
+    const selected = addresses(cellSelection);
+    if (!selected.length) return;
+    if (event.key === "Delete") {
+      event.preventDefault();
+      event.stopPropagation();
+      edit((base) => clearCels(base, selected), "清空单元格");
+      return;
+    }
+    if (!event.ctrlKey && !event.metaKey) return;
+    const key = event.key.toLowerCase();
+    if (key === "c" || key === "x" || key === "v") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (key === "v") pasteSelection({ frameIndex, layerId: activeLayerId });
+      else copySelection(selected, key === "x");
+    }
+  }
+
+  const tagIndices = selectedFrames(frameIndex);
+
+  return <section className="pp-timeline" aria-label="动画时间轴" style={{ height }} onKeyDown={keyboard}>
+    <div className="pp-timeline-resize" role="separator" aria-label="调整时间轴高度" aria-orientation="horizontal"
+      aria-valuemin={MIN_HEIGHT} aria-valuemax={MAX_HEIGHT} aria-valuenow={height} tabIndex={0}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        resize.current = { pointerId: event.pointerId, startY: event.clientY, height };
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={(event) => {
+        const start = resize.current;
+        if (start?.pointerId === event.pointerId) setHeight(start.height + start.startY - event.clientY);
+      }}
+      onLostPointerCapture={() => { resize.current = null; }}
+      onKeyDown={(event) => {
+        if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+          event.preventDefault();
+          event.stopPropagation();
+          setHeight(height + (event.key === "ArrowUp" ? 12 : -12));
+        }
+      }} />
+
+    <header className="pp-timeline-head">
+      <h2><Film />时间轴</h2><span className="count">{total} 帧</span>
+      <div className="pp-timeline-toggle" role="group" aria-label="时间轴视图">
+        <button type="button" aria-pressed={!matrix} onClick={() => setMatrix(false)}>条状</button>
+        <button type="button" aria-pressed={matrix} onClick={() => setMatrix(true)}>矩阵</button>
+      </div>
+      <div className="pp-timeline-controls">
+        <TimelineIcon title="添加空白帧" disabled={total >= MAX_FRAMES}
+          action={() => edit((base) => insertFrame(base, frameIndex + 1), "添加帧")}><Plus /></TimelineIcon>
+        <TimelineIcon title="复制当前帧" disabled={total >= MAX_FRAMES} action={() => duplicate(frameIndex)}><Copy /></TimelineIcon>
+        <TimelineIcon title="删除当前帧" disabled={total <= 1}
+          action={() => edit((base) => deleteFrame(base, frameIndex), "删除帧")}><Trash2 /></TimelineIcon>
+      </div>
+      <OnionControls enabled={props.onionEnabled} settings={props.onionSettings} change={props.onOnionChange} />
+      <TimelineIcon title="音频轨" pressed={audioOpen} action={() => setAudioOpen(!audioOpen)}><AudioLines /></TimelineIcon>
+      <InlineNumber label="动画 FPS" value={doc.fps} suffix="fps" min={1} max={0xffff_ffff}
+        onCommit={(fps) => edit((base) => setTimelineFps(base, fps), "设置动画 FPS")} />
+      <span className="spacer" />
+      <select aria-label="播放范围" value={selectedTag?.id ?? ""} onChange={(event) => onSelectedTagChange(event.currentTarget.value || null)}>
+        <option value="">全部播放</option>
+        {doc.tags.map((tag) => <option key={tag.id} value={tag.id}>{tag.name}</option>)}
+      </select>
+      <div className="pp-timeline-controls">
+        <TimelineIcon title="上一帧" disabled={total <= 1}
+          action={() => chooseFrame((frameIndex + total - 1) % total)}><ChevronLeft /></TimelineIcon>
+        <button type="button" className="secondary" title={playing ? "暂停" : "播放"} onClick={() => onPlayingChange(!playing)}>
+          {playing ? <><Pause />暂停</> : <><Play />播放</>}
+        </button>
+        <TimelineIcon title="下一帧" disabled={total <= 1}
+          action={() => chooseFrame((frameIndex + 1) % total)}><ChevronRight /></TimelineIcon>
+      </div>
+      {feedback && <span className="pp-timeline-feedback" role="status">{feedback}</span>}
+    </header>
+
+    <div className="pp-timeline-scroll" ref={scroller} onScroll={(event) => {
+      const scroll = event.currentTarget;
+      setViewport({ left: scroll.scrollLeft, width: scroll.clientWidth });
+    }} onPointerMove={move} onPointerUp={(event) => end(event)} onPointerCancel={(event) => end(event, true)}
+      onLostPointerCapture={(event) => end(event, true)}>
+      <div style={{ width: contentWidth }}>
+        <div className="pp-timeline-tag-lane" style={{ height: trackHeight }} aria-label="Tag 轨道"
+          onContextMenu={(event) => openMenu(event, [{ label: "从所选帧新建 Tag", run: () => newTag(tagIndices, true) }])}>
+          {!tracks.length && <button type="button" className="pp-timeline-tag" title="从所选帧新建 Tag"
+            style={{ position: "sticky", left: gutter + 3, marginLeft: gutter + 3, top: 1, "--tag-color": TAG_COLOR } as CSSProperties}
+            onClick={() => newTag(tagIndices, false)}>＋ Tag</button>}
+          {tracks.map(({ tag, lane }) => <button key={tag.id} type="button" className="pp-timeline-tag"
+            aria-pressed={tag.id === selectedTagId} title={tag.name + " · " + (tag.from + 1) + "–" + (tag.to + 1)}
+            style={{
+              left: gutter + tag.from * column + 2, width: (tag.to - tag.from + 1) * column - 4,
+              top: lane * 21 + 1, "--tag-color": tag.color,
+            } as CSSProperties}
+            onClick={() => { onSelectedTagChange(tag.id); onPlayingChange(true); }}
+            onDoubleClick={() => { pause(); setTagEditor(tag); }}
+            onContextMenu={(event) => openMenu(event, [
+              { label: "编辑 Tag", run: () => setTagEditor(tag) },
+              { label: "删除 Tag", run: () => edit((base) => removeTag(base, tag.id), "删除动画 Tag") },
+              { label: "从所选帧新建 Tag", run: () => newTag(tagIndices, true) },
+            ])}>{tag.name}</button>)}
+        </div>
+
+        <div className={"pp-timeline-frame-row" + (matrix ? " matrix" : "")}>
+          {matrix && <span className="pp-timeline-layer" style={{ width: gutter, padding: "6px 5px" }}>图层</span>}
+          {columns.map((index) => {
+            const frame = doc.frames[index];
+            const picked = frameSpan && index >= frameSpan[0] && index <= frameSpan[1];
+            return <div key={frame.id} className={"pp-timeline-frame" + (matrix ? " matrix" : "")}
+              style={{ left: gutter + index * column + 2, width: column - 4 }}
+              aria-current={index === frameIndex ? "true" : undefined} data-selected={!!picked}
+              onContextMenu={(event) => openFrameMenu(event, index)}>
+              <button type="button" className="pp-timeline-pick" aria-label={"第 " + (index + 1) + " 帧"}
+                title={frame.events.length ? frame.events.map(({ name }) => name).join(" · ") : matrix ? "选择帧" : "拖动排序，右键管理帧"}
+                onPointerDown={matrix ? undefined : (event) =>
+                  begin(event, { ...dragBase(event), kind: "frame", from: index, shift: event.shiftKey })}
+                onClick={(event) => { if (matrix || event.detail === 0) chooseFrame(index, event.shiftKey); }}>
+                {frame.events.length > 0 && <span className="pp-timeline-event" aria-label="有帧事件" />}
+                {doc.metadata.framePivots?.[index] && <span className="pp-timeline-pivot-mark" aria-label="逐帧锚点" />}
+                {matrix ? frameLabel(index) : <span className="pp-timeline-thumb checker checker-slate">{props.renderThumbnail(index)}</span>}
+              </button>
+              <div className="pp-timeline-frame-meta mono">
+                {!matrix && <b>{frameLabel(index)}</b>}
+                <InlineNumber label={"第 " + (index + 1) + " 帧时长"} value={frame.durationMs} suffix="ms" min={10} max={10000}
+                  onCommit={(ms) => edit((base) => setFrameDurations(base, [index], ms), "设置帧时长")} />
+              </div>
+            </div>;
+          })}
+          {slot !== null && <div className="pp-timeline-insertion" style={{ left: Math.min(contentWidth - 2, gutter + slot * column) }} />}
+        </div>
+
+        {matrix && <div ref={matrixRows} aria-label="Cel 矩阵">
+          {doc.layers.map((layer, row) => <div key={layer.id} className="pp-timeline-cel-row">
+            <button type="button" className="pp-timeline-layer" title={layer.name} style={{ width: gutter }}
+              aria-current={layer.id === activeLayerId ? "true" : undefined}
+              onClick={() => chooseFrame(frameIndex, false, layer.id)}>{layer.name}</button>
+            {gaps?.get(layer.id)?.filter(({ from, to }) => from < lastColumn && to >= firstColumn).map(({ from, to }) =>
+              <span key={from + ":" + to} className="pp-timeline-gap" aria-hidden="true"
+                style={{ left: gutter + (from + 0.5) * column, width: (to - from) * column }} />)}
+            {layer.kind === "raster" && columns.map((index) => {
+              const point = { row, frame: index };
+              const id = getCelId(doc.frames[index], layer.id);
+              const references = id ? usage?.get(id) ?? 0 : 0;
+              const linked = references > 1;
+              const previous = linked && index > 0 && getCelId(doc.frames[index - 1], layer.id) === id;
+              const next = linked && index < total - 1 && getCelId(doc.frames[index + 1], layer.id) === id;
+              const description = linked ? "关联 Cel，" + references + " 个引用" : id ? "独立 Cel" : "空 Cel";
+              return <button type="button" key={doc.frames[index].id} className="pp-timeline-cel"
+                style={{ left: gutter + index * column, width: column }} data-selected={cellSelection.has(matrixKey(point))}
+                aria-current={layer.id === activeLayerId && index === frameIndex ? "true" : undefined}
+                aria-label={layer.name + "，第 " + (index + 1) + " 帧，" + description} title={description}
+                onPointerDown={(event) => startCell(event, point)}
+                onClick={(event) => {
+                  if (event.detail === 0) {
+                    setCellSelection(new Set([matrixKey(point)]));
+                    cellAnchor.current = point;
+                    chooseFrame(index, false, layer.id);
+                  }
+                }}
+                onContextMenu={(event) => openCellMenu(event, point)}>
+                {previous && <span className="pp-timeline-wire before" />}
+                {next && <span className="pp-timeline-wire after" />}
+                {linked ? <span className="pp-timeline-linked"><Link2 /></span> : <span className="pp-timeline-dot" data-filled={!!id} />}
+              </button>;
+            })}
+          </div>)}
+        </div>}
+      </div>
+    </div>
+
+    <AudioTrack expanded={audioOpen} frames={doc.frames} frameIndex={frameIndex} playing={playing} track={doc.audioTrack}
+      projectPath={props.projectPath} gutter={gutter} column={column} viewport={viewport} onSelect={(index) => chooseFrame(index)}
+      onTrackChange={(audioTrack) => edit((base) => ({ ...base, audioTrack }), audioTrack ? "设置参考音轨" : "移除参考音轨")} />
+
+    {menu && <ContextMenu menu={menu} dismiss={dismissMenu} />}
+    {tagEditor && <TagForm tag={tagEditor} frameCount={total} close={() => setTagEditor(null)} apply={(draft) => {
+      edit((base) => saveTag(base, draft), draft.id ? "编辑动画 Tag" : "新建动画 Tag");
+      setTagEditor(null);
+    }} />}
+    {durationEditor && <DurationForm durationMs={normalizeDurationMs(doc.frames[durationEditor[0]]?.durationMs)}
+      count={durationEditor.length} close={() => setDurationEditor(null)} apply={(ms) => {
+        edit((base) => setFrameDurations(base, durationEditor, ms), "批量设置帧时长");
+        setDurationEditor(null);
+      }} />}
+  </section>;
+}

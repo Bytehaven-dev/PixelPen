@@ -1,0 +1,242 @@
+import { getLocale } from "./core/i18n";
+import type { Settings } from "./core/settings";
+
+export const TOOLS = {
+  pencil: ["铅笔", "B", "Pencil"], eraser: ["橡皮擦", "E", "Eraser"],
+  dither: ["抖动", "D", "Dither"], shade: ["明暗", "S", "Shade"],
+  fill: ["油漆桶", "G", "Fill"], picker: ["吸管", "I", "Eyedropper"],
+  line: ["直线", "L", "Line"], rect: ["矩形", "U", "Rectangle"],
+  ellipse: ["椭圆", "O", "Ellipse"], select: ["矩形选区", "M", "Marquee"],
+  lasso: ["套索", "Q", "Lasso"], wand: ["魔棒", "W", "Magic wand"],
+  hand: ["平移", "H", "Pan"], metadata: ["游戏标注", "J", "Game annotations"],
+} as const;
+
+const subtools = {
+  stamp: ["印章笔刷", "", "Stamp", "pencil"],
+  gradient: ["像素渐变", "Shift+G", "Pixel gradient", "fill"],
+  bezier: ["贝塞尔曲线", "Shift+L", "Bézier curve", "line"],
+  text: ["像素文字", "Shift+T", "Pixel text", "line"],
+  spray: ["喷枪", "", "Spray", "dither"],
+  jumble: ["噪点涂抹", "", "Jumble", "shade"],
+} as const;
+
+export type ToolFamily = keyof typeof TOOLS;
+export type Tool = ToolFamily | keyof typeof subtools;
+type ToolShortcut = `tool.${Tool}`;
+
+export function toolFamily(tool: Tool): ToolFamily {
+  return tool in subtools ? subtools[tool as keyof typeof subtools][3] : tool as ToolFamily;
+}
+
+export function familyModes(tool: Tool): Tool[] {
+  const family = toolFamily(tool);
+  return [family, ...(Object.keys(subtools) as (keyof typeof subtools)[]).filter((mode) => subtools[mode][3] === family)];
+}
+
+export function toolName(tool: Tool): string {
+  const labels = tool in subtools ? subtools[tool as keyof typeof subtools] : TOOLS[tool as ToolFamily];
+  return labels[getLocale() === "en-US" ? 2 : 0];
+}
+
+type Binding = readonly [zh: string, en: string, ...defaults: string[]];
+const commands = {
+  new: ["新建工程", "New project", "Ctrl+N"], open: ["打开", "Open", "Ctrl+O"],
+  save: ["保存", "Save", "Ctrl+S"], saveAs: ["另存为", "Save as", "Ctrl+Shift+S"],
+  close: ["关闭标签", "Close tab", "Ctrl+W"], export: ["导出", "Export", "Ctrl+E"],
+  sync: ["同步预设", "Sync profiles", "Ctrl+Shift+E"], projectHub: ["项目抽屉", "Project assets", "Ctrl+Shift+B"],
+  selectAll: ["全选", "Select all", "Ctrl+A"], deselect: ["取消选区", "Deselect", "Ctrl+D"],
+  invert: ["反选", "Invert selection", "Ctrl+Shift+I"], transform: ["自由变换", "Free transform", "Ctrl+T"],
+  cut: ["剪切", "Cut", "Ctrl+X"], copy: ["复制", "Copy", "Ctrl+C"], paste: ["粘贴", "Paste", "Ctrl+V"],
+  undo: ["撤销", "Undo", "Ctrl+Z"], redo: ["重做", "Redo", "Ctrl+Y", "Ctrl+Shift+Z"],
+  layer: ["新建图层", "New layer", "Ctrl+Shift+N"], merge: ["向下合并", "Merge down", "Ctrl+M"],
+  clipping: ["剪贴蒙版", "Clipping mask", "Ctrl+Alt+G"],
+  frame: ["新建空白帧", "New frame", "Alt+N"], actual: ["实际像素", "Actual pixels", "Ctrl+1"],
+  fit: ["适应窗口", "Fit view", "0"], grid: ["像素网格", "Pixel grid", "K"],
+  tileGrid: ["瓦片网格", "Tile grid", "Shift+K"], wrap: ["平铺预览", "Tiled preview", "T"],
+  valueCheck: ["灰度明度检视", "Grayscale value check", "V"], split: ["双视口", "Split view", "Shift+V"],
+  swap: ["交换前背景色", "Swap colors", "X"], help: ["快捷键帮助", "Shortcut help", "F1"],
+  focus: ["专注模式", "Focus mode", "F4"], clear: ["清除像素", "Clear pixels", "Delete"],
+  cancel: ["取消当前交互", "Cancel interaction", "Escape"], enter: ["落位或播放", "Commit or play", "Enter"],
+  previousFrame: ["上一帧", "Previous frame", ","], nextFrame: ["下一帧", "Next frame", "."],
+  smallerBrush: ["减小笔宽", "Smaller brush", "["], largerBrush: ["增大笔宽", "Larger brush", "]"],
+  captureBrush: ["捕获印章笔刷", "Capture stamp", "Ctrl+B"],
+  motionPath: ["运动轨迹", "Motion path", "A"],
+  tileRotate: ["旋转瓦片刷", "Rotate tile stamp", "R"],
+  tileFlipH: ["水平翻转瓦片刷", "Flip tile stamp horizontally", "F"],
+  tileFlipV: ["垂直翻转瓦片刷", "Flip tile stamp vertically", "Shift+F"],
+} as const satisfies Record<string, Binding>;
+
+const movement = {
+  pan: ["临时平移（按住）", "Temporary pan (hold)", "Space"],
+  left: ["左移 1px", "Nudge left 1px", "ArrowLeft"],
+  right: ["右移 1px", "Nudge right 1px", "ArrowRight"],
+  up: ["上移 1px", "Nudge up 1px", "ArrowUp"],
+  down: ["下移 1px", "Nudge down 1px", "ArrowDown"],
+  left8: ["左移 8px", "Nudge left 8px", "Shift+ArrowLeft"],
+  right8: ["右移 8px", "Nudge right 8px", "Shift+ArrowRight"],
+  up8: ["上移 8px", "Nudge up 8px", "Shift+ArrowUp"],
+  down8: ["下移 8px", "Nudge down 8px", "Shift+ArrowDown"],
+} as const satisfies Record<string, Binding>;
+
+export type ShortcutCommand = keyof typeof commands;
+type MovementCommand = keyof typeof movement;
+export type ShortcutId = ShortcutCommand | MovementCommand | ToolShortcut;
+
+const groups = [
+  [["文件", "File"], ["new", "open", "save", "saveAs", "close", "export", "sync", "projectHub"]],
+  [["编辑", "Edit"], ["undo", "redo", "cut", "copy", "paste", "clear", "selectAll", "deselect", "invert", "transform", "cancel"]],
+  [["绘制", "Drawing"], ["swap", "smallerBrush", "largerBrush", "captureBrush"]],
+  [["图层", "Layers"], ["layer", "merge", "clipping"]],
+  [["动画", "Animation"], ["enter", "frame", "previousFrame", "nextFrame", "motionPath"]],
+  [["视图", "View"], ["actual", "fit", "grid", "tileGrid", "wrap", "valueCheck", "split", "focus", "help"]],
+  [["瓦片", "Tiles"], ["tileRotate", "tileFlipH", "tileFlipV"]],
+] as const satisfies readonly (readonly [readonly [string, string], readonly ShortcutCommand[]])[];
+
+type Definition = { id: ShortcutId; zh: string; en: string; group: readonly [string, string]; defaults: readonly string[] };
+const definitions: Definition[] = [
+  ...groups.flatMap(([group, ids]) => ids.map((id) => {
+    const [zh, en, ...defaults] = commands[id];
+    return { id, zh, en, group, defaults };
+  })),
+  ...(Object.entries({ ...TOOLS, ...subtools }) as [Tool, readonly [string, string, string, ...unknown[]]][])
+    .map(([tool, [zh, key, en]]) => ({ id: ("tool." + tool) as ToolShortcut, zh, en,
+      group: ["工具", "Tools"] as const, defaults: key ? [key] : [] })),
+  ...(Object.keys(movement) as MovementCommand[]).map((id) => {
+    const [zh, en, ...defaults] = movement[id];
+    return { id, zh, en, group: ["视口与浮动选区", "Viewport and floating selection"] as const, defaults };
+  }),
+];
+
+export function shortcutCommands() {
+  const english = getLocale() === "en-US";
+  return definitions.map(({ id, zh, en, group, defaults }) => ({
+    id, label: english ? en : zh, group: group[english ? 1 : 0], defaults,
+  }));
+}
+
+const modifierPrefix = /^(ctrl|control|meta|cmd|command|alt|option|shift)\s*\+\s*/i;
+const modifierKeys = new Set(["ctrl", "control", "alt", "altgraph", "shift", "meta", "os", "super", "unidentified", "dead", "process"]);
+const keyNames: Readonly<Record<string, string>> = {
+  esc: "escape", return: "enter", del: "delete", spacebar: "space",
+  left: "arrowleft", right: "arrowright", up: "arrowup", down: "arrowdown",
+};
+
+function normalizeChord(chord: string): string | null {
+  let key = chord === " " ? "space" : chord.trim().toLowerCase();
+  const modifiers = new Set<string>();
+  for (let match = modifierPrefix.exec(key); match; match = modifierPrefix.exec(key)) {
+    const name = match[1];
+    modifiers.add(name === "shift" ? "shift" : name === "alt" || name === "option" ? "alt" : "ctrl");
+    key = key.slice(match[0].length);
+  }
+  if (Object.hasOwn(keyNames, key)) key = keyNames[key];
+  if (!key || modifierKeys.has(key) || (key !== "+" && /[\s+]/.test(key))) return null;
+  return [...["ctrl", "alt", "shift"].filter((name) => modifiers.has(name)), key].join("+");
+}
+
+function eventChord(event: KeyboardEvent): string | null {
+  if (event.isComposing || event.getModifierState("AltGraph")) return null;
+  return normalizeChord((event.ctrlKey || event.metaKey ? "ctrl+" : "") + (event.altKey ? "alt+" : "")
+    + (event.shiftKey ? "shift+" : "") + (event.key === " " ? "space" : event.key));
+}
+
+export function mergeShortcuts(customKeymap: Settings["customKeymap"] = {}): ReadonlyMap<string, ShortcutId> {
+  const bindings = new Map<string, ShortcutId>();
+  for (const command of definitions) {
+    if (Object.hasOwn(customKeymap, command.id)) continue;
+    for (const key of command.defaults) bindings.set(normalizeChord(key)!, command.id);
+  }
+  for (const { id } of definitions) {
+    if (!Object.hasOwn(customKeymap, id)) continue;
+    const key = normalizeChord(customKeymap[id]);
+    if (key) bindings.set(key, id);
+  }
+  return bindings;
+}
+
+const displayNames: Readonly<Record<string, string>> = { ctrl: "Ctrl", alt: "Alt", shift: "Shift", escape: "Esc",
+  arrowleft: "←", arrowright: "→", arrowup: "↑", arrowdown: "↓", pageup: "Page Up", pagedown: "Page Down" };
+function displayChord(value: string) {
+  if (value === "+") return value;
+  const plus = value.endsWith("++");
+  const keys = (plus ? value.slice(0, -2) : value).split("+");
+  if (plus) keys.push("+");
+  return keys.map((key) => Object.hasOwn(displayNames, key) ? displayNames[key] : key[0].toUpperCase() + key.slice(1)).join("+");
+}
+
+export function shortcutLabel(bindings: ReadonlyMap<string, ShortcutId>, command: ShortcutId) {
+  return [...bindings].filter(([, id]) => command === id).map(([key]) => displayChord(key)).join(" / ");
+}
+
+const defaultBindings = mergeShortcuts();
+export const KEY_HELP = [
+  ["Alt+点击", "临时取色"], ["Shift / Alt / Shift+Alt", "选区添加 / 减去 / 求交集"], ["Alt+点击眼睛", "图层独显"],
+] as const;
+
+export type ShortcutActions = Record<ShortcutCommand, () => void> & {
+  blocked: () => boolean;
+  available?: (id: ShortcutId) => boolean;
+  floating: () => boolean;
+  selectTool: (tool: Tool) => void;
+  pan: (held: boolean) => void;
+  nudge: (dx: number, dy: number) => void;
+};
+
+const repeated = new Set<ShortcutId>(["previousFrame", "nextFrame", "smallerBrush", "largerBrush"]);
+const offsets = {
+  left: [-1, 0], right: [1, 0], up: [0, -1], down: [0, 1],
+  left8: [-8, 0], right8: [8, 0], up8: [0, -8], down8: [0, 8],
+} as const;
+
+export function installShortcuts(
+  current: () => ShortcutActions, target: Window = window,
+  getBindings: () => ReadonlyMap<string, ShortcutId> = () => defaultBindings,
+): () => void {
+  let panCode: string | undefined;
+  const down = (event: KeyboardEvent) => {
+    const actions = current();
+    const element = event.target instanceof Element ? event.target : null;
+    if (event.defaultPrevented) return;
+    // Keep WebView refresh from interrupting a document edit.
+    if (event.key === "F5" && !event.isComposing) event.preventDefault();
+    if (actions.blocked()
+      || element?.closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=textbox], [role=menu], [data-shortcuts-local]")
+      || target.document.querySelector("dialog[open], [aria-modal=true]")) return;
+    const key = eventChord(event);
+    const id = key ? getBindings().get(key) : undefined;
+    if (!id || actions.available?.(id) === false) return;
+    const interactive = element?.closest("button, a[href], summary, [role=button]");
+    if (id === "pan") {
+      if (interactive && event.key === " ") return;
+      event.preventDefault();
+      if (!event.repeat) { panCode = event.code || event.key; actions.pan(true); }
+      return;
+    }
+    if (Object.hasOwn(offsets, id)) {
+      if (!actions.floating()) return;
+      event.preventDefault();
+      const [x, y] = offsets[id as keyof typeof offsets];
+      actions.nudge(x, y);
+      return;
+    }
+    if (interactive && event.key === "Enter" && !actions.floating()) return;
+    event.preventDefault();
+    if (event.repeat && !repeated.has(id)) return;
+    if (id.startsWith("tool.")) actions.selectTool(id.slice(5) as Tool);
+    else actions[id as ShortcutCommand]();
+  };
+  const releasePan = () => {
+    if (panCode === undefined) return;
+    panCode = undefined;
+    current().pan(false);
+  };
+  const release = (event: KeyboardEvent) => { if ((event.code || event.key) === panCode) releasePan(); };
+  target.addEventListener("keydown", down);
+  target.addEventListener("keyup", release);
+  target.addEventListener("blur", releasePan);
+  return () => {
+    target.removeEventListener("keydown", down);
+    target.removeEventListener("keyup", release);
+    target.removeEventListener("blur", releasePan);
+  };
+}

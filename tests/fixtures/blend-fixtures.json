@@ -1,0 +1,491 @@
+{
+  "vectors": [
+    {
+      "name": "half-transparent",
+      "mode": "normal",
+      "dst": [32, 149, 227, 137],
+      "src": [230, 75, 140, 199],
+      "opacity": 63,
+      "result": [159, 101, 171, 195]
+    },
+    {
+      "name": "half-transparent",
+      "mode": "multiply",
+      "dst": [32, 149, 227, 137],
+      "src": [230, 75, 140, 199],
+      "opacity": 63,
+      "result": [90, 91, 166, 195]
+    },
+    {
+      "name": "half-transparent",
+      "mode": "screen",
+      "dst": [32, 149, 227, 137],
+      "src": [230, 75, 140, 199],
+      "opacity": 63,
+      "result": [160, 138, 206, 195]
+    },
+    {
+      "name": "half-transparent",
+      "mode": "overlay",
+      "dst": [32, 149, 227, 137],
+      "src": [230, 75, 140, 199],
+      "opacity": 63,
+      "result": [100, 112, 202, 195]
+    },
+    {
+      "name": "half-transparent",
+      "mode": "add",
+      "dst": [32, 149, 227, 137],
+      "src": [230, 75, 140, 199],
+      "opacity": 63,
+      "result": [168, 153, 211, 195]
+    },
+    {
+      "name": "half-transparent",
+      "mode": "darken",
+      "dst": [32, 149, 227, 137],
+      "src": [230, 75, 140, 199],
+      "opacity": 63,
+      "result": [91, 101, 171, 195]
+    },
+    {
+      "name": "half-transparent",
+      "mode": "lighten",
+      "dst": [32, 149, 227, 137],
+      "src": [230, 75, 140, 199],
+      "opacity": 63,
+      "result": [159, 127, 201, 195]
+    },
+    {
+      "name": "half-transparent",
+      "mode": "softLight",
+      "dst": [32, 149, 227, 137],
+      "src": [230, 75, 140, 199],
+      "opacity": 63,
+      "result": [106, 118, 202, 195]
+    },
+    {
+      "name": "transparent-backdrop",
+      "mode": "normal",
+      "dst": [91, 84, 31, 0],
+      "src": [212, 60, 10, 201],
+      "opacity": 37,
+      "result": [212, 60, 10, 74]
+    },
+    {
+      "name": "transparent-backdrop",
+      "mode": "multiply",
+      "dst": [91, 84, 31, 0],
+      "src": [212, 60, 10, 201],
+      "opacity": 37,
+      "result": [212, 60, 10, 74]
+    },
+    {
+      "name": "transparent-backdrop",
+      "mode": "screen",
+      "dst": [91, 84, 31, 0],
+      "src": [212, 60, 10, 201],
+      "opacity": 37,
+      "result": [212, 60, 10, 74]
+    },
+    {
+      "name": "transparent-backdrop",
+      "mode": "overlay",
+      "dst": [91, 84, 31, 0],
+      "src": [212, 60, 10, 201],
+      "opacity": 37,
+      "result": [212, 60, 10, 74]
+    },
+    {
+      "name": "transparent-backdrop",
+      "mode": "add",
+      "dst": [91, 84, 31, 0],
+      "src": [212, 60, 10, 201],
+      "opacity": 37,
+      "result": [212, 60, 10, 74]
+    },
+    {
+      "name": "transparent-backdrop",
+      "mode": "darken",
+      "dst": [91, 84, 31, 0],
+      "src": [212, 60, 10, 201],
+      "opacity": 37,
+      "result": [212, 60, 10, 74]
+    },
+    {
+      "name": "transparent-backdrop",
+      "mode": "lighten",
+      "dst": [91, 84, 31, 0],
+      "src": [212, 60, 10, 201],
+      "opacity": 37,
+      "result": [212, 60, 10, 74]
+    },
+    {
+      "name": "transparent-backdrop",
+      "mode": "softLight",
+      "dst": [91, 84, 31, 0],
+      "src": [212, 60, 10, 201],
+      "opacity": 37,
+      "result": [212, 60, 10, 74]
+    },
+    {
+      "name": "opaque",
+      "mode": "normal",
+      "dst": [63, 127, 200, 255],
+      "src": [255, 128, 0, 255],
+      "opacity": 100,
+      "result": [255, 128, 0, 255]
+    },
+    {
+      "name": "opaque",
+      "mode": "multiply",
+      "dst": [63, 127, 200, 255],
+      "src": [255, 128, 0, 255],
+      "opacity": 100,
+      "result": [63, 64, 0, 255]
+    },
+    {
+      "name": "opaque",
+      "mode": "screen",
+      "dst": [63, 127, 200, 255],
+      "src": [255, 128, 0, 255],
+      "opacity": 100,
+      "result": [255, 191, 200, 255]
+    },
+    {
+      "name": "opaque",
+      "mode": "overlay",
+      "dst": [63, 127, 200, 255],
+      "src": [255, 128, 0, 255],
+      "opacity": 100,
+      "result": [126, 127, 145, 255]
+    },
+    {
+      "name": "opaque",
+      "mode": "add",
+      "dst": [63, 127, 200, 255],
+      "src": [255, 128, 0, 255],
+      "opacity": 100,
+      "result": [255, 255, 200, 255]
+    },
+    {
+      "name": "opaque",
+      "mode": "darken",
+      "dst": [63, 127, 200, 255],
+      "src": [255, 128, 0, 255],
+      "opacity": 100,
+      "result": [63, 127, 0, 255]
+    },
+    {
+      "name": "opaque",
+      "mode": "lighten",
+      "dst": [63, 127, 200, 255],
+      "src": [255, 128, 0, 255],
+      "opacity": 100,
+      "result": [255, 128, 200, 255]
+    },
+    {
+      "name": "opaque",
+      "mode": "softLight",
+      "dst": [63, 127, 200, 255],
+      "src": [255, 128, 0, 255],
+      "opacity": 100,
+      "result": [127, 127, 157, 255]
+    },
+    {
+      "name": "soft-light-curve-split",
+      "mode": "softLight",
+      "dst": [63, 64, 137, 192],
+      "src": [255, 230, 128, 254],
+      "opacity": 100,
+      "result": [158, 143, 135, 255]
+    },
+    {
+      "name": "overlay-split",
+      "mode": "overlay",
+      "dst": [127, 128, 255, 255],
+      "src": [201, 201, 10, 255],
+      "opacity": 100,
+      "result": [200, 201, 255, 255]
+    },
+    {
+      "name": "add-clamped",
+      "mode": "add",
+      "dst": [80, 127, 255, 255],
+      "src": [201, 50, 10, 255],
+      "opacity": 100,
+      "result": [255, 177, 255, 255]
+    },
+    {
+      "name": "transparent-source",
+      "mode": "normal",
+      "dst": [255, 10, 129, 192],
+      "src": [243, 58, 13, 0],
+      "opacity": 100,
+      "result": [255, 10, 129, 192]
+    },
+    {
+      "name": "transparent-source",
+      "mode": "multiply",
+      "dst": [255, 10, 129, 192],
+      "src": [243, 58, 13, 0],
+      "opacity": 100,
+      "result": [255, 10, 129, 192]
+    },
+    {
+      "name": "zero-opacity",
+      "mode": "add",
+      "dst": [255, 10, 129, 192],
+      "src": [243, 58, 13, 255],
+      "opacity": 0,
+      "result": [255, 10, 129, 192]
+    },
+    {
+      "name": "alpha-tie",
+      "mode": "normal",
+      "dst": [0, 0, 0, 0],
+      "src": [3, 42, 84, 127],
+      "opacity": 50,
+      "result": [3, 42, 84, 64]
+    },
+    {
+      "name": "rgb-tie",
+      "mode": "normal",
+      "dst": [42, 41, 40, 255],
+      "src": [1, 0, 255, 255],
+      "opacity": 50,
+      "result": [22, 21, 148, 255]
+    },
+    {
+      "name": "under-half-alpha",
+      "mode": "multiply",
+      "dst": [0, 0, 0, 0],
+      "src": [3, 42, 84, 1],
+      "opacity": 49,
+      "result": [3, 42, 84, 0]
+    }
+  ],
+  "sweepDigest": 3988623413,
+  "scene": {
+    "manifest": {
+      "format": "pixel-loom",
+      "version": 2,
+      "name": "group blend test",
+      "width": 2,
+      "height": 1,
+      "fps": 8,
+      "activeFrame": 0,
+      "activeLayer": 0,
+      "palette": [
+        "#E64B8CC7",
+        "#FFFFFF",
+        "#E64B8CC7"
+      ],
+      "paletteVariants": [
+        {
+          "id": "ice",
+          "name": "Ice",
+          "colors": [
+            "#1450EEC7",
+            "#123BA8FF",
+            "#00FF00"
+          ]
+        }
+      ],
+      "layers": [
+        {
+          "id": "child_a",
+          "name": "child_a",
+          "kind": "raster",
+          "parentId": "inner",
+          "visible": true,
+          "opacity": 71,
+          "locked": false,
+          "alphaLock": false,
+          "blendMode": "overlay"
+        },
+        {
+          "id": "base",
+          "name": "base",
+          "kind": "raster",
+          "parentId": null,
+          "visible": true,
+          "opacity": 100,
+          "locked": false,
+          "alphaLock": false,
+          "blendMode": "normal"
+        },
+        {
+          "id": "inner",
+          "name": "inner",
+          "kind": "group",
+          "parentId": "outer",
+          "visible": true,
+          "opacity": 100,
+          "locked": false,
+          "alphaLock": false,
+          "blendMode": "normal"
+        },
+        {
+          "id": "outer",
+          "name": "outer",
+          "kind": "group",
+          "parentId": null,
+          "visible": true,
+          "opacity": 75,
+          "locked": false,
+          "alphaLock": false,
+          "blendMode": "multiply"
+        },
+        {
+          "id": "child_b",
+          "name": "child_b",
+          "kind": "raster",
+          "parentId": "outer",
+          "visible": true,
+          "opacity": 64,
+          "locked": false,
+          "alphaLock": false,
+          "blendMode": "add"
+        },
+        {
+          "id": "hidden_group",
+          "name": "hidden_group",
+          "kind": "group",
+          "parentId": null,
+          "visible": false,
+          "opacity": 100,
+          "locked": false,
+          "alphaLock": false,
+          "blendMode": "normal"
+        },
+        {
+          "id": "hidden_art",
+          "name": "hidden_art",
+          "kind": "raster",
+          "parentId": "hidden_group",
+          "visible": true,
+          "opacity": 100,
+          "locked": false,
+          "alphaLock": false,
+          "blendMode": "normal"
+        },
+        {
+          "id": "guide",
+          "name": "guide",
+          "kind": "reference",
+          "parentId": null,
+          "visible": true,
+          "opacity": 100,
+          "locked": false,
+          "alphaLock": false,
+          "blendMode": "normal",
+          "refImage": {
+            "path": "guide.png",
+            "x": 0,
+            "y": 0,
+            "scale": 1,
+            "opacity": 50
+          }
+        }
+      ],
+      "frames": [
+        {
+          "id": "frm_0",
+          "durationMs": 125,
+          "cels": {
+            "base": "bg",
+            "child_a": "one",
+            "child_b": "two",
+            "hidden_art": "hidden"
+          },
+          "events": []
+        },
+        {
+          "id": "frm_1",
+          "durationMs": 125,
+          "cels": {
+            "base": "bg",
+            "child_a": "one",
+            "child_b": "two",
+            "hidden_art": "hidden"
+          },
+          "events": []
+        }
+      ],
+      "tags": [],
+      "metadata": {
+        "pivot": {
+          "x": 0.5,
+          "y": 1,
+          "normalized": true
+        },
+        "slice9": null,
+        "boxes": [],
+        "sockets": []
+      },
+      "tileConfig": {
+        "gridW": 16,
+        "gridH": 16,
+        "showGrid": false,
+        "wrapX": false,
+        "wrapY": false,
+        "autoTileMode": "none"
+      },
+      "normalMap": {
+        "enabled": false,
+        "cels": {}
+      },
+      "exportProfiles": []
+    },
+    "celStore": {
+      "bg": [32, 149, 227, 137, 15, 56, 111, 255],
+      "one": [230, 75, 140, 199, 255, 255, 255, 255],
+      "two": [129, 218, 90, 81, 65, 22, 220, 205],
+      "hidden": [255, 16, 83, 255, 255, 16, 83, 255]
+    },
+    "renderCases": [
+      {
+        "options": {},
+        "pixels": [86, 117, 172, 194, 14, 50, 109, 255]
+      },
+      {
+        "options": {
+          "variantId": "ice"
+        },
+        "pixels": [31, 119, 214, 194, 7, 29, 100, 255]
+      },
+      {
+        "options": {
+          "variantId": "missing"
+        },
+        "pixels": [86, 117, 172, 194, 14, 50, 109, 255]
+      },
+      {
+        "options": {
+          "rootLayerId": "outer",
+          "variantId": "ice"
+        },
+        "pixels": [58, 130, 220, 123, 54, 62, 214, 164]
+      },
+      {
+        "options": {
+          "rootLayerId": "base"
+        },
+        "pixels": [32, 149, 227, 137, 15, 56, 111, 255]
+      },
+      {
+        "options": {
+          "rootLayerId": "guide"
+        },
+        "pixels": [0, 0, 0, 0, 0, 0, 0, 0]
+      },
+      {
+        "options": {
+          "rootLayerId": "hidden_group"
+        },
+        "pixels": [0, 0, 0, 0, 0, 0, 0, 0]
+      }
+    ]
+  }
+}

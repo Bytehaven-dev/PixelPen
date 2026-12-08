@@ -1,0 +1,1142 @@
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt,
+    fs::File,
+    io::{BufReader, Read, Seek, Write},
+    path::{Path, PathBuf},
+};
+
+use image::{imageops, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tauri::ipc::{InvokeBody, Request, Response};
+use tempfile::NamedTempFile;
+use zip::{result::ZipError, write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::schema::{
+    validate_size, BufferLayout, CelLocation, Frame, Layer, MacroDef, Project, ProjectManifest,
+    MAX_FRAMES, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, PROJECT_FORMAT, PROJECT_VERSION,
+};
+
+pub type FileResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+#[derive(Debug)]
+struct ProjectReadError<E> {
+    message: String,
+    source: E,
+}
+
+impl<E> ProjectReadError<E> {
+    fn new(message: impl Into<String>, source: E) -> Self {
+        Self {
+            message: message.into(),
+            source,
+        }
+    }
+}
+
+impl<E> fmt::Display for ProjectReadError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl<E: Error + 'static> Error for ProjectReadError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+const PACKET_MAGIC: &[u8; 4] = b"PXP1";
+const PACKET_PREFIX: usize = 8;
+const PALETTE: [&str; 24] = [
+    "#26232F", "#47404C", "#78646A", "#BBA89C", "#E6D8BB", "#FFF0D1", "#713D41", "#A74E3D",
+    "#C7653D", "#E88A48", "#F6AA60", "#FFD382", "#343D42", "#48605B", "#69856A", "#93AA76",
+    "#B7CB8A", "#D7DC9A", "#235057", "#337878", "#52A298", "#80C4AF", "#637D99", "#B0B6CC",
+];
+
+fn read_cel(
+    reader: &mut ZipArchive<impl Read + Seek>,
+    name: &str,
+    size: usize,
+) -> FileResult<Vec<u8>> {
+    let entry = reader.by_name(name).map_err(|source| {
+        let message = match source {
+            ZipError::FileNotFound => format!("工程缺少所引用的 Cel 像素文件 {name}。"),
+            _ => format!("无法读取工程的 Cel 像素文件 {name}。"),
+        };
+        ProjectReadError::new(message, source)
+    })?;
+    if entry.size() != size as u64 {
+        return Err(format!("工程像素数据尺寸不符：{name}").into());
+    }
+    let mut pixels = Vec::with_capacity(size);
+    entry
+        .take(size as u64 + 1)
+        .read_to_end(&mut pixels)
+        .map_err(|source| {
+            ProjectReadError::new(format!("无法读取工程的 Cel 像素文件 {name}。"), source)
+        })?;
+    if pixels.len() != size {
+        return Err(format!("工程像素数据不完整：{name}").into());
+    }
+    Ok(pixels)
+}
+
+fn cel_path(id: &str, location: CelLocation) -> String {
+    let folder = match location {
+        CelLocation::Raster => "cels",
+        CelLocation::Normal => "materials/normal",
+        CelLocation::Emission => "materials/emission",
+        CelLocation::Specular => "materials/specular",
+    };
+    format!("{folder}/{id}.rgba")
+}
+
+fn tilemap_path(id: &str) -> String {
+    format!("tilemaps/{id}.tmap")
+}
+
+fn tile_pixels_path(id: &str) -> String {
+    format!("tilesets/{id}.rgba")
+}
+
+fn decode_tilemap(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+        .collect()
+}
+
+fn read_linked_project(
+    archive: &mut ZipArchive<impl Read + Seek>,
+    manifest: ProjectManifest,
+) -> FileResult<Project> {
+    let manifest = manifest.with_material_maps();
+    let layout = manifest.validated_buffers()?;
+    let mut cel_store = BTreeMap::new();
+    for (&id, &(size, location)) in &layout.cels {
+        let pixels = read_cel(archive, &cel_path(id, location), size.bytes())?;
+        cel_store.insert(id.into(), pixels);
+    }
+    let mut tilemap_store = BTreeMap::new();
+    for (&id, map) in &layout.tilemaps {
+        let path = tilemap_path(id);
+        let cells = decode_tilemap(&read_cel(archive, &path, map.size.bytes())?);
+        layout
+            .validate_tilemap(id, &cells)
+            .map_err(|error| format!("{error} · {path}"))?;
+        tilemap_store.insert(id.into(), cells);
+    }
+    let mut tile_pixel_store = BTreeMap::new();
+    for (&id, &size) in &layout.tile_pixels {
+        let pixels = read_cel(archive, &tile_pixels_path(id), size.bytes())?;
+        tile_pixel_store.insert(id.into(), pixels);
+    }
+    Ok(Project {
+        manifest,
+        cel_store,
+        tilemap_store,
+        tile_pixel_store,
+    })
+}
+
+fn parse_manifest<T: DeserializeOwned>(bytes: &[u8]) -> FileResult<T> {
+    serde_json::from_slice(bytes).map_err(|source| {
+        let description = match source.classify() {
+            serde_json::error::Category::Data => "缺少必要字段或字段值无效",
+            serde_json::error::Category::Eof => "的 JSON 内容不完整",
+            _ => "的 JSON 格式有误",
+        };
+        let message = format!(
+            "工程描述文件 project.json {description}（第 {} 行，第 {} 列）。",
+            source.line(),
+            source.column()
+        );
+        ProjectReadError::new(message, source).into()
+    })
+}
+
+pub fn read_project(reader: impl Read + Seek) -> FileResult<Project> {
+    #[derive(Deserialize)]
+    struct VersionHeader {
+        format: String,
+        version: u32,
+    }
+
+    let mut archive = ZipArchive::new(reader).map_err(|source| {
+        ProjectReadError::new(
+            "无法解析工程压缩包。请选择完整、有效的 .pxp 文件。",
+            source,
+        )
+    })?;
+    let manifest_bytes = {
+        let entry = archive.by_name("project.json").map_err(|source| {
+            let message = match source {
+                ZipError::FileNotFound => "工程压缩包缺少描述文件 project.json。",
+                _ => "无法读取工程描述文件 project.json。",
+            };
+            ProjectReadError::new(message, source)
+        })?;
+        if entry.size() > MAX_MANIFEST_BYTES as u64 {
+            return Err("工程描述文件过大。".into());
+        }
+        let mut data = Vec::with_capacity(entry.size() as usize);
+        entry
+            .take(MAX_MANIFEST_BYTES as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|source| {
+                ProjectReadError::new("无法读取工程描述文件 project.json。", source)
+            })?;
+        if data.len() > MAX_MANIFEST_BYTES {
+            return Err("工程描述文件过大。".into());
+        }
+        data
+    };
+    let header: VersionHeader = parse_manifest(&manifest_bytes)?;
+    if header.format != PROJECT_FORMAT {
+        return Err("无法识别此工程格式，请选择有效的 .pxp 文件。".into());
+    }
+    if header.version != PROJECT_VERSION {
+        return Err("无法识别此 .pxp 工程版本。".into());
+    }
+    read_linked_project(&mut archive, parse_manifest(&manifest_bytes)?)
+}
+
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .and_then(|part| part.to_str())
+        .is_some_and(|part| part.eq_ignore_ascii_case(extension))
+}
+
+pub fn open_project(path: &Path) -> FileResult<Project> {
+    if has_extension(path, PROJECT_EXTENSION) {
+        read_project(BufReader::new(File::open(path)?))
+    } else if has_extension(path, "png") {
+        import_png(path, None)
+    } else {
+        Err("请选择 .pxp 工程或 .png 图像。".into())
+    }
+}
+
+pub fn import_png(path: &Path, cell_size: Option<(u32, u32)>) -> FileResult<Project> {
+    if !has_extension(path, "png") {
+        return Err("请选择 .png 图像。".into());
+    }
+    let decoder = ImageReader::with_format(BufReader::new(File::open(path)?), ImageFormat::Png)
+        .into_decoder()?;
+    let (sheet_w, sheet_h) = decoder.dimensions();
+    let (width, height) = cell_size.unwrap_or((sheet_w, sheet_h));
+    validate_size(width, height, 1, 1)?;
+    if sheet_w % width != 0 || sheet_h % height != 0 {
+        return Err("PNG 图集的宽高须能被单元格尺寸整除。".into());
+    }
+    let columns = sheet_w / width;
+    let frame_count = u64::from(columns) * u64::from(sheet_h / height);
+    if frame_count == 0
+        || frame_count > MAX_FRAMES as u64
+        || u64::from(sheet_w) * u64::from(sheet_h) > MAX_UNIQUE_CEL_PIXELS as u64
+    {
+        return Err("PNG 图集的帧数或总像素数超出上限。".into());
+    }
+    let image = DynamicImage::from_decoder(decoder)?.into_rgba8();
+    let name = path
+        .file_stem()
+        .and_then(|part| part.to_str())
+        .unwrap_or("导入图像");
+    let layer_id = "lyr_0";
+    let mut cel_store = BTreeMap::new();
+    let mut frames = Vec::with_capacity(frame_count as usize);
+    for frame in 0..frame_count as u32 {
+        let x = frame % columns * width;
+        let y = frame / columns * height;
+        let pixels = imageops::crop_imm(&image, x, y, width, height)
+            .to_image()
+            .into_raw();
+        let mut cels = BTreeMap::new();
+        // A missing Cel reconstructs transparent black. Keep RGB at alpha zero.
+        if pixels.iter().any(|&byte| byte != 0) {
+            let id = format!("cel_{frame}_0");
+            cels.insert(layer_id.into(), id.clone());
+            cel_store.insert(id, pixels);
+        }
+        frames.push(Frame {
+            id: format!("frm_{frame}"),
+            duration_ms: 125,
+            cels,
+            events: Vec::new(),
+        });
+    }
+    let manifest = ProjectManifest {
+        format: PROJECT_FORMAT.into(),
+        version: PROJECT_VERSION,
+        name: name.chars().take(128).collect(),
+        width,
+        height,
+        fps: 8,
+        active_frame: 0,
+        active_layer: 0,
+        palette: PALETTE.iter().map(|color| (*color).into()).collect(),
+        layers: vec![Layer {
+            id: layer_id.into(),
+            name: "导入图层".into(),
+            visible: true,
+            opacity: 100,
+            ..Layer::default()
+        }],
+        frames,
+        tags: Vec::new(),
+        palette_variants: Vec::new(),
+        metadata: Default::default(),
+        tile_config: Default::default(),
+        normal_map: Default::default(),
+        export_profiles: Vec::new(),
+        tilesets: Vec::new(),
+        outfit_presets: Vec::new(),
+        custom_brushes: Vec::new(),
+        material_maps: Some(Default::default()),
+        audio_track: None,
+    };
+    manifest.validated_buffers()?;
+    Ok(Project::from_cels(manifest, cel_store))
+}
+
+pub fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> FileResult<()>,
+) -> FileResult<()> {
+    let folder = path
+        .parent()
+        .filter(|part| !part.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = NamedTempFile::new_in(folder)?;
+    write(temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+fn validate_pixels<P: AsRef<[u8]>>(
+    store: &BTreeMap<String, P>,
+    id: &str,
+    bytes: usize,
+) -> FileResult<()> {
+    if store
+        .get(id)
+        .is_some_and(|pixels| pixels.as_ref().len() == bytes)
+    {
+        Ok(())
+    } else {
+        Err(format!("工程像素数据缺失或尺寸不符：{id}").into())
+    }
+}
+
+fn validate_project_buffers<P: AsRef<[u8]>>(project: &Project<P>) -> FileResult<BufferLayout<'_>> {
+    let layout = project.manifest.validated_buffers()?;
+    for (&id, &(size, _)) in &layout.cels {
+        validate_pixels(&project.cel_store, id, size.bytes())?;
+    }
+    for &id in layout.tilemaps.keys() {
+        let cells = project
+            .tilemap_store
+            .get(id)
+            .ok_or_else(|| format!("工程缺少瓦片地图缓冲：{id}"))?;
+        layout
+            .validate_tilemap(id, cells)
+            .map_err(|error| format!("{error} · {id}"))?;
+    }
+    for (&id, &size) in &layout.tile_pixels {
+        validate_pixels(&project.tile_pixel_store, id, size.bytes())?;
+    }
+    Ok(layout)
+}
+
+pub fn write_project<P: AsRef<[u8]>>(path: &Path, project: &Project<P>) -> FileResult<()> {
+    if !has_extension(path, PROJECT_EXTENSION) {
+        return Err("工程文件扩展名须为 .pxp。".into());
+    }
+    write_project_archive(path, project)
+}
+
+pub(crate) fn write_project_archive<P: AsRef<[u8]>>(
+    path: &Path,
+    project: &Project<P>,
+) -> FileResult<()> {
+    let layout = validate_project_buffers(project)?;
+    let manifest = serde_json::to_vec(&project.manifest.clone().with_material_maps())?;
+    if manifest.len() > MAX_MANIFEST_BYTES {
+        return Err("工程描述文件过大。".into());
+    }
+    atomic_write(path, |output| {
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut archive = ZipWriter::new(output);
+        archive.start_file("project.json", options)?;
+        archive.write_all(&manifest)?;
+        for (&id, &(_, location)) in &layout.cels {
+            archive.start_file(cel_path(id, location), options)?;
+            archive.write_all(project.cel_store[id].as_ref())?;
+        }
+        for &id in layout.tilemaps.keys() {
+            archive.start_file(tilemap_path(id), options)?;
+            let bytes: Vec<_> = project.tilemap_store[id]
+                .iter()
+                .flat_map(|cell| cell.to_le_bytes())
+                .collect();
+            archive.write_all(&bytes)?;
+        }
+        for &id in layout.tile_pixels.keys() {
+            archive.start_file(tile_pixels_path(id), options)?;
+            archive.write_all(project.tile_pixel_store[id].as_ref())?;
+        }
+        archive.finish()?;
+        Ok(())
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PacketHeader<M, D> {
+    manifest: M,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination: Option<D>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    macro_def: Option<MacroDef>,
+}
+
+/// PXP1, little-endian JSON length, UTF-8 header and zero padding to four bytes.
+/// After the header: RGBA cels (including materials and brushes), LE u32 tilemaps,
+/// RGBA tile pixels. Each section uses ASCII ID order with sizes derived from the manifest.
+pub fn encode_project_packet<P: AsRef<[u8]>>(
+    project: &Project<P>,
+    destination: Option<&str>,
+) -> FileResult<Vec<u8>> {
+    let layout = validate_project_buffers(project)?;
+    let header = serde_json::to_vec(&PacketHeader {
+        manifest: project.manifest.clone().with_material_maps(),
+        destination,
+        macro_def: None,
+    })?;
+    if header.len() > MAX_MANIFEST_BYTES {
+        return Err("IPC 工程描述过大。".into());
+    }
+    let pixel_start = (PACKET_PREFIX + header.len()).next_multiple_of(4);
+    let mut packet = Vec::with_capacity(pixel_start + layout.byte_len());
+    packet.extend_from_slice(PACKET_MAGIC);
+    packet.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    packet.extend_from_slice(&header);
+    packet.resize(pixel_start, 0);
+    for &id in layout.cels.keys() {
+        packet.extend_from_slice(project.cel_store[id].as_ref());
+    }
+    for &id in layout.tilemaps.keys() {
+        for cell in &project.tilemap_store[id] {
+            packet.extend_from_slice(&cell.to_le_bytes());
+        }
+    }
+    for &id in layout.tile_pixels.keys() {
+        packet.extend_from_slice(project.tile_pixel_store[id].as_ref());
+    }
+    Ok(packet)
+}
+
+pub fn decode_project_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, Option<String>)> {
+    let (project, header) = decode_packet(data)?;
+    Ok((project, header.destination))
+}
+
+pub fn decode_macro_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, MacroDef, Option<String>)> {
+    let (project, header) = decode_packet(data)?;
+    let macro_def = header.macro_def.ok_or("缺少动作宏定义。")?;
+    Ok((project, macro_def, header.destination))
+}
+
+struct PacketOptions {
+    destination: Option<String>,
+    macro_def: Option<MacroDef>,
+}
+
+fn decode_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, PacketOptions)> {
+    if data.len() < PACKET_PREFIX || !data.starts_with(PACKET_MAGIC) {
+        return Err("IPC 工程数据标识无效。".into());
+    }
+    let header_len = u32::from_le_bytes(data[4..8].try_into()?) as usize;
+    if header_len > MAX_MANIFEST_BYTES {
+        return Err("IPC 工程描述过大。".into());
+    }
+    let header_end = PACKET_PREFIX + header_len;
+    let pixel_start = header_end.next_multiple_of(4);
+    if pixel_start > data.len() || data[header_end..pixel_start].iter().any(|&byte| byte != 0) {
+        return Err("IPC 工程数据头无效。".into());
+    }
+    let PacketHeader {
+        manifest,
+        destination,
+        macro_def,
+    }: PacketHeader<ProjectManifest, String> = parse_manifest(&data[PACKET_PREFIX..header_end])?;
+    let manifest = manifest.with_material_maps();
+    let layout = manifest.validated_buffers()?;
+    let mut payload = &data[pixel_start..];
+    if payload.len() != layout.byte_len() {
+        return Err("IPC 像素数据长度与工程不符。".into());
+    }
+    let mut cel_store = BTreeMap::new();
+    for (&id, &(size, _)) in &layout.cels {
+        let (bytes, rest) = payload.split_at(size.bytes());
+        payload = rest;
+        cel_store.insert(id.into(), bytes);
+    }
+    let mut tilemap_store = BTreeMap::new();
+    for (&id, map) in &layout.tilemaps {
+        let (bytes, rest) = payload.split_at(map.size.bytes());
+        payload = rest;
+        let cells = decode_tilemap(bytes);
+        layout
+            .validate_tilemap(id, &cells)
+            .map_err(|error| format!("{error} · {id}"))?;
+        tilemap_store.insert(id.into(), cells);
+    }
+    let mut tile_pixel_store = BTreeMap::new();
+    for (&id, &size) in &layout.tile_pixels {
+        let (bytes, rest) = payload.split_at(size.bytes());
+        payload = rest;
+        tile_pixel_store.insert(id.into(), bytes);
+    }
+    Ok((
+        Project {
+            manifest,
+            cel_store,
+            tilemap_store,
+            tile_pixel_store,
+        },
+        PacketOptions {
+            destination,
+            macro_def,
+        },
+    ))
+}
+
+pub(crate) fn copy_request_body(request: Request<'_>) -> Result<Vec<u8>, String> {
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err("工程 IPC 请求须使用二进制数据。".into());
+    };
+    if bytes.len() > PACKET_PREFIX + MAX_MANIFEST_BYTES + MAX_UNIQUE_CEL_PIXELS * 4 {
+        return Err("IPC 工程数据过大。".into());
+    }
+    Ok(bytes.clone())
+}
+
+pub(crate) async fn run_file<T: Send + 'static>(
+    work: impl FnOnce() -> FileResult<T> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work().map_err(|error| error.to_string()))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+pub(crate) fn project_response<P: AsRef<[u8]>>(project: &Project<P>) -> FileResult<Response> {
+    Ok(Response::new(encode_project_packet(project, None)?))
+}
+
+#[tauri::command]
+pub(crate) fn launch_path() -> Option<PathBuf> {
+    std::env::args_os().skip(1).map(PathBuf::from).find(|path| {
+        path.is_file() && (has_extension(path, PROJECT_EXTENSION) || has_extension(path, "png"))
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn example_project() -> Result<Response, String> {
+    run_file(|| {
+        let project = read_project(std::io::Cursor::new(include_bytes!("../assets/fox.pxp")))?;
+        project_response(&project)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn open_project_file(path: PathBuf) -> Result<Response, String> {
+    run_file(move || project_response(&open_project(&path)?)).await
+}
+
+#[tauri::command]
+pub(crate) async fn save_project_file(request: Request<'_>) -> Result<(), String> {
+    let bytes = copy_request_body(request)?;
+    run_file(move || {
+        let (project, destination) = decode_project_packet(&bytes)?;
+        let path = destination
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .ok_or("缺少保存路径。")?;
+        write_project(Path::new(path), &project)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn import_sprite_sheet(
+    path: PathBuf,
+    cell_w: u32,
+    cell_h: u32,
+) -> Result<Response, String> {
+    run_file(move || project_response(&import_png(&path, Some((cell_w, cell_h)))?)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use image::{Rgba, RgbaImage};
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::schema::{
+        GameMetadata, LayerKind, TileConfig, MAX_LAYERS, MAX_SIDE, TILE_FLIP_H, TILE_FLIP_V,
+        TILE_ROT_90,
+    };
+
+    const FOX: &[u8] = include_bytes!("../assets/fox.pxp");
+
+    fn fixture_zip(manifest: &Value, files: &[(&str, &[u8])]) -> Cursor<Vec<u8>> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default();
+        zip.start_file("project.json", options).unwrap();
+        zip.write_all(&serde_json::to_vec(manifest).unwrap())
+            .unwrap();
+        for &(path, data) in files {
+            zip.start_file(path, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap()
+    }
+
+    fn saved_manifest(zip: &mut ZipArchive<File>) -> Value {
+        let mut json = String::new();
+        zip.by_name("project.json")
+            .unwrap()
+            .read_to_string(&mut json)
+            .unwrap();
+        let fields: BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(&json).unwrap();
+        assert!(!fields.contains_key("normalMap"));
+        // Parsing as generic Value can round a decimal differently from the manifest reader.
+        serde_json::to_value(serde_json::from_str::<ProjectManifest>(&json).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn project_read_errors_localize_the_failed_step_and_preserve_the_cause() {
+        let archive = |manifest: Option<&[u8]>| {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            if let Some(manifest) = manifest {
+                zip.start_file("project.json", SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(manifest).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+
+        let (mut normal_manifest, _) = raster_fixture();
+        for frame in normal_manifest["frames"].as_array_mut().unwrap() {
+            frame["cels"] = json!({});
+        }
+        normal_manifest["materialMaps"]["cels"]["normal"] = json!({ "fr_a": "normal" });
+        let normal_manifest = serde_json::to_vec(&normal_manifest).unwrap();
+        let cases = [
+            (b"not a ZIP".to_vec(), "无法解析工程压缩包"),
+            (FOX[..FOX.len() - 30].to_vec(), "无法解析工程压缩包"),
+            (archive(None), "工程压缩包缺少描述文件 project.json"),
+            (
+                archive(Some(br#"{"format":"pixel-pen","version":"#)),
+                "project.json 的 JSON 内容不完整",
+            ),
+            (
+                archive(Some(br#"{"format":"pixel-pen","version":1}"#)),
+                "project.json 缺少必要字段或字段值无效",
+            ),
+            (
+                archive(Some(&normal_manifest)),
+                "工程缺少所引用的 Cel 像素文件 materials/normal/normal.rgba",
+            ),
+        ];
+
+        for (bytes, expected) in cases {
+            let error = read_project(Cursor::new(bytes)).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(expected), "{expected}: {message}");
+            let source = error.source().expect("a diagnostic cause");
+            assert!(!message.contains(&source.to_string()));
+        }
+    }
+
+    #[test]
+    fn bundled_fox_pxp_round_trips_all_cels_and_metadata() {
+        let project = read_project(Cursor::new(FOX)).unwrap();
+        let manifest = &project.manifest;
+        let mut original = ZipArchive::new(Cursor::new(FOX)).unwrap();
+
+        assert_eq!(manifest.format, PROJECT_FORMAT);
+        assert_eq!(manifest.version, PROJECT_VERSION);
+        assert_eq!((manifest.width, manifest.height, manifest.fps), (48, 48, 8));
+        assert_eq!((manifest.layers.len(), manifest.frames.len()), (3, 6));
+        assert_eq!((manifest.active_frame, manifest.active_layer), (0, 1));
+        assert_eq!(manifest.metadata, GameMetadata::default());
+        assert_eq!(manifest.tile_config, TileConfig::default());
+        assert_eq!(project.cel_store.len(), 18);
+        for frame in &manifest.frames {
+            assert_eq!(frame.duration_ms, 125);
+            for id in frame.cels.values() {
+                let mut pixels = Vec::new();
+                let path = format!("cels/{id}.rgba");
+                original.by_name(&path).unwrap().read_to_end(&mut pixels).unwrap();
+                assert_eq!(pixels.len(), 9216);
+                assert_eq!(project.cel_store[id], pixels, "{path}");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fox-round-trip.pxp");
+        write_project(&path, &project).unwrap();
+        assert_eq!(open_project(&path).unwrap(), project);
+        let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let written = saved_manifest(&mut zip);
+        assert_eq!(written["format"], PROJECT_FORMAT);
+        assert_eq!(written["version"], PROJECT_VERSION);
+    }
+
+    fn raster_fixture() -> (Value, Project) {
+        let manifest = json!({
+            "format": PROJECT_FORMAT, "version": PROJECT_VERSION, "name": "角色 🍃", "width": 2, "height": 1, "fps": 8,
+            "activeFrame": 1, "activeLayer": 1, "palette": ["#4D4256", "#F47B52"],
+            "paletteVariants": [{ "id": "var_night", "name": "夜", "colors": ["#14121D", "#637D99"] }],
+            "layers": [
+                {
+                    "id": "g", "name": "组", "kind": "group", "parentId": null, "visible": true,
+                    "opacity": 100, "locked": false, "alphaLock": false, "blendMode": "normal", "collapsed": false
+                },
+                {
+                    "id": "s", "name": "主体", "kind": "raster", "parentId": "g", "visible": true,
+                    "opacity": 75, "locked": false, "alphaLock": true, "blendMode": "softLight"
+                },
+                {
+                    "id": "r", "name": "参考", "kind": "reference", "parentId": null, "visible": false,
+                    "opacity": 80, "locked": true, "alphaLock": false, "blendMode": "multiply",
+                    "refImage": { "x": -2.5, "y": 3.0, "scale": 1.25, "path": "img/原稿.png", "opacity": 65 }
+                }
+            ],
+            "frames": [
+                { "id": "fr_a", "durationMs": 10, "cels": { "s": "Cel_linked" }, "events": [{ "name": "step", "payload": "leaf" }] },
+                { "id": "fr_b", "durationMs": 10000, "cels": { "s": "Cel_linked" }, "events": [{ "name": "finish" }] }
+            ],
+            "tags": [{ "id": "tag_a", "name": "idle", "from": 0, "to": 1, "direction": "pingpong", "loop": true, "color": "#80C4AF" }],
+            "metadata": {
+                "pivot": { "x": 0.9032661882475729, "y": 0.75, "normalized": true },
+                "slice9": { "l": 1, "r": 0, "t": 0, "b": 0 },
+                "boxes": [
+                    {
+                        "id": "box01", "kind": "hitbox", "name": "刀", "fromFrame": 0, "toFrame": 1,
+                        "rect": { "x": -1.0, "y": 0.0, "w": 2.0, "h": 1.0 },
+                        "props": { "damage": 20, "class": "heavy", "custom": [true, null, { "k": 0.9032661882475729 }] }
+                    }
+                ],
+                "sockets": [{ "id": "p", "name": "hand_r", "keyframes": { "0": { "x": 1.0, "y": 0.5, "angle": 22.5 } } }]
+            },
+            "tileConfig": { "gridW": 8, "gridH": 16, "showGrid": true, "wrapX": true, "wrapY": false, "autoTileMode": "blob47" },
+            "materialMaps": {
+                "normalEnabled": true, "emissionEnabled": false, "specularEnabled": false,
+                "cels": { "normal": { "fr_a": "normal", "fr_b": "Cel_linked" }, "emission": {}, "specular": {} }
+            },
+            "exportProfiles": [
+                {
+                    "id": "pr", "name": "Unity", "target": "unity-2d", "outputDir": "../引擎",
+                    "baseName": "hero", "autoSyncOnSave": true,
+                    "packingOptions": {
+                        "layout": "stripH", "pot": true, "square": false, "columns": 2, "trim": true,
+                        "padding": 1, "extrude": 1, "dedup": true, "layerSplit": "byTopLevelLayer", "scale": 2
+                    },
+                    "engineOptions": { "ppu": 16.0, "resPrefix": "res://hero/" }
+                }
+            ]
+        });
+        let project = Project::from_cels(
+            serde_json::from_value::<ProjectManifest>(manifest.clone()).unwrap().with_material_maps(),
+            BTreeMap::from([
+                ("Cel_linked".into(), vec![5, 3, 7, 255, 77, 90, 2, 0]),
+                (
+                    "normal".into(),
+                    vec![128, 128, 255, 255, 128, 128, 255, 255],
+                ),
+                ("orphan".into(), vec![0; 8]),
+            ]),
+        );
+        (manifest, project)
+    }
+
+    #[test]
+    fn pxp_archive_round_trips_linked_raster_normals_and_metadata() {
+        let (expected, fixture) = raster_fixture();
+        let project = read_project(fixture_zip(
+            &expected,
+            &[
+                ("cels/Cel_linked.rgba", &fixture.cel_store["Cel_linked"]),
+                ("materials/normal/normal.rgba", &fixture.cel_store["normal"]),
+                ("cels/orphan.rgba", &fixture.cel_store["orphan"]),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(project.manifest, fixture.manifest);
+        assert_eq!(project.manifest.frames[0].cels["s"], project.manifest.frames[1].cels["s"]);
+        assert_eq!(project.cel_store["Cel_linked"], fixture.cel_store["Cel_linked"]);
+        assert_eq!(project.cel_store["normal"], fixture.cel_store["normal"]);
+        assert!(!project.cel_store.contains_key("orphan"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("角色.pxp");
+        write_project(&path, &project).unwrap();
+        let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert_eq!(saved_manifest(&mut zip), expected);
+        assert_eq!(zip.len(), 3);
+        assert!(zip.by_name("cels/Cel_linked.rgba").is_ok());
+        assert!(zip.by_name("materials/normal/normal.rgba").is_ok());
+        assert!(zip.by_name("materials/normal/Cel_linked.rgba").is_err());
+        assert_eq!(open_project(&path).unwrap(), project);
+    }
+
+    fn full_fixture() -> (Value, Project) {
+        let (mut manifest, mut project) = raster_fixture();
+        manifest["materialMaps"]["emissionEnabled"] = json!(true);
+        manifest["materialMaps"]["cels"]["emission"] = json!({ "fr_a": "emission" });
+        manifest["materialMaps"]["cels"]["specular"] = json!({ "fr_b": "specular" });
+        manifest["layers"][0]["groupMode"] = json!("slot");
+        let layer = &mut manifest["layers"][1];
+        layer["blendMode"] = json!("colorDodge");
+        layer["clippingMask"] = json!(true);
+        layer["heightBias"] = json!(-7);
+        layer["liveFx"] = json!([
+            { "kind": "outline", "id": "Outline-a", "enabled": true, "mode": "selOut", "connectivity": 8, "inner": false, "thickness": 2, "color": "#000011" },
+            { "kind": "dropShadow", "id": "shadow", "enabled": true, "offsetX": -1, "offsetY": 2, "color": "#202030", "opacity": 83 },
+            { "kind": "colorOverlay", "id": "flash", "enabled": false, "color": "#eeeeee", "opacity": 72 }
+        ]);
+        manifest["layers"].as_array_mut().unwrap().push(json!({
+            "id": "map", "name": "地图", "kind": "tilemap", "tilesetId": "stone", "parentId": null,
+            "visible": true, "locked": false, "alphaLock": false, "opacity": 100, "blendMode": "normal"
+        }));
+        manifest["frames"][0]["cels"]["map"] = json!("MapA");
+        manifest["frames"][1]["cels"]["map"] = json!("MapA");
+        manifest["tilesets"] = json!([
+            { "id": "stone", "name": "石板", "tileW": 1, "tileH": 1, "autoTileMode": "blob16", "tiles": [
+                { "index": 2, "celId": "zTile", "collision": "customRect", "terrainMask": 0,
+                    "collisionRect": { "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0 }, "props": { "surface": "stone" } }
+            ] },
+            { "id": "ice", "name": "霜", "tileW": 2, "tileH": 1, "autoTileMode": "none", "tiles": [
+                { "index": 65535, "celId": "A-tile", "collision": "slopeL", "props": {} }
+            ] }
+        ]);
+        manifest["outfitPresets"] = json!([{ "id": "winter", "name": "冬装", "activeItems": { "g": "s" }, "variantId": "var_night" }]);
+        manifest["customBrushes"] = json!([{ "id": "stamp", "name": "印章", "w": 1, "h": 1, "celId": "brush", "tintMode": "fgTint", "spacing": 4 }]);
+        manifest["tileConfig"]["gridKind"] = json!("isometric");
+        manifest["metadata"]["framePivots"] =
+            json!({ "1": { "x": 0.25, "y": 0.95, "normalized": true } });
+        manifest["metadata"]["socketAttachments"] = json!([{
+            "socketId": "p", "sourcePath": "./剑.pxp", "frame": 0, "anchorX": 4.0, "anchorY": 12.0,
+            "offsetX": -0.5, "offsetY": 0.0, "angleOffset": 90.0, "zOrder": "front", "visible": true
+        }]);
+        manifest["audioTrack"] =
+            json!({ "path": "./攻击.ogg", "offsetMs": -72.5, "volume": 0.8, "muted": false });
+        project.manifest = serde_json::from_value::<ProjectManifest>(manifest.clone())
+            .unwrap()
+            .with_material_maps();
+        project
+            .cel_store
+            .insert("brush".into(), vec![10, 20, 30, 40]);
+        project.cel_store.insert("emission".into(), vec![51; 8]);
+        project.cel_store.insert("specular".into(), vec![79; 8]);
+        project.tilemap_store = BTreeMap::from([
+            (
+                "MapA".into(),
+                vec![TILE_FLIP_H | TILE_FLIP_V | TILE_ROT_90 | 2, 0],
+            ),
+            ("orphan".into(), vec![u32::MAX]),
+        ]);
+        project.tile_pixel_store = BTreeMap::from([
+            ("A-tile".into(), vec![12, 1, 2, 3, 4, 5, 6, 7]),
+            ("zTile".into(), vec![94, 50, 99, 0]),
+            ("orphan".into(), vec![0; 4]),
+        ]);
+        (manifest, project)
+    }
+
+    #[test]
+    fn full_pxp_archive_round_trip_discards_orphans_and_keeps_all_channels() {
+        let (expected_json, mut project) = full_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("冬装.pxp");
+        write_project(&path, &project).unwrap();
+
+        let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert_eq!(saved_manifest(&mut zip), expected_json);
+        assert_eq!(zip.len(), 9);
+        let mut tilemap = Vec::new();
+        zip.by_name("tilemaps/MapA.tmap")
+            .unwrap()
+            .read_to_end(&mut tilemap)
+            .unwrap();
+        assert_eq!(tilemap, [2, 0, 0, 0xe0, 0, 0, 0, 0]);
+        for path in [
+            "cels/orphan.rgba",
+            "tilemaps/orphan.tmap",
+            "tilesets/orphan.rgba",
+            "materials/specular/orphan.rgba",
+        ] {
+            assert!(zip.by_name(path).is_err(), "{path}");
+        }
+        project.cel_store.remove("orphan");
+        project.tilemap_store.remove("orphan");
+        project.tile_pixel_store.remove("orphan");
+        assert_eq!(open_project(&path).unwrap(), project);
+    }
+
+    #[test]
+    fn binary_packet_validates_length_and_borrows_aligned_pixel_data() {
+        let (json, project) = full_fixture();
+        let packet = encode_project_packet(&project, Some("E:/角色.pxp")).unwrap();
+        assert_eq!(&packet[..4], b"PXP1");
+        let header_len = u32::from_le_bytes(packet[4..8].try_into().unwrap()) as usize;
+        let header: PacketHeader<ProjectManifest, String> =
+            serde_json::from_slice(&packet[8..8 + header_len]).unwrap();
+        assert_eq!(
+            serde_json::to_value(header).unwrap(),
+            json!({ "manifest": json, "destination": "E:/角色.pxp" })
+        );
+        let start = (8 + header_len).next_multiple_of(4);
+        assert_eq!(packet.len(), start + 36 + 8 + 12);
+        let (decoded, destination) = decode_project_packet(&packet).unwrap();
+        assert_eq!(destination.as_deref(), Some("E:/角色.pxp"));
+        assert_eq!(decoded.manifest, project.manifest);
+        assert_eq!(
+            decoded.cel_store["Cel_linked"].as_ptr(),
+            packet[start..].as_ptr()
+        );
+        assert_eq!(
+            decoded.cel_store["Cel_linked"],
+            project.cel_store["Cel_linked"]
+        );
+        assert_eq!(decoded.cel_store["normal"], project.cel_store["normal"]);
+        assert!(!decoded.cel_store.contains_key("orphan"));
+        assert_eq!(
+            decoded.tilemap_store,
+            BTreeMap::from([("MapA".into(), project.tilemap_store["MapA"].clone())])
+        );
+        assert_eq!(&packet[start + 36..start + 44], [2, 0, 0, 0xe0, 0, 0, 0, 0]);
+        assert_eq!(
+            decoded.tile_pixel_store["A-tile"].as_ptr(),
+            packet[start + 44..].as_ptr()
+        );
+        assert_eq!(
+            decoded.tile_pixel_store["zTile"],
+            project.tile_pixel_store["zTile"]
+        );
+        assert!(!decoded.tile_pixel_store.contains_key("orphan"));
+        assert!(decode_project_packet(&packet[..packet.len() - 1]).is_err());
+        let mut extra = packet;
+        extra.push(0);
+        assert!(decode_project_packet(&extra).is_err());
+    }
+
+    fn fixture_packet(magic: &[u8; 4], header: Value, bytes: &[&[u8]]) -> Vec<u8> {
+        let json = serde_json::to_vec(&header).unwrap();
+        let mut packet = magic.to_vec();
+        packet.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&json);
+        packet.resize(packet.len().next_multiple_of(4), 0);
+        for part in bytes {
+            packet.extend_from_slice(part);
+        }
+        packet
+    }
+
+    #[test]
+    fn project_packet_rejects_old_magic_and_unrecognized_version() {
+        let (mut manifest, project) = raster_fixture();
+        let packet = encode_project_packet(&project, None).unwrap();
+        for magic in [b"PXL2", b"PXL3"] {
+            let mut old = packet.clone();
+            old[..4].copy_from_slice(magic);
+            let error = decode_project_packet(&old).unwrap_err();
+            assert!(error.to_string().contains("标识无效"));
+        }
+        manifest["version"] = json!(PROJECT_VERSION + 1);
+        let unknown = fixture_packet(PACKET_MAGIC, json!({ "manifest": manifest }), &[]);
+        assert!(decode_project_packet(&unknown).is_err());
+    }
+
+    #[test]
+    fn macro_header_reuses_pxp_project_packet() {
+        let (manifest, project) = raster_fixture();
+        let macro_def = json!({ "name": "像素清理", "steps": [{"kind": "cleanup", "maxIslandSize": 2}, {"kind": "generateNormals", "bevel": 3}] });
+        let packet = fixture_packet(
+            PACKET_MAGIC,
+            json!({ "manifest": manifest, "macroDef": macro_def, "destination": "project.pxp" }),
+            &[
+                &project.cel_store["Cel_linked"],
+                &project.cel_store["normal"],
+            ],
+        );
+        let (decoded, def, destination) = decode_macro_packet(&packet).unwrap();
+        assert_eq!(serde_json::to_value(def).unwrap(), macro_def);
+        assert_eq!(destination.as_deref(), Some("project.pxp"));
+        assert_eq!(decoded.cel_store["normal"], project.cel_store["normal"]);
+        assert!(decode_macro_packet(&encode_project_packet(&project, None).unwrap()).is_err());
+    }
+
+    #[test]
+    fn tilemap_only_canvas_supports_256_square_grid_and_rejects_bad_cells() {
+        let (mut manifest, mut project) = full_fixture();
+        let map = manifest["layers"][3].clone();
+        manifest["layers"] = json!([map]);
+        manifest["activeLayer"] = json!(0);
+        manifest["frames"][0]["cels"] = json!({ "map": "MapA" });
+        manifest["frames"][1]["cels"] = json!({});
+        manifest["materialMaps"] = json!({});
+        manifest["tilesets"][0]["tileW"] = json!(16);
+        manifest["tilesets"][0]["tileH"] = json!(16);
+        manifest["width"] = json!(4096);
+        manifest["height"] = json!(4096);
+        project.manifest = serde_json::from_value::<ProjectManifest>(manifest)
+            .unwrap()
+            .with_material_maps();
+        project
+            .tile_pixel_store
+            .insert("zTile".into(), vec![7; 16 * 16 * 4]);
+        project
+            .tilemap_store
+            .insert("MapA".into(), vec![TILE_ROT_90 | 2; 256 * 256]);
+        assert!(encode_project_packet(&project, None).is_ok());
+        project.manifest.width += 1;
+        assert!(encode_project_packet(&project, None)
+            .unwrap_err()
+            .to_string()
+            .contains("256 格"));
+        project.manifest.width -= 1;
+        project.tilemap_store.get_mut("MapA").unwrap()[0] = (1 << 28) | 2;
+        assert!(encode_project_packet(&project, None)
+            .unwrap_err()
+            .to_string()
+            .contains("索引或标志位"));
+        project.tilemap_store.get_mut("MapA").unwrap()[0] = 65535;
+        assert!(encode_project_packet(&project, None)
+            .unwrap_err()
+            .to_string()
+            .contains("索引或标志位"));
+        project.tilemap_store.get_mut("MapA").unwrap().pop();
+        assert!(encode_project_packet(&project, None)
+            .unwrap_err()
+            .to_string()
+            .contains("瓦片地图缓冲尺寸"));
+        project.manifest.layers.push(Layer {
+            id: "raster".into(),
+            ..Layer::default()
+        });
+        assert!(encode_project_packet(&project, None)
+            .unwrap_err()
+            .to_string()
+            .contains("1024 像素"));
+    }
+
+    #[test]
+    fn canvas_limits_count_unique_referenced_cels() {
+        let (_, mut project) = raster_fixture();
+        let manifest = &mut project.manifest;
+        manifest.width = MAX_SIDE;
+        manifest.height = MAX_SIDE;
+        manifest.layers.truncate(1);
+        manifest.layers[0].kind = LayerKind::Raster;
+        manifest.active_layer = 0;
+        manifest.set_material_maps(Default::default());
+        manifest.frames = (0..MAX_FRAMES)
+            .map(|index| Frame {
+                id: format!("frame_{index}"),
+                duration_ms: 125,
+                cels: BTreeMap::from([("g".into(), "Cel_linked".into())]),
+                events: Vec::new(),
+            })
+            .collect();
+        assert_eq!(manifest.validated_buffers().unwrap().cels.len(), 1);
+        for (index, frame) in manifest.frames.iter_mut().take(MAX_LAYERS).enumerate() {
+            frame.cels.insert("g".into(), format!("cel_{index}"));
+        }
+        assert!(manifest.validated_buffers().is_err()); // 64 independent buffers and one linked buffer.
+        manifest.frames[0]
+            .cels
+            .insert("g".into(), "Cel_linked".into());
+        assert_eq!(manifest.validated_buffers().unwrap().cels.len(), 64);
+    }
+
+    #[test]
+    fn png_single_and_sheet_import_preserve_rgba_in_row_major_frame_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("图集.PNG");
+        let image = RgbaImage::from_fn(4, 4, |x, y| {
+            let cell = (y / 2 * 2 + x / 2) as u8;
+            match cell {
+                1 => Rgba([0; 4]),
+                3 => Rgba([x as u8, y as u8, cell, 0]),
+                _ => Rgba([x as u8, y as u8, cell, 255]),
+            }
+        });
+        atomic_write(&path, |out| {
+            image.write_to(out, ImageFormat::Png)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let single = open_project(&path).unwrap();
+        assert_eq!(single.manifest.frames.len(), 1);
+        assert_eq!(&single.cel_store["cel_0_0"], image.as_raw());
+
+        let sheet = import_png(&path, Some((2, 2))).unwrap();
+        assert_eq!(
+            (
+                sheet.manifest.width,
+                sheet.manifest.height,
+                sheet.manifest.frames.len()
+            ),
+            (2, 2, 4)
+        );
+        assert!(sheet.manifest.frames[1].cels.is_empty());
+        for (index, frame) in sheet.manifest.frames.iter().enumerate() {
+            let mut expected = Vec::new();
+            let x = index as u32 % 2 * 2;
+            let y = index as u32 / 2 * 2;
+            for row in y..y + 2 {
+                for col in x..x + 2 {
+                    expected.extend_from_slice(&image.get_pixel(col, row).0);
+                }
+            }
+            let blank = vec![0; 16];
+            let actual = frame
+                .cels
+                .get("lyr_0")
+                .map(|id| &sheet.cel_store[id])
+                .unwrap_or(&blank);
+            assert_eq!(*actual, expected, "frame {index}");
+        }
+        assert!(import_png(&path, Some((3, 2))).is_err());
+        assert!(import_png(&path, Some((0, 2))).is_err());
+    }
+
+    #[test]
+    fn failed_atomic_write_keeps_previous_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("atomic.pxp");
+        atomic_write(&path, |out| Ok(out.write_all(b"previous")?)).unwrap();
+        let failed = atomic_write(&path, |out| {
+            out.write_all(b"incomplete replacement")?;
+            Err("test: cancel after write".into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        atomic_write(&path, |out| Ok(out.write_all(b"replacement")?)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+    }
+}

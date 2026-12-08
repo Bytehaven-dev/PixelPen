@@ -1,0 +1,69 @@
+# Dependencies
+/node_modules/
+
+# Frontend build & Vite cache
+/dist/
+dist-ssr/
+.vite/
+*.local
+*.tsbuildinfo
+
+# Tauri & Rust build artifacts
+/src-tauri/target/
+/src-tauri/gen/schemas/
+/src-tauri/WixTools/
+**/*.rs.bk
+*.pdb
+
+# Local release binaries, installers & QA outputs
+/releases/
+
+# Logs & package manager debug output
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Test & benchmark caches
+coverage/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Temporary & backup files
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+
+# Game engine local caches (keep Unity .meta and Godot .uid tracked)
+.godot/
+plugins/unity/**/[Ll]ibrary/
+plugins/unity/**/[Tt]emp/
+plugins/unity/**/[Oo]bj/
+plugins/unity/**/[Ll]ogs/
+plugins/unity/**/[Uu]ser[Ss]ettings/
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.iml
+*.suo
+*.user
+
+# Operating system metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini

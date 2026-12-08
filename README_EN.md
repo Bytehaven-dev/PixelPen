@@ -1,0 +1,294 @@
+<div align="center">
+
+<img src="public/pixelpen.png" alt="PixelPen Logo" width="84" height="84" />
+
+# PixelPen
+
+**A native pixel art, 2D animation, and game-engine pipeline studio for indie developers**
+
+[![Version](https://img.shields.io/badge/version-1.0.0-a3e635?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-38bdf8?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
+[![Tauri](https://img.shields.io/badge/Tauri-2.x-f59e0b?style=flat-square&labelColor=181e26)](https://tauri.app/)
+[![Rust](https://img.shields.io/badge/Rust-2021-f97316?style=flat-square&labelColor=181e26)](https://www.rust-lang.org/)
+[![React](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61dafb?style=flat-square&labelColor=181e26)](https://react.dev/)
+[![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square&labelColor=181e26)](LICENSE)
+
+[![Godot](https://img.shields.io/badge/Godot-4.3%2B-478cbf?style=flat-square&logo=godotengine&logoColor=white)](plugins/godot/addons/pixelpen_runtime/README.md)
+[![Unity](https://img.shields.io/badge/Unity-2022.3%20%2F%206-222c37?style=flat-square&logo=unity&logoColor=white)](plugins/unity/com.pixelpen.importer/README.md)
+
+[简体中文](README.md) · **English**
+
+[Highlights](#highlights) · [Architecture](#architecture) · [Import & Export](#pipeline) · [Engine Plugins](#plugins) · [Headless CLI](#cli) · [Shortcuts](#shortcuts) · [Build from Source](#build)
+
+</div>
+
+---
+
+**PixelPen** is a lightweight, offline-first pixel art desktop studio built with **Tauri 2 + Rust + React 19**. It unifies pixel drawing, frame animation, tilemap authoring, 2D PBR lighting maps, game-engine metadata (pivots, 9-slice, hitboxes, sockets, frame events), paper-doll outfit rigging, and multi-engine export into one cohesive workflow—hit `Ctrl+S` to paint and auto-sync assets straight into Godot, Unity, and more.
+
+It ships with the built-in sample project **Forest Courier** (`fox.pxp`, multi-layer 6-frame animation) and supports **English / Simplified Chinese** UI switching.
+
+---
+
+<a id="highlights"></a>
+## ✨ Highlights
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🎨 Pixel-First Drawing Engine</h3>
+      <ul>
+        <li><b>Complete Toolset</b>: Pencil (pixel-perfect &amp; pressure), Eraser, Custom Stamp Brushes (up to 16), Dither, Spray, Shade, Jumble, Flood Fill, Pixel Gradient, Line, Bézier Curve, Pixel Text, Shapes, Symmetry, and Isometric Grid.</li>
+        <li><b>Selection &amp; Transform</b>: Marquee, Lasso, Magic Wand, <b>RotSprite</b> pixel-preserving free transform, and batch transform across layers &amp; frames.</li>
+        <li><b>Rich Layer Stack</b>: Raster, Group, Reference, and Tilemap layers with clipping masks, alpha lock, 12 blend modes (pixel-identical between TypeScript and Rust), and non-destructive Live Outline FX (Solid / SelOut).</li>
+        <li><b>Color &amp; Palettes</b>: Built-in presets, color harmony helpers, grayscale value check (<code>V</code>), multi-skin palette variants, and LUT palette-swap export.</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎬 Animation &amp; Motion Workflow</h3>
+      <ul>
+        <li><b>Dual-View Timeline</b>: Switch between Frame Strip and Cel Matrix with per-frame durations, linked cels, animation tags (Forward / Reverse / Ping-Pong, looping), and onion skinning.</li>
+        <li><b>Motion Helpers</b>: Motion Paths (<code>A</code>), smear frames, secondary motion, and audio track sync for tight timing.</li>
+        <li><b>Focused Workspace</b>: Multi-tab documents, Project Assets drawer (<code>Ctrl+Shift+B</code>), split viewport (<code>Shift+V</code>), focus mode (<code>F4</code>), history snapshots, and customizable shortcuts (<code>F1</code>).</li>
+        <li><b>Crash-Safe Storage</b>: Atomic <code>.pxp</code> saves plus scheduled crash-recovery snapshots.</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🧱 Tilemaps &amp; 2D PBR Lighting</h3>
+      <ul>
+        <li><b>Seamless Tiles</b>: Tiled wrap preview &amp; painting (<code>T</code>), pixel &amp; tile grids (<code>K</code> / <code>Shift+K</code>), Tilemap layers with rotate/flip brush, tileset extraction, and an interactive auto-tile sandbox.</li>
+        <li><b>2D Material Maps</b>: Normal-ball picker and automatic normal generation alongside Normal (<code>_n</code>), Specular/Smoothness (<code>_s</code>), and Emission (<code>_e</code>) channels.</li>
+        <li><b>Live Multi-Light Preview</b>: Real-time 2D multi-light PBR and emission bloom preview right inside the editor.</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎮 Game Metadata &amp; Paper-Doll</h3>
+      <ul>
+        <li><b>Engine Annotations</b>: Author per-frame pivots, 9-slice borders, hitboxes/hurtboxes, angled named sockets, and frame events visually over the canvas.</li>
+        <li><b>Paper-Doll Rigs</b>: Turn layer groups into Slots, define equipment items and Outfit presets, and export cleanly with <code>bySlotItem</code> manifests.</li>
+        <li><b>Save-to-Sync</b>: Save reusable export profiles; enable auto-sync on save so every <code>Ctrl+S</code> updates your engine folders automatically, or trigger all profiles with <code>Ctrl+Shift+E</code>.</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+---
+
+<a id="architecture"></a>
+## 🏗️ Architecture
+
+PixelPen pairs a responsive WebView2 canvas UI with a native Rust backend for atomic project I/O, atlas packing, multi-engine export, linting, macros, and headless CLI automation:
+
+```mermaid
+flowchart LR
+    subgraph UI["Frontend · React 19 + TypeScript + WebView2"]
+        Canvas["Pixel Canvas & Split Viewport"]
+        Tools["Drawing / Selection / Timeline / Tiles / PBR"]
+        Meta["Game Metadata & Paper-Doll Inspector"]
+    end
+
+    subgraph Core["Native Backend · Tauri 2 + Rust"]
+        IO["PXP Validation · Atomic I/O · Recovery"]
+        Importers["Importers (PNG / Aseprite / GIF / Smart Slice)"]
+        Packer["Rust Atlas Packer & 12-Mode Compositor"]
+        Exporters["14 Export Targets & Auto-Sync"]
+        CLI["Headless CLI · Asset Lint · Batch Macros"]
+    end
+
+    subgraph Targets["Engines & Outputs"]
+        Godot["Godot 4 (SpriteFrames / TileMapLayer)"]
+        Unity["Unity 2D (Animator / SpriteData)"]
+        Other["Unreal Paper2D / Tiled / LDtk / Aseprite"]
+        Media["PNG Sheets & Sequences / GIF / APNG / WebP"]
+    end
+
+    UI <-->|"Tauri IPC & Binary Packets"| Core
+    Exporters --> Godot
+    Exporters --> Unity
+    Exporters --> Other
+    Exporters --> Media
+    CLI --> Exporters
+```
+
+---
+
+<a id="pipeline"></a>
+## 📦 Import & Export Pipeline
+
+### Supported Imports
+
+| Format / Source | Details |
+| --- | --- |
+| **PixelPen Project (`.pxp`)** | Native v1 project format supporting up to `1024×1024` canvas, 64 layers, and 512 frames, with OS file association |
+| **PNG & Sprite Sheets** | Single transparent PNGs, uniform grid slicing, and **auto-detected Smart Slice** |
+| **Aseprite (`.ase` / `.aseprite`)** | Direct import of layers, frames, tags, and palettes, plus CLI batch conversion to `.pxp` |
+| **Animated GIF (`.gif`)** | Automatic frame extraction with timing preservation and cel deduplication |
+| **Audio Reference Track** | WAV / OGG / MP3 / FLAC / M4A / AAC / OPUS / AIFF / WebM for animation timing sync |
+
+### 14 Export Targets
+
+The native Rust atlas packer supports **trimming, frame deduplication, edge extrusion, padding, 1–8× integer scaling, multiple layouts (`packed`, `grid`, `stripH`, `stripV`), power-of-two/square constraints**, layer splitting (`merged`, `byTopLevelLayer`, `byTag`, `bySlotItem`), and palette modes (`diffuse`, `variants`, `lut`).
+
+| Category | Target (`--target`) | Output |
+| --- | --- | --- |
+| **Godot 4** | `godot-spriteframes` | `.tres` SpriteFrames, atlas, `.meta.json`, optional PBR maps & paper-doll manifest |
+| | `godot-tileset` / `godot-tilemap` | Native Godot `TileSet` resources and `TileMapLayer` `.tscn` scenes |
+| **Unity 2D** | `unity-2d` | Atlas, `.pixelpen.json`, optional `_n` / `_e` / `_s` / `_lut` maps for automatic import |
+| **Unreal** | `unreal-paper2d` | Paper2D-compatible sprite sheet and descriptor data |
+| **Maps & Interchange** | `tiled-tsx` / `tiled-tmx` | Tiled tileset (`.tsx`) and tilemap (`.tmx`) files |
+| | `ldtk-json` | LDtk-compatible level/tileset JSON |
+| | `aseprite-json` | Aseprite JSON (`hash` or `array` format) |
+| **General Media** | `png-sheet` / `png-sequence` | Packed sprite sheets or per-frame PNG sequences |
+| | `gif` / `apng` / `webp` | Animated and lossless raster image exports |
+
+---
+
+<a id="plugins"></a>
+## 🧩 Official Engine Plugins
+
+Production-ready companion plugins are included in this repository under the MIT License:
+
+| Engine | Location | Compatibility | Capabilities |
+| --- | --- | --- | --- |
+| **Godot** | [`plugins/godot/addons/pixelpen_runtime`](plugins/godot/addons/pixelpen_runtime/README.md) | Godot 4.3+ | `PixelPenMetadataPlayer` for per-frame pivots, collision shapes, sockets & frame events; `TileMapLayer` support, `PixelPenPaperDollRig`, PBR emission & LUT palette-swap shaders |
+| **Unity** | [`plugins/unity/com.pixelpen.importer`](plugins/unity/com.pixelpen.importer/README.md) | Unity 2022.3 LTS / Unity 6 | `AssetPostprocessor` auto-setup (Point, uncompressed, PPU, multi-sprite slices, 9-slice, stable GUIDs), generated `.anim` clips & events, `PixelPenSpriteData`, paper-doll manifests & `PixelPen/Palette Swap` shader |
+
+---
+
+<a id="cli"></a>
+## ⚙️ Headless CLI & Automation
+
+`PixelPen.exe` includes a full `--cli` mode that emits structured JSON and deterministic exit codes (`0` success, `1` execution error, `2` invalid arguments) for CI/CD and build scripts:
+
+```powershell
+# 1. Export a single project with one-shot atlas flags
+PixelPen.exe --cli export .\hero.pxp --target godot-spriteframes --out .\export --trim --dedup --extrude 1
+
+# 2. Run saved export profiles or incremental workspace batch sync
+PixelPen.exe --cli export .\hero.pxp --all-profiles
+PixelPen.exe --cli batch-export .\art --all-profiles --changed-only
+
+# 3. Convert an Aseprite project to PixelPen .pxp
+PixelPen.exe --cli import-aseprite .\hero.aseprite --out .\hero.pxp
+
+# 4. Validate assets against team rules (canvas size, atlas memory, palette, tags, hitboxes, sync freshness)
+PixelPen.exe --cli validate .\art --rules .\asset-rules.json
+
+# 5. Inspect project stats & memory or execute batch macros (outline, cleanup, auto-trim, normals, sync)
+PixelPen.exe --cli inspect .\hero.pxp
+PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
+```
+
+---
+
+<a id="shortcuts"></a>
+## ⌨️ Keyboard Shortcuts
+
+Press **`F1`** inside PixelPen at any time to browse and customize all keybindings.
+
+<details>
+<summary><b>Expand default keyboard shortcut reference</b></summary>
+
+| Group | Action | Default Shortcut |
+| --- | --- | --- |
+| **Drawing** | Pencil / Eraser / Dither / Shade | `B` / `E` / `D` / `S` |
+| | Fill / Pixel Gradient / Eyedropper | `G` / `Shift+G` / `I` |
+| | Line / Bézier Curve / Pixel Text | `L` / `Shift+L` / `Shift+T` |
+| | Rectangle / Ellipse (hold `Shift` to constrain) | `U` / `O` |
+| | Marquee / Lasso / Magic Wand / Pan / Game Annotations | `M` / `Q` / `W` / `H` / `J` |
+| | Brush size / Capture stamp / Swap colors / Temp pick | `[` `]` / `Ctrl+B` / `X` / `Alt+Click` |
+| **Selection & Edit** | Free transform / Commit or play / Cancel | `Ctrl+T` / `Enter` / `Esc` |
+| | Cut / Copy / Paste / Select all / Deselect / Invert | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` / `Ctrl+D` / `Ctrl+Shift+I` |
+| | Undo / Redo / Nudge 1px (`+Shift` 8px) | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` / `Arrows` |
+| **Layers & Timeline** | New layer / Merge down / Clipping mask | `Ctrl+Shift+N` / `Ctrl+M` / `Ctrl+Alt+G` |
+| | New frame / Previous / Next frame / Motion path | `Alt+N` / `,` / `.` / `A` |
+| **Viewport & Tiles** | Zoom / Fit view / Actual pixels / Temp pan | `Wheel` / `0` / `Ctrl+1` / `Space+Drag` or `Middle Drag` |
+| | Pixel grid / Tile grid / Tiled wrap preview | `K` / `Shift+K` / `T` |
+| | Grayscale value check / Split view / Focus mode | `V` / `Shift+V` / `F4` |
+| | Rotate / Flip H / Flip V tile stamp | `R` / `F` / `Shift+F` |
+| **File & Sync** | New / Open / Save / Save as / Close tab | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+W` |
+| | Export / Sync all profiles / Project assets drawer | `Ctrl+E` / `Ctrl+Shift+E` / `Ctrl+Shift+B` |
+
+</details>
+
+---
+
+## 🚀 Download
+
+Grab the portable Windows binary (`PixelPen.exe`) or NSIS installer (`PixelPen_1.0.0_x64-setup.exe`) from [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases).
+
+- Uses the built-in Windows **WebView2 Runtime** (pre-installed on Windows 11) and works completely offline.
+- The installer automatically registers the `.pxp` file association.
+
+---
+
+<a id="build"></a>
+## 🛠️ Build from Source
+
+### Prerequisites
+
+- **OS**: Windows 10 / 11 (x64) + WebView2 Runtime
+- **Node.js**: LTS (v20+ recommended)
+- **Rust**: MSVC toolchain (`stable-x86_64-pc-windows-msvc`)
+- **Visual Studio C++ Build Tools** (Desktop development with C++)
+
+### Develop & Bundle
+
+```powershell
+# Clone repository
+git clone https://github.com/Bytehaven-dev/PixelPen.git
+cd PixelPen
+
+# Install frontend dependencies
+npm ci
+
+# Run desktop app in dev mode
+npm run tauri -- dev
+
+# Build release binary and Windows NSIS installer
+npm run tauri -- build --bundles nsis
+```
+
+Build outputs are generated in `dist/` and `src-tauri/target/release/` (NSIS installer under `src-tauri/target/release/bundle/nsis/`).
+
+### Tests & Cross-Runtime Verification
+
+```powershell
+# Frontend unit tests (drawing, selection, layers, timeline, tiles, normal, PBR, motion)
+npm test
+
+# Rust unit tests and CLI / exporter E2E integration tests
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# Frontend TypeScript vs Rust blend-mode pixel parity test
+node tests/blend-parity.mjs
+```
+
+---
+
+## 📁 Project Structure
+
+```text
+PixelPen/
+├── src/                    # React 19 + TypeScript editor UI and core pixel algorithms
+│   ├── components/         # Timeline, Engine Metadata, Paper-Doll, Tile/Light, Split View panels
+│   └── core/               # Drawing, selection, layers, motion, tiles, normal/PBR, palettes, i18n
+├── src-tauri/              # Tauri 2 + Rust native desktop backend & pipeline engine
+│   ├── src/                # Project I/O, blend modes, atlas packer, importers/exporters, CLI, lint & macros
+│   ├── assets/             # Built-in sample project fox.pxp (Forest Courier)
+│   └── tests/              # Native CLI and multi-engine exporter E2E tests
+├── plugins/                # Official game engine plugins
+│   ├── godot/              # Godot 4.3+ Runtime addon
+│   └── unity/              # Unity 2D Importer UPM package
+├── tests/                  # Cross-runtime blend parity checks, shared fixtures & benchmarks
+├── public/                 # Static frontend assets & app icon
+└── LICENSE                 # MIT License
+```
+
+---
+
+## 📄 License
+
+Licensed under the [MIT License](LICENSE).
