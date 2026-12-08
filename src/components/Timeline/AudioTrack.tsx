@@ -10,6 +10,7 @@ import { observePlayback } from "../../core/timeline/playback";
 import type { AudioTrackRef, Frame } from "../../core/types";
 import { label as uiLabel } from "../../ui";
 import { InlineNumber, TimelineIcon } from "./controls";
+import { ToggleChip } from "../ui/Controls";
 
 type AudioSource = File | string;
 type AudioResource = { source: AudioSource; audio?: AudioBuffer; error?: string };
@@ -224,8 +225,12 @@ export function AudioTrack(props: AudioTrackProps) {
           onCommit={(offsetMs) => replace({ ...track, offsetMs })} />
         <InlineNumber label={uiLabel("音轨音量（百分比）", "Audio volume (%)")} value={Math.round(track.volume * 100)} suffix="%" min={0} max={100}
           onCommit={(volume) => replace({ ...track, volume: volume / 100 })} />
-        <label className="pp-timeline-audio-scrub"><input type="checkbox" checked={scrub}
-          onChange={(event) => setScrub(event.currentTarget.checked)} />{uiLabel("切帧试听", "Scrub audio")}</label>
+        <ToggleChip
+          checked={scrub}
+          onChange={setScrub}
+          label={uiLabel("切帧试听", "Scrub audio")}
+          icon={<Volume2 size={12} />}
+        />
         <span className="pp-timeline-audio-name" title={track.path}>{track.path.split(/[\\/]/).at(-1)}{local && uiLabel(" · 临时", " · Temp")}</span>
         <TimelineIcon title={uiLabel("移除音轨", "Remove audio track")} action={() => {
           setLocal(undefined);

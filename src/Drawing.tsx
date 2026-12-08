@@ -217,6 +217,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   useEffect(() => () => cancelAnimationFrame(draftFrame.current), []);
   const [size, setSize] = useState({ w: 620, h: 380 });
   const [hover, setHover] = useState<Point | null>(null);
+  const [handleDrag, setHandleDrag] = useState<"light" | "curve" | "axisX" | "axisY" | "center" | "float" | null>(null);
   const [dragging, setDragging] = useState(false);
   const [polyline, setPolyline] = useState<Point[]>([]);
   const polygon = useRef<{ points: Point[]; previous: SelectionMask; mode: SelectionMode } | null>(null);
@@ -554,22 +555,30 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     pane.current!.focus({ preventScroll: true });
     if (event.button === 0 && (modifier === "axisX" || modifier === "axisY" || modifier === "center")) {
       capture(event, { kind: "axis", axis: modifier, start: symmetry });
+      setHandleDrag(modifier);
+      setHover(null);
       return;
     }
     if (event.button === 0 && modifier?.startsWith("light:") && props.pbr) {
       capture(event, { kind: "light", start: props.pbr, index: Number(modifier.slice(6)) });
+      setHandleDrag("light");
+      setHover(null);
       return;
     }
     if (curve.current) {
       if (event.button === 0 && modifier?.startsWith("curve:")) {
         const index = Number(modifier.slice(6));
         capture(event, { kind: "curve", index, start: curve.current.points[index] });
+        setHandleDrag("curve");
+        setHover(null);
       } else finishCurve(event.button === 2);
       return;
     }
     if (floating && event.button === 0) {
       if (modifier || inRect(source, floating.image.bounds)) {
         capture(event, { kind: "float", origin: source, start: floating, handle: modifier ?? "move" });
+        setHandleDrag("float");
+        setHover(null);
       } else {
         props.onDropFloat();
       }
@@ -675,7 +684,14 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
 
   function change(event: PointerEvent<HTMLDivElement>) {
     const { at, source, point, projected } = pointer(event);
-    setHover((last) => last?.x === projected?.x && last?.y === projected?.y ? last : projected);
+    const activeKind = active.current?.gesture.kind;
+    const onHandle = Boolean((event.target as Element).closest("[data-canvas-handle]"));
+    const hideBrush = onHandle || activeKind === "light" || activeKind === "axis" || activeKind === "curve" || activeKind === "float" || activeKind === "pan";
+    if (hideBrush) {
+      setHover((last) => last === null ? last : null);
+    } else {
+      setHover((last) => last?.x === projected?.x && last?.y === projected?.y ? last : projected);
+    }
     props.onHover(projected);
     if (active.current?.pointerId !== event.pointerId) return;
     const current = active.current.gesture;
@@ -767,6 +783,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     active.current = null;
     if (pane.current?.hasPointerCapture(pointerId)) pane.current.releasePointerCapture(pointerId);
     setDragging(false);
+    setHandleDrag(null);
     if (gesture.kind === "paint") {
       if (gesture.tool === "bezier" && !cancel) {
         const points = curveControls(gesture.origin, gesture.last);
@@ -805,9 +822,17 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   }
 
   const checker = "checker-" + props.checker;
-  const paintOutline = hover && props.target && hasBrush(tool) && !floating && !space && !playing
+  const paintOutline = hover && props.target && hasBrush(tool) && !floating && !space && !playing && !dragging && !handleDrag
     ? brushPath(doc, hover, paintOptions, zoom) : "";
-  const cursor = dragging ? "grabbing" : space || tool === "hand" ? "grab" : floating ? "move" : "crosshair";
+  const cursor = dragging || handleDrag === "light" || handleDrag === "curve" || handleDrag === "center"
+    ? "grabbing"
+    : handleDrag === "axisX"
+      ? "ew-resize"
+      : handleDrag === "axisY"
+        ? "ns-resize"
+        : handleDrag === "float" || floating
+          ? "move"
+          : space || tool === "hand" ? "grab" : "crosshair";
   const floatBox = floating?.image.bounds;
   const floatStyle = floatBox ? { left: floatBox.x * zoom, top: floatBox.y * zoom,
     width: floatBox.w * zoom, height: floatBox.h * zoom } : undefined;

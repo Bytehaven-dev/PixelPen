@@ -141,7 +141,7 @@ export function HistoryPanel({
         const compareLabel = english ? `Compare ${slotName.toLowerCase()}` : `对比${slotName}`;
         return <div key={slot} className="pp-snapshot">
           {snapshot ? <>
-            <button type="button" className="pp-snapshot-compare checker checker-dark"
+            <button type="button" className="pp-snapshot-compare checker checker-slate"
               aria-label={compareLabel} aria-pressed={comparingSlot === slot}
               title={`${snapshot.label ?? slotName} · ${english ? "Hold to compare, click to pin" : "按住对比，短按锁定"}`}
               onPointerDown={(event) => {

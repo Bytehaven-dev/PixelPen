@@ -1,6 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
-import { FlipHorizontal, FlipVertical, RotateCw } from "lucide-react";
+import { FlipHorizontal, FlipVertical, Grid2X2, RotateCw, Shield } from "lucide-react";
+import { SegmentedControl, VisualSelect } from "./ui/Controls";
+import type { VisualSelectOption } from "./ui/Controls";
 import { isLayerEffectivelyLocked } from "../core/layers/tree";
 import { getAutoTileLayout } from "../core/tiles/autotile";
 import { packTileCell, transformTileStamp, unpackTileCell } from "../core/tiles/tilemap";
@@ -103,9 +105,17 @@ function TileProperties({ tileset, tile, change }: {
   }
   return <div style={rows}>
     <label style={row}>{uiLabel("碰撞", "Collision")}
-      <select style={control} value={tile.collision} onChange={(event) => change({ collision: event.target.value as TileCollision })}>
-        {collisions.map(([type, zh, en]) => <option key={type} value={type}>{uiLabel(zh, en)}</option>)}
-      </select>
+      <VisualSelect
+        size="sm"
+        ariaLabel={uiLabel("碰撞", "Collision")}
+        value={tile.collision}
+        options={collisions.map(([type, zh, en]): VisualSelectOption<TileCollision> => ({
+          value: type,
+          label: uiLabel(zh, en),
+          icon: <Shield size={13} />,
+        }))}
+        onChange={(collision) => change({ collision })}
+      />
     </label>
     {tile.collision === "customRect" && <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 4 }}>
       {(["x", "y", "w", "h"] as const).map((field) => {
@@ -121,12 +131,16 @@ function TileProperties({ tileset, tile, change }: {
       })}
     </div>}
     {layout && <label style={row}>{uiLabel("地形掩码", "Terrain mask")}
-      <select style={control} value={tile.terrainMask ?? ""} onChange={(event) => change({
-        terrainMask: event.target.value === "" ? undefined : Number(event.target.value),
-      })}>
-        <option value="">{uiLabel("无", "None")}</option>
-        {layout.slots.map(({ mask }) => <option key={mask} value={mask}>{mask}</option>)}
-      </select>
+      <VisualSelect
+        size="sm"
+        ariaLabel={uiLabel("地形掩码", "Terrain mask")}
+        value={tile.terrainMask === undefined ? "" : String(tile.terrainMask)}
+        options={[
+          { value: "", label: uiLabel("无", "None") },
+          ...layout.slots.map(({ mask }): VisualSelectOption<string> => ({ value: String(mask), label: String(mask) })),
+        ]}
+        onChange={(val) => change({ terrainMask: val === "" ? undefined : Number(val) })}
+      />
     </label>}
     <details>
       <summary>{uiLabel("自定义属性", "Custom properties")}</summary>
@@ -234,13 +248,24 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
     <header><h2>{uiLabel("瓦片集", "Tilesets")}</h2></header>
     <div style={rows}>
       <div style={row}>
-        <select style={{ ...control, flex: 1 }} value={tileset?.id ?? ""} aria-label={uiLabel("当前瓦片集", "Active tileset")}
-          disabled={!tileset} onChange={(event) => {
-            onViewChange({ tilesetId: event.target.value, stamp: null, mode: "stamp" });
-          }}>
-          {!tileset && <option value="">{uiLabel("无瓦片集", "No tileset")}</option>}
-          {doc.tilesets?.map((set) => <option key={set.id} value={set.id}>{set.name} · {set.tileW}×{set.tileH}</option>)}
-        </select>
+        <div style={{ flex: 1, minWidth: 0, display: "grid" }}>
+          <VisualSelect
+            size="sm"
+            ariaLabel={uiLabel("当前瓦片集", "Active tileset")}
+            value={tileset?.id ?? ""}
+            disabled={!tileset}
+            options={
+              tileset && doc.tilesets
+                ? doc.tilesets.map((set): VisualSelectOption<string> => ({
+                    value: set.id,
+                    label: `${set.name} · ${set.tileW}×${set.tileH}`,
+                    icon: <Grid2X2 size={13} />,
+                  }))
+                : [{ value: "", label: uiLabel("无瓦片集", "No tileset"), icon: <Grid2X2 size={13} /> }]
+            }
+            onChange={(val) => onViewChange({ tilesetId: val, stamp: null, mode: "stamp" })}
+          />
+        </div>
         <button type="button" onClick={() => commit(uiLabel("新建瓦片集", "New tileset"),
           () => addTilesetAsset(doc, createTilesetAsset(uiLabel("瓦片集 ", "Tileset ") + ((doc.tilesets?.length ?? 0) + 1),
             doc.tileConfig.gridW, doc.tileConfig.gridH), new Map()),
@@ -270,26 +295,35 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
           <button type="button" disabled={!single} onClick={() => {
             if (single) commit(uiLabel("复制瓦片", "Duplicate tile"), () => duplicateTile(doc, tileset.id, single.index), selectAddedTile);
           }}>{uiLabel("复制", "Duplicate")}</button>
-          <button type="button" disabled={selected.size === 0} title={uiLabel("同时清除引用这些瓦片的地图格", "Also clears map cells referencing these tiles")}
+          <button type="button" disabled={selected.size === 0} data-tip={uiLabel("同时清除引用这些瓦片的地图格", "Also clears map cells referencing these tiles")}
             onClick={() => commit(uiLabel("删除瓦片", "Delete tiles"), () => deleteTiles(doc, tileset.id, selected),
               () => onViewChange({ ...view, stamp: null }))}>{uiLabel("删除", "Delete")}</button>
         </div>
         <div style={row}>
           <button type="button" onClick={() => commit(uiLabel("新建瓦片地图图层", "New tilemap layer"), () => addTilemapLayer(doc, tileset.id),
             () => onViewChange({ ...view, tilesetId: tileset.id }))}>{uiLabel("新建地图图层", "New map layer")}</button>
-          {modes.map(([mode, zh, en]) => <button key={mode} type="button" aria-pressed={view.mode === mode}
-            disabled={!activeMap || (mode === "terrain" && !terrain)}
-            onClick={() => onViewChange({ ...view, tilesetId: tileset.id, mode })}>{uiLabel(zh, en)}</button>)}
+          <SegmentedControl
+            size="xs"
+            ariaLabel={uiLabel("瓦片编辑模式", "Tilemap edit mode")}
+            value={view.mode}
+            disabled={!activeMap}
+            options={modes.map(([mode, zh, en]) => ({
+              value: mode,
+              label: uiLabel(zh, en),
+              disabled: mode === "terrain" && !terrain,
+            }))}
+            onChange={(mode) => onViewChange({ ...view, tilesetId: tileset.id, mode })}
+          />
         </div>
         {stamp && <div style={row} role="group" aria-label={uiLabel("瓦片笔刷变换", "Tile stamp transform")}>
           <output className="mono" aria-label={uiLabel("笔刷尺寸", "Stamp size")}>{stamp.width}×{stamp.height}</output>
-          <button type="button" title={uiLabel("顺时针旋转", "Rotate clockwise")} aria-label={uiLabel("顺时针旋转", "Rotate clockwise")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { rot90: true }) })}>
+          <button type="button" data-tip={uiLabel("顺时针旋转", "Rotate clockwise")} aria-label={uiLabel("顺时针旋转", "Rotate clockwise")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { rot90: true }) })}>
             <RotateCw size={14} aria-hidden="true" />
           </button>
-          <button type="button" title={uiLabel("水平翻转", "Flip horizontally")} aria-label={uiLabel("水平翻转", "Flip horizontally")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipH: true }) })}>
+          <button type="button" data-tip={uiLabel("水平翻转", "Flip horizontally")} aria-label={uiLabel("水平翻转", "Flip horizontally")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipH: true }) })}>
             <FlipHorizontal size={14} aria-hidden="true" />
           </button>
-          <button type="button" title={uiLabel("垂直翻转", "Flip vertically")} aria-label={uiLabel("垂直翻转", "Flip vertically")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipV: true }) })}>
+          <button type="button" data-tip={uiLabel("垂直翻转", "Flip vertically")} aria-label={uiLabel("垂直翻转", "Flip vertically")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipV: true }) })}>
             <FlipVertical size={14} aria-hidden="true" />
           </button>
         </div>}

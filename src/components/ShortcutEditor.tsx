@@ -1,7 +1,12 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { X } from "lucide-react";
-import type { Settings, ThemeChecker } from "../core/settings";
+import { Keyboard, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
+import { resolveControlBarPosition } from "../core/settings";
+import type { ControlBarPosition, Settings, ThemeChecker, ThemeMode } from "../core/settings";
+import { resolveElementCenter } from "../core/themeTransition";
+import type { ThemeOrigin } from "../core/themeTransition";
 import { MAX_SIDE } from "../core/types";
+import { ScrubNumber, SegmentedControl, ToggleSwitch } from "./ui/Controls";
+import { CheckerSwatch } from "./ui/PixelGlyphs";
 import "./panels.css";
 
 export type ShortcutEditorCommand = {
@@ -15,7 +20,7 @@ export type ShortcutEditorCommand = {
 export type ShortcutEditorProps = {
   settings: Settings;
   commands: readonly ShortcutEditorCommand[];
-  onSettingsChange: (settings: Settings) => void;
+  onSettingsChange: (settings: Settings, options?: { themeOrigin?: ThemeOrigin }) => void;
   onCheckUpdates?: () => void;
   onClose: () => void;
 };
@@ -66,18 +71,11 @@ function displayShortcut(value: string) {
   return pieces.map((part) => DISPLAY_KEYS.get(part) ?? part.charAt(0).toUpperCase() + part.slice(1)).join("+");
 }
 
-function IntegerSetting({ label, value, min, max, onChange }: {
-  label: string; value: number; min: number; max: number; onChange: (value: number) => void;
+function IntegerSetting({ label, unit, value, min, max, onChange }: {
+  label: string; unit?: string; value: number; min: number; max: number; onChange: (value: number) => void;
 }) {
-  const [input, setInput] = useState<string | null>(null);
   return <label className="pp-field">{label}
-    <input type="number" inputMode="numeric" min={min} max={max} step={1} value={input ?? value}
-      onChange={(event) => setInput(event.currentTarget.value)}
-      onBlur={(event) => {
-        const next = event.currentTarget.valueAsNumber;
-        if (Number.isInteger(next) && next >= min && next <= max && next !== value) onChange(next);
-        setInput(null);
-      }} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+    <ScrubNumber ariaLabel={label} unit={unit} min={min} max={max} value={value} onChange={onChange} />
   </label>;
 }
 
@@ -87,6 +85,7 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
   const dialog = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<"general" | "keys">("general");
   const [recording, setRecording] = useState<string | null>(null);
+  const [shortcutQuery, setShortcutQuery] = useState("");
   const title = english ? "Preferences" : "偏好设置";
   const closeLabel = english ? "Close preferences" : "关闭偏好设置";
   const canvas = settings.defaultCanvas;
@@ -127,6 +126,37 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
     setTab(next);
   }
 
+  const appearanceOptions: ReadonlyArray<{ value: ThemeMode; label: string }> = [
+    { value: "dark", label: english ? "Dark" : "深色" },
+    { value: "light", label: english ? "Light" : "浅色" },
+    { value: "system", label: english ? "Auto" : "跟随系统" },
+  ];
+  const checkerOptions: ReadonlyArray<{ value: ThemeChecker; label: string }> = [
+    { value: "slate", label: english ? "Slate" : "石板灰" },
+    { value: "dark", label: english ? "Dark" : "深色" },
+    { value: "light", label: english ? "Light" : "浅色" },
+  ];
+  const dockOptions: ReadonlyArray<{ value: ControlBarPosition; label: string }> = [
+    { value: "top", label: english ? "Top" : "顶部" },
+    { value: "bottom", label: english ? "Bottom" : "底部" },
+    { value: "left", label: english ? "Left" : "左侧" },
+    { value: "right", label: english ? "Right" : "右侧" },
+  ];
+  const controlBarPosition = resolveControlBarPosition(settings.controlBarPosition);
+  const filteredGroups = useMemo(() => {
+    const q = shortcutQuery.trim().toLowerCase();
+    if (!q) return [...groups];
+    const out: Array<[string, ShortcutEditorCommand[]]> = [];
+    for (const [group, members] of groups) {
+      const matched = members.filter((command) => {
+        const keys = (gestures.get(command.id) ?? []).map(displayShortcut).join(" ");
+        return `${command.label} ${group} ${keys}`.toLowerCase().includes(q);
+      });
+      if (matched.length) out.push([group, matched]);
+    }
+    return out;
+  }, [groups, gestures, shortcutQuery]);
+
   return <dialog ref={dialog} className="dialog pp-dialog pp-preferences" aria-labelledby={id + "-title"}
     onCancel={(event) => {
       event.preventDefault();
@@ -134,71 +164,134 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
       else onClose();
     }}>
     <div className="pp-panel-head">
-      <h2 id={id + "-title"}>{title}</h2>
-      <button type="button" className="pp-icon" aria-label={closeLabel} title={closeLabel} onClick={onClose}>
+      <h2 id={id + "-title"} style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+        <SlidersHorizontal size={15} style={{ color: "var(--accent)" }} aria-hidden="true" />{title}
+      </h2>
+      <button type="button" className="pp-icon" aria-label={closeLabel} data-tip={closeLabel} onClick={onClose}>
         <X aria-hidden="true" />
       </button>
     </div>
-    <div className="pp-tabs" role="tablist" aria-label={title} onKeyDown={(event) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-      event.preventDefault();
-      const next = event.key === "Home" ? "general" : event.key === "End" ? "keys" : tab === "general" ? "keys" : "general";
-      selectTab(next);
-      document.getElementById(id + "-" + next + "-tab")?.focus();
-    }}>
-      <button type="button" id={id + "-general-tab"} role="tab" aria-selected={tab === "general"} tabIndex={tab === "general" ? 0 : -1}
-        aria-controls={id + "-general"} onClick={() => selectTab("general")}>{english ? "General & interface" : "常规与界面"}</button>
-      <button type="button" id={id + "-keys-tab"} role="tab" aria-selected={tab === "keys"} tabIndex={tab === "keys" ? 0 : -1}
-        aria-controls={id + "-keys"} onClick={() => selectTab("keys")}>{english ? "Shortcuts" : "快捷键"}</button>
+    <div className="pp-preferences-tabs">
+      <SegmentedControl fullWidth size="md" ariaLabel={title} value={tab}
+        options={[
+          { value: "general", label: english ? "General & interface" : "常规与界面", icon: <SlidersHorizontal size={13} /> },
+          { value: "keys", label: english ? "Shortcuts" : "快捷键", icon: <Keyboard size={13} /> },
+        ]}
+        onChange={selectTab} />
     </div>
-    <div id={id + "-general"} role="tabpanel" aria-labelledby={id + "-general-tab"} hidden={tab !== "general"}>
-      <div className="pp-settings-grid">
-        <label className="pp-field">{english ? "Language" : "语言"}
-          <select value={settings.locale} onChange={(event) => onSettingsChange({ ...settings, locale: event.currentTarget.value as Settings["locale"] })}>
-            <option value="zh-CN">简体中文</option><option value="en-US">English</option>
-          </select>
-        </label>
-        <label className="pp-field">{english ? "Checkerboard background" : "棋盘背景"}
-          <select value={settings.themeChecker} onChange={(event) => onSettingsChange({ ...settings, themeChecker: event.currentTarget.value as ThemeChecker })}>
-            <option value="slate">{english ? "Slate" : "石板灰"}</option>
-            <option value="dark">{english ? "Dark" : "深色"}</option>
-            <option value="light">{english ? "Light" : "浅色"}</option>
-          </select>
-        </label>
-      </div>
-      <div className="pp-recovery-setting">
-        <IntegerSetting label={english ? "Recovery interval (seconds)" : "自动恢复间隔（秒）"}
-          value={settings.recoveryIntervalSec} min={0} max={MAX_U32} onChange={(value) => onSettingsChange({ ...settings, recoveryIntervalSec: value })} />
-        <span>{english ? "0 disables scheduled snapshots" : "0 表示关闭定时快照"}</span>
-      </div>
-      <fieldset className="pp-fieldset">
-        <legend>{english ? "Default canvas" : "默认画布"}</legend>
-        <div className="pp-canvas-settings">
-          <IntegerSetting label={english ? "Width (px)" : "宽度（像素）"} value={canvas.width} min={1} max={MAX_SIDE}
-            onChange={(value) => updateCanvas("width", value)} />
-          <IntegerSetting label={english ? "Height (px)" : "高度（像素）"} value={canvas.height} min={1} max={MAX_SIDE}
-            onChange={(value) => updateCanvas("height", value)} />
-          <IntegerSetting label={english ? "Frames per second" : "帧率"} value={canvas.fps} min={1} max={MAX_U32}
-            onChange={(value) => updateCanvas("fps", value)} />
+    {tab === "general" && <div id={id + "-general"} role="tabpanel" className="inspector-pane pp-preferences-pane">
+      <div className="pp-preferences-scroll">
+        <div className="pp-field">
+          <span>{english ? "Appearance" : "外观主题"}</span>
+          <div className="pp-appearance-grid" role="group" aria-label={english ? "Appearance" : "外观主题"}>
+            {appearanceOptions.map((item) => (
+              <button
+                key={item.value}
+                type="button"
+                className="pp-appearance-card"
+                aria-pressed={(settings.themeMode ?? "dark") === item.value}
+                onClick={(event) => {
+                  const themeOrigin = event.clientX > 0 || event.clientY > 0
+                    ? { x: event.clientX, y: event.clientY }
+                    : resolveElementCenter(event.currentTarget);
+                  onSettingsChange({ ...settings, themeMode: item.value }, { themeOrigin });
+                }}
+              >
+                <span className={`pp-appearance-thumb is-${item.value}`} aria-hidden="true">
+                  <span className="pp-appearance-bar"><i /><i /><i /></span>
+                  <span className="pp-appearance-body">
+                    <span className="pp-appearance-panel" />
+                    <span className="pp-appearance-stage"><span className="pp-appearance-accent" /></span>
+                    <span className="pp-appearance-panel" />
+                  </span>
+                </span>
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </div>
         </div>
-      </fieldset>
-      <fieldset className="pp-fieldset" style={{ marginBlockStart: 8 }}>
-        <legend>{english ? "Software updates" : "软件更新"}</legend>
-        <div className="pp-update-settings">
-          <label>
-            <input type="checkbox" checked={settings.autoCheckUpdates}
-              onChange={(event) => onSettingsChange({ ...settings, autoCheckUpdates: event.currentTarget.checked })} />
-            {english ? "Check GitHub Releases automatically on startup" : "启动时自动检查 GitHub 更新"}
-          </label>
-          {onCheckUpdates && <button type="button" className="pp-button" onClick={onCheckUpdates}>
-            {english ? "Check now" : "立即检查更新"}
-          </button>}
+        <div className="pp-field">
+          <span>{english ? "Language" : "界面语言"}</span>
+          <SegmentedControl fullWidth size="md" ariaLabel={english ? "Language" : "界面语言"} value={settings.locale}
+            options={[{ value: "zh-CN", label: "简体中文" }, { value: "en-US", label: "English" }]}
+            onChange={(locale) => onSettingsChange({ ...settings, locale })} />
         </div>
-      </fieldset>
-    </div>
-    <div id={id + "-keys"} role="tabpanel" aria-labelledby={id + "-keys-tab"} hidden={tab !== "keys"}>
+        <div className="pp-field">
+          <span>{english ? "Checkerboard background" : "画布透明棋盘样式"}</span>
+          <div className="pp-checker-grid" role="group" aria-label={english ? "Checkerboard background" : "棋盘背景"}>
+            {checkerOptions.map((item) => (
+              <button key={item.value} type="button" className="pp-checker-card" aria-pressed={settings.themeChecker === item.value}
+                onClick={() => onSettingsChange({ ...settings, themeChecker: item.value })}>
+                <CheckerSwatch kind={item.value} />
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="pp-field">
+          <span>{english ? "Tool control bar position" : "画布操作条位置"}</span>
+          <div className="pp-dock-grid" role="group" aria-label={english ? "Tool control bar position" : "画布操作条位置"}>
+            {dockOptions.map((item) => (
+              <button
+                key={item.value}
+                type="button"
+                className="pp-dock-card"
+                aria-pressed={controlBarPosition === item.value}
+                onClick={() => onSettingsChange({ ...settings, controlBarPosition: item.value })}
+              >
+                <span className={`pp-dock-preview is-${item.value}`} aria-hidden="true">
+                  <span className="pp-dock-canvas" />
+                  <span className="pp-dock-pill" />
+                </span>
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="pp-recovery-setting" style={{ marginBlock: 0 }}>
+          <IntegerSetting label={english ? "Recovery interval" : "自动恢复间隔"} unit={english ? "s" : "秒"}
+            value={settings.recoveryIntervalSec} min={0} max={MAX_U32} onChange={(value) => onSettingsChange({ ...settings, recoveryIntervalSec: value })} />
+          <span>{english ? "0 disables scheduled snapshots" : "设为 0 关闭定时恢复快照"}</span>
+        </div>
+        <fieldset className="pp-fieldset">
+          <legend>{english ? "Default canvas" : "默认新建画布"}</legend>
+          <div className="pp-canvas-settings">
+            <IntegerSetting label={english ? "Width" : "宽度"} unit="px" value={canvas.width} min={1} max={MAX_SIDE}
+              onChange={(value) => updateCanvas("width", value)} />
+            <IntegerSetting label={english ? "Height" : "高度"} unit="px" value={canvas.height} min={1} max={MAX_SIDE}
+              onChange={(value) => updateCanvas("height", value)} />
+            <IntegerSetting label={english ? "FPS" : "帧率"} unit="fps" value={canvas.fps} min={1} max={MAX_U32}
+              onChange={(value) => updateCanvas("fps", value)} />
+          </div>
+        </fieldset>
+        <fieldset className="pp-fieldset">
+          <legend>{english ? "Software updates" : "软件更新"}</legend>
+          <div className="pp-update-settings">
+            <ToggleSwitch
+              checked={settings.autoCheckUpdates}
+              label={english ? "Check for updates automatically on startup" : "启动时自动检查更新"}
+              onChange={(autoCheckUpdates) => onSettingsChange({ ...settings, autoCheckUpdates })}
+            />
+            {onCheckUpdates && <button type="button" className="pp-button" onClick={onCheckUpdates}>
+              <RefreshCw size={13} aria-hidden="true" />{english ? "Check now" : "立即检查"}
+            </button>}
+          </div>
+        </fieldset>
+      </div>
+    </div>}
+    {tab === "keys" && <div id={id + "-keys"} role="tabpanel" className="inspector-pane pp-preferences-pane">
+      <div className="pp-shortcut-search">
+        <Search size={13} aria-hidden="true" />
+        <input
+          type="text"
+          value={shortcutQuery}
+          placeholder={english ? "Filter commands or keys…" : "搜索命令或快捷键…"}
+          aria-label={english ? "Filter shortcuts" : "搜索快捷键"}
+          onChange={(event) => setShortcutQuery(event.currentTarget.value)}
+        />
+      </div>
       <div className="pp-shortcut-list">
-        {[...groups].map(([group, members], groupIndex) => <fieldset key={group} className="pp-fieldset">
+        {filteredGroups.map(([group, members], groupIndex) => <fieldset key={group} className="pp-fieldset">
           <legend>{group}</legend>
           {members.map((command, index) => {
             const bindings = gestures.get(command.id) ?? [];
@@ -246,7 +339,7 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
           {english ? "Reset to defaults" : "恢复默认"}
         </button>
       </div>
-    </div>
+    </div>}
   </dialog>;
 }
 
