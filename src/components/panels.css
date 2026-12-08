@@ -156,7 +156,7 @@
 .pp-history {
   position: fixed;
   z-index: 30;
-  top: 48px;
+  top: calc(var(--titlebar-h, 38px) + 4px);
   right: 6px;
   display: flex;
   flex-direction: column;
@@ -232,7 +232,7 @@
   gap: 5px;
   inline-size: clamp(210px, 25vw, 240px);
   min-block-size: 0;
-  max-block-size: calc(100dvh - 46px);
+  max-block-size: calc(100dvh - var(--titlebar-h, 38px) - var(--status-h, 22px));
   overflow: hidden;
   padding: 6px;
   background: var(--panel);

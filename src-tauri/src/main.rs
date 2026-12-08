@@ -14,40 +14,8 @@ mod schema;
 mod settings;
 mod sync;
 mod updater;
+mod window_frame;
 mod workspace_scan;
-
-#[cfg(target_os = "windows")]
-fn style_caption(app: &tauri::App) {
-    use tauri::Manager;
-    use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    };
-
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
-    let Ok(handle) = window.hwnd() else {
-        return;
-    };
-    let dark_mode = 1u32;
-    let caption_color = 0x0025_1d17u32;
-    let text_color = 0x00ea_eee8u32;
-    for (attribute, value) in [
-        (DWMWA_USE_IMMERSIVE_DARK_MODE, dark_mode),
-        (DWMWA_CAPTION_COLOR, caption_color),
-        (DWMWA_TEXT_COLOR, text_color),
-    ] {
-        // DWM reads the value during the call. Older systems keep the native fallback.
-        unsafe {
-            DwmSetWindowAttribute(
-                handle.0,
-                attribute as u32,
-                std::ptr::from_ref(&value).cast(),
-                std::mem::size_of_val(&value) as u32,
-            );
-        }
-    }
-}
 
 #[cfg(all(target_os = "windows", not(debug_assertions)))]
 fn attach_cli_console() {
@@ -96,9 +64,8 @@ fn main() {
     }
 
     tauri::Builder::default()
-        .setup(|_app| {
-            #[cfg(target_os = "windows")]
-            style_caption(_app);
+        .setup(|app| {
+            window_frame::setup(app);
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
@@ -127,7 +94,8 @@ fn main() {
             sync::run_export_profile,
             sync::sync_all_profiles,
             updater::update_install_info,
-            updater::open_releases_page
+            updater::open_releases_page,
+            window_frame::set_snap_overlay_rect
         ])
         .run(tauri::generate_context!())
         .expect("PixelPen could not start");

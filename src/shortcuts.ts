@@ -38,6 +38,15 @@ export function toolName(tool: Tool): string {
   return labels[getLocale() === "en-US" ? 2 : 0];
 }
 
+export function allTools(): Tool[] {
+  return [...(Object.keys(TOOLS) as ToolFamily[]), ...(Object.keys(subtools) as (keyof typeof subtools)[])];
+}
+
+export function toolSearchKeywords(tool: Tool): string {
+  const labels = tool in subtools ? subtools[tool as keyof typeof subtools] : TOOLS[tool as ToolFamily];
+  return `${labels[0]} ${labels[2]} ${tool}`;
+}
+
 type Binding = readonly [zh: string, en: string, ...defaults: string[]];
 const commands = {
   new: ["新建工程", "New project", "Ctrl+N"], open: ["打开", "Open", "Ctrl+O"],
@@ -55,6 +64,7 @@ const commands = {
   tileGrid: ["瓦片网格", "Tile grid", "Shift+K"], wrap: ["平铺预览", "Tiled preview", "T"],
   valueCheck: ["灰度明度检视", "Grayscale value check", "V"], split: ["双视口", "Split view", "Shift+V"],
   swap: ["交换前背景色", "Swap colors", "X"], help: ["快捷键帮助", "Shortcut help", "F1"],
+  commandPalette: ["命令面板", "Command palette", "Ctrl+K"],
   focus: ["专注模式", "Focus mode", "F4"], clear: ["清除像素", "Clear pixels", "Delete"],
   cancel: ["取消当前交互", "Cancel interaction", "Escape"], enter: ["落位或播放", "Commit or play", "Enter"],
   previousFrame: ["上一帧", "Previous frame", ","], nextFrame: ["下一帧", "Next frame", "."],
@@ -88,7 +98,7 @@ const groups = [
   [["绘制", "Drawing"], ["swap", "smallerBrush", "largerBrush", "captureBrush"]],
   [["图层", "Layers"], ["layer", "merge", "clipping"]],
   [["动画", "Animation"], ["enter", "frame", "previousFrame", "nextFrame", "motionPath"]],
-  [["视图", "View"], ["actual", "fit", "grid", "tileGrid", "wrap", "valueCheck", "split", "focus", "help"]],
+  [["视图", "View"], ["actual", "fit", "grid", "tileGrid", "wrap", "valueCheck", "split", "focus", "commandPalette", "help"]],
   [["瓦片", "Tiles"], ["tileRotate", "tileFlipH", "tileFlipV"]],
 ] as const satisfies readonly (readonly [readonly [string, string], readonly ShortcutCommand[]])[];
 
