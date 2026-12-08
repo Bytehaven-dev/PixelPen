@@ -79,8 +79,6 @@ jobs:
             - **`PixelPen___VERSION___x64-setup.exe`** — Windows NSIS 安装包 / Installer（推荐，支持应用内自动更新与 `.pxp` 关联）
             - **`PixelPen.exe`** — Windows 便携单文件版 / Portable executable
             - **`PixelPen-__VERSION__-Engine-Plugins.zip`** — Godot 4.3+ & Unity 2D 官方插件包 / Official engine plugins
-            - **`latest.json` & `.sig`** — Tauri 2 自动更新器签名清单 / Signed updater manifest
-            - **`SHA256SUMS.txt`** — SHA-256 校验文件 / Checksums
           releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.release_draft || false }}
           prerelease: false
           uploadUpdaterJson: true
