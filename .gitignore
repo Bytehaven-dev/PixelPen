@@ -5,6 +5,8 @@
 /dist/
 dist-ssr/
 .vite/
+.cache/
+.eslintcache
 *.local
 *.tsbuildinfo
 
@@ -27,14 +29,26 @@ pnpm-debug.log*
 
 # Test & benchmark caches
 coverage/
+test-results/
+playwright-report/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 
-# Environment & secrets
+# Environment, signing keys & secrets
 .env
 .env.*
 !.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local AI / Agent instructions & tooling caches
+/AGENT.md
+.gemini/
+.claude/
+.cursor/
 
 # Temporary & backup files
 *.tmp

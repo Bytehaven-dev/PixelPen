@@ -32,12 +32,12 @@ It ships with the built-in sample project **Forest Courier** (`fox.pxp`, multi-l
 ---
 
 <a id="highlights"></a>
-## ✨ Highlights
+## Highlights
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🎨 Pixel-First Drawing Engine</h3>
+      <h3>Pixel-First Drawing Engine</h3>
       <ul>
         <li><b>Complete Toolset</b>: Pencil (pixel-perfect &amp; pressure), Eraser, Custom Stamp Brushes (up to 16), Dither, Spray, Shade, Jumble, Flood Fill, Pixel Gradient, Line, Bézier Curve, Pixel Text, Shapes, Symmetry, and Isometric Grid.</li>
         <li><b>Selection &amp; Transform</b>: Marquee, Lasso, Magic Wand, <b>RotSprite</b> pixel-preserving free transform, and batch transform across layers &amp; frames.</li>
@@ -46,18 +46,18 @@ It ships with the built-in sample project **Forest Courier** (`fox.pxp`, multi-l
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🎬 Animation &amp; Motion Workflow</h3>
+      <h3>Animation &amp; Motion Workflow</h3>
       <ul>
         <li><b>Dual-View Timeline</b>: Switch between Frame Strip and Cel Matrix with per-frame durations, linked cels, animation tags (Forward / Reverse / Ping-Pong, looping), and onion skinning.</li>
         <li><b>Motion Helpers</b>: Motion Paths (<code>A</code>), smear frames, secondary motion, and audio track sync for tight timing.</li>
-        <li><b>Focused Workspace</b>: Multi-tab documents, Project Assets drawer (<code>Ctrl+Shift+B</code>), split viewport (<code>Shift+V</code>), focus mode (<code>F4</code>), history snapshots, and customizable shortcuts (<code>F1</code>).</li>
+        <li><b>Flexible Workspace</b>: Dark / Light / System themes with smooth transitions, 4-edge dockable control bar (top/bottom/left/right), command palette (<code>Ctrl+K</code>), slide-over Project Assets drawer (<code>Ctrl+Shift+B</code>), split viewport (<code>Shift+V</code>), focus mode (<code>F4</code>), history snapshots, and customizable shortcuts (<code>F1</code>).</li>
         <li><b>Crash-Safe Storage</b>: Atomic <code>.pxp</code> saves plus scheduled crash-recovery snapshots.</li>
       </ul>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🧱 Tilemaps &amp; 2D PBR Lighting</h3>
+      <h3>Tilemaps &amp; 2D PBR Lighting</h3>
       <ul>
         <li><b>Seamless Tiles</b>: Tiled wrap preview &amp; painting (<code>T</code>), pixel &amp; tile grids (<code>K</code> / <code>Shift+K</code>), Tilemap layers with rotate/flip brush, tileset extraction, and an interactive auto-tile sandbox.</li>
         <li><b>2D Material Maps</b>: Normal-ball picker and automatic normal generation alongside Normal (<code>_n</code>), Specular/Smoothness (<code>_s</code>), and Emission (<code>_e</code>) channels.</li>
@@ -65,7 +65,7 @@ It ships with the built-in sample project **Forest Courier** (`fox.pxp`, multi-l
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🎮 Game Metadata &amp; Paper-Doll</h3>
+      <h3>Game Metadata &amp; Paper-Doll</h3>
       <ul>
         <li><b>Engine Annotations</b>: Author per-frame pivots, 9-slice borders, hitboxes/hurtboxes, angled named sockets, and frame events visually over the canvas.</li>
         <li><b>Paper-Doll Rigs</b>: Turn layer groups into Slots, define equipment items and Outfit presets, and export cleanly with <code>bySlotItem</code> manifests.</li>
@@ -78,7 +78,7 @@ It ships with the built-in sample project **Forest Courier** (`fox.pxp`, multi-l
 ---
 
 <a id="architecture"></a>
-## 🏗️ Architecture
+## Architecture
 
 PixelPen pairs a responsive WebView2 canvas UI with a native Rust backend for atomic project I/O, atlas packing, multi-engine export, linting, macros, and headless CLI automation:
 
@@ -116,7 +116,7 @@ flowchart LR
 ---
 
 <a id="pipeline"></a>
-## 📦 Import & Export Pipeline
+## Import & Export Pipeline
 
 ### Supported Imports
 
@@ -147,7 +147,7 @@ The native Rust atlas packer supports **trimming, frame deduplication, edge extr
 ---
 
 <a id="plugins"></a>
-## 🧩 Official Engine Plugins
+## Official Engine Plugins
 
 Production-ready companion plugins are included in this repository under the MIT License:
 
@@ -159,7 +159,7 @@ Production-ready companion plugins are included in this repository under the MIT
 ---
 
 <a id="cli"></a>
-## ⚙️ Headless CLI & Automation
+## Headless CLI & Automation
 
 `PixelPen.exe` includes a full `--cli` mode that emits structured JSON and deterministic exit codes (`0` success, `1` execution error, `2` invalid arguments) for CI/CD and build scripts:
 
@@ -185,7 +185,7 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 ---
 
 <a id="shortcuts"></a>
-## ⌨️ Keyboard Shortcuts
+## Keyboard Shortcuts
 
 Press **`F1`** inside PixelPen at any time to browse and customize all keybindings.
 
@@ -210,13 +210,13 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 | | Grayscale value check / Split view / Focus mode | `V` / `Shift+V` / `F4` |
 | | Rotate / Flip H / Flip V tile stamp | `R` / `F` / `Shift+F` |
 | **File & Sync** | New / Open / Save / Save as / Close tab | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+W` |
-| | Export / Sync all profiles / Project assets drawer | `Ctrl+E` / `Ctrl+Shift+E` / `Ctrl+Shift+B` |
+| | Command palette / Export / Sync all profiles / Project assets drawer | `Ctrl+K` / `Ctrl+E` / `Ctrl+Shift+E` / `Ctrl+Shift+B` |
 
 </details>
 
 ---
 
-## 🚀 Download
+## Download
 
 Download the latest release package for your platform from [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases):
 
@@ -231,7 +231,7 @@ Download the latest release package for your platform from [GitHub Releases](htt
 ---
 
 <a id="build"></a>
-## 🛠️ Build from Source
+## Build from Source
 
 ### Prerequisites
 
@@ -258,7 +258,7 @@ npm run tauri -- build --bundles nsis
 
 Build outputs are generated in `dist/` and `src-tauri/target/release/` (NSIS installer under `src-tauri/target/release/bundle/nsis/`).
 
-> **Single-source versioning & multi-platform releases**: Root `package.json` is the single source of truth (`src-tauri/tauri.conf.json` points to `../package.json`, and Vite injects the version into the UI). To cut a release, run `npm version 1.0.2` (or edit `package.json` and run `npm run version:sync` to sync `Cargo.toml`) and push the `v*` tag—[`.github/workflows/release.yml`](.github/workflows/release.yml) automatically tests and builds both **Windows x64** and **macOS Apple Silicon**, merges a unified `latest.json`, and publishes the release.
+> **Single-source versioning & multi-platform releases**: Root `package.json` is the single source of truth (`src-tauri/tauri.conf.json` points to `../package.json`, and Vite injects the version into the UI). To cut a release, run `npm version 1.0.x` (or edit `package.json` and run `npm run version:sync` to sync `Cargo.toml`) and push the `v*` tag—[`.github/workflows/release.yml`](.github/workflows/release.yml) automatically tests and builds both **Windows x64** and **macOS Apple Silicon**, merges a unified `latest.json`, and publishes the release.
 
 ### Tests & Cross-Runtime Verification
 
@@ -275,7 +275,7 @@ node tests/blend-parity.mjs
 
 ---
 
-## 📁 Project Structure
+## Project Structure
 
 ```text
 PixelPen/
@@ -296,6 +296,6 @@ PixelPen/
 
 ---
 
-## 📄 License
+## License
 
 Licensed under the [MIT License](LICENSE).
