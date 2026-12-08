@@ -219,8 +219,8 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 
 Download the latest release package for your platform from [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases):
 
-- **Windows (x64)**: **NSIS installer (`PixelPen_<version>_x64-setup.exe`)** (recommended; registers `.pxp` file association and supports in-app auto-updates) or **portable executable (`PixelPen.exe`)**. Runs offline using the built-in Windows WebView2 Runtime.
-- **macOS (Apple Silicon / M1–M4)**: **Disk image (`PixelPen_<version>_aarch64.dmg`)**. Drag `PixelPen.app` into Applications; supports Minisign-verified in-app updates.
+- **Windows (x64)**: **NSIS installer (`PixelPen_<version>_x64-setup.exe`)** (recommended) or **portable executable (`PixelPen.exe`)**. Runs offline using the built-in Windows WebView2 Runtime.
+- **macOS (Apple Silicon / M1+)**: **Disk image (`PixelPen_<version>_aarch64.dmg`)**. Drag `PixelPen.app` into Applications to install.
   - Because this open-source build is not notarized with a paid Apple Developer certificate, if macOS Gatekeeper warns that the app is unverified or damaged on first launch, run once in Terminal:
     ```bash
     xattr -cr /Applications/PixelPen.app
