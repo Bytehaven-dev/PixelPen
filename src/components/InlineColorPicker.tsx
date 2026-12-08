@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
-import { ChevronDown, ChevronRight, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
+import { CollapseChevron, CollapsibleSection } from "./ui/Controls";
 import { clampUnit, hsvToRgb, rgbToHsv } from "../core/drawing/color";
 import type { HSV } from "../core/drawing/color";
 import { formatColor, packRgba, parseColor, unpackRgba } from "../core/palette/color";
@@ -110,10 +111,10 @@ export function InlineColorPicker({
   }}>
     <button ref={heading} type="button" className="pp-picker-heading" aria-expanded={!collapsed} aria-controls={pickerId}
       onClick={() => onCollapsedChange(!collapsed)}>
-      {collapsed ? <ChevronRight aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}{title}
+      <CollapseChevron open={!collapsed} size={14} />{title}
     </button>
-    <div id={pickerId} className="pp-picker-body" hidden={collapsed}>
-      {!collapsed && <>
+    <CollapsibleSection id={pickerId} open={!collapsed}>
+      <div className="pp-picker-body">
         <div className="pp-picker-controls">
           <div className="pp-sv" role="group" tabIndex={0}
             aria-label={english ? "Saturation and value, use arrow keys to adjust" : "饱和度与明度，使用方向键调整"}
@@ -154,7 +155,7 @@ export function InlineColorPicker({
             <div className="pp-picker-hex-row">
               {TARGETS.map((item) => {
                 const label = item === "foreground" ? (english ? "Foreground" : "前景色") : (english ? "Background" : "背景色");
-                return <button type="button" className="pp-color-chip checker checker-dark" key={item}
+                return <button type="button" className="pp-color-chip checker checker-slate" key={item}
                   aria-label={label} title={`${label} ${colors[item]}`} aria-pressed={item === target}
                   onClick={() => { setInput(null); onTargetChange(item); }}
                   onDoubleClick={() => onOpenFullPicker?.(item)}
@@ -179,7 +180,7 @@ export function InlineColorPicker({
           </div>
         </div>
         <div className="pp-ramp" role="group" aria-label={rampLabel}>
-          {ramp.map((hex, index) => <button type="button" key={index} className="pp-color-chip checker checker-dark"
+          {ramp.map((hex, index) => <button type="button" key={index} className="pp-color-chip checker checker-slate"
             title={hex} aria-label={`${rampLabel} ${index + 1} · ${hex}`}
             aria-pressed={index === 3} onClick={() => choose(hex)}>
             <span aria-hidden="true" style={{ backgroundColor: hex }} />
@@ -191,14 +192,14 @@ export function InlineColorPicker({
         <div className="pp-recent" role="group" aria-label={recentLabel}>
           {Array.from({ length: 12 }, (_, index) => {
             const hex = recentColors[index];
-            return hex ? <button type="button" key={index} className="pp-color-chip checker checker-dark"
+            return hex ? <button type="button" key={index} className="pp-color-chip checker checker-slate"
               title={hex} aria-label={`${recentLabel} ${index + 1} · ${hex}`} onClick={() => choose(hex)}>
               <span aria-hidden="true" style={{ backgroundColor: hex }} />
             </button> : <span key={index} className="pp-color-empty" aria-hidden="true" />;
           })}
         </div>
-      </>}
-    </div>
+      </div>
+    </CollapsibleSection>
   </section>;
 }
 

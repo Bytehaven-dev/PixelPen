@@ -1,5 +1,8 @@
 import { useState } from "react";
-import { Play, X } from "lucide-react";
+import { Activity, Ban, Layers, MapPin, Play, Sparkles, Wind, X, Zap } from "lucide-react";
+import { ColorChipInput, ScrubNumber, SegmentedControl, ToggleSwitch, VisualSelect } from "./ui/Controls";
+import type { VisualSelectOption } from "./ui/Controls";
+import { DitherGlyph } from "./ui/PixelGlyphs";
 import type { MotionTarget } from "../core/motion/motionPath";
 import { generateMotionCels, rasterCelPixels } from "../core/motion/raster";
 import type { FrameRange } from "../core/motion/raster";
@@ -58,28 +61,20 @@ export function generateMotionPreview(doc: PixelDocument, request: MotionPreview
 function NumberField({ label, value, min, max, onChange }: {
   label: string; value: number; min: number; max: number; onChange: (value: number) => void;
 }) {
-  const [draft, setDraft] = useState<string | null>(null);
   return <label className="pp-field">{label}
-    <input type="number" min={min} max={max} step={1} value={draft ?? value}
-      onChange={(event) => {
-        setDraft(event.currentTarget.value);
-        const next = event.currentTarget.valueAsNumber;
-        if (Number.isInteger(next) && next >= min && next <= max) onChange(next);
-      }} onBlur={() => setDraft(null)}
-      onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+    <ScrubNumber ariaLabel={label} value={value} min={min} max={max} step={1} onChange={onChange} />
   </label>;
 }
 
 function FrameField({ label, frame, count, min = 0, onChange }: {
   label: string; frame: number; count: number; min?: number; onChange: (frame: number) => void;
 }) {
+  const options: VisualSelectOption<string>[] = Array.from({ length: Math.max(0, count - min) }, (_, index) => {
+    const number = index + min;
+    return { value: String(number), label: `#${number + 1}` };
+  });
   return <label className="pp-field">{label}
-    <select value={frame} onChange={(event) => onChange(Number(event.currentTarget.value))}>
-      {Array.from({ length: Math.max(0, count - min) }, (_, index) => {
-        const number = index + min;
-        return <option key={number} value={number}>{number + 1}</option>;
-      })}
-    </select>
+    <VisualSelect size="md" ariaLabel={label} value={String(frame)} options={options} onChange={(val) => onChange(Number(val))} />
   </label>;
 }
 
@@ -189,7 +184,7 @@ export function MotionPanel({
   }}>
     <header className="pp-panel-head">
       <h2>{title}</h2>
-      <button type="button" className="pp-icon" aria-label={closeLabel} title={closeLabel} onClick={onClose}>
+      <button type="button" className="pp-icon" aria-label={closeLabel} data-tip={closeLabel} onClick={onClose}>
         <X aria-hidden="true" />
       </button>
     </header>
@@ -198,16 +193,27 @@ export function MotionPanel({
         <legend>{english ? "Motion path" : "轨迹弧线"}</legend>
         <div className="pp-motion-fields">
           <label className="pp-field">{english ? "Tracking target" : "追踪目标"}
-            <select value={targets.has(target) ? target : ""} onChange={(event) =>
-              onTrackingChange({ ...tracking, target: targets.get(event.currentTarget.value) ?? null })}>
-              <option value="">{english ? "Off" : "关闭"}</option>
-              {!!sockets.length && <optgroup label={english ? "Sockets" : "挂点 Socket"}>
-                {sockets.map((socket) => <option key={socket.id} value={targetValue(socket)}>{socket.name}</option>)}
-              </optgroup>}
-              {!!trackLayers.length && <optgroup label={english ? "Layer centroid" : "图层质心"}>
-                {trackLayers.map((layer) => <option key={layer.id} value={"layer:" + layer.id}>{layer.name}</option>)}
-              </optgroup>}
-            </select>
+            <VisualSelect
+              size="md"
+              ariaLabel={english ? "Tracking target" : "追踪目标"}
+              value={targets.has(target) ? target : ""}
+              options={[
+                { value: "", label: english ? "Off" : "关闭", icon: <Ban size={13} /> },
+                ...sockets.map((socket): VisualSelectOption<string> => ({
+                  value: targetValue(socket),
+                  label: socket.name,
+                  group: english ? "Sockets" : "挂点 Socket",
+                  icon: <MapPin size={13} />,
+                })),
+                ...trackLayers.map((layer): VisualSelectOption<string> => ({
+                  value: "layer:" + layer.id,
+                  label: layer.name,
+                  group: english ? "Layer centroid" : "图层质心",
+                  icon: <Layers size={13} />,
+                })),
+              ]}
+              onChange={(val) => onTrackingChange({ ...tracking, target: targets.get(val) ?? null })}
+            />
           </label>
           {targets.has(target) && <NumberField label={english ? "Frame radius" : "前后帧数"} value={tracking.radius} min={3} max={16}
             onChange={(radius) => onTrackingChange({ ...tracking, radius })} />}
@@ -217,57 +223,95 @@ export function MotionPanel({
         <legend>{english ? "Generate motion" : "生成动作效果"}</legend>
         <div className="pp-motion-fields">
           <label className="pp-field">{english ? "Effect" : "效果"}
-            <select value={effect} onChange={(event) => {
-              setEffect(event.currentTarget.value as Effect);
-              setError(null);
-            }}>
-              <option value="afterimage">{names.afterimage}</option>
-              <option value="smear">{names.smear}</option>
-              <optgroup label={english ? "Secondary motion" : "二次物理运动"}>
-                <option value="windWave">{names.windWave}</option>
-                <option value="squashStretch">{names.squashStretch}</option>
-                <option value="hitShake">{names.hitShake}</option>
-              </optgroup>
-            </select>
+            <VisualSelect
+              size="md"
+              ariaLabel={english ? "Effect" : "效果"}
+              value={effect}
+              options={[
+                { value: "afterimage", label: names.afterimage, icon: <Sparkles size={13} /> },
+                { value: "smear", label: names.smear, icon: <Wind size={13} /> },
+                { value: "windWave", label: names.windWave, group: english ? "Secondary motion" : "二次物理运动", icon: <Wind size={13} /> },
+                { value: "squashStretch", label: names.squashStretch, group: english ? "Secondary motion" : "二次物理运动", icon: <Activity size={13} /> },
+                { value: "hitShake", label: names.hitShake, group: english ? "Secondary motion" : "二次物理运动", icon: <Zap size={13} /> },
+              ]}
+              onChange={(next) => { setEffect(next); setError(null); }}
+            />
           </label>
           <label className="pp-field">{english ? "Source layer" : "源图层"}
-            <select value={source?.id ?? ""} disabled={!source} onChange={(event) => setSource(event.currentTarget.value)}>
-              {!source && <option value="">{english ? "No raster layer" : "无栅格图层"}</option>}
-              {rasterLayers.map((layer) => <option key={layer.id} value={layer.id}>{layer.name}</option>)}
-            </select>
+            <VisualSelect
+              size="md"
+              ariaLabel={english ? "Source layer" : "源图层"}
+              value={source?.id ?? ""}
+              disabled={!source}
+              options={
+                source
+                  ? rasterLayers.map((layer): VisualSelectOption<string> => ({ value: layer.id, label: layer.name, icon: <Layers size={13} /> }))
+                  : [{ value: "", label: english ? "No raster layer" : "无栅格图层", icon: <Ban size={13} /> }]
+              }
+              onChange={(val) => setSource(val)}
+            />
           </label>
           {effect === "afterimage" && <>
             <NumberField label={english ? "Prior frames" : "残影步数"} value={ghost.steps} min={1} max={4}
               onChange={(steps) => setGhost({ ...ghost, steps })} />
             <NumberField label={english ? "Opacity decay (%)" : "透明衰减（%）"} value={ghost.decay} min={0} max={100}
               onChange={(decay) => setGhost({ ...ghost, decay })} />
-            <label className="pp-field">{english ? "Tint" : "着色"}
-              <select value={ghost.tint} onChange={(event) => setGhost({ ...ghost, tint: event.currentTarget.value as Tint })}>
-                <option value="original">{english ? "Source colors" : "原色"}</option>
-                <option value="single">{english ? "Single color" : "单色"}</option>
-                <option value="palette" disabled={!doc.palette.length}>{english ? "Palette, first colors" : "色板起始渐变"}</option>
-              </select>
+            <label className="pp-field" style={{ gridColumn: "1 / -1" }}>{english ? "Tint" : "着色"}
+              <SegmentedControl
+                fullWidth
+                size="sm"
+                ariaLabel={english ? "Tint" : "着色"}
+                value={ghost.tint}
+                options={[
+                  { value: "original", label: english ? "Source" : "原色" },
+                  { value: "single", label: english ? "Single" : "单色" },
+                  { value: "palette", label: english ? "Palette" : "色板渐变", disabled: !doc.palette.length },
+                ]}
+                onChange={(tint) => setGhost({ ...ghost, tint })}
+              />
             </label>
-            {ghost.tint === "single" && <label className="pp-field">{english ? "Tint color" : "着色颜色"}
-              <input type="color" value={ghost.color} onChange={(event) => setGhost({ ...ghost, color: event.currentTarget.value })} />
-            </label>}
-            <label className="pp-check"><input type="checkbox" checked={ghost.loop}
-              onChange={(event) => setGhost({ ...ghost, loop: event.currentTarget.checked })} />
-              {english ? "Wrap at first frame" : "首帧循环回溯"}
-            </label>
+            {ghost.tint === "single" && <div style={{ gridColumn: "1 / -1" }}>
+              <ColorChipInput
+                label={english ? "Tint color" : "着色颜色"}
+                value={ghost.color}
+                onChange={(color) => setGhost({ ...ghost, color })}
+              />
+            </div>}
+            <div style={{ gridColumn: "1 / -1" }}>
+              <ToggleSwitch
+                checked={ghost.loop}
+                label={english ? "Wrap at first frame" : "首帧循环回溯"}
+                onChange={(loop) => setGhost({ ...ghost, loop })}
+              />
+            </div>
           </>}
           {effect === "smear" && <>
-            <label className="pp-field">{english ? "Sweep" : "扫掠方式"}
-              <select value={path} onChange={(event) => setPath(event.currentTarget.value as SmearPath)}>
-                <option value="frames">{english ? "Between frames" : "起止帧"}</option>
-                <option value="offset">{english ? "Displacement" : "指定位移"}</option>
-                <option value="rotation">{english ? "Rotation" : "旋转扫掠"}</option>
-              </select>
+            <label className="pp-field" style={{ gridColumn: "1 / -1" }}>{english ? "Sweep" : "扫掠方式"}
+              <SegmentedControl
+                fullWidth
+                size="sm"
+                ariaLabel={english ? "Sweep" : "扫掠方式"}
+                value={path}
+                options={[
+                  { value: "frames", label: english ? "Frames" : "起止帧" },
+                  { value: "offset", label: english ? "Offset" : "指定位移" },
+                  { value: "rotation", label: english ? "Rotation" : "旋转扫掠" },
+                ]}
+                onChange={setPath}
+              />
             </label>
-            <label className="pp-field">{english ? "Dither edge" : "抖动收边"}
-              <select value={dither ?? ""} onChange={(event) => setDither((event.currentTarget.value || undefined) as SmearOptions["dither"])}>
-                <option value="">{english ? "None" : "无"}</option><option value="bayer2">Bayer 2×2</option><option value="bayer4">Bayer 4×4</option>
-              </select>
+            <label className="pp-field" style={{ gridColumn: "1 / -1" }}>{english ? "Dither edge" : "抖动收边"}
+              <VisualSelect
+                size="md"
+                ariaLabel={english ? "Dither edge" : "抖动收边"}
+                value={dither ?? ""}
+                options={[
+                  { value: "", label: english ? "None" : "无", icon: <Ban size={13} /> },
+                  { value: "bayer2", label: "Bayer 2×2", icon: <DitherGlyph kind="bayer2" /> },
+                  { value: "bayer4", label: "Bayer 4×4", icon: <DitherGlyph kind="bayer4" /> },
+                ]}
+                onChange={(val) => setDither((val || undefined) as SmearOptions["dither"])}
+              />
             </label>
             <FrameField label={english ? "Start frame" : "起始帧"} frame={smearFrom} count={doc.frames.length}
               onChange={(frame) => setSmearFrames({ ...smearFrames, from: frame })} />
@@ -291,21 +335,34 @@ export function MotionPanel({
               onChange={(frame) => setRange({ ...range, from: frame })} />
             <FrameField label={english ? "Last frame" : "结束帧"} frame={to} count={doc.frames.length} min={from}
               onChange={(frame) => setRange({ ...range, to: frame })} />
-            <label className="pp-check"><input type="checkbox" checked={repeatPose}
-              onChange={(event) => setRepeatPose(event.currentTarget.checked)} />
-              {english ? "Repeat current pose" : "使用当前帧姿势"}
-            </label>
-            {selection && <label className="pp-check"><input type="checkbox" checked={onlySelection}
-              onChange={(event) => setOnlySelection(event.currentTarget.checked)} />
-              {english ? "Selection only" : "仅限选区"}
-            </label>}
+            <div style={{ gridColumn: "1 / -1", display: "flex", flexWrap: "wrap", gap: "6px 12px" }}>
+              <ToggleSwitch
+                checked={repeatPose}
+                label={english ? "Repeat current pose" : "使用当前帧姿势"}
+                onChange={setRepeatPose}
+              />
+              {selection && <ToggleSwitch
+                checked={onlySelection}
+                label={english ? "Selection only" : "仅限选区"}
+                onChange={setOnlySelection}
+              />}
+            </div>
           </>}
           {effect === "windWave" && <>
-            <label className="pp-field">{english ? "Pinned edge" : "锚定边"}
-              <select value={wind.pinEdge} onChange={(event) => setWind({ ...wind, pinEdge: event.currentTarget.value as WindWaveOptions["pinEdge"] })}>
-                <option value="top">{english ? "Top" : "上侧"}</option><option value="bottom">{english ? "Bottom" : "下侧"}</option>
-                <option value="left">{english ? "Left" : "左侧"}</option><option value="right">{english ? "Right" : "右侧"}</option>
-              </select>
+            <label className="pp-field" style={{ gridColumn: "1 / -1" }}>{english ? "Pinned edge" : "锚定边"}
+              <SegmentedControl
+                fullWidth
+                size="sm"
+                ariaLabel={english ? "Pinned edge" : "锚定边"}
+                value={wind.pinEdge}
+                options={[
+                  { value: "top", label: english ? "Top" : "上侧" },
+                  { value: "bottom", label: english ? "Bottom" : "下侧" },
+                  { value: "left", label: english ? "Left" : "左侧" },
+                  { value: "right", label: english ? "Right" : "右侧" },
+                ]}
+                onChange={(pinEdge) => setWind({ ...wind, pinEdge })}
+              />
             </label>
             <NumberField label={amplitudeLabel} value={wind.amplitude} min={0} max={amplitudeMax}
               onChange={(amplitude) => setWind({ ...wind, amplitude })} />

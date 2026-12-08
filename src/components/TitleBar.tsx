@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Download, History, Menu, Minimize2, PanelLeftOpen, Redo2, RefreshCw, Search, Undo2 } from "lucide-react";
+import { Download, History, Menu, Minimize2, Moon, PanelLeftOpen, Redo2, RefreshCw, Search, Sun, Undo2 } from "lucide-react";
 import { t } from "../core/i18n";
 import {
   isInteractiveDragTarget,
@@ -40,6 +40,10 @@ export type TitleBarProps = {
   syncTitle: string;
   canSync: boolean;
   noDoc: boolean;
+  resolvedTheme: "dark" | "light";
+  appVersion: string;
+  hasUpdate: boolean;
+  updateVersion?: string;
   shortcutTitle: (text: string, id: ShortcutId) => string;
   commandShortcut: string;
   focusShortcut: string;
@@ -47,6 +51,8 @@ export type TitleBarProps = {
   onUndo: () => void;
   onRedo: () => void;
   onToggleHistory: (anchor: HTMLElement) => void;
+  onToggleTheme: (anchor?: HTMLElement | null) => void;
+  onOpenUpdate: () => void;
   onToggleHub: () => void;
   onSync: () => void;
   onExport: () => void;
@@ -178,18 +184,39 @@ export function TitleBar(props: TitleBarProps) {
     >
       {reserveTrafficLights && <div className="titlebar-traffic-spacer" aria-hidden="true" />}
 
-      <button
-        type="button"
-        className="titlebar-brand"
-        ref={welcomeRef}
-        aria-haspopup="menu"
-        aria-label={t("document.recent")}
-        title={t("document.recent")}
-        onClick={(event) => props.onShowWelcome(event.currentTarget)}
-      >
-        <img src="/pixelpen.png" alt="" />
-        <strong>PixelPen</strong>
-      </button>
+      <div className="titlebar-brand-group">
+        <button
+          type="button"
+          className="titlebar-brand"
+          ref={welcomeRef}
+          aria-haspopup="menu"
+          aria-label={t("document.recent")}
+          data-tip={t("document.recent")}
+          onClick={(event) => props.onShowWelcome(event.currentTarget)}
+        >
+          <img src="/pixelpen.png" alt="" />
+          <strong>PixelPen</strong>
+        </button>
+        {props.hasUpdate ? (
+          <button
+            type="button"
+            className="titlebar-version-pill mono has-update"
+            aria-label={label(`发现新版本 v${props.updateVersion ?? ""}，点击更新`, `Update v${props.updateVersion ?? ""} available`)}
+            data-tip={label(`有新版本 v${props.updateVersion ?? ""} · 点击查看`, `Update v${props.updateVersion ?? ""} available`)}
+            onClick={props.onOpenUpdate}
+          >
+            <span>v{props.appVersion}</span>
+            <i className="titlebar-update-dot" aria-hidden="true" />
+          </button>
+        ) : (
+          <span
+            className="titlebar-version-pill mono"
+            aria-label={label(`当前版本 v${props.appVersion}`, `Version v${props.appVersion}`)}
+          >
+            <span>v{props.appVersion}</span>
+          </span>
+        )}
+      </div>
 
       <span className="separator titlebar-sep" aria-hidden="true" />
 
@@ -199,7 +226,7 @@ export function TitleBar(props: TitleBarProps) {
           className="titlebar-menu-button"
           aria-haspopup="menu"
           aria-label={t("titlebar.mainMenu")}
-          title={t("titlebar.mainMenu")}
+          data-tip={t("titlebar.mainMenu")}
           onClick={(event) => props.onShowMenu(event.currentTarget, collapsedMenuItems)}
         >
           <Menu size={15} aria-hidden="true" />
@@ -224,7 +251,7 @@ export function TitleBar(props: TitleBarProps) {
           type="button"
           className="titlebar-command"
           aria-label={props.shortcutTitle(t("palette.title"), "commandPalette")}
-          title={props.shortcutTitle(t("palette.title"), "commandPalette")}
+          data-tip={props.shortcutTitle(t("palette.title"), "commandPalette")}
           onClick={props.onOpenCommandPalette}
         >
           <Search size={13} aria-hidden="true" />
@@ -237,7 +264,7 @@ export function TitleBar(props: TitleBarProps) {
         <button
           type="button"
           className="titlebar-focus-pill"
-          title={props.shortcutTitle(t("titlebar.exitFocus"), "focus")}
+          data-tip={props.shortcutTitle(t("titlebar.exitFocus"), "focus")}
           onClick={props.onExitFocus}
         >
           <Minimize2 size={12} aria-hidden="true" />
@@ -269,6 +296,22 @@ export function TitleBar(props: TitleBarProps) {
           className="optional-compact-action"
         />
         <span className="separator optional-compact-action" aria-hidden="true" />
+        <button
+          type="button"
+          className={`icon-button theme-toggle-btn optional-compact-action is-${props.resolvedTheme}`}
+          aria-label={props.resolvedTheme === "dark"
+            ? label("切换浅色主题", "Switch to Light Theme")
+            : label("切换深色主题", "Switch to Dark Theme")}
+          data-tip={props.resolvedTheme === "dark"
+            ? label("切换浅色主题", "Switch to Light Theme")
+            : label("切换深色主题", "Switch to Dark Theme")}
+          onClick={(event) => props.onToggleTheme(event.currentTarget)}
+        >
+          <span className="theme-toggle-icons" aria-hidden="true">
+            <Sun className="theme-toggle-sun" />
+            <Moon className="theme-toggle-moon" />
+          </span>
+        </button>
         <IconButton
           icon={PanelLeftOpen}
           title={props.shortcutTitle(label("项目抽屉", "Project assets"), "projectHub")}
@@ -287,7 +330,7 @@ export function TitleBar(props: TitleBarProps) {
         <button
           type="button"
           className="primary export-button"
-          title={props.shortcutTitle(label("导出与引擎预设", "Export and engine profiles"), "export")}
+          data-tip={props.shortcutTitle(label("导出与引擎预设", "Export and engine profiles"), "export")}
           aria-label={label("导出与引擎预设", "Export and engine profiles")}
           onClick={props.onExport}
           disabled={props.noDoc}

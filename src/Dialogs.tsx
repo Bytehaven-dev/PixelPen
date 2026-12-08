@@ -1,9 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent, ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ArrowDownRight, ArrowDownLeft, ArrowUpRight, ArrowUpLeft, ArrowRight, ArrowLeft, ArrowUp, ArrowDown, CircleDot } from "lucide-react";
+import {
+  AlignCenter, AlignLeft, AlignRight, ArrowDown, ArrowDownLeft, ArrowDownRight, ArrowLeft, ArrowLeftRight,
+  ArrowRight, ArrowUp, ArrowUpLeft, ArrowUpRight, Box, Boxes, CircleDot, Download, Film, FolderOpen, Gamepad2,
+  Grid2X2, Image, Layers, Lock, Maximize2, Palette, Plus, Repeat2, Scissors, SlidersHorizontal, Sparkles,
+  SunMedium, Type, Unlock, Wand2,
+} from "lucide-react";
 import { Dialog, label, templateOptions } from "./ui";
 import type { TemplateKind } from "./ui";
+import {
+  ColorChipInput, FillSlider, ScrubNumber, SegmentedControl, ToggleSwitch, VisualSelect,
+} from "./components/ui/Controls";
+import type { VisualSelectOption } from "./components/ui/Controls";
+import {
+  AspectPreview, NeighborGlyph, OutlinePlacementGlyph, PackingLayoutGlyph, TemplateGlyph,
+} from "./components/ui/PixelGlyphs";
 import { Artwork, decodeLocalImage } from "./Artwork";
 import { clamp, normalizeColor, rgba, colorHex } from "./model";
 import { shortcutCommands, shortcutLabel } from "./shortcuts";
@@ -36,35 +48,94 @@ function FormFooter({ cancel, label: submit = label("应用", "Apply"), disabled
     <button type="submit" className="primary" disabled={disabled}>{submit}</button></div>;
 }
 
-export function SizeDialog({ doc, defaults, chooseTemplate, cancel, apply }: Buttons & {
+const templateSpecs: Record<TemplateKind, readonly [string, string]> = {
+  sprite: ["32×32 · 角色单帧起步", "32×32 · Character starter"],
+  autotile: ["16×16 · Blob 47 地形", "16×16 · Blob47 terrain"],
+  dungeon: ["192×128 · 含地板瓦片集", "192×128 · Tileset included"],
+  ui: ["64×64 · 预设九宫格边距", "64×64 · Nine-slice margins"],
+};
+
+export function SizeDialog({ doc, defaults, initialName, chooseTemplate, cancel, apply }: Buttons & {
   doc?: Pick<PixelDocument, "width" | "height">;
   defaults?: DefaultCanvas;
+  initialName?: string;
   chooseTemplate?: (template: TemplateKind) => void;
   apply: (width: number, height: number, name: string, anchor: Point) => void;
 }) {
-  const [name, setName] = useState(t("document.untitled"));
-  const [w, setW] = useState(doc?.width ?? defaults?.width ?? 32), [h, setH] = useState(doc?.height ?? defaults?.height ?? 32);
+  const [name, setName] = useState(initialName ?? t("document.untitled"));
+  const [w, setW] = useState(doc?.width ?? defaults?.width ?? 32);
+  const [h, setH] = useState(doc?.height ?? defaults?.height ?? 32);
+  const [locked, setLocked] = useState(false);
   const [anchor, setAnchor] = useState(4);
-  return <Dialog title={doc ? label("调整画布尺寸", "Resize canvas") : t("document.new")} close={cancel}>
+  const aspectRef = useRef((doc?.width ?? defaults?.width ?? 32) / Math.max(1, doc?.height ?? defaults?.height ?? 32));
+
+  function toggleLock() {
+    if (!locked && w > 0 && h > 0) aspectRef.current = w / h;
+    setLocked((prev) => !prev);
+  }
+  function updateWidth(nextW: number) {
+    setW(nextW);
+    if (locked && nextW > 0) setH(clamp(Math.round(nextW / aspectRef.current), 1, MAX_SIDE));
+  }
+  function updateHeight(nextH: number) {
+    setH(nextH);
+    if (locked && nextH > 0) setW(clamp(Math.round(nextH * aspectRef.current), 1, MAX_SIDE));
+  }
+  function swapDims() {
+    const nextW = h, nextH = w;
+    setW(nextW);
+    setH(nextH);
+    if (nextW > 0 && nextH > 0) aspectRef.current = nextW / nextH;
+  }
+
+  return <Dialog title={doc ? label("调整画布尺寸", "Resize canvas") : t("document.new")} icon={doc ? Maximize2 : Sparkles} close={cancel}>
     <form className="dialog-form" onSubmit={(event) => {
       event.preventDefault();
       apply(w, h, name.trim() || t("document.untitled"), { x: anchor % 3, y: Math.floor(anchor / 3) });
     }}>
       {!doc && <label>{label("工程名称", "Project name")}<input autoFocus value={name} maxLength={128} onChange={(e) => setName(e.currentTarget.value)} /></label>}
-      <div className="two-fields">
-        <NumberField label={label("宽度（px）", "Width (px)")} min={1} max={MAX_SIDE} value={w} change={setW} />
-        <NumberField label={label("高度（px）", "Height (px)")} min={1} max={MAX_SIDE} value={h} change={setH} />
+      <div className="pp-size-hero">
+        <div className="pp-size-left">
+          <span className="pp-section-caption">{label("画布尺寸", "Canvas dimensions")}</span>
+          <div className="pp-dim-row">
+            <ScrubNumber label="W" ariaLabel={label("宽度（px）", "Width (px)")} unit="px" min={1} max={MAX_SIDE} value={w} onChange={updateWidth} />
+            <div className="pp-dim-tools">
+              <button type="button" className="pp-dim-btn" aria-label={label("锁定比例", "Lock aspect ratio")}
+                data-tip={label("锁定宽高比", "Lock aspect ratio")} aria-pressed={locked} onClick={toggleLock}>
+                {locked ? <Lock size={12} aria-hidden="true" /> : <Unlock size={12} aria-hidden="true" />}
+              </button>
+              <button type="button" className="pp-dim-btn" aria-label={label("交换宽高", "Swap width and height")}
+                data-tip={label("交换宽高", "Swap width & height")} onClick={swapDims}>
+                <ArrowLeftRight size={12} aria-hidden="true" />
+              </button>
+            </div>
+            <ScrubNumber label="H" ariaLabel={label("高度（px）", "Height (px)")} unit="px" min={1} max={MAX_SIDE} value={h} onChange={updateHeight} />
+          </div>
+          {!doc && <div className="presets" aria-label={label("画布尺寸预设", "Canvas size presets")}>{[16, 32, 48, 64, 128].map((n) =>
+            <button key={n} type="button" aria-pressed={n === w && n === h} onClick={() => { setW(n); setH(n); aspectRef.current = 1; }}>{n}²</button>)}</div>}
+        </div>
+        <AspectPreview width={w} height={h} />
       </div>
-      {doc ? <div className="anchor-row">
+      {doc && <div className="anchor-row">
         <div className="anchors" aria-label={label("画布锚点", "Canvas anchor")}>{anchorIcons.map((Icon, i) =>
-          <button key={i} type="button" aria-label={label(...anchorNames[i])} title={label(...anchorNames[i])} aria-pressed={i === anchor}
-            onClick={() => setAnchor(i)}><Icon size={16} /></button>)}</div>
+          <button key={i} type="button" aria-label={label(...anchorNames[i])} data-tip={label(...anchorNames[i])} aria-pressed={i === anchor}
+            onClick={() => setAnchor(i)}><Icon size={15} /></button>)}</div>
         <p>{label("锚点 · ", "Anchor · ")}{label(...anchorNames[anchor])}<br /><span>{label("尺寸会应用到所有帧和图层。", "Applies to all frames and layers.")}</span></p>
-      </div> : <div className="presets" aria-label={label("画布尺寸预设", "Canvas size presets")}>{[16, 32, 48, 64, 128].map((n) =>
-        <button key={n} type="button" aria-pressed={n === w && n === h} onClick={() => { setW(n); setH(n); }}>{n} × {n}</button>)}</div>}
-      {!doc && chooseTemplate && <div className="game-templates" aria-label={label("游戏模板", "Game templates")}>
-        {templateOptions().map(([kind, name]) => <button key={kind} type="button" onClick={() => chooseTemplate(kind)}>{name}</button>)}
       </div>}
+      {!doc && chooseTemplate && <>
+        <span className="pp-section-caption">{label("从游戏模板快速开始", "Start from a game template")}</span>
+        <div className="pp-template-grid" aria-label={label("游戏模板", "Game templates")}>
+          {templateOptions().map(([kind, titleText]) => (
+            <button key={kind} type="button" className="pp-template-card" onClick={() => chooseTemplate(kind)}>
+              <span className="pp-template-icon"><TemplateGlyph kind={kind} /></span>
+              <span className="pp-template-copy">
+                <strong>{titleText.replace(/^\d+×\d+\s*·?\s*/, "")}</strong>
+                <small>{label(...templateSpecs[kind])}</small>
+              </span>
+            </button>
+          ))}
+        </div>
+      </>}
       <FormFooter cancel={cancel} label={doc ? label("应用尺寸", "Apply size") : label("创建画布", "Create canvas")} />
     </form>
   </Dialog>;
@@ -82,15 +153,14 @@ export function TextDialog({ title, label, value, cancel, apply, allowEmpty = fa
     <FormFooter cancel={cancel} disabled={!allowEmpty && !text.trim()} /></form></Dialog>;
 }
 
-function NumberField({ label, value, change, min, max, step = 1 }: {
-  label: string; value: number; change: (value: number) => void; min: number; max: number; step?: number;
+function NumberField({ label: text, value, change, min, max, step = 1, unit }: {
+  label: string; value: number; change: (value: number) => void; min: number; max: number; step?: number; unit?: string;
 }) {
-  return <label>{label}<input type="number" min={min} max={max} step={step} value={Number.isNaN(value) ? "" : value} required
-    onChange={(event) => change(event.currentTarget.valueAsNumber)} /></label>;
+  return <label>{text}<ScrubNumber ariaLabel={text} unit={unit} min={min} max={max} step={step} value={value} onChange={change} /></label>;
 }
 
-function Check({ label, checked, change }: { label: string; checked: boolean; change: (value: boolean) => void }) {
-  return <label className="check-field"><input type="checkbox" checked={checked} onChange={(e) => change(e.currentTarget.checked)} />{label}</label>;
+function Check({ label: text, checked, change }: { label: string; checked: boolean; change: (value: boolean) => void }) {
+  return <ToggleSwitch label={text} checked={checked} onChange={change} />;
 }
 
 const TARGET_PAIR_LABELS: Record<ExportTarget, readonly [string, string]> = {
@@ -187,43 +257,90 @@ export function ExportDialog({ doc, path, frame, slotItems, cancel, saveProfile,
     });
     if (merged) setOneOff({ paletteMode: "diffuse" });
   }
-  return <Dialog title={label("导出与引擎预设", "Export and engine profiles")} close={cancel} className="export-dialog">
+  const targetOptions: VisualSelectOption<ExportTarget>[] = [
+    { value: "png-sheet", label: targetLabel("png-sheet"), group: label("图像与动画", "Images & animation"), icon: <Image size={14} /> },
+    { value: "png-sequence", label: targetLabel("png-sequence"), group: label("图像与动画", "Images & animation"), icon: <Boxes size={14} /> },
+    { value: "gif", label: targetLabel("gif"), group: label("图像与动画", "Images & animation"), icon: <Film size={14} /> },
+    { value: "apng", label: targetLabel("apng"), group: label("图像与动画", "Images & animation"), icon: <Film size={14} /> },
+    { value: "webp", label: targetLabel("webp"), group: label("图像与动画", "Images & animation"), icon: <Film size={14} /> },
+    { value: "aseprite-json", label: targetLabel("aseprite-json"), group: label("游戏引擎与生态", "Game engines & tools"), icon: <Box size={14} /> },
+    { value: "godot-spriteframes", label: targetLabel("godot-spriteframes"), group: label("游戏引擎与生态", "Game engines & tools"), icon: <Gamepad2 size={14} /> },
+    { value: "godot-tileset", label: targetLabel("godot-tileset"), group: label("游戏引擎与生态", "Game engines & tools"), icon: <Grid2X2 size={14} /> },
+    { value: "godot-tilemap", label: targetLabel("godot-tilemap"), group: label("游戏引擎与生态", "Game engines & tools"), icon: <Grid2X2 size={14} /> },
+    { value: "unity-2d", label: targetLabel("unity-2d"), group: label("游戏引擎与生态", "Game engines & tools"), icon: <Gamepad2 size={14} /> },
+    { value: "unreal-paper2d", label: targetLabel("unreal-paper2d"), group: label("游戏引擎与生态", "Game engines & tools"), icon: <Gamepad2 size={14} /> },
+    { value: "tiled-tsx", label: targetLabel("tiled-tsx"), group: label("游戏引擎与生态", "Game engines & tools"), icon: <Grid2X2 size={14} /> },
+    { value: "tiled-tmx", label: targetLabel("tiled-tmx"), group: label("游戏引擎与生态", "Game engines & tools"), icon: <Grid2X2 size={14} /> },
+    { value: "ldtk-json", label: targetLabel("ldtk-json"), group: label("游戏引擎与生态", "Game engines & tools"), icon: <Grid2X2 size={14} /> },
+  ];
+  const profileOptions: VisualSelectOption<string>[] = [
+    { value: "", label: label("新预设 / 单次导出", "New profile / one-off export"), icon: <Plus size={14} /> },
+    ...doc.exportProfiles.map(({ id, name }) => ({ value: id, label: name, icon: <Download size={14} /> })),
+  ];
+  const splitOptions: VisualSelectOption<PackingOptions["layerSplit"]>[] = [
+    { value: "merged", label: label("合并可见层", "Merge visible"), icon: <Layers size={14} /> },
+    { value: "byTopLevelLayer", label: label("按顶层图层", "By top-level layer"), icon: <Layers size={14} /> },
+    { value: "byTag", label: label("按动画标签", "By tag"), icon: <Film size={14} /> },
+    { value: "bySlotItem", label: label("按槽位部件", "By slot item"), icon: <Boxes size={14} /> },
+  ];
+  const layoutCards: Array<{ value: PackingOptions["layout"]; label: string }> = [
+    { value: "packed", label: label("紧密打包", "Packed") },
+    { value: "grid", label: label("固定网格", "Grid") },
+    { value: "stripH", label: label("横向条带", "H-Strip") },
+    { value: "stripV", label: label("纵向条带", "V-Strip") },
+  ];
+
+  return <Dialog title={label("导出与引擎预设", "Export and engine profiles")} icon={Download} close={cancel} className="export-dialog">
     <form className="dialog-form" onSubmit={(event) => { event.preventDefault(); void execute(false); }}>
       <div className="dialog-scroll" aria-busy={busy}>
         <fieldset className="export-fields" disabled={busy || choosing}>
           <div className="two-fields">
-            <label>{label("工程预设", "Project profile")}<select value={saved ? profile.id : ""} onChange={(event) => {
-              setProfile(doc.exportProfiles.find(({ id }) => id === event.currentTarget.value) ?? defaultProfile(path)); setStatus(undefined);
-            }}><option value="">{label("新预设 / 单次导出", "New profile / one-off export")}</option>
-              {doc.exportProfiles.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select></label>
+            <label>{label("工程预设", "Project profile")}<VisualSelect size="md" ariaLabel={label("工程预设", "Project profile")}
+              value={saved ? profile.id : ""} options={profileOptions} onChange={(nextId) => {
+                setProfile(doc.exportProfiles.find(({ id }) => id === nextId) ?? defaultProfile(path)); setStatus(undefined);
+              }} /></label>
             <label>{label("预设名称", "Profile name")}<input value={profile.name} required maxLength={128} onChange={(e) => patch({ name: e.currentTarget.value })} /></label>
           </div>
           <div className="two-fields">
-            <label>{label("导出目标", "Export target")}<select value={profile.target} onChange={(e) => changeTarget(e.currentTarget.value as ExportTarget)}>
-              {(Object.keys(TARGET_PAIR_LABELS) as ExportTarget[]).map((id) => <option value={id} key={id}>{targetLabel(id)}</option>)}</select></label>
+            <label>{label("导出目标", "Export target")}<VisualSelect size="md" ariaLabel={label("导出目标", "Export target")}
+              value={profile.target} options={targetOptions} onChange={changeTarget} /></label>
             <label>{label("文件名基础", "Base filename")}<input value={profile.baseName} placeholder={doc.name} maxLength={120}
               onChange={(e) => patch({ baseName: e.currentTarget.value })} /></label>
           </div>
           <label>{label("输出目录", "Output folder")}<span className="inline-field"><input required value={profile.outputDir}
             placeholder={path ? label("输入绝对路径或相对工程目录", "Enter an absolute or project-relative path") : label("选择绝对目录", "Choose an absolute folder")}
-            onChange={(e) => patch({ outputDir: e.currentTarget.value })} /><button type="button" onClick={() => void browse()}>{label("浏览", "Browse")}</button></span></label>
+            onChange={(e) => patch({ outputDir: e.currentTarget.value })} /><button type="button" onClick={() => void browse()}>
+              <FolderOpen size={13} aria-hidden="true" /> {label("浏览", "Browse")}</button></span></label>
           {!path && profile.outputDir && !absolute && <p className="field-error">{label("请为未保存的工程选择绝对目录。", "Choose an absolute path for an unsaved project.")}</p>}
+          <div className="dialog-form" style={{ gap: 6 }}>
+            <span className="pp-section-caption">{label("打包布局", "Packing layout")}</span>
+            <div className="pp-layout-grid" role="group" aria-label={label("打包布局", "Packing layout")}>
+              {layoutCards.map((card) => (
+                <button key={card.value} type="button" className="pp-layout-card" aria-pressed={p.layout === card.value}
+                  onClick={() => packing({ layout: card.value })}>
+                  <PackingLayoutGlyph layout={card.value} />
+                  <span>{card.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="two-fields">
+            <label>{label("尺寸约束", "Size constraint")}<SegmentedControl fullWidth size="md" ariaLabel={label("尺寸约束", "Size constraint")}
+              value={p.square ? "square" : p.pot ? "pot" : "free"}
+              options={[
+                { value: "free", label: label("自由", "Free") },
+                { value: "pot", label: "2ⁿ" },
+                { value: "square", label: "1:1" },
+              ]}
+              onChange={(val) => packing({ pot: val === "pot", square: val === "square" })} /></label>
+            <label>{label("图层拆分", "Layer split")}<VisualSelect size="md" ariaLabel={label("图层拆分", "Layer split")}
+              value={p.layerSplit} disabled={mapTarget || animationTarget} options={splitOptions}
+              onChange={(layerSplit) => packing({ layerSplit })} /></label>
+          </div>
           <div className="export-columns">
-            <label>{label("打包布局", "Packing layout")}<select value={p.layout} onChange={(e) => packing({ layout: e.currentTarget.value as PackingOptions["layout"] })}>
-              <option value="packed">{label("紧密打包", "Packed")}</option><option value="grid">{label("固定网格", "Fixed grid")}</option>
-              <option value="stripH">{label("横向条带", "Horizontal strip")}</option><option value="stripV">{label("纵向条带", "Vertical strip")}</option></select></label>
-            <label>{label("尺寸约束", "Size constraint")}<select value={p.square ? "square" : p.pot ? "pot" : "free"}
-              onChange={(e) => packing({ pot: e.currentTarget.value === "pot", square: e.currentTarget.value === "square" })}>
-              <option value="free">{label("自由", "Free")}</option><option value="pot">{label("2 的幂", "Power of two")}</option><option value="square">{label("方形", "Square")}</option></select></label>
-            <label>{label("图层拆分", "Layer split")}<select value={p.layerSplit} disabled={mapTarget || animationTarget}
-              onChange={(e) => packing({ layerSplit: e.currentTarget.value as PackingOptions["layerSplit"] })}>
-              <option value="merged">{label("合并可见层", "Merge visible")}</option>
-              <option value="byTopLevelLayer">{label("按顶层图层", "By top-level layer")}</option>
-              <option value="byTag">{label("按动画标签", "By tag")}</option>
-              <option value="bySlotItem">{label("按槽位部件", "By slot item")}</option></select></label>
-            <NumberField label={label("间距", "Padding")} value={p.padding} change={(padding) => packing({ padding })} min={0} max={8} />
-            <NumberField label={label("边缘外扩", "Extrude")} value={p.extrude} change={(extrude) => packing({ extrude })} min={0} max={2} />
-            <NumberField label={label("放大倍数", "Scale")} value={p.scale} change={(scale) => packing({ scale })} min={1} max={8} />
+            <NumberField label={label("间距", "Padding")} unit="px" value={p.padding} change={(padding) => packing({ padding })} min={0} max={8} />
+            <NumberField label={label("边缘外扩", "Extrude")} unit="px" value={p.extrude} change={(extrude) => packing({ extrude })} min={0} max={2} />
+            <NumberField label={label("放大倍数", "Scale")} unit="×" value={p.scale} change={(scale) => packing({ scale })} min={1} max={8} />
           </div>
           {p.layout === "grid" && <label>{label("网格列数", "Grid columns")}<input type="number" min={1} max={512} placeholder={label("自动", "Auto")} value={p.columns ?? ""}
             onChange={(e) => packing({ columns: e.currentTarget.value ? e.currentTarget.valueAsNumber : undefined })} /></label>}
@@ -238,17 +355,32 @@ export function ExportDialog({ doc, path, frame, slotItems, cancel, saveProfile,
             value={profile.engineOptions.resPrefix ?? ""} onChange={(e) => patch({ engineOptions: { ...profile.engineOptions,
               resPrefix: e.currentTarget.value || undefined } })} /></label>}
           <details className="export-options"><summary>{label("单次导出选项", "One-off export options")}</summary><div className="two-fields">
-            <label>{label("帧范围", "Frame range")}<select value={mapTarget ? "all" : scope} disabled={mapTarget} onChange={(e) => setScope(e.currentTarget.value)}>
-              <option value="all">{label("全部帧", "All frames")}</option><option value="current">{label("当前帧", "Current frame")}</option></select></label>
-            <label>{label("配色输出", "Palette output")}<select value={oneOff.paletteMode} disabled={animationTarget || mapTarget}
-              onChange={(e) => setOneOff({ ...oneOff, paletteMode: e.currentTarget.value as OneOffExport["paletteMode"] })}>
-              <option value="diffuse">{label("单套配色", "One palette")}</option><option value="variants">{label("全部皮肤", "All skins")}</option><option value="lut">{label("索引图与 LUT", "Index texture and LUT")}</option></select></label>
-            {doc.paletteVariants.length > 0 && oneOff.paletteMode === "diffuse" && <label>{label("皮肤", "Skin")}<select value={oneOff.variantId ?? ""}
-              onChange={(e) => setOneOff({ ...oneOff, variantId: e.currentTarget.value || undefined })}>
-              <option value="">{label("主调色板", "Main palette")}</option>{doc.paletteVariants.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select></label>}
-            {profile.target === "aseprite-json" && <label>{label("Aseprite 结构", "Aseprite format")}<select value={oneOff.asepriteFormat ?? "hash"}
-              onChange={(e) => setOneOff({ ...oneOff, asepriteFormat: e.currentTarget.value as OneOffExport["asepriteFormat"] })}>
-              <option value="hash">Hash</option><option value="array">Array</option></select></label>}
+            <label>{label("帧范围", "Frame range")}<SegmentedControl fullWidth size="sm" ariaLabel={label("帧范围", "Frame range")}
+              value={mapTarget ? "all" : scope} disabled={mapTarget}
+              options={[
+                { value: "all", label: label("全部帧", "All") },
+                { value: "current", label: label("当前帧", "Current") },
+              ]}
+              onChange={setScope} /></label>
+            <label>{label("配色输出", "Palette output")}<SegmentedControl fullWidth size="sm" ariaLabel={label("配色输出", "Palette output")}
+              value={oneOff.paletteMode ?? "diffuse"} disabled={animationTarget || mapTarget}
+              options={[
+                { value: "diffuse", label: label("单套", "Single") },
+                { value: "variants", label: label("全皮肤", "Skins") },
+                { value: "lut", label: "LUT" },
+              ]}
+              onChange={(paletteMode) => setOneOff({ ...oneOff, paletteMode })} /></label>
+            {doc.paletteVariants.length > 0 && oneOff.paletteMode === "diffuse" && <label>{label("皮肤", "Skin")}<VisualSelect size="md"
+              ariaLabel={label("皮肤", "Skin")} value={oneOff.variantId ?? ""}
+              options={[
+                { value: "", label: label("主调色板", "Main palette"), icon: <Palette size={14} /> },
+                ...doc.paletteVariants.map(({ id, name }) => ({ value: id, label: name, icon: <Palette size={14} /> })),
+              ]}
+              onChange={(val) => setOneOff({ ...oneOff, variantId: val || undefined })} /></label>}
+            {profile.target === "aseprite-json" && <label>{label("Aseprite 结构", "Aseprite format")}<SegmentedControl fullWidth size="sm"
+              ariaLabel={label("Aseprite 结构", "Aseprite format")} value={oneOff.asepriteFormat ?? "hash"}
+              options={[{ value: "hash", label: "Hash" }, { value: "array", label: "Array" }]}
+              onChange={(asepriteFormat) => setOneOff({ ...oneOff, asepriteFormat })} /></label>}
           </div></details>
           {mapTarget && !doc.layers.some(({ kind }) => kind === "tilemap") &&
             <p className="field-error">{label("工程需要瓦片地图图层。", "This export needs a tilemap layer.")}</p>}
@@ -284,11 +416,15 @@ const operationLabels: Record<OperationKind, readonly [string, string]> = {
   template: ["新建 Auto-Tile 模板", "New autotile template"],
   slice: ["PNG 图集切分导入", "Import PNG sprite sheet"],
 };
-function Options({ label, value, options, change }: {
+function Options({ label: text, value, options, change }: {
   label: string; value: string; options: [string, string][]; change: (value: string) => void;
 }) {
-  return <label>{label}<select value={value} onChange={(e) => change(e.currentTarget.value)}>
-    {options.map(([id, text]) => <option key={id} value={id}>{text}</option>)}</select></label>;
+  if (options.length <= 3) {
+    return <label>{text}<SegmentedControl fullWidth size="md" ariaLabel={text} value={value}
+      options={options.map(([id, name]) => ({ value: id, label: name }))} onChange={change} /></label>;
+  }
+  return <label>{text}<VisualSelect size="md" ariaLabel={text} value={value}
+    options={options.map(([id, name]) => ({ value: id, label: name }))} onChange={change} /></label>;
 }
 
 export function OperationDialog({ kind, doc, fg, bg, cancel, apply }: Buttons & {
@@ -301,61 +437,123 @@ export function OperationDialog({ kind, doc, fg, bg, cancel, apply }: Buttons & 
     scope: "cel", source: fg, color: bg,
   }));
   const patch = (fields: Partial<OperationValues>) => setValues((previous) => ({ ...previous, ...fields }));
-  const number = (fieldLabel: string, field: "a" | "b" | "c", min: number, max: number) =>
-    <NumberField label={fieldLabel} value={values[field]} change={(value) => patch({ [field]: value })} min={min} max={max} />;
-  const select = (fieldLabel: string, field: "mode" | "scope", options: [string, string][]) =>
-    <Options label={fieldLabel} value={values[field]} change={(value) => patch({ [field]: value })} options={options} />;
-  const hex = (fieldLabel: string, field: "source" | "color") => <label>{fieldLabel}<input value={values[field]} required maxLength={9}
-    pattern="#?[a-fA-F0-9]{6}([a-fA-F0-9]{2})?" onChange={(e) => patch({ [field]: e.currentTarget.value })} /></label>;
+  const number = (fieldLabel: string, field: "a" | "b" | "c", min: number, max: number, unit?: string) =>
+    <NumberField label={fieldLabel} unit={unit} value={values[field]} change={(value) => patch({ [field]: value })} min={min} max={max} />;
+  const quickSwatches = [
+    { label: label("前景色", "Foreground"), color: fg },
+    { label: label("背景色", "Background"), color: bg },
+  ];
   const scopes: [string, string][] = [
     ["cel", label("当前 Cel", "Current cel")],
-    ["layer", label("当前图层全帧", "All frames in layer")],
-    ["doc", label("整个工程", "Entire project")],
+    ["layer", label("当前图层全帧", "Layer frames")],
+    ["doc", label("整个工程", "Whole project")],
   ];
+  const scopeControl = (list = scopes) => (
+    <label>{label("作用范围", "Scope")}<SegmentedControl fullWidth size="sm" ariaLabel={label("作用范围", "Scope")}
+      value={values.scope} options={list.map(([id, text]) => ({ value: id, label: text }))} onChange={(scope) => patch({ scope })} /></label>
+  );
+  const opIcons: Record<OperationKind, typeof Sparkles> = {
+    outline: Sparkles, hsv: SlidersHorizontal, contrast: SunMedium, replace: Palette,
+    offset: Repeat2, trim: Scissors, scale: Maximize2, template: Grid2X2, slice: Scissors,
+  };
   let content: ReactNode;
   switch (kind) {
     case "outline":
-      content = <>{select(label("位置", "Placement"), "mode", [
-        ["outer", label("外描边", "Outer outline")],
-        ["inner", label("内描边", "Inner outline")],
-        ["selective-outer", label("自适应外描边", "Selective outer")],
-        ["selective-inner", label("自适应内描边", "Selective inner")],
-      ])}
-        <label>{label("邻域", "Connectivity")}<select value={values.a} onChange={(e) => patch({ a: +e.currentTarget.value })}><option value={4}>{label("4 邻域", "4 neighbors")}</option><option value={8}>{label("8 邻域", "8 neighbors")}</option></select></label>
-        {!values.mode.startsWith("selective") && hex(label("描边颜色", "Outline color"), "color")}{select(label("作用范围", "Scope"), "scope", scopes.slice(0, 2))}</>;
+      content = <>
+        <label>{label("描边位置", "Placement")}<SegmentedControl fullWidth size="md" ariaLabel={label("描边位置", "Placement")}
+          value={values.mode}
+          options={[
+            { value: "outer", label: label("外描边", "Outer"), icon: <OutlinePlacementGlyph mode="outer" /> },
+            { value: "inner", label: label("内描边", "Inner"), icon: <OutlinePlacementGlyph mode="inner" /> },
+            { value: "selective-outer", label: label("自适应外", "Sel-Out"), icon: <OutlinePlacementGlyph mode="selective-outer" /> },
+            { value: "selective-inner", label: label("自适应内", "Sel-In"), icon: <OutlinePlacementGlyph mode="selective-inner" /> },
+          ]}
+          onChange={(mode) => patch({ mode })} /></label>
+        <label>{label("邻域连接", "Connectivity")}<SegmentedControl fullWidth size="md" ariaLabel={label("邻域连接", "Connectivity")}
+          value={String(values.a)}
+          options={[
+            { value: "4", label: label("4 邻域（十字）", "4-neighbor"), icon: <NeighborGlyph count={4} /> },
+            { value: "8", label: label("8 邻域（含斜角）", "8-neighbor"), icon: <NeighborGlyph count={8} /> },
+          ]}
+          onChange={(val) => patch({ a: Number(val) })} /></label>
+        {!values.mode.startsWith("selective") && <ColorChipInput label={label("描边颜色", "Outline color")} value={values.color}
+          quickColors={quickSwatches} onChange={(color) => patch({ color })} />}
+        {scopeControl(scopes.slice(0, 2))}
+      </>;
       break;
     case "hsv":
-      content = <>{number(label("色相（°）", "Hue (°)"), "a", -360, 360)}<div className="two-fields">
-        {number(label("饱和度（%）", "Saturation (%)"), "b", -100, 100)}{number(label("明度（%）", "Value (%)"), "c", -100, 100)}</div>{select(label("作用范围", "Scope"), "scope", scopes)}</>;
+      content = <>
+        <FillSlider label={label("色相", "Hue")} trackStyle="hue" min={-360} max={360} value={values.a}
+          displayValue={`${values.a > 0 ? "+" : ""}${values.a}°`} onChange={(a) => patch({ a })} />
+        <FillSlider label={label("饱和度", "Saturation")} trackStyle="saturation" min={-100} max={100} value={values.b}
+          displayValue={`${values.b > 0 ? "+" : ""}${values.b}%`} onChange={(b) => patch({ b })} />
+        <FillSlider label={label("明度", "Value")} trackStyle="value" min={-100} max={100} value={values.c}
+          displayValue={`${values.c > 0 ? "+" : ""}${values.c}%`} onChange={(c) => patch({ c })} />
+        {scopeControl()}
+      </>;
       break;
     case "contrast":
-      content = <><div className="two-fields">{number(label("亮度", "Brightness"), "a", -255, 255)}{number(label("对比度", "Contrast"), "b", -255, 255)}</div>{select(label("作用范围", "Scope"), "scope", scopes)}</>;
+      content = <>
+        <FillSlider label={label("亮度", "Brightness")} trackStyle="value" min={-255} max={255} value={values.a}
+          displayValue={`${values.a > 0 ? "+" : ""}${values.a}`} onChange={(a) => patch({ a })} />
+        <FillSlider label={label("对比度", "Contrast")} trackStyle="contrast" min={-255} max={255} value={values.b}
+          displayValue={`${values.b > 0 ? "+" : ""}${values.b}`} onChange={(b) => patch({ b })} />
+        {scopeControl()}
+      </>;
       break;
     case "replace":
-      content = <><div className="two-fields">{hex(label("源色", "Source color"), "source")}{hex(label("目标色", "Target color"), "color")}</div>{number(label("容差", "Tolerance"), "a", 0, 255)}
-        {select(label("作用范围", "Scope"), "scope", scopes)}</>;
+      content = <>
+        <div className="two-fields">
+          <ColorChipInput label={label("源色", "Source color")} value={values.source} quickColors={quickSwatches} onChange={(source) => patch({ source })} />
+          <ColorChipInput label={label("目标色", "Target color")} value={values.color} quickColors={quickSwatches} onChange={(color) => patch({ color })} />
+        </div>
+        <FillSlider label={label("色差容差", "Tolerance")} min={0} max={255} value={values.a}
+          displayValue={String(values.a)} onChange={(a) => patch({ a })} />
+        {scopeControl()}
+      </>;
       break;
     case "offset":
-      content = <><div className="two-fields">{number(label("横向偏移（px）", "Horizontal offset (px)"), "a", -MAX_SIDE, MAX_SIDE)}{number(label("纵向偏移（px）", "Vertical offset (px)"), "b", -MAX_SIDE, MAX_SIDE)}</div>
-        {select(label("作用范围", "Scope"), "scope", scopes)}</>;
+      content = <><div className="two-fields">
+        {number(label("横向偏移", "Horizontal offset"), "a", -MAX_SIDE, MAX_SIDE, "px")}
+        {number(label("纵向偏移", "Vertical offset"), "b", -MAX_SIDE, MAX_SIDE, "px")}
+      </div>{scopeControl()}</>;
       break;
     case "trim":
-      content = number(label("保留边距（px）", "Keep margin (px)"), "a", 0, MAX_SIDE);
+      content = number(label("保留边距", "Keep margin"), "a", 0, MAX_SIDE, "px");
       break;
     case "scale":
-      content = <>{select(label("算法", "Algorithm"), "mode", [["nearest", label("最近邻", "Nearest neighbor")], ["e2x", "Scale2x (EPX)"]])}
-        {values.mode !== "e2x" && <div className="two-fields">{number(label("宽度（px）", "Width (px)"), "a", 1, MAX_SIDE)}{number(label("高度（px）", "Height (px)"), "b", 1, MAX_SIDE)}</div>}
-        {values.mode === "e2x" && doc && <p>{doc.width * 2} × {doc.height * 2} px</p>}</>;
+      content = <>
+        <label>{label("缩放算法", "Algorithm")}<SegmentedControl fullWidth size="md" ariaLabel={label("缩放算法", "Algorithm")}
+          value={values.mode}
+          options={[{ value: "nearest", label: label("最近邻", "Nearest") }, { value: "e2x", label: "Scale2x (EPX)" }]}
+          onChange={(mode) => patch({ mode })} /></label>
+        {values.mode !== "e2x" && <div className="two-fields">
+          {number(label("宽度", "Width"), "a", 1, MAX_SIDE, "px")}
+          {number(label("高度", "Height"), "b", 1, MAX_SIDE, "px")}
+        </div>}
+        {values.mode === "e2x" && doc && <AspectPreview width={doc.width * 2} height={doc.height * 2} />}
+      </>;
       break;
     case "template":
-      content = <>{select(label("地形规格", "Autotile layout"), "mode", [["blob16", label("4×4 · 16 格", "4×4 · 16 tiles")], ["blob47", label("3×3 Minimal · 47 格", "3×3 Minimal · 47 tiles")]])}
-        {number(label("瓦片边长（px）", "Tile size (px)"), "a", 1, values.mode === "blob47" ? 128 : 256)}</>;
+      content = <>
+        <label>{label("地形规格", "Autotile layout")}<SegmentedControl fullWidth size="md" ariaLabel={label("地形规格", "Autotile layout")}
+          value={values.mode}
+          options={[
+            { value: "blob16", label: label("4×4 · 16 格", "4×4 · 16 tiles") },
+            { value: "blob47", label: label("3×3 · 47 格", "3×3 · 47 tiles") },
+          ]}
+          onChange={(mode) => patch({ mode })} /></label>
+        {number(label("瓦片边长", "Tile size"), "a", 1, values.mode === "blob47" ? 128 : 256, "px")}
+      </>;
       break;
     case "slice":
-      content = <div className="two-fields">{number(label("单格宽度（px）", "Cell width (px)"), "a", 1, MAX_SIDE)}{number(label("单格高度（px）", "Cell height (px)"), "b", 1, MAX_SIDE)}</div>;
+      content = <div className="two-fields">
+        {number(label("单格宽度", "Cell width"), "a", 1, MAX_SIDE, "px")}
+        {number(label("单格高度", "Cell height"), "b", 1, MAX_SIDE, "px")}
+      </div>;
       break;
   }
-  return <Dialog title={label(...operationLabels[kind])} close={cancel}><form className="dialog-form" onSubmit={(event) => {
+  return <Dialog title={label(...operationLabels[kind])} icon={opIcons[kind]} close={cancel}><form className="dialog-form" onSubmit={(event) => {
     event.preventDefault(); apply(values);
   }}>{content}<FormFooter cancel={cancel} label={kind === "slice" ? label("选择 PNG", "Choose PNG") : kind === "template" ? label("创建模板", "Create template") : label("应用", "Apply")} /></form></Dialog>;
 }
@@ -365,9 +563,11 @@ export function DitherDialog({ cancel, apply, initial }: Buttons & {
 }) {
   const makeMatrix = (size: number) => Array.from({ length: size }, (_, y) => Array.from({ length: size }, (_, x) => (x + y) % 2 === 0));
   const [matrix, setMatrix] = useState(() => initial?.map((row) => [...row]) ?? makeMatrix(4));
-  return <Dialog title={label("自定义抖动矩阵", "Custom dither matrix")} close={cancel}><form className="dialog-form" onSubmit={(event) => { event.preventDefault(); apply(matrix); }}>
-    <label>{label("矩阵尺寸", "Matrix size")}<select value={matrix.length} onChange={(e) => setMatrix(makeMatrix(+e.currentTarget.value))}>
-      <option value={4}>4×4</option><option value={8}>8×8</option></select></label>
+  return <Dialog title={label("自定义抖动矩阵", "Custom dither matrix")} icon={Grid2X2} close={cancel}><form className="dialog-form" onSubmit={(event) => { event.preventDefault(); apply(matrix); }}>
+    <label>{label("矩阵尺寸", "Matrix size")}<SegmentedControl fullWidth size="md" ariaLabel={label("矩阵尺寸", "Matrix size")}
+      value={String(matrix.length)}
+      options={[{ value: "4", label: "4 × 4" }, { value: "8", label: "8 × 8" }]}
+      onChange={(val) => setMatrix(makeMatrix(Number(val)))} /></label>
     <div className="dither-matrix" style={{ gridTemplateColumns: "repeat(" + matrix.length + ", 1fr)" }}>
       {matrix.flatMap((row, y) => row.map((value, x) => <button key={x + ":" + y} type="button"
         aria-label={label("第 " + (y + 1) + " 行第 " + (x + 1) + " 列", `Row ${y + 1}, column ${x + 1}`)} aria-pressed={value}
@@ -490,7 +690,7 @@ export function ColorDialog({ value, title, submitLabel, cancel, apply }: Button
       <input type="range" className="hue-slider" aria-label={label("色相", "Hue")} min={0} max={360} step={0.1} value={picker.hue}
         onChange={(event) => updateColor({ hue: +event.currentTarget.value })} /></label>
     <div className="picker-color-row">
-      <div className="picker-swatch checker checker-dark" aria-hidden><span style={{ background: currentColor }} /></div>
+      <div className="picker-swatch checker checker-slate" aria-hidden><span style={{ background: currentColor }} /></div>
       <label>{label("十六进制色值", "Hex color")}<input autoFocus className="mono" maxLength={9} spellCheck={false} placeholder="#RRGGBB" value={input}
         aria-invalid={canonical === null} onChange={(event) => {
           const next = event.currentTarget.value;
@@ -536,7 +736,7 @@ export function LiveFxDialog({ initial, cancel, apply }: Buttons & {
       return next;
     });
   }
-  return <Dialog title={label("实时图层特效", "Live layer effects")} close={cancel}>
+  return <Dialog title={label("实时图层特效", "Live layer effects")} icon={Sparkles} close={cancel}>
     <form className="dialog-form" onSubmit={(event) => { event.preventDefault(); apply(list); }}>
       <div className="dialog-scroll fx-list">
         {list.map((effect, index) => <fieldset key={effect.id}>
@@ -554,20 +754,26 @@ export function LiveFxDialog({ initial, cancel, apply }: Buttons & {
             </button>
           </div>
           {effect.kind === "outline" ? <div className="fx-fields">
-            <Options label={label("着色", "Coloring")} value={effect.mode} options={[["solid", label("单色", "Solid")], ["selOut", "Sel-out"]]}
-              change={(mode) => change(index, { ...effect, mode: mode as typeof effect.mode })} />
-            <Options label={label("邻域", "Connectivity")} value={String(effect.connectivity)} options={[["4", "4"], ["8", "8"]]}
-              change={(value) => change(index, { ...effect, connectivity: Number(value) as 4 | 8 })} />
-            <Options label={label("厚度", "Thickness")} value={String(effect.thickness)} options={[["1", "1 px"], ["2", "2 px"]]}
-              change={(value) => change(index, { ...effect, thickness: Number(value) as 1 | 2 })} />
+            <SegmentedControl size="sm" ariaLabel={label("着色", "Coloring")} value={effect.mode}
+              options={[{ value: "solid", label: label("单色", "Solid") }, { value: "selOut", label: "Sel-out" }]}
+              onChange={(mode) => change(index, { ...effect, mode: mode as typeof effect.mode })} />
+            <SegmentedControl size="sm" ariaLabel={label("邻域", "Connectivity")} value={String(effect.connectivity)}
+              options={[
+                { value: "4", label: "4", icon: <NeighborGlyph count={4} /> },
+                { value: "8", label: "8", icon: <NeighborGlyph count={8} /> },
+              ]}
+              onChange={(value) => change(index, { ...effect, connectivity: Number(value) as 4 | 8 })} />
+            <SegmentedControl size="sm" ariaLabel={label("厚度", "Thickness")} value={String(effect.thickness)}
+              options={[{ value: "1", label: "1 px" }, { value: "2", label: "2 px" }]}
+              onChange={(value) => change(index, { ...effect, thickness: Number(value) as 1 | 2 })} />
             <Check label={label("内描边", "Inner outline")} checked={effect.inner} change={(inner) => change(index, { ...effect, inner })} />
-          </div> : <div className="fx-fields">
-            {effect.kind === "dropShadow" && <>
-              <NumberField label="X" value={effect.offsetX} min={-16} max={16} change={(offsetX) => change(index, { ...effect, offsetX })} />
-              <NumberField label="Y" value={effect.offsetY} min={-16} max={16} change={(offsetY) => change(index, { ...effect, offsetY })} />
-            </>}
-            <NumberField label={label("不透明度", "Opacity")} value={effect.opacity} min={0} max={100}
-              change={(opacity) => change(index, { ...effect, opacity })} />
+          </div> : <div className="fx-fields" style={{ display: "grid", gap: 6 }}>
+            {effect.kind === "dropShadow" && <div className="two-fields">
+              <NumberField label="X" unit="px" value={effect.offsetX} min={-16} max={16} change={(offsetX) => change(index, { ...effect, offsetX })} />
+              <NumberField label="Y" unit="px" value={effect.offsetY} min={-16} max={16} change={(offsetY) => change(index, { ...effect, offsetY })} />
+            </div>}
+            <FillSlider label={label("不透明度", "Opacity")} value={effect.opacity} min={0} max={100} displayValue={`${effect.opacity}%`}
+              onChange={(opacity) => change(index, { ...effect, opacity })} />
           </div>}
         </fieldset>)}
       </div>
@@ -696,7 +902,7 @@ export function PixelateDialog({ palette, cancel, apply }: Buttons & {
     }, 50);
     return () => clearTimeout(timer);
   }, [source, w, h, sampling, usePalette, palette, colors, strength]);
-  return <Dialog title={label("概念图智能像素化", "Pixelate concept image")} close={cancel}>
+  return <Dialog title={label("概念图智能像素化", "Pixelate concept image")} icon={Wand2} close={cancel}>
     <form className="dialog-form" onSubmit={(event) => {
       event.preventDefault();
       if (source && preview && preview.w === w && preview.h === h) apply(preview.pixels, w, h, source.name);
@@ -715,16 +921,18 @@ export function PixelateDialog({ palette, cancel, apply }: Buttons & {
           }).catch((error) => { if (request === sourceRef.current) setError(String(error)); });
         }} /></label>
       <div className="two-fields">
-        <NumberField label={label("目标宽度", "Target width")} min={1} max={MAX_SIDE} value={w} change={setW} />
-        <NumberField label={label("目标高度", "Target height")} min={1} max={MAX_SIDE} value={h} change={setH} />
-        <Options label={label("采样", "Sampling")} value={sampling} options={[
-          ["dominant", label("区域主色", "Dominant color")], ["center", label("中心像素", "Center pixel")],
-        ]} change={(value) => setSampling(value as typeof sampling)} />
-        <NumberField label={label("抖动百分比", "Dither percentage")} min={0} max={100} value={strength} change={setStrength} />
-        <Check label={label("使用工程调色板", "Use project palette")} checked={usePalette} change={setUsePalette} />
-        {!usePalette && <NumberField label={label("自动色数", "Automatic colors")} min={8} max={64} value={colors} change={setColors} />}
+        <NumberField label={label("目标宽度", "Target width")} unit="px" min={1} max={MAX_SIDE} value={w} change={setW} />
+        <NumberField label={label("目标高度", "Target height")} unit="px" min={1} max={MAX_SIDE} value={h} change={setH} />
       </div>
-      {preview && <div className="dialog-art checker checker-dark">
+      <Options label={label("采样方式", "Sampling")} value={sampling} options={[
+        ["dominant", label("区域主色", "Dominant color")], ["center", label("中心像素", "Center pixel")],
+      ]} change={(value) => setSampling(value as typeof sampling)} />
+      <FillSlider label={label("抖动强度", "Dither strength")} min={0} max={100} value={strength} displayValue={`${strength}%`} onChange={setStrength} />
+      <div className="two-fields" style={{ alignItems: "center" }}>
+        <Check label={label("使用工程调色板", "Use project palette")} checked={usePalette} change={setUsePalette} />
+        {!usePalette && <NumberField label={label("自动色数", "Auto colors")} min={8} max={64} value={colors} change={setColors} />}
+      </div>
+      {preview && <div className="dialog-art checker checker-slate">
         <Artwork width={preview.w} height={preview.h} pixels={preview.pixels} label={label("像素化预览", "Pixelation preview")} maxSide={150} />
       </div>}
       {error && <output role="alert" className="field-error">{error}</output>}
@@ -789,24 +997,28 @@ export function PixelTextDialog({ fg, bg, cancel, apply }: Buttons & {
     try { return { raster: font === "system" ? systemPixelText(text, options) : rasterizePixelText(text, { ...options, font }) }; }
     catch (error) { return { error: String(error) }; }
   }, [text, font, size, spacing, align, fg, bg, outline, shadow]);
-  return <Dialog title={label("像素文字", "Pixel text")} close={cancel}>
+  return <Dialog title={label("像素文字", "Pixel text")} icon={Type} close={cancel}>
     <form className="dialog-form" onSubmit={(event) => { event.preventDefault(); if (preview.raster) apply(preview.raster); }}>
       <label>{label("文字", "Text")}<textarea autoFocus rows={3} maxLength={256} value={text} onChange={(event) => setText(event.currentTarget.value)} /></label>
       <div className="two-fields">
         <Options label={label("字体", "Font")} value={font} options={[
-          ["mini5x7", "Mini 5×7"], ["arcade8x8", "Arcade 8×8"], ["system", label("系统点阵（中英）", "System bitmap (CJK)")],
+          ["mini5x7", "Mini 5×7"], ["arcade8x8", "Arcade 8×8"], ["system", label("系统点阵", "System CJK")],
         ]} change={(value) => setFont(value as TextFont)} />
-        <Options label={label("对齐", "Alignment")} value={align} options={[
-          ["left", label("居左", "Left")], ["center", label("居中", "Center")], ["right", label("居右", "Right")],
-        ]} change={(value) => setAlign(value as typeof align)} />
-        <NumberField label={label("放大", "Scale")} min={1} max={4} value={size} change={setSize} />
-        <NumberField label={label("字距", "Spacing")} min={0} max={16} value={spacing} change={setSpacing} />
+        <label>{label("对齐", "Alignment")}<SegmentedControl fullWidth size="md" ariaLabel={label("对齐", "Alignment")} value={align}
+          options={[
+            { value: "left", icon: <AlignLeft size={14} />, title: label("居左", "Left") },
+            { value: "center", icon: <AlignCenter size={14} />, title: label("居中", "Center") },
+            { value: "right", icon: <AlignRight size={14} />, title: label("居右", "Right") },
+          ]}
+          onChange={(value) => setAlign(value as typeof align)} /></label>
+        <NumberField label={label("放大", "Scale")} unit="×" min={1} max={4} value={size} change={setSize} />
+        <NumberField label={label("字距", "Spacing")} unit="px" min={0} max={16} value={spacing} change={setSpacing} />
       </div>
       <div className="check-row">
         <Check label={label("背景色描边", "Outline in background color")} checked={outline} change={setOutline} />
         <Check label={label("投影", "Shadow")} checked={shadow} change={setShadow} />
       </div>
-      {preview.raster && <div className="dialog-art checker checker-dark"><Artwork width={preview.raster.w} height={preview.raster.h}
+      {preview.raster && <div className="dialog-art checker checker-slate"><Artwork width={preview.raster.w} height={preview.raster.h}
         pixels={preview.raster.pixels} maxSide={256} /></div>}
       {preview.error && <output role="alert" className="field-error">{preview.error}</output>}
       <FormFooter cancel={cancel} disabled={!preview.raster} />

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent, ReactNode } from "react";
-import { Grid2X2, Layers3, Sun } from "lucide-react";
+import { Flame, Grid2X2, Layers3, Moon, Sliders, Sun, Zap } from "lucide-react";
 import { isLayerEffectivelyLocked } from "../core/layers/tree";
 import { FLAT_NORMAL_COLOR, normalRgbToHex } from "../core/normal/encoding";
 import { DEFAULT_NORMAL_GENERATION, generateNormalMap } from "../core/normal/generator";
@@ -27,6 +27,8 @@ import { AutoTileSandbox } from "./AutoTileSandbox";
 import { NormalBallPicker } from "./NormalBallPicker";
 import { TilemapPalette } from "./TilemapPalette";
 import type { TilemapPaletteProps } from "./TilemapPalette";
+import { FillSlider, ScrubNumber, SegmentedControl, ToggleSwitch, VisualSelect } from "./ui/Controls";
+import type { VisualSelectOption } from "./ui/Controls";
 
 /** Transient settings kept by the host per document tab. */
 export type TileLightView = {
@@ -74,46 +76,26 @@ export function createTileLightView(width: number, height: number): TileLightVie
 }
 
 const rows: CSSProperties = { display: "grid", gap: 8 };
-const row: CSSProperties = { display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" };
+const row: CSSProperties = { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", minHeight: 24 };
 const columns: CSSProperties = { display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 5 };
-const inputStyle: CSSProperties = {
-  minWidth: 0, border: "1px solid var(--rule)", borderRadius: 4,
-  background: "var(--well)", color: "var(--text)", padding: "2px 4px",
-};
 
 function Check({ label, checked, onChange, disabled = false }: {
   label: string; checked: boolean; onChange: (value: boolean) => void; disabled?: boolean;
 }) {
-  return <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-    <input type="checkbox" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)}
-      style={{ accentColor: "var(--accent)" }} />
-    {label}
-  </label>;
+  return <ToggleSwitch label={label} checked={checked} disabled={disabled} onChange={onChange} />;
 }
 
 function NumberField({ label, value, min, max, onChange }: {
   label: string; value: number; min: number; max: number; onChange: (value: number) => void;
 }) {
-  return <label style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", gap: 4, alignItems: "center" }}>
-    {label}
-    <input type="number" value={value} min={min} max={max} style={inputStyle}
-      onChange={(event) => {
-        const next = event.target.valueAsNumber;
-        if (Number.isFinite(next)) onChange(Math.min(max, Math.max(min, Math.round(next))));
-      }} />
-  </label>;
+  return <ScrubNumber compact label={label} ariaLabel={label} value={value} min={min} max={max} onChange={onChange} />;
 }
 
 function Slider({ label, value, min, max, step, text, onChange, disabled }: {
   label: string; value: number; min: number; max: number; step: number; text: string;
   onChange: (value: number) => void; disabled?: boolean;
 }) {
-  return <label style={{ display: "grid", gap: 6, alignItems: "center", gridTemplateColumns: "auto minmax(0, 1fr) 4.2em" }}>
-    {label}
-    <input type="range" value={value} min={min} max={max} step={step} disabled={disabled}
-      onChange={(event) => onChange(event.target.valueAsNumber)} style={{ width: "100%" }} />
-    <output className="mono" style={{ textAlign: "right", color: "var(--muted)" }}>{text}</output>
-  </label>;
+  return <FillSlider label={label} value={value} min={min} max={max} step={step} displayValue={text} disabled={disabled} onChange={onChange} />;
 }
 
 function Card({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) {
@@ -216,16 +198,13 @@ export function TileWorkshopPanel({
     </Card>
 
     <Card icon={<Layers3 aria-hidden="true" />} title={uiLabel("Auto-Tile 沙盒", "Auto-Tile Sandbox")}>
-      <label style={row}>
-        {uiLabel("模式", "Mode")}
-        <select value={mode} style={inputStyle} onChange={(event) => updateTile({
-          autoTileMode: event.target.value as AutoTileMode,
-        })}>
-          <option value="none">{uiLabel("无", "None")}</option>
-          <option value="blob16">{uiLabel("16 格 · 4-bit", "16-tile · 4-bit")}</option>
-          <option value="blob47">{uiLabel("47 格 · 3×3 Minimal", "47-tile · 3×3 Minimal")}</option>
-        </select>
-      </label>
+      <SegmentedControl fullWidth size="xs" ariaLabel={uiLabel("Auto-Tile 模式", "Auto-Tile mode")} value={mode}
+        options={[
+          { value: "none", label: uiLabel("无", "None") },
+          { value: "blob16", label: "16 格" },
+          { value: "blob47", label: "47 格" },
+        ]}
+        onChange={(autoTileMode) => updateTile({ autoTileMode })} />
       {mode !== "none" && <>
         <div style={row}>
           <button className="secondary" type="button" disabled={!canCreateTemplate}
@@ -261,15 +240,21 @@ function LegacyLightingPanel({
           onChange={(normalEditing) => updateView({ normalEditing })} />
       </div>
       {normalEnabled && <>
-        <label style={row}>
-          {uiLabel("轮廓", "Profile")}
-          <select value={generation.profile} style={inputStyle}
-            onChange={(event) => updateGeneration({ profile: event.target.value as NormalProfile })}>
-            <option value="smooth">{uiLabel("平滑", "Smooth")}</option>
-            <option value="bevel">{uiLabel("斜角", "Bevel")}</option>
-            <option value="pillow">{uiLabel("鼓起", "Pillow")}</option>
-          </select>
-        </label>
+        <div style={{ display: "grid", gap: 4 }}>
+          <span className="pp-section-caption">{uiLabel("轮廓", "Profile")}</span>
+          <SegmentedControl
+            fullWidth
+            size="sm"
+            ariaLabel={uiLabel("轮廓", "Profile")}
+            value={generation.profile}
+            options={[
+              { value: "smooth", label: uiLabel("平滑", "Smooth") },
+              { value: "bevel", label: uiLabel("斜角", "Bevel") },
+              { value: "pillow", label: uiLabel("鼓起", "Pillow") },
+            ]}
+            onChange={(profile) => updateGeneration({ profile })}
+          />
+        </div>
         <Slider label={uiLabel("斜角宽度", "Bevel width")} value={generation.bevelWidth} min={1} max={16} step={1}
           text={generation.bevelWidth + " px"} onChange={(bevelWidth) => updateGeneration({ bevelWidth })} />
         <Slider label={uiLabel("凹凸强度", "Bump strength")} value={generation.strength} min={0.1} max={2} step={0.1}
@@ -467,19 +452,36 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
   }
 
   return <Card icon={<Sun aria-hidden="true" />} title={uiLabel("2D PBR 材质", "2D PBR Materials")}>
-    <div style={row} role="group" aria-label={uiLabel("材质通道", "Material channels")}>
-      {materialChannels.map(([id, zh, en]) => <button key={id} type="button" aria-pressed={channel === id}
-        disabled={id !== "diffuse" && !canBake} onClick={() => updateView({ channel: id })}>{uiLabel(zh, en)}</button>)}
-    </div>
-    {material && <Check label={uiLabel("启用通道", "Enable channel")} checked={materialChannelEnabled(doc, material)} disabled={!canBake}
-      onChange={(value) => commit(uiLabel("切换材质通道", "Toggle material channel"), () => setMaterialChannelEnabled(doc, material, value))} />}
+    <SegmentedControl
+      fullWidth
+      size="sm"
+      ariaLabel={uiLabel("材质通道", "Material channels")}
+      value={channel}
+      options={materialChannels.map(([id, zh, en]) => ({
+        value: id,
+        label: uiLabel(zh, en),
+        disabled: id !== "diffuse" && !canBake,
+      }))}
+      onChange={(next) => updateView({ channel: next })}
+    />
+    {material && <div style={row}><Check label={uiLabel("启用通道", "Enable channel")} checked={materialChannelEnabled(doc, material)} disabled={!canBake}
+      onChange={(value) => commit(uiLabel("切换材质通道", "Toggle material channel"), () => setMaterialChannelEnabled(doc, material, value))} /></div>}
     {channel === "normal" && <>
-      <label style={row}>{uiLabel("轮廓", "Profile")}
-        <select value={generation.profile} style={inputStyle}
-          onChange={(event) => updateGeneration({ profile: event.target.value as NormalProfile })}>
-          <option value="smooth">{uiLabel("平滑", "Smooth")}</option><option value="bevel">{uiLabel("斜角", "Bevel")}</option><option value="pillow">{uiLabel("鼓起", "Pillow")}</option>
-        </select>
-      </label>
+      <div style={{ display: "grid", gap: 4 }}>
+        <span className="pp-section-caption">{uiLabel("轮廓", "Profile")}</span>
+        <SegmentedControl
+          fullWidth
+          size="sm"
+          ariaLabel={uiLabel("轮廓", "Profile")}
+          value={generation.profile}
+          options={[
+            { value: "smooth", label: uiLabel("平滑", "Smooth") },
+            { value: "bevel", label: uiLabel("斜角", "Bevel") },
+            { value: "pillow", label: uiLabel("鼓起", "Pillow") },
+          ]}
+          onChange={(profile) => updateGeneration({ profile })}
+        />
+      </div>
       <Slider label={uiLabel("斜角宽度", "Bevel width")} value={generation.bevelWidth} min={1} max={16} step={1} text={generation.bevelWidth + " px"}
         onChange={(bevelWidth) => updateGeneration({ bevelWidth })} />
       <Slider label={uiLabel("凹凸强度", "Bump strength")} value={generation.strength} min={0.1} max={2} step={0.1} text={generation.strength.toFixed(1)}
@@ -515,27 +517,42 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
       <button type="button" disabled={!canBake || emissionColors.length === 0}
         onClick={() => commit(uiLabel("从调色板提取全帧自发光", "Extract emission from palette"), () => extractEmissionByColors(doc, emissionColors))}>{uiLabel("提取选中色到全帧", "Extract selected colors")}</button>
     </>}
-    {channel === "specular" && <div style={row} role="group" aria-label={uiLabel("高光与光滑度画笔", "Specular & smoothness brush")}>
-      {(Object.keys(SPECULAR_PRESETS) as SpecularPreset[]).map((preset) => <button key={preset} type="button"
-        title={uiLabel("高光 " + SPECULAR_PRESETS[preset][0] + " / 光滑度 " + SPECULAR_PRESETS[preset][1], `Specular ${SPECULAR_PRESETS[preset][0]} / Smoothness ${SPECULAR_PRESETS[preset][1]}`)}
-        aria-pressed={view.specularPreset === preset} onClick={() => updateView({ specularPreset: preset })}>
-        {uiLabel(specularNames[preset][0], specularNames[preset][1])}
-      </button>)}
-    </div>}
+    {channel === "specular" && <SegmentedControl
+      fullWidth
+      size="sm"
+      ariaLabel={uiLabel("高光与光滑度画笔", "Specular & smoothness brush")}
+      value={view.specularPreset}
+      options={(Object.keys(SPECULAR_PRESETS) as SpecularPreset[]).map((preset) => ({
+        value: preset,
+        label: uiLabel(specularNames[preset][0], specularNames[preset][1]),
+        title: uiLabel("高光 " + SPECULAR_PRESETS[preset][0] + " / 光滑度 " + SPECULAR_PRESETS[preset][1], `Specular ${SPECULAR_PRESETS[preset][0]} / Smoothness ${SPECULAR_PRESETS[preset][1]}`),
+      }))}
+      onChange={(specularPreset) => updateView({ specularPreset })}
+    />}
     {error && <div role="alert">{error}</div>}
     <div style={row}>
       <Check label={uiLabel("光照预览", "Lighting preview")} disabled={!canPreview} checked={view.previewLighting && canPreview}
         onChange={(previewLighting) => updateView({ previewLighting })} />
-      <select aria-label={uiLabel("光照情景", "Lighting preset")} value={view.preset} style={inputStyle} onChange={(event) => {
-        const preset = event.target.value as PbrPreset | "";
-        if (preset) {
-          setSelectedLight(0);
-          updateView({ preset, scene: { ...createPbrScene(preset, width, height), invertY: scene.invertY } });
-        }
-      }}>
-        <option value="" disabled>{uiLabel("自定义", "Custom")}</option>
-        {scenery.map(([preset, zh, en]) => <option key={preset} value={preset}>{uiLabel(zh, en)}</option>)}
-      </select>
+      <VisualSelect
+        size="xs"
+        align="right"
+        ariaLabel={uiLabel("光照情景", "Lighting preset")}
+        value={view.preset}
+        options={[
+          { value: "", label: uiLabel("自定义", "Custom"), icon: <Sliders size={13} />, disabled: true },
+          ...scenery.map(([preset, zh, en]): VisualSelectOption<PbrPreset | ""> => ({
+            value: preset,
+            label: uiLabel(zh, en),
+            icon: preset === "daylight" ? <Sun size={13} /> : preset === "dungeonTorch" ? <Flame size={13} /> : preset === "moonlight" ? <Moon size={13} /> : <Zap size={13} />,
+          })),
+        ]}
+        onChange={(preset) => {
+          if (preset) {
+            setSelectedLight(0);
+            updateView({ preset, scene: { ...createPbrScene(preset, width, height), invertY: scene.invertY } });
+          }
+        }}
+      />
     </div>
     {rendered && <>
       <LightingViewport frame={rendered} width={width} height={height} scene={scene} selected={selected}

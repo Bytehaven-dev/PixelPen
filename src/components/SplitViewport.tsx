@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { PointerEvent } from "react";
-import { Crosshair, X } from "lucide-react";
+import { Contrast, Crosshair, Eye, Sun, X } from "lucide-react";
+import { SegmentedControl, VisualSelect } from "./ui/Controls";
 import type { Locale } from "../core/settings";
 import type { Pixels, Point } from "../core/types";
 import type { SplitView } from "../core/workspace";
@@ -122,24 +123,36 @@ export function SplitViewport({
     close();
   }}>
     <header className="pp-split-toolbar">
-      <div className="pp-zoom" role="group" aria-label={english ? "Auxiliary zoom" : "辅助视口缩放"}>
-        {ZOOM_LEVELS.map((level) => <button type="button" key={level ?? "fit"} aria-pressed={zoom === level}
-          onClick={() => onViewChange({ ...view, viewport: { zoom: level, pan: level === null ? ORIGIN : pan } })}>
-          {level === null ? (english ? "Fit" : "适应") : `${level}×`}
-        </button>)}
-      </div>
-      <select className="pp-split-mode" aria-label={english ? "Auxiliary view mode" : "辅助视口检视模式"} value={mode}
-        onChange={(event) => onViewChange({ ...view,
-          valueCheck: event.currentTarget.value === "value", lightingPreview: event.currentTarget.value === "pbr",
-        })}>
-        <option value="normal">{english ? "Normal" : "正常"}</option>
-        <option value="value">{english ? "Grayscale" : "灰度明度"}</option>
-        <option value="pbr">{english ? "PBR lighting" : "PBR 打光"}</option>
-      </select>
-      <button type="button" className="pp-icon" onClick={() => movePan(ORIGIN)} title={centerLabel} aria-label={centerLabel}>
+      <SegmentedControl
+        size="xs"
+        ariaLabel={english ? "Auxiliary zoom" : "辅助视口缩放"}
+        value={zoom === null ? "fit" : String(zoom)}
+        options={ZOOM_LEVELS.map((level) => ({
+          value: level === null ? "fit" : String(level),
+          label: level === null ? (english ? "Fit" : "适应") : `${level}×`,
+        }))}
+        onChange={(val) => {
+          const level = val === "fit" ? null : (Number(val) as 1 | 2 | 4);
+          onViewChange({ ...view, viewport: { zoom: level, pan: level === null ? ORIGIN : pan } });
+        }}
+      />
+      <VisualSelect
+        size="xs"
+        align="right"
+        className="pp-split-mode"
+        ariaLabel={english ? "Auxiliary view mode" : "辅助视口检视模式"}
+        value={mode}
+        options={[
+          { value: "normal", label: english ? "Normal" : "正常", icon: <Eye size={13} /> },
+          { value: "value", label: english ? "Grayscale" : "灰度明度", icon: <Contrast size={13} /> },
+          { value: "pbr", label: english ? "PBR lighting" : "PBR 打光", icon: <Sun size={13} /> },
+        ]}
+        onChange={(next) => onViewChange({ ...view, valueCheck: next === "value", lightingPreview: next === "pbr" })}
+      />
+      <button type="button" className="pp-icon" onClick={() => movePan(ORIGIN)} data-tip={centerLabel} aria-label={centerLabel}>
         <Crosshair aria-hidden="true" />
       </button>
-      <button type="button" className="pp-icon" onClick={close} title={closeLabel} aria-label={closeLabel}>
+      <button type="button" className="pp-icon" onClick={close} data-tip={closeLabel} aria-label={closeLabel}>
         <X aria-hidden="true" />
       </button>
     </header>
@@ -167,7 +180,7 @@ export function SplitViewport({
         const step = event.shiftKey ? 64 : 16;
         movePan({ x: pan.x + direction.x * step, y: pan.y + direction.y * step });
       }}>
-      {validSize && <canvas ref={canvas} className="pp-split-canvas checker checker-dark" width={width} height={height}
+      {validSize && <canvas ref={canvas} className="pp-split-canvas checker checker-slate" width={width} height={height}
         aria-label={english ? "Composited frame" : "合成帧"} role="img" style={{
           width: width * scale, height: height * scale,
           left: Math.round((size.width - width * scale) / 2 + pan.x),

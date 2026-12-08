@@ -37,6 +37,25 @@ pub enum ThemeChecker {
     Slate,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ControlBarPosition {
+    Top,
+    #[default]
+    Bottom,
+    Left,
+    Right,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentFile {
@@ -76,6 +95,10 @@ pub struct Settings {
     pub custom_keymap: BTreeMap<String, String>,
     pub default_canvas: DefaultCanvas,
     pub theme_checker: ThemeChecker,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub control_bar_position: ControlBarPosition,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
 }
@@ -89,6 +112,8 @@ impl Default for Settings {
             custom_keymap: BTreeMap::new(),
             default_canvas: DefaultCanvas::default(),
             theme_checker: ThemeChecker::default(),
+            theme_mode: ThemeMode::default(),
+            control_bar_position: ControlBarPosition::default(),
             auto_check_updates: true,
         }
     }
@@ -211,6 +236,8 @@ mod tests {
         let mut settings = Settings {
             locale: Locale::EnUs,
             theme_checker: ThemeChecker::Dark,
+            theme_mode: ThemeMode::Light,
+            control_bar_position: ControlBarPosition::Right,
             recovery_interval_sec: 0,
             auto_check_updates: false,
             default_canvas: DefaultCanvas {
@@ -274,6 +301,8 @@ mod tests {
         let legacy = read(&path).unwrap();
         assert_eq!(legacy.locale, Locale::EnUs);
         assert_eq!(legacy.theme_checker, ThemeChecker::Dark);
+        assert_eq!(legacy.theme_mode, ThemeMode::Dark);
+        assert_eq!(legacy.control_bar_position, ControlBarPosition::Bottom);
         assert!(legacy.auto_check_updates);
     }
 }

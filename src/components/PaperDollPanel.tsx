@@ -1,5 +1,7 @@
 import { useId, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Download, Shuffle } from "lucide-react";
+import { Download, Layers, Palette, Shuffle, Sparkles } from "lucide-react";
+import { CollapseChevron, CollapsibleSection, VisualSelect } from "./ui/Controls";
+import type { VisualSelectOption } from "./ui/Controls";
 import { applyOutfitPreset, captureOutfitPreset, randomizeOutfit, selectSlotItem } from "../core/layers/slots";
 import { groupLayersByParent, topVisibleLayer } from "../core/layers/tree";
 import type { Locale } from "../core/settings";
@@ -59,42 +61,60 @@ export function PaperDollPanel({
   }}>
     <button ref={heading} type="button" className="pp-picker-heading" aria-expanded={!collapsed} aria-controls={id}
       onClick={() => onCollapsedChange(!collapsed)}>
-      {collapsed ? <ChevronRight aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}{title}
+      <CollapseChevron open={!collapsed} size={14} />{title}
     </button>
-    <div className="pp-paper-body" id={id} hidden={collapsed}>
+    <CollapsibleSection id={id} open={!collapsed}>
+      <div className="pp-paper-body">
       {!slots.length && <p className="pp-muted">{english ? "No equipment slots in this project" : "当前工程没有装备槽"}</p>}
       {slots.length > 0 && <div className="pp-slot-list" role="group" aria-label={english ? "Equipment slots" : "装备槽"}>
         {slots.map((slot) => {
           const items = children.get(slot.id) ?? [];
           const active = topVisibleLayer(items)?.id ?? "";
           return <label key={slot.id} className="pp-field pp-slot">
-            <span className="pp-ellipsis" title={slot.name}>{slot.name}</span>
-            <select value={active} disabled={items.length === 0} onChange={(event) => {
-              const updated = selectSlotItem(doc, slot.id, event.currentTarget.value || null);
-              if (updated !== doc) onChange({ doc: updated, variantId, action: "selectSlotItem" });
-            }}>
-              <option value="">{english ? "Empty" : "空槽"}</option>
-              {[...items].reverse().map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-            </select>
+            <span className="pp-ellipsis" data-tip={slot.name}>{slot.name}</span>
+            <VisualSelect
+              size="sm"
+              ariaLabel={slot.name}
+              value={active}
+              disabled={items.length === 0}
+              options={[
+                { value: "", label: english ? "Empty" : "空槽" },
+                ...[...items].reverse().map((item): VisualSelectOption<string> => ({ value: item.id, label: item.name, icon: <Layers size={13} /> })),
+              ]}
+              onChange={(val) => {
+                const updated = selectSlotItem(doc, slot.id, val || null);
+                if (updated !== doc) onChange({ doc: updated, variantId, action: "selectSlotItem" });
+              }}
+            />
           </label>;
         })}
       </div>}
       {doc.paletteVariants.length > 0 && <label className="pp-field">
         {english ? "Palette variant" : "换色方案"}
-        <select value={doc.paletteVariants.some((variant) => variant.id === variantId) ? variantId! : ""}
-          onChange={(event) => onChange({ doc, variantId: event.currentTarget.value || null, action: "selectVariant" })}>
-          <option value="">{english ? "Original palette" : "原始色板"}</option>
-          {doc.paletteVariants.map((variant) => <option key={variant.id} value={variant.id}>{variant.name}</option>)}
-        </select>
+        <VisualSelect
+          size="sm"
+          ariaLabel={english ? "Palette variant" : "换色方案"}
+          value={doc.paletteVariants.some((variant) => variant.id === variantId) ? variantId! : ""}
+          options={[
+            { value: "", label: english ? "Original palette" : "原始色板", icon: <Palette size={13} /> },
+            ...doc.paletteVariants.map((variant): VisualSelectOption<string> => ({ value: variant.id, label: variant.name, icon: <Palette size={13} /> })),
+          ]}
+          onChange={(val) => onChange({ doc, variantId: val || null, action: "selectVariant" })}
+        />
       </label>}
       <fieldset className="pp-fieldset pp-outfits">
         <legend>{english ? "Outfit presets" : "套装预设"}</legend>
         <div className="pp-outfit-row">
-          <select aria-label={english ? "Outfit preset" : "选择套装预设"} value={currentPreset}
-            onChange={(event) => setPresetId(event.currentTarget.value)}>
-            <option value="">{english ? "Choose outfit" : "选择套装"}</option>
-            {presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
-          </select>
+          <VisualSelect
+            size="sm"
+            ariaLabel={english ? "Outfit preset" : "选择套装预设"}
+            value={currentPreset}
+            options={[
+              { value: "", label: english ? "Choose outfit" : "选择套装", icon: <Sparkles size={13} /> },
+              ...presets.map((preset): VisualSelectOption<string> => ({ value: preset.id, label: preset.name, icon: <Sparkles size={13} /> })),
+            ]}
+            onChange={setPresetId}
+          />
           <button type="button" className="pp-button" disabled={!currentPreset} onClick={applyPreset}>
             {english ? "Apply" : "应用"}
           </button>
@@ -120,7 +140,8 @@ export function PaperDollPanel({
           <Download aria-hidden="true" />{english ? "Export outfits" : "纸娃娃导出"}
         </button>
       </div>
-    </div>
+      </div>
+    </CollapsibleSection>
   </section>;
 }
 

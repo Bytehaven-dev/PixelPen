@@ -26,6 +26,29 @@ export type SavedSnapshot = { path?: string | null; revision: number };
 export const createWorkspace = (): WorkspaceState => ({ tabs: [], activeTabId: null });
 export const isTabDirty = (tab: DocTab): boolean => tab.revision !== tab.savedRevision;
 
+/** Return a non-colliding display name (e.g. `XXX` -> `XXX-1`, `XXX-2`, ...). */
+export function uniqueDocumentName(desired: string, existingNames: Iterable<string>): string {
+  const base = desired.trim() || "未命名精灵";
+  const taken = new Set<string>();
+  for (const name of existingNames) taken.add(name.trim());
+  if (!taken.has(base)) return base;
+  let suffix = 1;
+  while (taken.has(`${base}-${suffix}`)) suffix++;
+  return `${base}-${suffix}`;
+}
+
+/** Reorder a tab from `fromIndex` into insertion gap `toSlot` (0..tabs.length). */
+export function reorderTab(state: WorkspaceState, fromIndex: number, toSlot: number): WorkspaceState {
+  const count = state.tabs.length;
+  if (fromIndex < 0 || fromIndex >= count || toSlot < 0 || toSlot > count) return state;
+  if (toSlot === fromIndex || toSlot === fromIndex + 1) return state;
+  const targetIndex = toSlot > fromIndex ? toSlot - 1 : toSlot;
+  const tabs = [...state.tabs];
+  const [moved] = tabs.splice(fromIndex, 1);
+  tabs.splice(targetIndex, 0, moved);
+  return { ...state, tabs };
+}
+
 function updateTab(state: WorkspaceState, id: DocId, update: (tab: DocTab) => DocTab): WorkspaceState {
   const index = state.tabs.findIndex((tab) => tab.id === id);
   if (index === -1) return state;
@@ -98,4 +121,4 @@ export function markSaved(state: WorkspaceState, id: DocId, snapshot: SavedSnaps
   });
 }
 
-export const WorkspaceManager = { createWorkspace, openTab, closeTab, switchTab, setTabView, setTabSnapshot, markDirty, markSaved, isTabDirty };
+export const WorkspaceManager = { createWorkspace, openTab, closeTab, switchTab, reorderTab, uniqueDocumentName, setTabView, setTabSnapshot, markDirty, markSaved, isTabDirty };

@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, X } from "lucide-react";
+import { ToggleSwitch } from "./ui/Controls";
 import type { MacroDef, MacroStep } from "../core/bridge";
 import type { Locale } from "../core/settings";
 import "./panels.css";
@@ -177,7 +178,7 @@ export function MacroDialog({
     onCancel={(event) => { event.preventDefault(); onClose(); }}>
     <div className="pp-panel-head">
       <h2 id={id}>{title}</h2>
-      <button type="button" className="pp-icon" aria-label={closeLabel} title={closeLabel} onClick={onClose}>
+      <button type="button" className="pp-icon" aria-label={closeLabel} data-tip={closeLabel} onClick={onClose}>
         <X aria-hidden="true" />
       </button>
     </div>
@@ -189,14 +190,15 @@ export function MacroDialog({
         const label = names[step.kind];
         const details = stepDetails(step, english);
         return <li key={id} className="pp-macro-step">
-          <label>
-            <input type="checkbox" checked={enabled} disabled={busy}
-              onChange={(event) => {
-                const enabled = event.currentTarget.checked;
-                onDraftChange({ ...draft, steps: draft.steps.map((row) => row.id === id ? { ...row, enabled } : row) });
-              }} />
-            <span>{label}{details && <small>{details}</small>}</span>
-          </label>
+          <ToggleSwitch
+            checked={enabled}
+            disabled={busy}
+            label={label}
+            hint={details || undefined}
+            onChange={(nextEnabled) => {
+              onDraftChange({ ...draft, steps: draft.steps.map((row) => row.id === id ? { ...row, enabled: nextEnabled } : row) });
+            }}
+          />
           <button type="button" className="pp-icon" disabled={busy || index === 0} onClick={() => move(index, -1)}
             aria-label={(english ? "Move step up, " : "上移步骤 · ") + label}><ChevronUp aria-hidden="true" /></button>
           <button type="button" className="pp-icon" disabled={busy || index === draft.steps.length - 1} onClick={() => move(index, 1)}

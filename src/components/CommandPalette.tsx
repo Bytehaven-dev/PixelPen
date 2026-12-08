@@ -1,13 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, Search, X } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { filterCommandItems } from "../core/commandPalette";
 import type { CommandPaletteItem } from "../core/commandPalette";
 import { t } from "../core/i18n";
 import type { Locale } from "../core/settings";
 
+export type UiCommandPaletteItem = CommandPaletteItem & { icon?: LucideIcon };
+
 export type CommandPaletteProps = {
   open: boolean;
-  items: readonly CommandPaletteItem[];
+  items: readonly UiCommandPaletteItem[];
   locale: Locale;
   onClose: () => void;
 };
@@ -141,8 +144,10 @@ export function CommandPalette({ open, items, locale, onClose }: CommandPaletteP
                   data-palette-index={index}
                   className={"pp-palette-item" + (selected ? " is-selected" : "")}
                   onMouseEnter={() => setActiveIndex(index)}
+                  onMouseMove={() => { if (boundedIndex !== index) setActiveIndex(index); }}
                   onClick={() => execute(item)}
                 >
+                  {item.icon && <span className="pp-palette-icon" aria-hidden="true"><item.icon size={14} /></span>}
                   <span className="pp-palette-cat">{item.category}</span>
                   <span className="pp-palette-name">{item.title}</span>
                   {item.checked && <Check size={13} className="pp-palette-check" aria-hidden="true" />}

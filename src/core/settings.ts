@@ -2,6 +2,8 @@ export type Locale = "zh-CN" | "en-US";
 export type RecentFile = { path: string; openedAtMs: number };
 export type DefaultCanvas = { width: number; height: number; fps: number };
 export type ThemeChecker = "light" | "dark" | "slate";
+export type ThemeMode = "dark" | "light" | "system";
+export type ControlBarPosition = "top" | "bottom" | "left" | "right";
 
 export type Settings = {
   locale: Locale;
@@ -12,6 +14,8 @@ export type Settings = {
   customKeymap: Record<string, string>;
   defaultCanvas: DefaultCanvas;
   themeChecker: ThemeChecker;
+  themeMode: ThemeMode;
+  controlBarPosition: ControlBarPosition;
   autoCheckUpdates: boolean;
 };
 
@@ -25,8 +29,25 @@ export function defaultSettings(): Settings {
     customKeymap: {},
     defaultCanvas: { width: 32, height: 32, fps: 8 },
     themeChecker: "slate",
+    themeMode: "dark",
+    controlBarPosition: "bottom",
     autoCheckUpdates: true,
   };
+}
+
+/** Resolve user appearance preference ("dark" | "light" | "system") to concrete theme. */
+export function resolveThemeMode(mode: ThemeMode | undefined, systemPrefersLight: boolean): "dark" | "light" {
+  if (mode === "light") return "light";
+  if (mode === "system") return systemPrefersLight ? "light" : "dark";
+  return "dark";
+}
+
+/** Validate and normalize floating control bar dock edge ("top" | "bottom" | "left" | "right"). */
+export function resolveControlBarPosition(position: unknown): ControlBarPosition {
+  if (position === "top" || position === "bottom" || position === "left" || position === "right") {
+    return position;
+  }
+  return "bottom";
 }
 
 export function addRecentFile(settings: Settings, path: string, openedAtMs = Date.now()): Settings {

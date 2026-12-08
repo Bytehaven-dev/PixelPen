@@ -2,10 +2,16 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   ArrowDown, ArrowLeftRight, ArrowUp, Blend, ChevronDown, ChevronRight, Circle, Crosshair, Ellipsis, Eraser,
-  Eye, EyeOff, Focus, Folder, FolderOpen, Grid2X2, Hand, ImagePlus, Layers, Link2, Lock, LockOpen, Minus,
-  PaintBucket, Palette, Pause, Pencil, Pipette, Play, Plus, RotateCw, Scan, Slash, Square, WandSparkles,
-  FlipHorizontal2, Grip, Lasso, SlidersHorizontal, Image, Sparkles, Grid3X3, CornerDownRight, Shirt,
+  Eye, EyeOff, Focus, Folder, FolderOpen, Gamepad2, Grid2X2, Hand, ImagePlus, Layers, Link2, Lock, LockOpen, Minus,
+  PaintBucket, Paintbrush, Palette, Pause, PenTool, Pencil, Pipette, Play, Plus, RotateCcw, RotateCw, Scan, Shuffle, Slash,
+  Square, Sun, WandSparkles, FlipHorizontal2, FlipVertical2, Grip, Lasso, SlidersHorizontal, Image, Sparkles, Grid3X3,
+  CornerDownRight, Shirt, X,
 } from "lucide-react";
+import {
+  CollapseChevron, CollapsibleSection, FillSlider, ScrubNumber, SegmentedControl, ToggleChip, VisualSelect,
+} from "./components/ui/Controls";
+import type { VisualSelectOption } from "./components/ui/Controls";
+import { BrushDotGlyph, DitherGlyph, ShapeModeGlyph } from "./components/ui/PixelGlyphs";
 import { Artwork, decodeLocalImage, downloadBlob, downloadPng } from "./Artwork";
 import type { BrushSettings, ViewActions } from "./Drawing";
 import { SCALES } from "./Drawing";
@@ -18,7 +24,7 @@ import type { EnginePanelProps } from "./components/EnginePanel";
 import type { ColorPickerTarget } from "./components/InlineColorPicker";
 import type { PaperDollChange } from "./components/PaperDollPanel";
 import { t } from "./core/i18n";
-import type { Locale } from "./core/settings";
+import type { ControlBarPosition, Locale } from "./core/settings";
 import { compositeFrame } from "./core/compositor";
 import { createPlaybackPlan, startPlayback } from "./core/timeline/playback";
 import { PALETTE_PRESETS } from "./core/palette/presets";
@@ -58,11 +64,11 @@ export function ToolRail({ tool, fg, bg, select, color, swap, disabled, shortcut
         active={toolFamily(tool) === name} click={() => select(name)} disabled={disabled} />)}</div>
     <div className="rail-colors">
       <div className="color-pair">
-        <button className="back checker checker-dark" type="button" aria-label={label("编辑背景色", "Edit background color")}
-          title={label("背景色 ", "Background ") + bg} onClick={() => color(true)}>
+        <button className="back checker checker-slate" type="button" aria-label={label("编辑背景色", "Edit background color")}
+          data-tip={label("背景色 ", "Background ") + bg} onClick={() => color(true)}>
           <span style={{ backgroundColor: bg }} /></button>
-        <button className="front checker checker-dark" type="button" aria-label={label("编辑前景色", "Edit foreground color")}
-          title={label("前景色 ", "Foreground ") + fg} onClick={() => color(false)}>
+        <button className="front checker checker-slate" type="button" aria-label={label("编辑前景色", "Edit foreground color")}
+          data-tip={label("前景色 ", "Foreground ") + fg} onClick={() => color(false)}>
           <span style={{ backgroundColor: fg }} /></button>
       </div>
       <IconButton icon={ArrowLeftRight} title={[label("交换前背景色", "Swap colors"), shortcut("swap")].filter(Boolean).join(" · ")} click={swap} />
@@ -79,19 +85,19 @@ type ControlsProps = {
   zoom: number; view: ViewActions | null; showMenu: OpenMenu;
   onTool: (tool: Tool) => void; onManageBrushes: () => void; onCaptureBrush: () => void;
   onText: () => void; hasStamp: boolean; shortcut: (id: ShortcutId) => string;
+  dock: ControlBarPosition;
 };
 
-function ToolNumber({ label, value, min, max, change }: {
-  label: string; value: number; min: number; max: number; change: (value: number) => void;
+function ToolNumber({ label: text, value, min, max, change, prefix, unit }: {
+  label: string; value: number; min: number; max: number; change: (value: number) => void; prefix?: ReactNode; unit?: string;
 }) {
-  return <label className="compact-field">{label}<input key={value} type="number" min={min} max={max} defaultValue={value}
-    onBlur={(e) => { const n = e.currentTarget.valueAsNumber; change(Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : value);
-      e.currentTarget.value = String(Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : value); }}
-    onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} /></label>;
+  return <ScrubNumber compact label={text} ariaLabel={text} prefix={prefix} unit={unit} value={value} min={min} max={max} onChange={change} />;
 }
 
 export function ToolControls(props: ControlsProps) {
-  const { tool, brush, changeBrush, selection, floating, zoom, showMenu, view } = props;
+  const { tool, brush, changeBrush, selection, floating, zoom, showMenu, view, dock } = props;
+  const vertical = dock === "left" || dock === "right";
+  const selectAlign = dock === "right" ? "right" : "left";
   const ToolIcon = icons[toolFamily(tool)];
   const modes = familyModes(tool);
   const selectTool = tool === "select" || tool === "lasso" || tool === "wand";
@@ -100,130 +106,177 @@ export function ToolControls(props: ControlsProps) {
   const densityPressure = tool === "dither" || tool === "spray" || tool === "jumble";
   const pressure = brush.pressure === "density" && !densityPressure ? "off" : brush.pressure;
   const keyTitle = (name: string, id: ShortcutId) => [name, props.shortcut(id)].filter(Boolean).join(" · ");
-  return <section className="controls" aria-label={label("工具属性", "Tool properties")}>
-    <ToolIcon className="tool-current" aria-hidden />
+  const ditherPatternOptions: VisualSelectOption<BrushSettings["pattern"]["kind"]>[] = [
+    { value: "bayer2", label: "Bayer 2×2", icon: <DitherGlyph kind="bayer2" /> },
+    { value: "bayer4", label: "Bayer 4×4", icon: <DitherGlyph kind="bayer4" /> },
+    { value: "bayer8", label: "Bayer 8×8", icon: <DitherGlyph kind="bayer8" /> },
+    { value: "checker", label: label("棋盘", "Checker"), icon: <DitherGlyph kind="checker" /> },
+    { value: "diagonal", label: label("斜线", "Diagonal"), icon: <DitherGlyph kind="diagonal" /> },
+    { value: "vertical", label: label("竖纹", "Vertical"), icon: <DitherGlyph kind="vertical" /> },
+    { value: "custom", label: label("自定义…", "Custom…"), icon: <DitherGlyph kind="custom" /> },
+  ];
+  const gradientDitherOptions: VisualSelectOption<BrushSettings["gradientDither"]>[] = [
+    { value: "none", label: label("纯色阶", "Bands"), icon: <DitherGlyph kind="none" /> },
+    { value: "bayer2", label: "Bayer 2×2", icon: <DitherGlyph kind="bayer2" /> },
+    { value: "bayer4", label: "Bayer 4×4", icon: <DitherGlyph kind="bayer4" /> },
+    { value: "bayer8", label: "Bayer 8×8", icon: <DitherGlyph kind="bayer8" /> },
+  ];
+  const pressureOptions: VisualSelectOption<BrushSettings["pressure"]>[] = [
+    { value: "off", label: label("压感关", "Pressure off"), icon: <PenTool size={12} /> },
+    { value: "size", label: label("压感笔宽", "Size"), icon: <PenTool size={12} /> },
+    ...(densityPressure ? [{ value: "density" as const, label: label("压感密度", "Density"), icon: <PenTool size={12} /> }] : []),
+  ];
+
+  return <section
+    className={`controls${vertical ? " is-vertical" : " is-horizontal"}`}
+    data-dock={dock}
+    aria-label={label("工具属性", "Tool properties")}
+  >
+    <div className="controls-head">
+      <span className="controls-tool-badge" aria-hidden="true">
+        <ToolIcon className="tool-current" aria-hidden />
+      </span>
+      {modes.length > 1
+        ? <VisualSelect size="sm" align={selectAlign} className="controls-tool-select" ariaLabel={label("工具子模式", "Tool mode")} value={tool}
+            options={modes.map((mode) => ({ value: mode, label: toolName(mode) }))}
+            onChange={(next) => props.onTool(next as Tool)} />
+        : vertical && <span className="controls-tool-title">{toolName(tool)}</span>}
+    </div>
     <div className="control-fields">
-      {modes.length > 1 && <select aria-label={label("工具子模式", "Tool mode")} value={tool}
-        onChange={(event) => props.onTool(event.currentTarget.value as Tool)}>
-        {modes.map((mode) => <option key={mode} value={mode}>{toolName(mode)}</option>)}</select>}
-      {brushWidth && <ToolNumber label={label("笔宽", "Size")} value={brush.width} min={1} max={32} change={(width) => changeBrush({ width })} />}
+      {brushWidth && <ToolNumber label={label("笔宽", "Size")} unit="px"
+        prefix={<BrushDotGlyph shape={brush.shape} size={brush.width} />}
+        value={brush.width} min={1} max={32} change={(width) => changeBrush({ width })} />}
       {tool === "stamp" && <>
         {!props.hasStamp && <button type="button" onClick={props.onCaptureBrush}>{label("捕获选区", "Capture selection")}</button>}
         <button type="button" onClick={props.onManageBrushes}>{label("笔刷槽", "Stamps")}</button>
-        <select aria-label={label("印章着色", "Stamp color")} value={brush.stampTint}
-          onChange={(event) => changeBrush({ stampTint: event.currentTarget.value as BrushSettings["stampTint"] })}>
-          <option value="original">{label("原色", "Original")}</option><option value="fgTint">{label("前景色", "Foreground")}</option>
-        </select>
-        <ToolNumber label={label("间距", "Spacing")} value={brush.stampSpacing} min={1} max={64}
+        <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("印章着色", "Stamp color")} value={brush.stampTint}
+          options={[{ value: "original", label: label("原色", "Orig") }, { value: "fgTint", label: label("前景色", "FG") }]}
+          onChange={(stampTint) => changeBrush({ stampTint })} />
+        <ToolNumber label={label("间距", "Gap")} unit="px" value={brush.stampSpacing} min={1} max={64}
           change={(stampSpacing) => changeBrush({ stampSpacing })} />
-        <label className="check-field"><input type="checkbox" checked={brush.stampRandom}
-          onChange={(event) => changeBrush({ stampRandom: event.currentTarget.checked })} />{label("随机翻转旋转", "Random transform")}</label>
+        <ToggleChip icon={<Shuffle size={12} />} label={label("随机变换", "Random")} checked={brush.stampRandom}
+          onChange={(stampRandom) => changeBrush({ stampRandom })} />
       </>}
       {tool === "gradient" && <>
-        <select aria-label={label("渐变形状", "Gradient shape")} value={brush.gradientKind}
-          onChange={(event) => changeBrush({ gradientKind: event.currentTarget.value as BrushSettings["gradientKind"] })}>
-          <option value="linear">{label("线性", "Linear")}</option><option value="radial">{label("径向", "Radial")}</option>
-        </select>
-        <select aria-label={label("渐变抖动", "Gradient dithering")} value={brush.gradientDither}
-          onChange={(event) => changeBrush({ gradientDither: event.currentTarget.value as BrushSettings["gradientDither"] })}>
-          <option value="none">{label("纯色阶", "Bands")}</option><option value="bayer2">Bayer 2×2</option>
-          <option value="bayer4">Bayer 4×4</option><option value="bayer8">Bayer 8×8</option>
-        </select>
-        <ToolNumber label={label("中点 %", "Midpoint %")} value={brush.gradientMidpoint} min={1} max={99}
+        <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("渐变形状", "Gradient shape")} value={brush.gradientKind}
+          options={[{ value: "linear", label: label("线性", "Linear") }, { value: "radial", label: label("径向", "Radial") }]}
+          onChange={(gradientKind) => changeBrush({ gradientKind })} />
+        <VisualSelect size="sm" align={selectAlign} ariaLabel={label("渐变抖动", "Gradient dithering")} value={brush.gradientDither}
+          options={gradientDitherOptions} onChange={(gradientDither) => changeBrush({ gradientDither })} />
+        <ToolNumber label={label("中点", "Mid")} unit="%" value={brush.gradientMidpoint} min={1} max={99}
           change={(gradientMidpoint) => changeBrush({ gradientMidpoint })} />
         <button type="button" onClick={props.editRamp}>{label("色阶", "Ramp")}</button>
       </>}
-      {tool === "bezier" && <select aria-label={label("曲线阶数", "Curve degree")} value={brush.curveDegree}
-        onChange={(event) => changeBrush({ curveDegree: event.currentTarget.value === "2" ? 2 : 3 })}>
-        <option value="2">{label("二次", "Quadratic")}</option><option value="3">{label("三次", "Cubic")}</option>
-      </select>}
+      {tool === "bezier" && <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("曲线阶数", "Curve degree")} value={String(brush.curveDegree)}
+        options={[{ value: "2", label: label("二次", "Quad") }, { value: "3", label: label("三次", "Cubic") }]}
+        onChange={(val) => changeBrush({ curveDegree: val === "2" ? 2 : 3 })} />}
       {tool === "text" && <button type="button" onClick={props.onText}>{label("编辑文字", "Edit text")}</button>}
       {(tool === "spray" || tool === "jumble") && <>
-        <ToolNumber label={label("半径", "Radius")} value={brush.sprayRadius} min={2} max={32}
+        <ToolNumber label={label("半径", "Radius")} unit="px" value={brush.sprayRadius} min={2} max={32}
           change={(sprayRadius) => changeBrush({ sprayRadius })} />
-        <ToolNumber label={label("密度 %", "Density %")} value={brush.sprayDensity} min={5} max={100}
+        <ToolNumber label={label("密度", "Density")} unit="%" value={brush.sprayDensity} min={5} max={100}
           change={(sprayDensity) => changeBrush({ sprayDensity })} />
         {tool === "spray" && <button type="button" onClick={props.editRamp}>{label("色阶", "Ramp")}</button>}
       </>}
       {(tool === "pencil" || tool === "eraser" || densityPressure) && <>
-        <select aria-label={label("数位板压感", "Pen pressure")} value={pressure}
-          onChange={(event) => changeBrush({ pressure: event.currentTarget.value as BrushSettings["pressure"] })}>
-          <option value="off">{label("压感关", "Pressure off")}</option><option value="size">{label("压感笔宽", "Pressure size")}</option>
-          {densityPressure && <option value="density">{label("压感密度", "Pressure density")}</option>}
-        </select>
-        {pressure !== "off" && <select aria-label={label("压感曲线", "Pressure curve")} value={brush.pressureCurve}
-          onChange={(event) => changeBrush({ pressureCurve: event.currentTarget.value as BrushSettings["pressureCurve"] })}>
-          <option value="soft">{label("柔和", "Soft")}</option><option value="linear">{label("线性", "Linear")}</option>
-          <option value="firm">{label("硬朗", "Firm")}</option>
-        </select>}
+        <VisualSelect size="sm" align={selectAlign} ariaLabel={label("数位板压感", "Pen pressure")} value={pressure}
+          options={pressureOptions} onChange={(next) => changeBrush({ pressure: next })} />
+        {pressure !== "off" && <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("压感曲线", "Pressure curve")} value={brush.pressureCurve}
+          options={[
+            { value: "soft", label: label("柔和", "Soft") },
+            { value: "linear", label: label("线性", "Lin") },
+            { value: "firm", label: label("硬朗", "Firm") },
+          ]}
+          onChange={(pressureCurve) => changeBrush({ pressureCurve })} />}
       </>}
       {(tool === "pencil" || tool === "eraser" || tool === "line") &&
-        <select aria-label={label("笔刷形状", "Brush shape")} value={brush.shape} onChange={(e) => changeBrush({ shape: e.currentTarget.value as BrushSettings["shape"] })}>
-          <option value="square">{label("方形", "Square")}</option><option value="circle">{label("圆形", "Circle")}</option></select>}
-      {(tool === "pencil" || tool === "eraser") && <label className="check-field pilot-check">
-        <input type="checkbox" aria-label={label("像素完美", "Pixel perfect")} checked={brush.perfect && brush.width === 1} disabled={brush.width > 1}
-          onChange={(e) => changeBrush({ perfect: e.currentTarget.checked })} />{label("像素完美", "Pixel perfect")}</label>}
+        <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("笔刷形状", "Brush shape")} value={brush.shape}
+          options={[
+            { value: "square", icon: <Square size={12} />, title: label("方形笔刷", "Square brush") },
+            { value: "circle", icon: <Circle size={12} />, title: label("圆形笔刷", "Circle brush") },
+          ]}
+          onChange={(shape) => changeBrush({ shape })} />}
+      {(tool === "pencil" || tool === "eraser") && <ToggleChip
+        icon={<Sparkles size={12} />}
+        label={label("像素完美", "Pixel perfect")}
+        title={label("消除 L 形多余拐点（仅 1px 笔宽可用）", "Remove extra L-corners (1px brush only)")}
+        checked={brush.perfect && brush.width === 1}
+        disabled={brush.width > 1}
+        onChange={(perfect) => changeBrush({ perfect })} />}
       {tool === "dither" && <>
-        <select aria-label={label("抖动矩阵", "Dither matrix")} value={brush.pattern.kind}
-          onChange={(e) => {
-            const kind = e.currentTarget.value as BrushSettings["pattern"]["kind"];
-            if (kind === "custom") props.customPattern(); else changeBrush({ pattern: { kind } });
-          }}><option value="bayer2">Bayer 2×2</option><option value="bayer4">Bayer 4×4</option><option value="bayer8">Bayer 8×8</option>
-          <option value="checker">{label("棋盘", "Checker")}</option><option value="diagonal">{label("斜线", "Diagonal stripes")}</option><option value="vertical">{label("竖纹", "Vertical stripes")}</option><option value="custom">{label("自定义", "Custom")}</option></select>
-        {brush.pattern.kind === "custom" && <IconButton icon={SlidersHorizontal} title={label("编辑抖动矩阵", "Edit dither matrix")} click={props.customPattern} />}
-        <select aria-label={label("抖动配色", "Dither colors")} value={brush.dual ? "two" : "one"} onChange={(e) => changeBrush({ dual: e.currentTarget.value === "two" })}>
-          <option value="one">{label("单色", "Single color")}</option><option value="two">{label("双色", "Two colors")}</option></select>
+        <div className="control-pair">
+          <VisualSelect size="sm" align={selectAlign} ariaLabel={label("抖动矩阵", "Dither matrix")} value={brush.pattern.kind}
+            options={ditherPatternOptions}
+            onChange={(kind) => {
+              if (kind === "custom") props.customPattern(); else changeBrush({ pattern: { kind } });
+            }} />
+          {brush.pattern.kind === "custom" && <IconButton icon={SlidersHorizontal} title={label("编辑抖动矩阵", "Edit dither matrix")} click={props.customPattern} />}
+        </div>
+        <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("抖动配色", "Dither colors")} value={brush.dual ? "two" : "one"}
+          options={[{ value: "one", label: label("单色", "1-Color") }, { value: "two", label: label("双色", "2-Color") }]}
+          onChange={(val) => changeBrush({ dual: val === "two" })} />
       </>}
       {tool === "shade" && <>
-        <select aria-label={label("明暗模式", "Shading mode")} value={brush.shadeMode} onChange={(e) => changeBrush({ shadeMode: e.currentTarget.value as BrushSettings["shadeMode"] })}>
-          <option value="auto">{label("自动色相偏移", "Hue shift")}</option><option value="ramp">{label("调色板色阶", "Palette ramp")}</option></select>
-        {brush.shadeMode === "auto" ? <ToolNumber label={label("强度", "Strength")} value={brush.shadeStrength} min={1} max={100}
+        <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("明暗模式", "Shading mode")} value={brush.shadeMode}
+          options={[{ value: "auto", label: label("色相偏移", "Hue shift") }, { value: "ramp", label: label("色阶", "Ramp") }]}
+          onChange={(shadeMode) => changeBrush({ shadeMode })} />
+        {brush.shadeMode === "auto" ? <ToolNumber label={label("强度", "Str")} unit="%" value={brush.shadeStrength} min={1} max={100}
           change={(shadeStrength) => changeBrush({ shadeStrength })} /> : <button type="button" onClick={props.editRamp}>{label("选取色阶", "Choose ramp")}</button>}
       </>}
       {fill && <>
-        <ToolNumber label={label("容差", "Tolerance")} value={brush.tolerance} min={0} max={255} change={(tolerance) => changeBrush({ tolerance })} />
-        <select aria-label={label("匹配范围", "Match range")} value={brush.contiguous ? "local" : "all"} onChange={(e) => changeBrush({ contiguous: e.currentTarget.value === "local" })}>
-          <option value="local">{label("连续", "Contiguous")}</option><option value="all">{label("全局", "Global")}</option></select>
-        <select aria-label={label("采样来源", "Sample source")} value={brush.sampleMerged ? "all" : "layer"} onChange={(e) => changeBrush({ sampleMerged: e.currentTarget.value === "all" })}>
-          <option value="layer">{label("当前层", "Current layer")}</option><option value="all">{label("可见层", "Visible layers")}</option></select>
+        <ToolNumber label={label("容差", "Tol")} value={brush.tolerance} min={0} max={255} change={(tolerance) => changeBrush({ tolerance })} />
+        <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("匹配范围", "Match range")} value={brush.contiguous ? "local" : "all"}
+          options={[{ value: "local", label: label("连续", "Contig") }, { value: "all", label: label("全局", "Global") }]}
+          onChange={(val) => changeBrush({ contiguous: val === "local" })} />
+        <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("采样来源", "Sample source")} value={brush.sampleMerged ? "all" : "layer"}
+          options={[{ value: "layer", label: label("当前层", "Layer") }, { value: "all", label: label("可见层", "Merged") }]}
+          onChange={(val) => changeBrush({ sampleMerged: val === "all" })} />
       </>}
-      {(tool === "rect" || tool === "ellipse") && <select aria-label={label("形状填充", "Shape fill")} value={brush.shapeMode}
-        onChange={(e) => changeBrush({ shapeMode: e.currentTarget.value as BrushSettings["shapeMode"] })}>
-        <option value="stroke">{label("描边", "Outline")}</option><option value="fill">{label("实心", "Filled")}</option><option value="strokeAndFill">{label("双色", "Two colors")}</option></select>}
-      {tool === "lasso" && <select aria-label={label("套索模式", "Lasso mode")} value={brush.polygon ? "polygon" : "free"}
-        onChange={(e) => changeBrush({ polygon: e.currentTarget.value === "polygon" })}>
-        <option value="free">{label("自由套索", "Freehand lasso")}</option><option value="polygon">{label("多边形", "Polygon")}</option></select>}
+      {(tool === "rect" || tool === "ellipse") && <SegmentedControl size="xs" fullWidth={vertical} className="controls-shape-seg" ariaLabel={label("形状填充", "Shape fill")} value={brush.shapeMode}
+        options={[
+          { value: "stroke", icon: <ShapeModeGlyph mode="stroke" />, label: label("描边", "Line") },
+          { value: "fill", icon: <ShapeModeGlyph mode="fill" />, label: label("实心", "Fill") },
+          { value: "strokeAndFill", icon: <ShapeModeGlyph mode="strokeAndFill" />, label: label("双色", "Both") },
+        ]}
+        onChange={(shapeMode) => changeBrush({ shapeMode })} />}
+      {tool === "lasso" && <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("套索模式", "Lasso mode")} value={brush.polygon ? "polygon" : "free"}
+        options={[{ value: "free", label: label("自由", "Free") }, { value: "polygon", label: label("多边形", "Poly") }]}
+        onChange={(val) => changeBrush({ polygon: val === "polygon" })} />}
       {(selectTool || floating) && <>
         {selection?.bounds.w ? <span className="mono selection-size">{selection.bounds.w}×{selection.bounds.h}</span> : null}
-        <IconButton icon={Focus} title={keyTitle(label("自由变换", "Free transform"), "transform")}
-          click={() => props.transform("start")} disabled={!selection && !floating} />
-        <IconButton icon={RotateCw} className="wide-transform" title={label("顺时针旋转 90°", "Rotate 90° clockwise")} click={() => props.transform("cw")} disabled={!selection && !floating} />
-        <IconButton icon={FlipHorizontal2} className="wide-transform" title={label("水平翻转", "Flip horizontally")} click={() => props.transform("x")} disabled={!selection && !floating} />
-        <IconButton icon={Ellipsis} title={label("更多变换操作", "More transform actions")} disabled={!selection && !floating} click={(e) => showMenu(e.currentTarget, [
-          { text: label("顺时针旋转 90°", "Rotate 90° clockwise"), action: () => props.transform("cw") },
-          { text: label("水平翻转", "Flip horizontally"), action: () => props.transform("x") },
-          { text: label("逆时针旋转 90°", "Rotate 90° counterclockwise"), action: () => props.transform("ccw") },
-          { text: label("垂直翻转", "Flip vertically"), action: () => props.transform("y") }, null,
-          { text: "RotSprite", checked: brush.rotation === "rotsprite", action: () => changeBrush({ rotation: "rotsprite" }) },
-          { text: label("最近邻旋转", "Nearest rotation"), checked: brush.rotation === "nearest", action: () => changeBrush({ rotation: "nearest" }) },
-          { text: label("确认变换", "Commit transform"), action: () => props.transform("apply"), keys: props.shortcut("enter"), disabled: !floating },
-          { text: label("取消变换", "Cancel transform"), action: () => props.transform("cancel"), keys: props.shortcut("cancel"), disabled: !floating },
-        ])} />
+        <div className="control-transform-group">
+          <IconButton icon={Focus} title={keyTitle(label("自由变换", "Free transform"), "transform")}
+            click={() => props.transform("start")} disabled={!selection && !floating} />
+          <IconButton icon={RotateCw} className="wide-transform" title={label("顺时针旋转 90°", "Rotate 90° clockwise")} click={() => props.transform("cw")} disabled={!selection && !floating} />
+          <IconButton icon={FlipHorizontal2} className="wide-transform" title={label("水平翻转", "Flip horizontally")} click={() => props.transform("x")} disabled={!selection && !floating} />
+          <IconButton icon={Ellipsis} title={label("更多变换操作", "More transform actions")} disabled={!selection && !floating} click={(e) => showMenu(e.currentTarget, [
+            { text: label("顺时针旋转 90°", "Rotate 90° clockwise"), icon: RotateCw, action: () => props.transform("cw") },
+            { text: label("水平翻转", "Flip horizontally"), icon: FlipHorizontal2, action: () => props.transform("x") },
+            { text: label("逆时针旋转 90°", "Rotate 90° counterclockwise"), icon: RotateCcw, action: () => props.transform("ccw") },
+            { text: label("垂直翻转", "Flip vertically"), icon: FlipVertical2, action: () => props.transform("y") }, null,
+            { text: "RotSprite", checked: brush.rotation === "rotsprite", action: () => changeBrush({ rotation: "rotsprite" }) },
+            { text: label("最近邻旋转", "Nearest rotation"), checked: brush.rotation === "nearest", action: () => changeBrush({ rotation: "nearest" }) },
+            { text: label("确认变换", "Commit transform"), icon: Focus, action: () => props.transform("apply"), keys: props.shortcut("enter"), disabled: !floating },
+            { text: label("取消变换", "Cancel transform"), icon: X, action: () => props.transform("cancel"), keys: props.shortcut("cancel"), disabled: !floating },
+          ])} />
+        </div>
       </>}
       {tool === "metadata" && <>
-        <select aria-label={label("标注子类型", "Annotation type")} value={props.mode} onChange={(e) => props.onMode(e.currentTarget.value as AnnotationMode)}>
-          {Object.entries(annotationNames).map(([id, name]) => <option key={id} value={id}>{label(...name)}</option>)}</select>
+        <VisualSelect size="sm" align={selectAlign} ariaLabel={label("标注子类型", "Annotation type")} value={props.mode}
+          options={(Object.entries(annotationNames) as Array<[AnnotationMode, readonly [string, string]]>).map(([id, name]) => ({
+            value: id, label: label(...name),
+          }))}
+          onChange={(next) => props.onMode(next)} />
         {props.mode !== "pivot" && props.mode !== "slice9" && <>
           <input className="annotation-name" aria-label={label("标注名称", "Annotation name")} placeholder={label("名称", "Name")} maxLength={128}
             value={props.annotationName} onChange={(e) => props.onName(e.currentTarget.value)} />
-          {props.mode !== "socket" && <label className="check-field"><input type="checkbox" checked={props.hold}
-            onChange={(e) => props.onHold(e.currentTarget.checked)} />{label("延续后续帧", "Hold into next frames")}</label>}
+          {props.mode !== "socket" && <ToggleChip label={label("延续帧", "Hold")} checked={props.hold} onChange={props.onHold} />}
         </>}
       </>}
     </div>
     <div className="zoom-controls" aria-label={label("缩放画布", "Canvas zoom")}>
       <IconButton icon={Minus} title={label("缩小", "Zoom out")} click={() => view?.step(-1)} />
-      <button type="button" className="zoom-select mono" title={label("选择缩放比例", "Choose zoom")} onClick={(e) => showMenu(e.currentTarget, [
+      <button type="button" className="zoom-select mono" data-tip={label("选择缩放比例", "Choose zoom")} onClick={(e) => showMenu(e.currentTarget, [
         { text: label("适应窗口", "Fit view"), keys: props.shortcut("fit"), action: () => view?.fit() },
         { text: label("实际像素 · 100%", "Actual pixels · 100%"), keys: props.shortcut("actual"), action: () => view?.scale(1) }, null,
         ...SCALES.filter((ratio) => ratio >= 0.25 && (ratio < 2 || [2, 4, 8, 16, 32].includes(ratio))).map((ratio) =>
@@ -275,14 +328,14 @@ function Preview({ doc, frame, pixels, variant, blankPreview, valueCheck, themeC
   const preview = useMemo(() => displayed === frame ? blankPreview ? null : pixels
     : Object.keys(doc.frames[displayed].cels).length ? compositeFrame(doc, displayed, { forExport: true, variantId: variant }) : null,
     [doc, displayed, frame, pixels, variant, blankPreview]);
-  return <section className="inspector-card live-card" aria-label={label("实时预览", "Live preview")}>
+  return <section className={"inspector-card live-card" + (collapsed ? " is-collapsed" : "")} aria-label={label("实时预览", "Live preview")}>
     <header>
       <button type="button" className="section-toggle" aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
-        {collapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}{label("实时预览", "Live preview")}
+        <CollapseChevron open={!collapsed} size={14} />{label("实时预览", "Live preview")}
       </button>
       <span className="spacer" /><span className="mono preview-index">{displayed + 1} / {doc.frames.length}</span>
     </header>
-    {!collapsed && <>
+    <CollapsibleSection open={!collapsed}>
       <div className={"live-preview checker " + previewBackground + (size === "fit" ? " fit" : "")}
         style={{ backgroundColor: background === "custom" ? color : background === "solid-black" ? "#000" : background === "solid-green" ? "#375e39" : undefined }}>
         <div className="preview-art" style={size !== "fit" ? { width: doc.width * size, height: doc.height * size } : undefined}>
@@ -290,21 +343,34 @@ function Preview({ doc, frame, pixels, variant, blankPreview, valueCheck, themeC
             label={label("播放预览图像", "Playback preview image")} />
         </div>
       </div>
-      <div className="preview-tools"><div className="segments" aria-label={label("预览倍率", "Preview scale")}>
-        {([1, 2, 4, "fit"] as const).map((factor) => <button key={factor} type="button" aria-pressed={size === factor}
-          onClick={() => setSize(factor)}>{factor === "fit" ? "Fit" : factor + "×"}</button>)}</div>
-        <select aria-label={label("预览背景", "Preview background")} value={previewBackground} onChange={(e) => setBackground(e.currentTarget.value)}>
-          <option value="checker-slate">{label("深棋盘", "Slate checker")}</option><option value="checker-light">{label("浅棋盘", "Light checker")}</option><option value="solid-black">{label("黑色", "Black")}</option>
-          <option value="checker-dark">{label("深色棋盘", "Dark checker")}</option>
-          <option value="solid-green">{label("绿色", "Green")}</option><option value="custom">{label("自定义", "Custom")}</option></select>
+      <div className="preview-tools">
+        <SegmentedControl size="xs" ariaLabel={label("预览倍率", "Preview scale")} value={String(size)}
+          options={[
+            { value: "1", label: "1×" }, { value: "2", label: "2×" }, { value: "4", label: "4×" }, { value: "fit", label: "Fit" },
+          ]}
+          onChange={(val) => setSize(val === "fit" ? "fit" : Number(val))} />
+        <VisualSelect size="xs" className="grow" align="right" ariaLabel={label("预览背景", "Preview background")} value={previewBackground}
+          options={[
+            { value: "checker-slate", label: label("石板棋盘", "Slate") },
+            { value: "checker-dark", label: label("深色棋盘", "Dark") },
+            { value: "checker-light", label: label("浅色棋盘", "Light") },
+            { value: "solid-black", label: label("纯黑", "Black") },
+            { value: "solid-green", label: label("纯绿", "Green") },
+            { value: "custom", label: label("自定义", "Custom") },
+          ]}
+          onChange={(next) => setBackground(next)} />
         {background === "custom" && <input aria-label={label("自定义预览底色", "Custom preview background")} type="color" value={color} onChange={(e) => setColor(e.currentTarget.value)} />}
       </div>
-      <div className="preview-tools"><select className="grow" aria-label={label("预览动画标签", "Preview animation tag")} value={tagData?.id ?? ""}
-        onChange={(e) => setTag(e.currentTarget.value)}>
-        <option value="">{label("全部帧", "All frames")}</option>{doc.tags.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select>
+      <div className="preview-tools">
+        <VisualSelect size="xs" className="grow" ariaLabel={label("预览动画标签", "Preview animation tag")} value={tagData?.id ?? ""}
+          options={[
+            { value: "", label: label("全部帧", "All frames") },
+            ...doc.tags.map(({ id, name }) => ({ value: id, label: name })),
+          ]}
+          onChange={setTag} />
         <IconButton icon={playing ? Pause : Play} title={playing ? label("暂停实时预览", "Pause live preview") : label("播放实时预览", "Play live preview")} active={playing}
           click={() => setPlaying(!playing)} disabled={doc.frames.length < 2} /></div>
-    </>}
+    </CollapsibleSection>
   </section>;
 }
 
@@ -381,18 +447,26 @@ function PaletteCard(props: PanelProps) {
       <IconButton icon={Plus} title={label("添加前景色到色板", "Add foreground to palette")} click={() => edit((doc) => addPaletteColor(doc, fg))} />
       <IconButton icon={Ellipsis} title={label("调色板菜单", "Palette menu")} click={(event) => showMenu(event.currentTarget, menu())} /></header>
     <div className="palette-selectors">
-      <select aria-label={label("调色板预设", "Palette preset")} value={preset?.id ?? ""} onChange={(e) => {
-        const item = PALETTE_PRESETS.find(({ id }) => id === e.currentTarget.value);
-        if (item) edit((doc) => replaceSlots(doc, item.colors));
-      }}><option value="">{label("工程调色板", "Project palette")}</option>
-        {PALETTE_PRESETS.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select>
-      <select aria-label={label("配色皮肤", "Palette skin")} value={activeVariant?.id ?? ""} onChange={(e) => props.setVariant(e.currentTarget.value || null)}>
-        <option value="">{label("默认皮肤", "Default skin")}</option>{doc.paletteVariants.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select>
+      <VisualSelect size="xs" ariaLabel={label("调色板预设", "Palette preset")} value={preset?.id ?? ""}
+        options={[
+          { value: "", label: label("工程调色板", "Project palette") },
+          ...PALETTE_PRESETS.map(({ id, name }) => ({ value: id, label: name })),
+        ]}
+        onChange={(val) => {
+          const item = PALETTE_PRESETS.find(({ id }) => id === val);
+          if (item) edit((doc) => replaceSlots(doc, item.colors));
+        }} />
+      <VisualSelect size="xs" align="right" ariaLabel={label("配色皮肤", "Palette skin")} value={activeVariant?.id ?? ""}
+        options={[
+          { value: "", label: label("默认皮肤", "Default skin") },
+          ...doc.paletteVariants.map(({ id, name }) => ({ value: id, label: name })),
+        ]}
+        onChange={(val) => props.setVariant(val || null)} />
     </div>
     <div className="palette-grid" data-sort-list onClickCapture={swatchSort.guardClick}>{colors.map((value, i) => {
       const color = formatColor(parseColor(value));
       const base = normalizedSwatch(doc.palette[i]);
-      return <button key={i} type="button" className={"swatch checker checker-dark" + (swatchSort.active?.target === String(i) ? " sort-over" : "")}
+      return <button key={i} type="button" className={"swatch checker checker-slate" + (swatchSort.active?.target === String(i) ? " sort-over" : "")}
         data-sort-key={String(i)} aria-label={color} title={color} aria-pressed={base === normalizedSwatch(fg)}
         onPointerDown={(event) => swatchSort.start(event, String(i))} onClick={() => choose(base, false)} onDoubleClick={() => editColor(i)}
         onContextMenu={(event) => { event.preventDefault(); showMenu({ x: event.clientX, y: event.clientY }, swatchMenu(i, base)); }}>
@@ -424,10 +498,11 @@ function Opacity({ layer, edit, preview }: { layer: Layer; edit: EditDoc; previe
     preview(null);
     if (next !== layer.opacity) edit((doc) => updateLayer(doc, layer.id, { opacity: next }));
   }
-  return <label className="opacity-field">{label("不透明度", "Opacity")}<input type="range" min={0} max={100} value={opacity}
-    onChange={(e) => {
-      const next = +e.currentTarget.value; pending.current = next; setOpacity(next); preview({ id: layer.id, opacity: next });
-    }} onPointerUp={commit} onPointerCancel={commit} onKeyUp={commit} onBlur={commit} /><output className="mono">{opacity}%</output></label>;
+  return <FillSlider label={label("不透明度", "Opacity")} min={0} max={100} value={opacity} displayValue={`${opacity}%`}
+    className="opacity-field"
+    onChange={(next) => {
+      pending.current = next; setOpacity(next); preview({ id: layer.id, opacity: next });
+    }} onCommit={commit} />;
 }
 
 function LayersCard(props: PanelProps) {
@@ -484,7 +559,7 @@ function LayersCard(props: PanelProps) {
           click={() => edit((doc) => updateLayer(doc, layer.id, { collapsed: !layer.collapsed }))} />}
         <button type="button" className="layer-select" aria-current={layer.id === selected.id} title={layer.name}
           onPointerDown={(event) => layerSort.start(event, layer.id)} onClick={() => selectLayer(layer.id)} onDoubleClick={() => props.renameLayer(layer)}>
-          <span className="layer-thumb checker checker-dark">
+          <span className="layer-thumb checker checker-slate">
             {layer.kind === "group" ? layer.groupMode === "slot" ? <Shirt size={14} /> : layer.collapsed ? <Folder size={14} /> : <FolderOpen size={14} />
               : layer.kind === "reference" ? <Image size={14} />
                 : layer.kind === "tilemap" ? <Grid3X3 size={14} />
@@ -516,9 +591,23 @@ function LayersCard(props: PanelProps) {
       ])} /></header>
     <div className="layer-list" data-sort-list onClickCapture={layerSort.guardClick}>{rows(null, 0)}</div>
     <div className="layer-controls">
-      <div className="layer-order"><label>{label("混合", "Blend")}<select aria-label={label("图层混合模式", "Layer blend mode")} value={selected.blendMode}
-        onChange={(e) => { const blendMode = e.currentTarget.value as BlendMode; edit((doc) => updateLayer(doc, selected.id, { blendMode })); }}>
-        {Object.entries(modes).map(([id, name]) => <option key={id} value={id}>{label(...name)}</option>)}</select></label>
+      <div className="layer-order"><span>{label("混合", "Blend")}</span>
+        <VisualSelect size="xs" ariaLabel={label("图层混合模式", "Layer blend mode")} value={selected.blendMode}
+          options={[
+            { value: "normal", label: label(...modes.normal), group: label("常规", "Normal") },
+            { value: "multiply", label: label(...modes.multiply), group: label("变暗", "Darken") },
+            { value: "darken", label: label(...modes.darken), group: label("变暗", "Darken") },
+            { value: "colorBurn", label: label(...modes.colorBurn), group: label("变暗", "Darken") },
+            { value: "screen", label: label(...modes.screen), group: label("变亮", "Lighten") },
+            { value: "add", label: label(...modes.add), group: label("变亮", "Lighten") },
+            { value: "lighten", label: label(...modes.lighten), group: label("变亮", "Lighten") },
+            { value: "colorDodge", label: label(...modes.colorDodge), group: label("变亮", "Lighten") },
+            { value: "overlay", label: label(...modes.overlay), group: label("对比", "Contrast") },
+            { value: "softLight", label: label(...modes.softLight), group: label("对比", "Contrast") },
+            { value: "color", label: label(...modes.color), group: label("色彩", "Color") },
+            { value: "luminosity", label: label(...modes.luminosity), group: label("色彩", "Color") },
+          ]}
+          onChange={(blendMode) => edit((doc) => updateLayer(doc, selected.id, { blendMode }))} />
         <span className="spacer" /><IconButton icon={ArrowUp} title={label("图层上移", "Move layer up")} disabled={selectionAt >= siblings.length - 1} click={() => shift(1)} />
         <IconButton icon={ArrowDown} title={label("图层下移", "Move layer down")} disabled={selectionAt <= 0} click={() => shift(-1)} /></div>
       <Opacity key={selected.id} layer={selected} edit={edit} preview={setOpacityDraft} />
@@ -549,24 +638,17 @@ export function Inspector(props: PanelProps) {
   const [pickerCollapsed, setPickerCollapsed] = useState(false);
   const [pickerTarget, setPickerTarget] = useState<ColorPickerTarget>("foreground");
   const [dollCollapsed, setDollCollapsed] = useState(false);
-  const tabs = [["paint", t("inspector.drawing")], ["engine", t("inspector.engine")],
-    ["tile", t("inspector.tiles")], ["light", t("inspector.lighting")]] as const;
+  const tabs = [
+    { value: "paint" as const, label: t("inspector.drawing"), icon: <Paintbrush size={12} /> },
+    { value: "engine" as const, label: t("inspector.engine"), icon: <Gamepad2 size={12} /> },
+    { value: "tile" as const, label: t("inspector.tiles"), icon: <Grid2X2 size={12} /> },
+    { value: "light" as const, label: t("inspector.lighting"), icon: <Sun size={12} /> },
+  ];
   return <aside className="inspector" aria-label={label("检查器", "Inspector")}>
     <Preview doc={doc} frame={frame} pixels={pixels} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
-    <div className="inspector-tabs" role="tablist" aria-label={label("检查器分页", "Inspector tabs")} onKeyDown={(event) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-      event.preventDefault();
-      const index = tabs.findIndex(([id]) => id === tab);
-      const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
-        : (index + (event.key === "ArrowLeft" ? -1 : 1) + tabs.length) % tabs.length;
-      selectTab(tabs[next][0]);
-      event.currentTarget.querySelectorAll("button")[next]?.focus();
-    }}>
-      {tabs.map(([id, label]) =>
-        <button key={id} type="button" role="tab" id={"inspector-tab-" + id} aria-controls="inspector-panel" aria-selected={tab === id}
-          onClick={() => selectTab(id)}>{label}</button>)}
-    </div>
-    <div className="inspector-content" role="tabpanel" id="inspector-panel" aria-labelledby={"inspector-tab-" + tab}>
+    <SegmentedControl fullWidth size="sm" ariaLabel={label("检查器分页", "Inspector tabs")} value={tab} options={tabs} onChange={selectTab} />
+    <div className="inspector-content" role="tabpanel" id="inspector-panel">
+      <div key={tab} className="inspector-pane">
       {tab === "paint" && <>
         {props.paintReady && <Suspense fallback={null}><LazyInlineColorPicker foreground={props.fg} background={props.bg} target={pickerTarget}
           collapsed={pickerCollapsed} recentColors={props.recentColors} onCollapsedChange={setPickerCollapsed} onTargetChange={setPickerTarget}
@@ -583,6 +665,7 @@ export function Inspector(props: PanelProps) {
         {tab === "tile" && props.tile}
         {tab === "light" && props.lighting}
       </Suspense>
+      </div>
     </div>
   </aside>;
 }

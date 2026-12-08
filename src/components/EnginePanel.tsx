@@ -2,7 +2,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Box, Crosshair, Eye, EyeOff, Flag, Grid2X2, MapPin, Paperclip, Plus, RefreshCw, Settings2, Trash2 } from "lucide-react";
+import { Box, Crosshair, Eye, EyeOff, Film, Flag, Grid2X2, MapPin, Paperclip, Plus, RefreshCw, Settings2, Trash2 } from "lucide-react";
+import { SegmentedControl, ToggleSwitch, VisualSelect } from "./ui/Controls";
+import type { VisualSelectOption } from "./ui/Controls";
 import {
   addBox, addFrameEvent, addSocket, getBoxesAtFrame, getEffectivePivot, getPivotInPixels, getSocketAtFrame,
   normalizeAngle, removeBox, removeFrameEvent, removeSocket, removeSocketKeyframe, setEffectivePivotInPixels, setFramePivot,
@@ -106,7 +108,7 @@ function nameChange(commit: (value: string) => void): Commit {
 function IconAction({ label, children, action, pressed }: {
   label: string; children: ReactNode; action(): void; pressed?: boolean;
 }) {
-  return <button type="button" className="icon-button" title={label} aria-label={label} aria-pressed={pressed} onClick={action}>
+  return <button type="button" className="icon-button" data-tip={label} aria-label={label} aria-pressed={pressed} onClick={action}>
     {children}
   </button>;
 }
@@ -144,7 +146,7 @@ function SlicePreviews({ pixels, width, height, slice }: {
 
   return <div style={{ ...fieldRow, marginTop: 5 }} aria-label={uiLabel("九宫格拉伸预览", "Nine-slice stretch preview")}>
     {targets.map(([targetWidth, targetHeight], index) => <figure key={index} style={{ margin: 0, textAlign: "center" }}>
-      <div className="checker checker-dark" style={{
+      <div className="checker checker-slate" style={{
         display: "grid", placeItems: "center", height: 42, borderRadius: 4, border: "1px solid var(--rule)", backgroundColor: "var(--well)",
       }}>
         <canvas ref={(node) => { canvases.current[index] = node; }} style={{
@@ -240,10 +242,16 @@ function AttachmentBinding({ attachment, asset, projectPath, change }: {
         <Paperclip />{loading ? uiLabel("读取中", "Loading") : attachment ? uiLabel("更换附件", "Replace attachment") : uiLabel("绑定附件", "Attach preview")}
       </button>
       {attachment && <>
-        <select aria-label={uiLabel("附件层位", "Attachment order")} style={{ ...fieldStyle, width: "auto" }} value={attachment.zOrder}
-          onChange={(event) => patch({ zOrder: event.currentTarget.value === "back" ? "back" : "front" })}>
-          <option value="front">{uiLabel("前景", "Front")}</option><option value="back">{uiLabel("后景", "Back")}</option>
-        </select>
+        <SegmentedControl
+          size="xs"
+          ariaLabel={uiLabel("附件层位", "Attachment order")}
+          value={attachment.zOrder}
+          options={[
+            { value: "front", label: uiLabel("前景", "Front") },
+            { value: "back", label: uiLabel("后景", "Back") },
+          ]}
+          onChange={(zOrder) => patch({ zOrder })}
+        />
         <span className="spacer" />
         <IconAction label={uiLabel("显示挂点附件", "Show socket attachment")} pressed={attachment.visible} action={() => patch({ visible: !attachment.visible })}>
           {attachment.visible ? <Eye /> : <EyeOff />}
@@ -254,12 +262,21 @@ function AttachmentBinding({ attachment, asset, projectPath, change }: {
     {feedback && <span role="alert" style={{ ...quiet, color: BOX_COLORS.hitbox, overflowWrap: "anywhere" }}>{feedback}</span>}
     {attachment && <>
       <span style={{ ...quiet, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-        title={attachment.sourcePath}>{attachment.sourcePath.split(/[\\/]/).at(-1)}</span>
-      {asset && asset.frameCount > 1 && <select aria-label={uiLabel("附件动画帧", "Attachment frame")} style={fieldStyle} value={attachment.frame ?? ""}
-        onChange={(event) => patch({ frame: event.currentTarget.value === "" ? undefined : Number(event.currentTarget.value) })}>
-        <option value="">{uiLabel("循环附件动画", "Loop attachment animation")}</option>
-        {Array.from({ length: asset.frameCount }, (_, index) => <option key={index} value={index}>{uiLabel(`固定第 ${index + 1} 帧`, `Pin frame ${index + 1}`)}</option>)}
-      </select>}
+        data-tip={attachment.sourcePath}>{attachment.sourcePath.split(/[\\/]/).at(-1)}</span>
+      {asset && asset.frameCount > 1 && <VisualSelect
+        size="sm"
+        ariaLabel={uiLabel("附件动画帧", "Attachment frame")}
+        value={attachment.frame === undefined ? "" : String(attachment.frame)}
+        options={[
+          { value: "", label: uiLabel("循环附件动画", "Loop attachment animation"), icon: <Film size={13} /> },
+          ...Array.from({ length: asset.frameCount }, (_, index): VisualSelectOption<string> => ({
+            value: String(index),
+            label: uiLabel(`固定第 ${index + 1} 帧`, `Pin frame ${index + 1}`),
+            icon: <Film size={13} />,
+          })),
+        ]}
+        onChange={(value) => patch({ frame: value === "" ? undefined : Number(value) })}
+      />}
       <div style={fieldRow}>
         <Field label={uiLabel("横向偏移", "Offset X")} value={attachment.offsetX} numeric commit={numeric((offsetX) => patch({ offsetX }))} />
         <Field label={uiLabel("纵向偏移", "Offset Y")} value={attachment.offsetY} numeric commit={numeric((offsetY) => patch({ offsetY }))} />
@@ -313,7 +330,7 @@ export function EnginePanel(props: EnginePanelProps) {
     </IconAction>;
   }
 
-  return <div aria-label={uiLabel("引擎检查器", "Engine inspector")}>
+  return <div className="inspector-stack" aria-label={uiLabel("引擎检查器", "Engine inspector")}>
     <section className="inspector-card" aria-label={uiLabel("锚点", "Pivot")}>
       <header>
         <h2><Crosshair />{uiLabel("锚点", "Pivot")}</h2><span className="spacer" />
@@ -327,7 +344,7 @@ export function EnginePanel(props: EnginePanelProps) {
           {pivotYAxis.flatMap((y, rowIndex) => pivotXAxis.map((x, column) => {
             const index = rowIndex * 3 + column;
             const label = positionLabels[index];
-            return <button key={index} type="button" title={label} aria-label={label}
+            return <button key={index} type="button" data-tip={label} aria-label={label}
               aria-pressed={Math.abs(pivot.x - x) < 1e-9 && Math.abs(pivot.y - y) < 1e-9}
               style={{ borderColor: "var(--rule)", padding: 0, display: "grid", placeItems: "center" }}
               onClick={() => movePivot(x, y)}>
@@ -340,21 +357,28 @@ export function EnginePanel(props: EnginePanelProps) {
           <Field label={uiLabel("锚点 Y", "Pivot Y")} value={pivot.y} numeric commit={numeric((y) => movePivot(pivot.x, y))} />
         </div>
       </div>
-      <label style={{ ...row, ...quiet, marginTop: 6 }}>
-        <input type="checkbox" checked={pivotOverride} onChange={(event) => {
-          const enabled = event.currentTarget.checked;
-          edit(setFramePivot(meta, frameIndex, enabled ? effectivePivot : null), enabled ? uiLabel("覆写当前帧锚点", "Override frame pivot") : uiLabel("恢复默认锚点", "Reset frame pivot"));
-        }} />{uiLabel("逐帧锚点覆写", "Override pivot on this frame")}
-      </label>
+      <div style={{ marginTop: 6 }}>
+        <ToggleSwitch
+          checked={pivotOverride}
+          label={uiLabel("逐帧锚点覆写", "Override pivot on this frame")}
+          onChange={(enabled) => {
+            edit(setFramePivot(meta, frameIndex, enabled ? effectivePivot : null), enabled ? uiLabel("覆写当前帧锚点", "Override frame pivot") : uiLabel("恢复默认锚点", "Reset frame pivot"));
+          }}
+        />
+      </div>
     </section>
 
     <section className="inspector-card" aria-label={uiLabel("九宫格", "Nine-slice")}>
       <header><h2><Grid2X2 />{uiLabel("九宫格", "Nine-slice")}</h2><span className="spacer" />
-        <label style={row}><input type="checkbox" checked={!!slice} onChange={(event) => {
-          const l = Math.floor(width / 4);
-          const t = Math.floor(height / 4);
-          edit(setSlice9(meta, event.currentTarget.checked ? { l, r: l, t, b: t } : null), uiLabel("切换九宫格", "Toggle nine-slice"));
-        }} />{uiLabel("启用", "Enable")}</label>
+        <ToggleSwitch
+          checked={!!slice}
+          label={uiLabel("启用", "Enable")}
+          onChange={(enabled) => {
+            const l = Math.floor(width / 4);
+            const t = Math.floor(height / 4);
+            edit(setSlice9(meta, enabled ? { l, r: l, t, b: t } : null), uiLabel("切换九宫格", "Toggle nine-slice"));
+          }}
+        />
       </header>
       {slice && <>
         <div style={fieldRow}>
@@ -372,10 +396,18 @@ export function EnginePanel(props: EnginePanelProps) {
 
     <section className="inspector-card" aria-label={uiLabel("判定框", "Boxes")}>
       <header><h2><Box />{uiLabel("判定框", "Boxes")}</h2><span className="spacer" />
-        <select aria-label={uiLabel("新判定框类型", "New box type")} style={{ ...fieldStyle, width: "auto" }} value={boxKind}
-          onChange={(event) => setBoxKind(event.currentTarget.value as BoxKind)}>
-          {(Object.keys(BOX_LABEL_PAIRS) as BoxKind[]).map((kind) => <option key={kind} value={kind}>{boxKindLabel(kind)}</option>)}
-        </select>
+        <VisualSelect
+          size="xs"
+          align="right"
+          ariaLabel={uiLabel("新判定框类型", "New box type")}
+          value={boxKind}
+          options={(Object.keys(BOX_LABEL_PAIRS) as BoxKind[]).map((kind): VisualSelectOption<BoxKind> => ({
+            value: kind,
+            label: boxKindLabel(kind),
+            icon: <span style={{ width: 8, height: 8, borderRadius: "50%", background: BOX_COLORS[kind], display: "inline-block" }} />,
+          }))}
+          onChange={setBoxKind}
+        />
         <IconAction label={uiLabel("添加判定框", "Add box")} action={() => {
           const w = Math.max(1, Math.floor(width / 2));
           const h = Math.max(1, Math.floor(height / 2));
@@ -393,7 +425,7 @@ export function EnginePanel(props: EnginePanelProps) {
           const change = (patch: Partial<Omit<MetadataBox, "id">>) => edit(updateBox(meta, box.id, patch), uiLabel("编辑判定框", "Edit box"));
           return <div key={box.id} style={{ ...entry, borderColor: selectedId === box.id ? BOX_COLORS[box.kind] : "var(--rule)" }}>
             <div style={row}>
-              <button type="button" title={uiLabel("在画布中选中", "Select on canvas")} style={{ ...smallButton, color: BOX_COLORS[box.kind] }}
+              <button type="button" data-tip={uiLabel("在画布中选中", "Select on canvas")} style={{ ...smallButton, color: BOX_COLORS[box.kind] }}
                 onClick={() => onSelectAnnotation?.(box.id)} disabled={!onSelectAnnotation}>{boxKindLabel(box.kind)}</button>
               <Field label={uiLabel("判定框名称", "Box name")} hint={false} value={box.name} commit={nameChange((name) => change({ name }))} />
               {toggleHidden(box.id, box.name)}
@@ -492,8 +524,12 @@ export function EnginePanel(props: EnginePanelProps) {
           <div style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }} title={profile.outputDir}>
             {profile.name}<span style={quiet}> · {profile.target}</span>
           </div>
-          <label style={row}><input type="checkbox" checked={profile.autoSyncOnSave} disabled={!props.onAutoSyncChange}
-            onChange={(event) => props.onAutoSyncChange?.(profile.id, event.currentTarget.checked)} />{uiLabel("保存时自动同步", "Auto-sync on save")}</label>
+          <ToggleSwitch
+            checked={profile.autoSyncOnSave}
+            disabled={!props.onAutoSyncChange}
+            label={uiLabel("保存时自动同步", "Auto-sync on save")}
+            onChange={(checked) => props.onAutoSyncChange?.(profile.id, checked)}
+          />
         </div>)}
         <div style={row}>
           {props.onManageProfiles && <button type="button" className="secondary" onClick={props.onManageProfiles}>{uiLabel("管理预设", "Manage profiles")}</button>}

@@ -23,19 +23,26 @@ type ButtonProps = {
   active?: boolean; disabled?: boolean; className?: string; children?: ReactNode;
 };
 export function IconButton({ icon: Icon, title, click, active, disabled, className = "", children }: ButtonProps) {
-  return <button type="button" className={"icon-button " + className} aria-label={title} title={title} onClick={click}
+  return <button type="button" className={"icon-button " + className} aria-label={title} data-tip={title} onClick={click}
     aria-pressed={active} disabled={disabled}><Icon aria-hidden />{children}</button>;
 }
 
 export type MenuItem = {
   text: string;
+  icon?: LucideIcon;
   action?: () => void;
   children?: MenuItem[];
   keys?: string;
   checked?: boolean;
   disabled?: boolean;
 } | null;
-export type MenuState = { x: number; y: number; items: MenuItem[] };
+export type MenuState = {
+  x: number;
+  y: number;
+  items: MenuItem[];
+  anchorRect?: { left: number; right: number; top: number; bottom: number };
+  align?: "left" | "right";
+};
 export type OpenMenu = (anchor: HTMLElement | { x: number; y: number }, items: MenuItem[]) => void;
 
 type SubmenuState = {
@@ -48,12 +55,14 @@ type SubmenuState = {
 };
 
 function MenuPane({
-  items, x, y, anchorLeft, focusFirst, onCloseAll, onCloseSelf, onRegisterBox,
+  items, x, y, anchorLeft, anchorRect, align, focusFirst, onCloseAll, onCloseSelf, onRegisterBox,
 }: {
   items: MenuItem[];
   x: number;
   y: number;
   anchorLeft?: number;
+  anchorRect?: { left: number; right: number; top: number; bottom: number };
+  align?: "left" | "right";
   focusFirst: boolean;
   onCloseAll: () => void;
   onCloseSelf: () => void;
@@ -67,17 +76,21 @@ function MenuPane({
     const element = box.current!;
     onRegisterBox(element);
     const fitsRight = x + element.offsetWidth + 6 <= innerWidth;
-    const left = anchorLeft !== undefined && !fitsRight
+    const rawX = align === "right" && anchorRect ? anchorRect.right - element.offsetWidth : x;
+    const left = Math.round(anchorLeft !== undefined && !fitsRight
       ? Math.max(6, anchorLeft - element.offsetWidth + 2)
-      : Math.max(6, Math.min(x, innerWidth - element.offsetWidth - 6));
-    const top = Math.max(6, Math.min(y, innerHeight - element.offsetHeight - 6));
+      : Math.max(6, Math.min(rawX, innerWidth - element.offsetWidth - 6)));
+    const fitsBelow = y + element.offsetHeight + 6 <= innerHeight;
+    const preferAbove = Boolean(anchorRect && !fitsBelow && anchorRect.top - 3 > innerHeight - anchorRect.bottom);
+    const rawY = preferAbove && anchorRect ? anchorRect.top - 3 - element.offsetHeight : y;
+    const top = Math.round(Math.max(6, Math.min(rawY, innerHeight - element.offsetHeight - 6)));
     element.style.left = left + "px";
     element.style.top = top + "px";
     if (focusFirst) {
-      element.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
+      element.focus({ preventScroll: true });
     }
     return () => onRegisterBox(null);
-  }, [items, x, y, anchorLeft, focusFirst, onRegisterBox]);
+  }, [items, x, y, anchorLeft, anchorRect, align, focusFirst, onRegisterBox]);
 
   useEffect(() => {
     setSubmenu(null);
@@ -95,8 +108,18 @@ function MenuPane({
     });
   }
 
+  const hasLeadColumn = items.some((item) => item && (item.checked !== undefined || item.icon !== undefined));
+
   return <>
-    <div className="popup" ref={box} role="menu" onKeyDown={(event) => {
+    <div
+      className={"popup" + (anchorLeft !== undefined ? " popup-sub" : "")}
+      ref={box}
+      role="menu"
+      tabIndex={-1}
+      onMouseLeave={() => {
+        if (!submenu) box.current?.focus({ preventScroll: true });
+      }}
+      onKeyDown={(event) => {
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -127,22 +150,27 @@ function MenuPane({
       event.preventDefault();
       event.stopPropagation();
       const buttons = [...box.current!.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+      if (!buttons.length) return;
       const selected = buttons.indexOf(document.activeElement as HTMLButtonElement);
-      const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
-        : (selected + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
-      buttons[next]?.focus();
+      const next = event.key === "Home" ? 0
+        : event.key === "End" ? buttons.length - 1
+          : selected < 0 ? (event.key === "ArrowUp" ? buttons.length - 1 : 0)
+            : (selected + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
+      buttons[next]?.focus({ preventScroll: true });
     }}>
       {items.map((item, i) => item ? (
         <button
           type="button"
           key={i}
           data-menu-idx={i}
+          data-submenu-open={submenu?.index === i ? "true" : undefined}
           role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
           aria-checked={item.checked}
           aria-haspopup={item.children?.length ? "menu" : undefined}
           aria-expanded={item.children?.length ? submenu?.index === i : undefined}
           disabled={item.disabled}
           onMouseEnter={(event) => {
+            if (!item.disabled) event.currentTarget.focus({ preventScroll: true });
             if (item.children?.length && !item.disabled) {
               openSubmenu(i, event.currentTarget, item.children);
             } else {
@@ -159,7 +187,11 @@ function MenuPane({
             item.action?.();
           }}
         >
-          <span className="menu-check">{item.checked && <Check size={15} />}</span>
+          {hasLeadColumn && (
+            <span className={"menu-lead" + (item.checked ? " is-checked" : "")} aria-hidden="true">
+              {item.checked ? <Check size={14} strokeWidth={2.4} /> : item.icon ? <item.icon size={14} /> : null}
+            </span>
+          )}
           <span className="menu-text">{item.text}</span>
           {item.keys && <kbd>{item.keys}</kbd>}
           {item.children?.length ? <ChevronRight size={13} className="menu-arrow" aria-hidden="true" /> : null}
@@ -225,6 +257,8 @@ export function Popup({ menu, close }: { menu: MenuState; close: () => void }) {
       items={menu.items}
       x={menu.x}
       y={menu.y}
+      anchorRect={menu.anchorRect}
+      align={menu.align}
       focusFirst
       onCloseAll={close}
       onCloseSelf={close}
@@ -233,8 +267,8 @@ export function Popup({ menu, close }: { menu: MenuState; close: () => void }) {
   );
 }
 
-export function Dialog({ title, children, close, className = "", heading = true }: {
-  title: string; children: ReactNode; close: () => void; className?: string; heading?: boolean;
+export function Dialog({ title, icon: TitleIcon, children, close, className = "", heading = true }: {
+  title: string; icon?: LucideIcon; children: ReactNode; close: () => void; className?: string; heading?: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -245,7 +279,7 @@ export function Dialog({ title, children, close, className = "", heading = true 
   }, []);
   return <dialog ref={dialog} className={"dialog " + className} aria-labelledby={titleId}
     onCancel={(event) => { event.preventDefault(); close(); }}>
-    {heading ? <div className="dialog-head"><h2 id={titleId}>{title}</h2>
+    {heading ? <div className="dialog-head"><h2 id={titleId}>{TitleIcon && <TitleIcon size={16} style={{ color: "var(--accent)" }} aria-hidden="true" />}{title}</h2>
       <IconButton icon={X} title={label("关闭对话框", "Close dialog")} click={close} /></div> : <span id={titleId} hidden>{title}</span>}
     {children}
   </dialog>;

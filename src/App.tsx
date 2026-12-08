@@ -1,20 +1,33 @@
 import { forwardRef, lazy, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties } from "react";
+import type { CSSProperties, PointerEvent as ReactPointerEvent, SyntheticEvent } from "react";
+import { createPortal, flushSync } from "react-dom";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Update } from "@tauri-apps/plugin-updater";
-import { Columns2, Contrast, Focus, Grid2X2, Grid3X3, Plus, Repeat2, Sun, X, FlipHorizontal2 } from "lucide-react";
+import {
+  Activity, Blend, Brush, Circle, Clipboard, Clock, Columns2, Contrast, Copy, CornerDownRight, Crop, Crosshair,
+  Download, Eraser, Eye, FileImage, FilePlus2, Film, FlipHorizontal2, FlipVertical2, Focus, Folder, FolderOpen,
+  Gamepad2, Grid2X2, Grid3X3, Grip, Hand, Image, Keyboard, Lasso, Layers, Maximize2, Merge, Moon, Move, Music,
+  PaintBucket, Palette, PanelLeftOpen, Pencil, Pipette, Play, Plus, Redo2, RefreshCw, Repeat2, RotateCcw, RotateCw,
+  Save, Scan, Scissors, Settings as SettingsIcon, Slash, SlidersHorizontal, Sparkles, Square, Stamp, Sun, Tag, Trash2, Undo2,
+  Wand2, WandSparkles, X,
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { Drawing, usePbrPixels } from "./Drawing";
 import type { BrushSettings, FloatingEdit, PaintTarget, StrokeDraft, ViewActions } from "./Drawing";
 import { Inspector, ToolControls, ToolRail } from "./Panels";
 import type { InspectorTab } from "./Panels";
 import type { OneOffExport, OperationKind, OperationValues, SelectionOperation } from "./Dialogs";
-import { Dialog, IconButton, label, Popup, templateOptions, usePointerSort } from "./ui";
+import { Dialog, IconButton, label, Popup, templateOptions } from "./ui";
 import type { MenuItem, MenuState, OpenMenu, TemplateKind } from "./ui";
 import { TitleBar } from "./components/TitleBar";
-import type { CommandPaletteItem } from "./core/commandPalette";
+import type { UiCommandPaletteItem } from "./components/CommandPalette";
+import { SegmentedControl } from "./components/ui/Controls";
+import { PixelTooltipHost } from "./components/ui/PixelTooltip";
+import { computeReorderShift, computeReorderSlot } from "./core/uiControlMath";
+import type { DragItemMetric } from "./core/uiControlMath";
 import { detectDesktopPlatform, formatWindowTitle } from "./core/windowState";
 import { Artwork, decodeLocalImage, FrameThumbnail, frameThumbnailSource } from "./Artwork";
 import type { ArtworkPatch } from "./Artwork";
@@ -27,7 +40,7 @@ import type { MotionPreview, MotionTracking } from "./components/MotionPanel";
 import type { TilemapPaletteView } from "./components/TilemapPalette";
 import * as bridge from "./core/bridge";
 import type { InstallInfo, RecoverySnapshot } from "./core/bridge";
-import { createWorkspace, openTab, closeTab, switchTab, markDirty, markSaved, isTabDirty, setTabSnapshot, setTabView } from "./core/workspace";
+import { createWorkspace, openTab, closeTab, switchTab, reorderTab, uniqueDocumentName, markDirty, markSaved, isTabDirty, setTabSnapshot, setTabView } from "./core/workspace";
 import type { DocTab, SplitView, WorkspaceState } from "./core/workspace";
 import { applyCommand, captureCelPatch } from "./core/history";
 import type { DocPatch, DocPatchCommand, HistorySnapshotSlot } from "./core/history";
@@ -73,8 +86,10 @@ import { getFrameStartTimes } from "./core/motion/audioSync";
 import { getPbrBrushColor, materialChannelEnabled, readMaterialFrame, writeMaterialCel } from "./core/pbr/materialOps";
 import { captureCustomBrush } from "./core/drawing/customBrush";
 import type { CapturedCustomBrush } from "./core/drawing/customBrush";
-import { addRecentFile, defaultSettings } from "./core/settings";
+import { addRecentFile, defaultSettings, resolveControlBarPosition, resolveThemeMode } from "./core/settings";
 import type { Settings } from "./core/settings";
+import { resolveElementCenter, runThemeTransition } from "./core/themeTransition";
+import type { ThemeOrigin } from "./core/themeTransition";
 import { setLocale, t } from "./core/i18n";
 import { checkForUpdate, downloadUpdate, friendlyUpdateError, INITIAL_DOWNLOAD_PROGRESS, installUpdateAndRestart } from "./core/updater";
 import type { UpdateDialogState } from "./core/updater";
@@ -370,6 +385,14 @@ export function App() {
   const workspace = useRef(state);
   const starterId = useRef(state.tabs[0].id);
   const [settings, setSettings] = useState(defaultSettings);
+  const [systemPrefersLight, setSystemPrefersLight] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: light)").matches
+      : false,
+  );
+  const systemPrefersLightRef = useRef(systemPrefersLight);
+  systemPrefersLightRef.current = systemPrefersLight;
+  const resolvedTheme = resolveThemeMode(settings.themeMode, systemPrefersLight);
   const settingsRef = useRef(settings);
   const settingsReady = useRef<Promise<void>>(Promise.resolve());
   const settingsWrites = useRef<Promise<void>>(Promise.resolve());
@@ -422,6 +445,8 @@ export function App() {
   const [sync, setSync] = useState<Record<string, SyncState>>({});
   const [audioRequested, setAudioRequested] = useState(false);
   const [hubOpen, setHubOpen] = useState(false);
+  const [hubMounted, setHubMounted] = useState(false);
+  const [hubVisible, setHubVisible] = useState(false);
   const [hub, setHub] = useState<HubState>({ root: null, assets: [], query: "", activity: "idle" });
   const hubRequest = useRef(0);
   const [historyAnchor, setHistoryAnchor] = useState<HTMLElement | null>(null);
@@ -473,14 +498,72 @@ export function App() {
     setSettings(next);
   }
 
-  function changeSettings(next: Settings) {
-    publishSettings(next);
+  function changeSettings(next: Settings, options?: { themeOrigin?: ThemeOrigin }) {
+    const prevResolved = resolveThemeMode(settingsRef.current.themeMode, systemPrefersLightRef.current);
+    const nextResolved = resolveThemeMode(next.themeMode, systemPrefersLightRef.current);
+    if (nextResolved !== prevResolved) {
+      runThemeTransition(() => {
+        flushSync(() => publishSettings(next));
+      }, nextResolved, options?.themeOrigin);
+    } else {
+      publishSettings(next);
+    }
     if (runtime) {
       settingsWrites.current = settingsWrites.current.then(() => bridge.saveSettings(next)).catch(fail);
     } else {
       try { localStorage.setItem("pixelpen.settings", JSON.stringify(next)); } catch (error) { fail(error); }
     }
   }
+
+  function toggleAppearance(anchor?: HTMLElement | null) {
+    const nextMode = resolveThemeMode(settingsRef.current.themeMode, systemPrefersLightRef.current) === "dark" ? "light" : "dark";
+    changeSettings(
+      { ...settingsRef.current, themeMode: nextMode },
+      { themeOrigin: resolveElementCenter(anchor) },
+    );
+  }
+
+  useEffect(() => {
+    if (!hubOpen) {
+      setHubVisible(false);
+      return;
+    }
+    setHubMounted(true);
+    let frame2 = 0;
+    const frame1 = requestAnimationFrame(() => {
+      frame2 = requestAnimationFrame(() => setHubVisible(true));
+    });
+    return () => {
+      cancelAnimationFrame(frame1);
+      cancelAnimationFrame(frame2);
+    };
+  }, [hubOpen]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(prefers-color-scheme: light)");
+    setSystemPrefersLight(media.matches);
+    const onChange = () => {
+      const nextLight = media.matches;
+      const prevResolved = resolveThemeMode(settingsRef.current.themeMode, systemPrefersLightRef.current);
+      const nextResolved = resolveThemeMode(settingsRef.current.themeMode, nextLight);
+      systemPrefersLightRef.current = nextLight;
+      if (nextResolved !== prevResolved) {
+        runThemeTransition(() => {
+          flushSync(() => setSystemPrefersLight(nextLight));
+        }, nextResolved);
+      } else {
+        setSystemPrefersLight(nextLight);
+      }
+    };
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = resolvedTheme;
+    document.documentElement.style.colorScheme = resolvedTheme;
+  }, [resolvedTheme]);
 
   function rememberPath(path: string) {
     void settingsReady.current.then(() => changeSettings(addRecentFile(settingsRef.current, path)));
@@ -590,7 +673,14 @@ export function App() {
   const showMenu: OpenMenu = (anchor, items) => {
     if (anchor instanceof HTMLElement) {
       const rect = anchor.getBoundingClientRect();
-      setMenu({ x: rect.left, y: rect.bottom + 3, items });
+      const align = anchor.closest('.controls[data-dock="right"]') ? "right" : undefined;
+      setMenu({
+        x: rect.left,
+        y: rect.bottom + 3,
+        anchorRect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+        align,
+        items,
+      });
     } else setMenu({ ...anchor, items });
   };
   function showModal(next: Modal) {
@@ -636,8 +726,13 @@ export function App() {
     setReferenceDraft(null);
     setHistoryAnchor(null);
     setComparingSlot(null);
-    setViews((previous) => ({ ...previous, [id]: initialView(doc) }));
-    updateWorkspace((previous) => openTab(previous, { id, doc, path, dirty }));
+    const existingNames = workspace.current.tabs
+      .filter((item) => item.id !== id)
+      .map((item) => (item.path ? basename(item.path) : item.doc.name));
+    const uniqueName = path ? doc.name : uniqueDocumentName(doc.name, existingNames);
+    const finalDoc = uniqueName === doc.name ? doc : { ...doc, name: uniqueName };
+    setViews((previous) => ({ ...previous, [id]: initialView(finalDoc) }));
+    updateWorkspace((previous) => openTab(previous, { id, doc: finalDoc, path, dirty }));
   }
 
   function pickColor(value: string, secondary: boolean) {
@@ -1114,7 +1209,13 @@ export function App() {
         const saved = localStorage.getItem("pixelpen.settings");
         if (saved) {
           const prefs = JSON.parse(saved) as Partial<Settings>;
-          if (prefs.locale === "en-US" || prefs.locale === "zh-CN") useStartupSettings({ ...defaultSettings(), ...prefs });
+          if (prefs.locale === "en-US" || prefs.locale === "zh-CN") {
+            useStartupSettings({
+              ...defaultSettings(),
+              ...prefs,
+              controlBarPosition: resolveControlBarPosition(prefs.controlBarPosition),
+            });
+          }
         }
       } catch (error) { fail(error); }
       return;
@@ -1808,16 +1909,21 @@ export function App() {
   }
 
   function showWelcome(anchor: HTMLElement) {
-    const items: MenuItem[] = [
-      ...settings.recentFiles.map(({ path }) => ({ text: basename(path), action: () => { void openFile(path).catch(fail); }, disabled: !runtime })),
-      settings.recentFiles.length ? null : { text: label("暂无最近工程", "No recent projects"), action: () => {}, disabled: true },
-      null,
-      ...templateOptions().map(([kind, text]) => ({ text, action: () => createTemplate(kind) })),
-      { text: label("内置示例 · 林间邮差", "Example · Forest postman"), disabled: !runtime,
-        action: () => { void bridge.exampleProject().then((doc) => addDocument(doc, null, false)).catch(fail); } },
-    ];
-    if (recoverySnapshots.length) items.push({ text: label("恢复未保存工程", "Recover unsaved projects"),
-      action: () => showModal({ kind: "recovery", snapshots: recoverySnapshots }) });
+    const items: MenuItem[] = settings.recentFiles.length
+      ? settings.recentFiles.map(({ path }) => ({
+          text: basename(path),
+          icon: FileImage,
+          action: () => { void openFile(path).catch(fail); },
+          disabled: !runtime,
+        }))
+      : [{ text: label("暂无最近工程", "No recent projects"), icon: Clock, action: () => {}, disabled: true }];
+    if (recoverySnapshots.length) {
+      items.push(null, {
+        text: label("恢复未保存工程", "Recover unsaved projects"),
+        icon: RotateCcw,
+        action: () => showModal({ kind: "recovery", snapshots: recoverySnapshots }),
+      });
+    }
     showMenu(anchor, items);
   }
 
@@ -1913,119 +2019,122 @@ export function App() {
 
   const noDoc = !doc;
   const selectedLayer = doc?.layers[layer];
-  const assetMenu = [
-    { text: t("document.open"), action: keys.open, keys: shortcut("open"), disabled: !runtime },
-    { text: t("import.aseprite"), action: () => requestOpen(["ase", "aseprite"]), disabled: !runtime },
-    { text: t("import.gif"), action: () => requestOpen(["gif"]), disabled: !runtime },
-    { text: label("导入 PNG 图集并切分", "Import PNG sheet by grid"), action: () => op("slice"), disabled: !runtime },
-    { text: t("import.smartSheet"), action: importSmart, disabled: !runtime },
-    { text: label("概念图智能像素化…", "Pixelate concept image…"), action: () => showModal({ kind: "pixelate" }) },
+  const assetMenu: MenuItem[] = [
+    { text: t("document.open"), icon: FolderOpen, action: keys.open, keys: shortcut("open"), disabled: !runtime },
+    { text: t("import.aseprite"), icon: FileImage, action: () => requestOpen(["ase", "aseprite"]), disabled: !runtime },
+    { text: t("import.gif"), icon: Film, action: () => requestOpen(["gif"]), disabled: !runtime },
+    { text: label("导入 PNG 图集并切分", "Import PNG sheet by grid"), icon: Scissors, action: () => op("slice"), disabled: !runtime },
+    { text: t("import.smartSheet"), icon: Wand2, action: importSmart, disabled: !runtime },
+    { text: label("概念图智能像素化…", "Pixelate concept image…"), icon: Sparkles, action: () => showModal({ kind: "pixelate" }) },
   ];
   const menus: [string, MenuItem[]][] = [
     [label("文件", "File"), [
-      { text: t("document.new"), action: keys.new, keys: shortcut("new") },
-      { text: t("document.recent"), action: () => { if (welcomeButton.current) showWelcome(welcomeButton.current); } },
-      { text: label("新建 Auto-Tile 模板", "New autotile template"), action: () => op("template") },
+      { text: t("document.new"), icon: FilePlus2, action: keys.new, keys: shortcut("new") },
+      { text: t("document.recent"), icon: Clock, action: () => { if (welcomeButton.current) showWelcome(welcomeButton.current); } },
+      { text: label("新建 Auto-Tile 模板", "New autotile template"), icon: Grid2X2, action: () => op("template") },
       ...assetMenu, null,
-      { text: t("common.save"), action: keys.save, keys: shortcut("save"), disabled: noDoc || !runtime },
-      { text: label("另存为", "Save as"), action: keys.saveAs, keys: shortcut("saveAs"), disabled: noDoc || !runtime },
-      { text: label("导出与引擎预设", "Export and engine profiles"), action: keys.export, keys: shortcut("export"), disabled: noDoc },
-      { text: label("关闭标签", "Close tab"), action: keys.close, keys: shortcut("close"), disabled: noDoc },
+      { text: t("common.save"), icon: Save, action: keys.save, keys: shortcut("save"), disabled: noDoc || !runtime },
+      { text: label("另存为", "Save as"), icon: Save, action: keys.saveAs, keys: shortcut("saveAs"), disabled: noDoc || !runtime },
+      { text: label("导出与引擎预设", "Export and engine profiles"), icon: Download, action: keys.export, keys: shortcut("export"), disabled: noDoc },
+      { text: label("关闭标签", "Close tab"), icon: X, action: keys.close, keys: shortcut("close"), disabled: noDoc },
     ]],
     [label("编辑", "Edit"), [
-      { text: t("edit.undo"), action: keys.undo, keys: shortcut("undo"), disabled: !active?.history.undoDepth },
-      { text: t("edit.redo"), action: keys.redo, keys: shortcut("redo"), disabled: !active?.history.redoDepth }, null,
-      { text: label("剪切", "Cut"), action: keys.cut, keys: shortcut("cut"), disabled: !target || target.alphaLock },
-      { text: label("复制", "Copy"), action: keys.copy, keys: shortcut("copy"), disabled: !target },
-      { text: label("粘贴", "Paste"), action: keys.paste, keys: shortcut("paste"), disabled: !target || target.alphaLock },
-      { text: label("清除", "Clear"), action: keys.clear, keys: shortcut("clear"), disabled: !target || target.alphaLock }, null,
-      { text: label("全选", "Select all"), action: keys.selectAll, keys: shortcut("selectAll"), disabled: noDoc },
-      { text: label("取消选区", "Deselect"), action: keys.deselect, keys: shortcut("deselect"), disabled: !selection && !floating },
-      { text: label("反选", "Invert selection"), action: keys.invert, keys: shortcut("invert"), disabled: noDoc },
-      { text: label("自由变换", "Free transform"), action: keys.transform, keys: shortcut("transform"), disabled: !target || target.alphaLock },
+      { text: t("edit.undo"), icon: Undo2, action: keys.undo, keys: shortcut("undo"), disabled: !active?.history.undoDepth },
+      { text: t("edit.redo"), icon: Redo2, action: keys.redo, keys: shortcut("redo"), disabled: !active?.history.redoDepth }, null,
+      { text: label("剪切", "Cut"), icon: Scissors, action: keys.cut, keys: shortcut("cut"), disabled: !target || target.alphaLock },
+      { text: label("复制", "Copy"), icon: Copy, action: keys.copy, keys: shortcut("copy"), disabled: !target },
+      { text: label("粘贴", "Paste"), icon: Clipboard, action: keys.paste, keys: shortcut("paste"), disabled: !target || target.alphaLock },
+      { text: label("清除", "Clear"), icon: Trash2, action: keys.clear, keys: shortcut("clear"), disabled: !target || target.alphaLock }, null,
+      { text: label("全选", "Select all"), icon: Scan, action: keys.selectAll, keys: shortcut("selectAll"), disabled: noDoc },
+      { text: label("取消选区", "Deselect"), icon: X, action: keys.deselect, keys: shortcut("deselect"), disabled: !selection && !floating },
+      { text: label("反选", "Invert selection"), icon: Contrast, action: keys.invert, keys: shortcut("invert"), disabled: noDoc },
+      { text: label("自由变换", "Free transform"), icon: Move, action: keys.transform, keys: shortcut("transform"), disabled: !target || target.alphaLock },
       ...([["expand", label("扩展选区…", "Expand selection…")], ["contract", label("收缩选区…", "Contract selection…")],
         ["border", label("边界选区…", "Selection border…")], ["stroke", label("选区描边…", "Stroke selection…")]] as const)
-        .map(([operation, text]) => ({ text, action: () => showModal({ kind: "modifySelection", operation }),
+        .map(([operation, text]) => ({ text, icon: Scan, action: () => showModal({ kind: "modifySelection", operation }),
           disabled: !selection || operation === "stroke" && (!target || target.alphaLock) })),
-      { text: label("捕获印章笔刷", "Capture stamp"), action: captureStamp, keys: shortcut("captureBrush"), disabled: !selection },
-      { text: label("工程印章笔刷…", "Project stamps…"), action: () => showModal({ kind: "brushes" }), disabled: noDoc },
-      { text: label("跨帧批量变换…", "Batch cel transform…"), action: () => showModal({ kind: "batch" }), disabled: noDoc },
+      { text: label("捕获印章笔刷", "Capture stamp"), icon: Stamp, action: captureStamp, keys: shortcut("captureBrush"), disabled: !selection },
+      { text: label("工程印章笔刷…", "Project stamps…"), icon: Brush, action: () => showModal({ kind: "brushes" }), disabled: noDoc },
+      { text: label("跨帧批量变换…", "Batch cel transform…"), icon: Layers, action: () => showModal({ kind: "batch" }), disabled: noDoc },
     ]],
     [label("画布", "Canvas"), [
-      { text: label("调整画布尺寸", "Resize canvas"), action: () => showModal({ kind: "resize" }), disabled: noDoc },
-      { text: label("整图缩放", "Scale image"), action: () => op("scale"), disabled: noDoc },
-      { text: label("按选区裁切", "Crop to selection"), action: cropSelection, disabled: !selection?.bounds.w },
-      { text: label("自动裁切透明边缘", "Trim transparent edges"), action: () => op("trim"), disabled: noDoc },
-      { text: label("循环偏移", "Wrap offset"), action: () => op("offset"), disabled: noDoc }, null,
-      { text: label("旋转 90° 顺时针", "Rotate 90° clockwise"), action: () => flipOrRotate(90), disabled: noDoc },
-      { text: label("旋转 90° 逆时针", "Rotate 90° counterclockwise"), action: () => flipOrRotate(-90), disabled: noDoc },
-      { text: label("旋转 180°", "Rotate 180°"), action: () => flipOrRotate(180), disabled: noDoc },
-      { text: label("水平翻转", "Flip horizontally"), action: () => flipOrRotate("x"), disabled: noDoc },
-      { text: label("垂直翻转", "Flip vertically"), action: () => flipOrRotate("y"), disabled: noDoc },
+      { text: label("调整画布尺寸", "Resize canvas"), icon: Maximize2, action: () => showModal({ kind: "resize" }), disabled: noDoc },
+      { text: label("整图缩放", "Scale image"), icon: Image, action: () => op("scale"), disabled: noDoc },
+      { text: label("按选区裁切", "Crop to selection"), icon: Crop, action: cropSelection, disabled: !selection?.bounds.w },
+      { text: label("自动裁切透明边缘", "Trim transparent edges"), icon: Scissors, action: () => op("trim"), disabled: noDoc },
+      { text: label("循环偏移", "Wrap offset"), icon: Repeat2, action: () => op("offset"), disabled: noDoc }, null,
+      { text: label("旋转 90° 顺时针", "Rotate 90° clockwise"), icon: RotateCw, action: () => flipOrRotate(90), disabled: noDoc },
+      { text: label("旋转 90° 逆时针", "Rotate 90° counterclockwise"), icon: RotateCcw, action: () => flipOrRotate(-90), disabled: noDoc },
+      { text: label("旋转 180°", "Rotate 180°"), icon: RotateCw, action: () => flipOrRotate(180), disabled: noDoc },
+      { text: label("水平翻转", "Flip horizontally"), icon: FlipHorizontal2, action: () => flipOrRotate("x"), disabled: noDoc },
+      { text: label("垂直翻转", "Flip vertically"), icon: FlipVertical2, action: () => flipOrRotate("y"), disabled: noDoc },
     ]],
     [label("图层", "Layer"), [
-      { text: label("新建图层", "New layer"), action: keys.layer, keys: shortcut("layer"), disabled: noDoc },
-      { text: label("新建图层组", "New group"), action: () => appendLayer(true), disabled: noDoc },
-      { text: label("重命名图层", "Rename layer"), action: () => { if (selectedLayer) showModal({ kind: "rename", layerId: selectedLayer.id }); }, disabled: noDoc },
-      { text: label("复制图层", "Duplicate layer"), action: () => { if (selectedLayer) editDocument((doc) => duplicateLayer(doc, selectedLayer.id)); }, disabled: noDoc },
-      { text: label("删除图层", "Delete layer"), action: () => { if (selectedLayer) editDocument((doc) => removeLayer(doc, selectedLayer.id)); },
+      { text: label("新建图层", "New layer"), icon: Plus, action: keys.layer, keys: shortcut("layer"), disabled: noDoc },
+      { text: label("新建图层组", "New group"), icon: Folder, action: () => appendLayer(true), disabled: noDoc },
+      { text: label("重命名图层", "Rename layer"), icon: Tag, action: () => { if (selectedLayer) showModal({ kind: "rename", layerId: selectedLayer.id }); }, disabled: noDoc },
+      { text: label("复制图层", "Duplicate layer"), icon: Copy, action: () => { if (selectedLayer) editDocument((doc) => duplicateLayer(doc, selectedLayer.id)); }, disabled: noDoc },
+      { text: label("删除图层", "Delete layer"), icon: Trash2, action: () => { if (selectedLayer) editDocument((doc) => removeLayer(doc, selectedLayer.id)); },
         disabled: (doc?.layers.length ?? 0) < 2 }, null,
-      { text: label("剪贴蒙版", "Clipping mask"), action: keys.clipping, keys: shortcut("clipping"),
+      { text: label("剪贴蒙版", "Clipping mask"), icon: CornerDownRight, action: keys.clipping, keys: shortcut("clipping"),
         checked: Boolean(selectedLayer?.clippingMask), disabled: selectedLayer?.kind !== "raster" },
-      { text: label("实时图层特效…", "Live layer effects…"), action: () => { if (selectedLayer) showModal({ kind: "liveFx", layerId: selectedLayer.id }); },
+      { text: label("实时图层特效…", "Live layer effects…"), icon: Sparkles, action: () => { if (selectedLayer) showModal({ kind: "liveFx", layerId: selectedLayer.id }); },
         disabled: !selectedLayer || selectedLayer.kind === "reference" },
-      { text: label("向下合并", "Merge down"), action: keys.merge, keys: shortcut("merge"), disabled: (doc?.layers.length ?? 0) < 2 },
-      { text: label("合并可见图层", "Merge visible"), action: () => editDocument((doc) => mergeVisible(doc, label("合并可见图层", "Merged layers"))), disabled: noDoc },
-      { text: label("拼合图像", "Flatten image"), action: () => editDocument((doc) => flattenAll(doc, label("拼合图像", "Flattened image"))), disabled: noDoc },
+      { text: label("向下合并", "Merge down"), icon: Merge, action: keys.merge, keys: shortcut("merge"), disabled: (doc?.layers.length ?? 0) < 2 },
+      { text: label("合并可见图层", "Merge visible"), icon: Layers, action: () => editDocument((doc) => mergeVisible(doc, label("合并可见图层", "Merged layers"))), disabled: noDoc },
+      { text: label("拼合图像", "Flatten image"), icon: Layers, action: () => editDocument((doc) => flattenAll(doc, label("拼合图像", "Flattened image"))), disabled: noDoc },
     ]],
     [label("滤镜", "Filters"), [
-      { text: label("自动描边…", "Outline…"), action: () => op("outline"), disabled: noDoc },
-      { text: label("HSV 色彩调整…", "Adjust HSV…"), action: () => op("hsv"), disabled: noDoc },
-      { text: label("亮度与对比度…", "Brightness and contrast…"), action: () => op("contrast"), disabled: noDoc },
-      { text: label("颜色替换…", "Replace color…"), action: () => op("replace"), disabled: noDoc }, null,
-      { text: label("灰度化", "Convert to grayscale"), action: () => runFilter("gray"), disabled: noDoc },
-      { text: label("反相", "Invert colors"), action: () => runFilter("invert"), disabled: noDoc },
-      { text: label("标记孤立像素", "Select isolated pixels"), action: () => {
+      { text: label("自动描边…", "Outline…"), icon: Sparkles, action: () => op("outline"), disabled: noDoc },
+      { text: label("HSV 色彩调整…", "Adjust HSV…"), icon: SlidersHorizontal, action: () => op("hsv"), disabled: noDoc },
+      { text: label("亮度与对比度…", "Brightness and contrast…"), icon: Contrast, action: () => op("contrast"), disabled: noDoc },
+      { text: label("颜色替换…", "Replace color…"), icon: Palette, action: () => op("replace"), disabled: noDoc }, null,
+      { text: label("灰度化", "Convert to grayscale"), icon: Contrast, action: () => runFilter("gray"), disabled: noDoc },
+      { text: label("反相", "Invert colors"), icon: Blend, action: () => runFilter("invert"), disabled: noDoc },
+      { text: label("标记孤立像素", "Select isolated pixels"), icon: WandSparkles, action: () => {
         if (doc && target) { setSelection(findIsolatedPixels(target.pixels, doc.width, doc.height, selection)); pickTool("select"); }
       }, disabled: !target },
-      { text: label("移除孤立像素", "Remove isolated pixels"), action: () => runFilter("stray"), disabled: noDoc },
-      { text: label("动作宏…", "Action macros…"), action: openMacro, disabled: !runtime },
+      { text: label("移除孤立像素", "Remove isolated pixels"), icon: Sparkles, action: () => runFilter("stray"), disabled: noDoc },
+      { text: label("动作宏…", "Action macros…"), icon: Play, action: openMacro, disabled: !runtime },
     ]],
     [label("动画", "Animation"), [
-      { text: label("残影、拉丝与二次运动…", "Afterimages, smears and secondary motion…"), action: () => showModal({ kind: "motion" }), disabled: noDoc },
-      { text: label("运动轨迹", "Motion path"), action: keys.motionPath, keys: shortcut("motionPath"), checked: Boolean(motionTarget), disabled: noDoc },
-      { text: label("音频轨", "Audio track"), action: showAudioTrack, disabled: noDoc },
+      { text: label("残影、拉丝与二次运动…", "Afterimages, smears and secondary motion…"), icon: Activity, action: () => showModal({ kind: "motion" }), disabled: noDoc },
+      { text: label("运动轨迹", "Motion path"), icon: Activity, action: keys.motionPath, keys: shortcut("motionPath"), checked: Boolean(motionTarget), disabled: noDoc },
+      { text: label("音频轨", "Audio track"), icon: Music, action: showAudioTrack, disabled: noDoc },
     ]],
     [label("视图", "View"), [
-      { text: label("适应窗口", "Fit view"), action: keys.fit, keys: shortcut("fit"), disabled: noDoc },
-      { text: label("实际像素 100%", "Actual pixels 100%"), action: keys.actual, keys: shortcut("actual"), disabled: noDoc },
-      { text: label("像素网格", "Pixel grid"), action: keys.grid, keys: shortcut("grid"), checked: editor?.grid ?? false, disabled: noDoc },
-      { text: label("瓦片网格", "Tile grid"), action: toggleTileGrid, keys: shortcut("tileGrid"), checked: doc?.tileConfig.showGrid ?? false, disabled: noDoc },
-      { text: label("3×3 平铺", "3×3 tile wrap"), action: toggleWrap, keys: shortcut("wrap"),
+      { text: label("适应窗口", "Fit view"), icon: Focus, action: keys.fit, keys: shortcut("fit"), disabled: noDoc },
+      { text: label("实际像素 100%", "Actual pixels 100%"), icon: Maximize2, action: keys.actual, keys: shortcut("actual"), disabled: noDoc },
+      { text: label("像素网格", "Pixel grid"), icon: Grid3X3, action: keys.grid, keys: shortcut("grid"), checked: editor?.grid ?? false, disabled: noDoc },
+      { text: label("瓦片网格", "Tile grid"), icon: Grid2X2, action: toggleTileGrid, keys: shortcut("tileGrid"), checked: doc?.tileConfig.showGrid ?? false, disabled: noDoc },
+      { text: label("3×3 平铺", "3×3 tile wrap"), icon: Repeat2, action: toggleWrap, keys: shortcut("wrap"),
         checked: Boolean(doc?.tileConfig.wrapX || doc?.tileConfig.wrapY), disabled: noDoc },
-      { text: t("view.valueCheck"), action: keys.valueCheck, keys: shortcut("valueCheck"), checked: active?.valueCheck, disabled: noDoc },
-      { text: t("view.split"), action: keys.split, keys: shortcut("split"), checked: active?.splitView.enabled, disabled: noDoc },
-      { text: label("2D 光照预览", "2D lighting preview"), action: toggleLight, checked: Boolean(editor?.pbr?.previewLighting), disabled: noDoc },
-      { text: label("深色画布底纹", "Dark canvas background"), action: () => patchEditor({ dark: canvasChecker !== "dark" }),
+      { text: t("view.valueCheck"), icon: Contrast, action: keys.valueCheck, keys: shortcut("valueCheck"), checked: active?.valueCheck, disabled: noDoc },
+      { text: t("view.split"), icon: Columns2, action: keys.split, keys: shortcut("split"), checked: active?.splitView.enabled, disabled: noDoc },
+      { text: label("2D 光照预览", "2D lighting preview"), icon: Sun, action: toggleLight, checked: Boolean(editor?.pbr?.previewLighting), disabled: noDoc },
+      { text: label("深色画布底纹", "Dark canvas background"), icon: Moon, action: () => patchEditor({ dark: canvasChecker !== "dark" }),
         checked: canvasChecker === "dark", disabled: noDoc },
-      { text: label("显示游戏标注", "Show game annotations"), action: () => patchEditor({ annotationsVisible: !editor.annotationsVisible }),
+      { text: label(resolvedTheme === "dark" ? "切换浅色主题" : "切换深色主题", resolvedTheme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"),
+        icon: resolvedTheme === "dark" ? Sun : Moon, action: () => toggleAppearance() },
+      { text: label("显示游戏标注", "Show game annotations"), icon: Eye, action: () => patchEditor({ annotationsVisible: !editor.annotationsVisible }),
         checked: editor?.annotationsVisible ?? false, disabled: noDoc },
-      { text: label("专注模式", "Focus mode"), action: keys.focus, keys: shortcut("focus"), checked: focus },
-      { text: t("workspace.title"), action: keys.projectHub, keys: shortcut("projectHub"), checked: hubOpen },
+      { text: label("专注模式", "Focus mode"), icon: Focus, action: keys.focus, keys: shortcut("focus"), checked: focus },
+      { text: t("workspace.title"), icon: PanelLeftOpen, action: keys.projectHub, keys: shortcut("projectHub"), checked: hubOpen },
     ]],
     [label("引擎", "Engine"), [
-      { text: label("导出与引擎预设", "Export and engine profiles"), action: keys.export, keys: shortcut("export"), disabled: noDoc },
-      { text: label("立即同步全部预设", "Sync all profiles now"), action: requestSync, keys: shortcut("sync"), disabled: !hasProfiles || currentSync?.running },
-      { text: label("打开引擎检查器", "Open Engine inspector"), action: () => { setFocus(false); patchEditor({ inspector: "engine" }); }, disabled: noDoc },
+      { text: label("导出与引擎预设", "Export and engine profiles"), icon: Download, action: keys.export, keys: shortcut("export"), disabled: noDoc },
+      { text: label("立即同步全部预设", "Sync all profiles now"), icon: RefreshCw, action: requestSync, keys: shortcut("sync"), disabled: !hasProfiles || currentSync?.running },
+      { text: label("打开引擎检查器", "Open Engine inspector"), icon: Gamepad2, action: () => { setFocus(false); patchEditor({ inspector: "engine" }); }, disabled: noDoc },
     ]],
     [label("帮助", "Help"), [
-      { text: t("settings.title"), action: () => showModal({ kind: "settings" }) },
-      { text: t("settings.shortcuts"), action: keys.help, keys: shortcut("help") },
+      { text: t("settings.title"), icon: SettingsIcon, action: () => showModal({ kind: "settings" }) },
+      { text: t("settings.shortcuts"), icon: Keyboard, action: keys.help, keys: shortcut("help") },
       null,
       {
         text: updateState.kind === "available"
           ? `${t("update.check")} (v${updateState.version})`
           : t("update.check"),
+        icon: RefreshCw,
         action: openUpdateDialog,
       },
     ]],
@@ -2048,22 +2157,219 @@ export function App() {
   ] : [];
 
   const strip = useRef<HTMLDivElement>(null);
-  const tabSort = usePointerSort("x", (source, target) => moveTab(source, target.key, target.fraction > 0.5));
+  const tabDragRef = useRef<{
+    pointerId: number;
+    id: string;
+    from: number;
+    title: string;
+    dirty: boolean;
+    originX: number;
+    originY: number;
+    x: number;
+    y: number;
+    offsetX: number;
+    offsetY: number;
+    width: number;
+    height: number;
+    metrics: readonly DragItemMetric[];
+    moved: boolean;
+    cleanup: () => void;
+  } | null>(null);
+  const tabGhostRef = useRef<HTMLDivElement>(null);
+  const suppressTabClickRef = useRef(false);
+  const [tabGhost, setTabGhost] = useState<{
+    id: string;
+    from: number;
+    title: string;
+    dirty: boolean;
+    x: number;
+    y: number;
+    offsetX: number;
+    offsetY: number;
+    width: number;
+    height: number;
+    metrics: readonly DragItemMetric[];
+    outside: boolean;
+  } | null>(null);
+  const [tabDrop, setTabDrop] = useState<{ slot: number; x: number } | null>(null);
+
   useEffect(() => {
     strip.current?.querySelector(".doc-tab.current")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [tabId]);
-  function moveTab(source: string, destination: string, after: boolean) {
-    if (source === destination) return;
-    updateWorkspace((state) => {
-      const from = state.tabs.find((item) => item.id === source);
-      if (!from) return state;
-      const order = state.tabs.filter((item) => item.id !== source);
-      const index = order.findIndex((item) => item.id === destination);
-      if (index < 0) return state;
-      order.splice(index + Number(after), 0, from);
-      return { ...state, tabs: order };
-    });
-    switchDocument(source);
+
+  useEffect(() => () => { tabDragRef.current?.cleanup(); }, []);
+
+  function computeTabDrop(
+    clientX: number,
+    drag: { from: number; offsetX: number; metrics: readonly DragItemMetric[] },
+  ): { slot: number; x: number } | null {
+    const scroller = strip.current;
+    if (!scroller || !drag.metrics.length) return null;
+    const rect = scroller.getBoundingClientRect();
+    const contentX = clientX - rect.left + scroller.scrollLeft;
+    const ghostLeft = contentX - drag.offsetX;
+    const slot = computeReorderSlot(drag.metrics, drag.from, ghostLeft);
+    let x: number;
+    if (slot === 0) {
+      x = Math.max(2, drag.metrics[0].left - 3);
+    } else if (slot >= drag.metrics.length) {
+      const last = drag.metrics[drag.metrics.length - 1];
+      x = last.left + last.width + 1;
+    } else {
+      const prev = drag.metrics[slot - 1];
+      const next = drag.metrics[slot];
+      x = Math.round((prev.left + prev.width + next.left) / 2) - 1;
+    }
+    return { slot, x };
+  }
+
+  useEffect(() => {
+    if (!tabGhost) return;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.cursor = "grabbing";
+    let rafId = 0;
+    function tick() {
+      const drag = tabDragRef.current;
+      const scroller = strip.current;
+      if (drag?.moved && scroller && scroller.scrollWidth > scroller.clientWidth) {
+        const rect = scroller.getBoundingClientRect();
+        const dx = drag.x < rect.left + 20 ? -8 : drag.x > rect.right - 20 ? 8 : 0;
+        if (dx) {
+          const prevScroll = scroller.scrollLeft;
+          scroller.scrollLeft += dx;
+          if (scroller.scrollLeft !== prevScroll) {
+            const nextDrop = computeTabDrop(drag.x, drag);
+            if (nextDrop) {
+              setTabDrop((prev) => (prev && prev.slot === nextDrop.slot && prev.x === nextDrop.x ? prev : nextDrop));
+            }
+          }
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    }
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+      document.body.style.cursor = prevCursor;
+    };
+  }, [tabGhost]);
+
+  function startTabDrag(event: ReactPointerEvent<HTMLButtonElement>, item: DocTab, index: number, title: string) {
+    if (event.button !== 0 || tabDragRef.current || workspace.current.tabs.length <= 1) return;
+    const scroller = strip.current;
+    const metrics: DragItemMetric[] = Array.from(scroller?.querySelectorAll<HTMLElement>(".doc-tab") ?? [])
+      .map((el) => ({ left: el.offsetLeft, width: el.offsetWidth }));
+    if (metrics.length <= 1 || !metrics[index]) return;
+    const card = event.currentTarget.closest<HTMLElement>(".doc-tab")?.getBoundingClientRect();
+    const offsetX = card ? event.clientX - card.left : metrics[index].width / 2;
+    const offsetY = card ? event.clientY - card.top : 12;
+    const width = card ? card.width : metrics[index].width;
+    const height = card ? card.height : 25;
+    const dirty = isTabDirty(item);
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const drag = tabDragRef.current;
+      if (!drag || moveEvent.pointerId !== drag.pointerId) return;
+      drag.x = moveEvent.clientX;
+      drag.y = moveEvent.clientY;
+      if (!drag.moved) {
+        if (Math.hypot(drag.x - drag.originX, drag.y - drag.originY) < 4) return;
+        drag.moved = true;
+        suppressTabClickRef.current = true;
+      }
+      moveEvent.preventDefault();
+      const bar = strip.current?.closest<HTMLElement>(".docbar") ?? strip.current;
+      const barRect = bar?.getBoundingClientRect();
+      const outside = barRect ? (drag.y < barRect.top - 44 || drag.y > barRect.bottom + 44) : false;
+      const nextDrop = computeTabDrop(drag.x, drag);
+      if (nextDrop) {
+        setTabDrop((prev) => (prev && prev.slot === nextDrop.slot && prev.x === nextDrop.x ? prev : nextDrop));
+      }
+      if (tabGhostRef.current) {
+        tabGhostRef.current.style.transform = `translate3d(${Math.round(drag.x - drag.offsetX)}px, ${Math.round(drag.y - drag.offsetY)}px, 0)`;
+      }
+      setTabGhost((prev) => (
+        prev && prev.id === drag.id && prev.outside === outside
+          ? prev
+          : {
+              id: drag.id,
+              from: drag.from,
+              title: drag.title,
+              dirty: drag.dirty,
+              x: drag.x,
+              y: drag.y,
+              offsetX: drag.offsetX,
+              offsetY: drag.offsetY,
+              width: drag.width,
+              height: drag.height,
+              metrics: drag.metrics,
+              outside,
+            }
+      ));
+    };
+
+    const finish = (endEvent: PointerEvent | null, cancelled: boolean) => {
+      const drag = tabDragRef.current;
+      if (!drag) return;
+      if (endEvent && endEvent.pointerId !== drag.pointerId) return;
+      drag.cleanup();
+      tabDragRef.current = null;
+      setTabGhost(null);
+      setTabDrop(null);
+      if (drag.moved) {
+        window.setTimeout(() => { suppressTabClickRef.current = false; }, 0);
+      }
+      if (cancelled || !drag.moved || !endEvent) return;
+      const bar = strip.current?.closest<HTMLElement>(".docbar") ?? strip.current;
+      const barRect = bar?.getBoundingClientRect();
+      if (barRect && (endEvent.clientY < barRect.top - 44 || endEvent.clientY > barRect.bottom + 44)) return;
+      const drop = computeTabDrop(endEvent.clientX, drag);
+      if (!drop) return;
+      const currentFrom = workspace.current.tabs.findIndex((tabItem) => tabItem.id === drag.id);
+      if (currentFrom < 0 || drop.slot === currentFrom || drop.slot === currentFrom + 1) return;
+      updateWorkspace((previous) => reorderTab(previous, currentFrom, drop.slot));
+      switchDocument(drag.id);
+    };
+
+    const onUp = (upEvent: PointerEvent) => finish(upEvent, false);
+    const onCancel = (cancelEvent: PointerEvent) => finish(cancelEvent, true);
+    const onBlur = () => finish(null, true);
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onBlur);
+    };
+
+    tabDragRef.current = {
+      pointerId: event.pointerId,
+      id: item.id,
+      from: index,
+      title,
+      dirty,
+      originX: event.clientX,
+      originY: event.clientY,
+      x: event.clientX,
+      y: event.clientY,
+      offsetX,
+      offsetY,
+      width,
+      height,
+      metrics,
+      moved: false,
+      cleanup,
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onBlur);
+  }
+
+  function guardTabClick(event: SyntheticEvent) {
+    if (!suppressTabClickRef.current) return;
+    suppressTabClickRef.current = false;
+    event.preventDefault();
+    event.stopPropagation();
   }
 
   const syncMode = !hasProfiles ? "empty" : currentSync?.running ? "running" : currentSync?.error ? "error" : synced ? "synced" : "pending";
@@ -2103,9 +2409,13 @@ export function App() {
     void getCurrentWindow().close().catch(fail);
   }
 
-  const paletteItems: CommandPaletteItem[] = useMemo(() => {
+  const toolPaletteIcons: Record<string, LucideIcon> = {
+    pencil: Pencil, eraser: Eraser, dither: Grip, shade: Blend, fill: PaintBucket, picker: Pipette,
+    line: Slash, rect: Square, ellipse: Circle, select: Scan, lasso: Lasso, wand: WandSparkles, hand: Hand, metadata: Crosshair,
+  };
+  const paletteItems: UiCommandPaletteItem[] = useMemo(() => {
     if (!paletteOpen) return [];
-    const items: CommandPaletteItem[] = [];
+    const items: UiCommandPaletteItem[] = [];
     for (const [category, menuItems] of menus) {
       for (let index = 0; index < menuItems.length; index++) {
         const entry = menuItems[index];
@@ -2114,6 +2424,7 @@ export function App() {
           id: `menu:${category}:${index}:${entry.text}`,
           category,
           title: entry.text,
+          icon: entry.icon,
           shortcut: entry.keys,
           checked: entry.checked,
           disabled: entry.disabled,
@@ -2128,6 +2439,7 @@ export function App() {
         id: `tool:${toolId}`,
         category: toolCategory,
         title: toolName(toolId),
+        icon: toolPaletteIcons[toolFamily(toolId)] ?? Pencil,
         shortcut: shortcut(("tool." + toolId) as ShortcutId) || undefined,
         keywords: toolSearchKeywords(toolId),
         checked: tool === toolId,
@@ -2142,6 +2454,7 @@ export function App() {
         id: `tab:${item.id}`,
         category: tabCategory,
         title: name,
+        icon: FileImage,
         keywords: item.path ?? undefined,
         checked: item.id === tabId,
         disabled: false,
@@ -2185,6 +2498,10 @@ export function App() {
         syncTitle={syncTitle}
         canSync={Boolean(hasProfiles && !currentSync?.running)}
         noDoc={noDoc}
+        resolvedTheme={resolvedTheme}
+        appVersion={installInfo?.currentVersion ?? (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.0.4")}
+        hasUpdate={updateState.kind === "available" || updateState.kind === "downloading" || updateState.kind === "installing"}
+        updateVersion={updateState.kind === "available" || updateState.kind === "downloading" || updateState.kind === "installing" ? updateState.version : undefined}
         shortcutTitle={shortcutTitle}
         commandShortcut={shortcut("commandPalette")}
         focusShortcut={shortcut("focus")}
@@ -2196,6 +2513,8 @@ export function App() {
           settle();
           setHistoryAnchor(historyAnchor ? null : anchor);
         }}
+        onToggleTheme={(anchor) => toggleAppearance(anchor)}
+        onOpenUpdate={openUpdateDialog}
         onToggleHub={keys.projectHub}
         onSync={requestSync}
         onExport={keys.export}
@@ -2203,41 +2522,90 @@ export function App() {
         onToggleMaximize={handleWindowToggleMaximize}
         onClose={handleWindowClose}
       />
-      <div className={"workspace" + (focus || noDoc ? " focus-mode" : "") + (hubOpen ? " with-project-hub" : "")}>
-        {hubOpen && <div className="hub-dock">
-          <Suspense fallback={<p role="status">{label("正在加载…", "Loading…")}</p>}>
-            <LazyProjectHub open rootDir={hub.root} assets={hub.assets} query={hub.query} activePath={active?.path}
-              activity={hub.activity} message={hub.message} error={hub.error}
-              onQueryChange={(query) => setHub((current) => ({ ...current, query }))}
-              onOpenDirectory={() => void chooseProject().catch((error) => setHub((current) => ({ ...current, error: errorMessage(error) })))}
-              onRefresh={() => { if (hub.root) void scanProject(hub.root); }}
-              onSyncAll={() => { if (hub.root) void syncProject(hub.root); }}
-              onOpenProject={(path) => { void openFile(path).catch(fail); }}
-              onClose={() => setHubOpen(false)} locale={settings.locale} />
-          </Suspense>
+      <div className={"workspace" + (focus || noDoc ? " focus-mode" : "")}>
+        {hubMounted && <div
+          className="hub-overlay"
+          data-open={hubVisible ? "true" : "false"}
+          inert={!hubOpen || undefined}
+          aria-hidden={!hubOpen}
+        >
+          <div
+            className="hub-backdrop"
+            aria-hidden="true"
+            onPointerDown={(event) => {
+              event.preventDefault();
+              setHubOpen(false);
+            }}
+          />
+          <div className="hub-dock">
+            <Suspense fallback={<div className="pp-hub-loading" role="status">{label("正在加载…", "Loading…")}</div>}>
+              <LazyProjectHub open={hubOpen} rootDir={hub.root} assets={hub.assets} query={hub.query} activePath={active?.path}
+                activity={hub.activity} message={hub.message} error={hub.error}
+                onQueryChange={(query) => setHub((current) => ({ ...current, query }))}
+                onOpenDirectory={() => void chooseProject().catch((error) => setHub((current) => ({ ...current, error: errorMessage(error) })))}
+                onRefresh={() => { if (hub.root) void scanProject(hub.root); }}
+                onSyncAll={() => { if (hub.root) void syncProject(hub.root); }}
+                onOpenProject={(path) => { void openFile(path).catch(fail); }}
+                onClose={() => setHubOpen(false)} locale={settings.locale} />
+            </Suspense>
+          </div>
         </div>}
         <ToolRail tool={tool} fg={materialColor ? formatColor(packRgba(...materialColor)) : fg} bg={bg}
           select={keys.selectTool} swap={swapColors} disabled={noDoc} shortcut={shortcut}
           color={(secondary) => showModal({ kind: "color", target: secondary ? "bg" : "fg" })} />
         <main className={"editor" + (focus ? " editor-focus" : "") + (noDoc ? " editor-empty" : "")}>
-          <div className="docbar">
-            <div className="doc-tabs" role="tablist" aria-label={label("工程标签", "Project tabs")} ref={strip} data-sort-list onClickCapture={tabSort.guardClick}>
-              {state.tabs.map((item) => {
+          <div className="docbar" data-dragging-tab={tabGhost ? "true" : undefined}>
+            <div className="doc-tabs" role="tablist" aria-label={label("工程标签", "Project tabs")} ref={strip}
+              data-sortable={state.tabs.length > 1 ? "true" : undefined} onClickCapture={guardTabClick}>
+              {state.tabs.map((item, index) => {
                 const selected = item.id === tabId;
                 const title = item.path ? basename(item.path) : item.doc.name;
-                return <div key={item.id} className={"doc-tab" + (selected ? " current" : "")
-                  + (tabSort.active?.target === item.id ? " sort-over" : "")} data-sort-key={item.id}
+                const isDraggedSource = tabGhost?.id === item.id;
+                const shiftX = tabGhost && !tabGhost.outside && tabDrop !== null
+                  ? computeReorderShift(tabGhost.metrics, tabGhost.from, tabDrop.slot, index, 4)
+                  : 0;
+                const tabStyle: CSSProperties | undefined = tabGhost
+                  ? { transform: isDraggedSource ? `translate3d(${shiftX}px, 0, 0) scale(0.96)` : `translate3d(${shiftX}px, 0, 0)` }
+                  : undefined;
+                return <div key={item.id} className={"doc-tab" + (selected ? " current" : "")}
+                  style={tabStyle}
+                  data-dragging={isDraggedSource ? "true" : undefined}
+                  data-shift={shiftX ? (shiftX < 0 ? "left" : "right") : undefined}
                   onPointerDown={(event) => { if (event.button === 1) event.preventDefault(); }}
                   onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); requestClose(item.id); } }}>
-                  <button type="button" className="doc-name" role="tab" aria-selected={selected} title={item.path ?? title}
-                    onPointerDown={(event) => tabSort.start(event, item.id)} onClick={() => switchDocument(item.id)}>
+                  <button type="button" className="doc-name" role="tab" aria-selected={selected}
+                    data-tip={tabGhost ? undefined : (item.path ?? undefined)}
+                    onPointerDown={(event) => startTabDrag(event, item, index, title)}
+                    onClick={() => switchDocument(item.id)}>
                     {isTabDirty(item) && <i className="doc-dirty" aria-label={label("有未保存更改", "Unsaved changes")} />}
                     <span>{title}</span>
                   </button>
                   <IconButton icon={X} title={label("关闭 ", "Close ") + title} className="doc-close" click={() => requestClose(item.id)} />
                 </div>;
               })}
+              {tabDrop !== null && tabGhost && !tabGhost.outside
+                && tabDrop.slot !== tabGhost.from && tabDrop.slot !== tabGhost.from + 1 && (
+                <div className="doc-tab-insertion" style={{ left: tabDrop.x }} aria-hidden="true" />
+              )}
             </div>
+            {tabGhost && createPortal(
+              <div
+                ref={tabGhostRef}
+                className={"doc-tab-drag-ghost" + (tabGhost.outside ? " is-outside" : "")}
+                aria-hidden="true"
+                style={{
+                  width: tabGhost.width,
+                  height: tabGhost.height,
+                  transform: `translate3d(${Math.round((tabDragRef.current?.x ?? tabGhost.x) - tabGhost.offsetX)}px, ${Math.round((tabDragRef.current?.y ?? tabGhost.y) - tabGhost.offsetY)}px, 0)`,
+                }}
+              >
+                <div className="doc-tab-drag-ghost-card">
+                  {tabGhost.dirty && <i className="doc-dirty" />}
+                  <span>{tabGhost.title}</span>
+                </div>
+              </div>,
+              document.body,
+            )}
             <IconButton icon={Plus} title={shortcutTitle(label("新建标签", "New tab"), "new")} className="tab-add" click={keys.new} />
             <div className="canvas-actions">
               {doc && <span className="mono doc-dimensions">{doc.width}×{doc.height}</span>}
@@ -2255,61 +2623,64 @@ export function App() {
             </div>
           </div>
           {active && doc && editor ? <>
-            <div className={"drawing-layout" + (active.splitView.enabled ? " has-split" : "")}
-              style={{ "--split": (1 - active.splitView.ratio) * 100 + "%" } as CSSProperties}>
-            <Drawing key={"drawing-" + tabId} ref={view} doc={doc} frame={frame} layer={layer} target={target}
-              viewport={active.viewport} onViewport={(viewport) => patchTab(tabId, (tab) => ({ ...tab, viewport }))}
-              onZoom={setZoom} pixels={rendered.pixels === blank ? null : rendered.pixels} patch={rendered.patch}
-              sample={rendered.diffuse} variantId={variant}
-              material={material} materialColor={materialColor} lit={lit} pbr={editor.pbr}
-              onPbr={(pbr) => patchEditor({ pbr })} valueCheck={active.valueCheck}
-              tool={tool} fg={fg} bg={bg} brush={brush} grid={editor.grid} checker={canvasChecker} space={space}
-              symmetry={editor.symmetry} onSymmetry={(symmetry) => patchEditor({ symmetry })}
-              tile={editor.tile} onion={editor.onionEnabled ? editor.onion : null}
-              playing={playing} selection={selection} floating={floating} onPause={() => setPlaying(false)}
-              onColor={pickColor} onHover={updateHover} onSelect={setSelection} onDraft={setDraft}
-              onPaint={(target, pixels, dirty, color) => commitPaint(target, pixels, tabId, dirty, color)}
-              stamp={stamp} tiles={editor.tiles} onTiles={(tiles) => patchEditor({ tiles })} onTileDraft={setTileDraft}
-              onTilePaint={(next) => editDocument(() => next, tabId, label("绘制瓦片", "Paint tiles"))} onText={placeText} onError={fail}
-              onBeginFloat={beginFloat} onFloat={setFloat} onDropFloat={dropFloat}
-              onReferencePreview={setReferenceDraft} onReferenceMove={(id, x, y) => editDocument((doc) => updateReferenceLayer(doc, id, { x, y }))}
-              overlay={{ mode: editor.annotation, name: editor.annotationName, hold: editor.hold, hiddenIds: editor.hidden,
-                visible: editor.annotationsVisible, selectedId: editor.annotationId, projectPath: active.path,
-                playheadMs: frameTimes[frame],
-                motionPath: motionTarget ? { nodes: motionNodes,
-                  onMove: (node) => editDocument((doc) => moveMotionNode(doc, motionTarget, node), tabId, label("移动轨迹节点", "Move motion node")) } : undefined,
-                onMetadataChange: changeMetadata, onSelectAnnotation: (annotationId) => patchEditor({ annotationId }) }} />
-            {compared && <div className="snapshot-view" onPointerDown={() => setComparingSlot(null)}>
-              <Artwork width={compared.width} height={compared.height} pixels={compared.pixels}
-                className={active.valueCheck ? "value-check-art" : undefined} label={label("历史快照", "History snapshot")} maxSide={500} />
-            </div>}
-            {active.splitView.enabled && <>
-              <div className="split-divider" role="separator" aria-orientation="vertical" tabIndex={0}
-                aria-label={label("调整分屏比例", "Resize split view")}
-                onKeyDown={(event) => {
-                  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-                  event.preventDefault(); event.stopPropagation();
-                  changeSplit({ ...active.splitView, ratio: clamp(active.splitView.ratio + (event.key === "ArrowLeft" ? -0.05 : 0.05), 0.28, 0.72) });
-                }}
-                onPointerDown={(event) => { if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId); }}
-                onPointerMove={(event) => {
-                  if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-                  const bounds = event.currentTarget.parentElement!.getBoundingClientRect();
-                  changeSplit({ ...active.splitView, ratio: clamp((event.clientX - bounds.left) / bounds.width, 0.28, 0.72) });
-                }} />
-              <Suspense fallback={null}>
-                <LazySplitViewport pixels={compared?.width === doc.width && compared.height === doc.height ? compared.pixels : rendered.diffuse}
-                  width={doc.width} height={doc.height} pbrPixels={lit} view={active.splitView} onViewChange={changeSplit} locale={settings.locale} />
-              </Suspense>
-            </>}
+            <div className="stage-shell">
+              <div className={"drawing-layout" + (active.splitView.enabled ? " has-split" : "")}
+                style={{ "--split": (1 - active.splitView.ratio) * 100 + "%" } as CSSProperties}>
+              <Drawing key={"drawing-" + tabId} ref={view} doc={doc} frame={frame} layer={layer} target={target}
+                viewport={active.viewport} onViewport={(viewport) => patchTab(tabId, (tab) => ({ ...tab, viewport }))}
+                onZoom={setZoom} pixels={rendered.pixels === blank ? null : rendered.pixels} patch={rendered.patch}
+                sample={rendered.diffuse} variantId={variant}
+                material={material} materialColor={materialColor} lit={lit} pbr={editor.pbr}
+                onPbr={(pbr) => patchEditor({ pbr })} valueCheck={active.valueCheck}
+                tool={tool} fg={fg} bg={bg} brush={brush} grid={editor.grid} checker={canvasChecker} space={space}
+                symmetry={editor.symmetry} onSymmetry={(symmetry) => patchEditor({ symmetry })}
+                tile={editor.tile} onion={editor.onionEnabled ? editor.onion : null}
+                playing={playing} selection={selection} floating={floating} onPause={() => setPlaying(false)}
+                onColor={pickColor} onHover={updateHover} onSelect={setSelection} onDraft={setDraft}
+                onPaint={(target, pixels, dirty, color) => commitPaint(target, pixels, tabId, dirty, color)}
+                stamp={stamp} tiles={editor.tiles} onTiles={(tiles) => patchEditor({ tiles })} onTileDraft={setTileDraft}
+                onTilePaint={(next) => editDocument(() => next, tabId, label("绘制瓦片", "Paint tiles"))} onText={placeText} onError={fail}
+                onBeginFloat={beginFloat} onFloat={setFloat} onDropFloat={dropFloat}
+                onReferencePreview={setReferenceDraft} onReferenceMove={(id, x, y) => editDocument((doc) => updateReferenceLayer(doc, id, { x, y }))}
+                overlay={{ mode: editor.annotation, name: editor.annotationName, hold: editor.hold, hiddenIds: editor.hidden,
+                  visible: editor.annotationsVisible, selectedId: editor.annotationId, projectPath: active.path,
+                  playheadMs: frameTimes[frame],
+                  motionPath: motionTarget ? { nodes: motionNodes,
+                    onMove: (node) => editDocument((doc) => moveMotionNode(doc, motionTarget, node), tabId, label("移动轨迹节点", "Move motion node")) } : undefined,
+                  onMetadataChange: changeMetadata, onSelectAnnotation: (annotationId) => patchEditor({ annotationId }) }} />
+              {compared && <div className="snapshot-view" onPointerDown={() => setComparingSlot(null)}>
+                <Artwork width={compared.width} height={compared.height} pixels={compared.pixels}
+                  className={active.valueCheck ? "value-check-art" : undefined} label={label("历史快照", "History snapshot")} maxSide={500} />
+              </div>}
+              {active.splitView.enabled && <>
+                <div className="split-divider" role="separator" aria-orientation="vertical" tabIndex={0}
+                  aria-label={label("调整分屏比例", "Resize split view")}
+                  onKeyDown={(event) => {
+                    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                    event.preventDefault(); event.stopPropagation();
+                    changeSplit({ ...active.splitView, ratio: clamp(active.splitView.ratio + (event.key === "ArrowLeft" ? -0.05 : 0.05), 0.28, 0.72) });
+                  }}
+                  onPointerDown={(event) => { if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId); }}
+                  onPointerMove={(event) => {
+                    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+                    const bounds = event.currentTarget.parentElement!.getBoundingClientRect();
+                    changeSplit({ ...active.splitView, ratio: clamp((event.clientX - bounds.left) / bounds.width, 0.28, 0.72) });
+                  }} />
+                <Suspense fallback={null}>
+                  <LazySplitViewport pixels={compared?.width === doc.width && compared.height === doc.height ? compared.pixels : rendered.diffuse}
+                    width={doc.width} height={doc.height} pbrPixels={lit} view={active.splitView} onViewChange={changeSplit} locale={settings.locale} />
+                </Suspense>
+              </>}
+              </div>
+              <ToolControls tool={tool} brush={brush} changeBrush={patchBrush} customPattern={() => showModal({ kind: "dither" })}
+                editRamp={() => showModal({ kind: "ramp" })} selection={selection} floating={Boolean(floating)} transform={transform}
+                onTool={pickTool} onManageBrushes={() => showModal({ kind: "brushes" })} onCaptureBrush={captureStamp}
+                onText={() => showModal({ kind: "pixelText" })} hasStamp={Boolean(stamp)} shortcut={shortcut}
+                mode={editor.annotation} annotationName={editor.annotationName} hold={editor.hold} onMode={selectAnnotationMode}
+                onName={(annotationName) => patchEditor({ annotationName })} onHold={(hold) => patchEditor({ hold })}
+                zoom={zoom} view={canvasActions} showMenu={showMenu}
+                dock={resolveControlBarPosition(settings.controlBarPosition)} />
             </div>
-            <ToolControls tool={tool} brush={brush} changeBrush={patchBrush} customPattern={() => showModal({ kind: "dither" })}
-              editRamp={() => showModal({ kind: "ramp" })} selection={selection} floating={Boolean(floating)} transform={transform}
-              onTool={pickTool} onManageBrushes={() => showModal({ kind: "brushes" })} onCaptureBrush={captureStamp}
-              onText={() => showModal({ kind: "pixelText" })} hasStamp={Boolean(stamp)} shortcut={shortcut}
-              mode={editor.annotation} annotationName={editor.annotationName} hold={editor.hold} onMode={selectAnnotationMode}
-              onName={(annotationName) => patchEditor({ annotationName })} onHold={(hold) => patchEditor({ hold })}
-              zoom={zoom} view={canvasActions} showMenu={showMenu} />
             {!focus && <div className="timeline-host" ref={timelineHost} onPointerDownCapture={settle} onFocusCapture={settle}>
               <Suspense fallback={<div className="timeline-placeholder" style={{ height: timelineHeight }} />}>
               {paintReady ? <LazyTimeline key={"timeline-" + tabId} doc={doc} frameIndex={frame} activeLayerId={doc.layers[layer].id}
@@ -2364,16 +2735,20 @@ export function App() {
             onAutoSyncChange: (id, enabled) => editDocument((doc) => ({ ...doc, exportProfiles: doc.exportProfiles.map((profile) =>
               profile.id === id ? { ...profile, autoSyncOnSave: enabled } : profile) })),
           }}
-          tile={<><label className="grid-shape">{label("网格形态", "Grid shape")}
-            <select aria-label={label("网格形态", "Grid shape")} value={doc.tileConfig.gridKind ?? "orthogonal"} onChange={(event) => {
-              const iso = event.currentTarget.value === "isometric";
-              editDocument((doc) => ({ ...doc, tileConfig: { ...doc.tileConfig, showGrid: true,
-                gridKind: iso ? "isometric" : "orthogonal",
-                gridW: iso && !doc.tileConfig.gridKind && doc.tileConfig.gridW === 16 ? 32 : doc.tileConfig.gridW } }),
-              tabId, label("网格形态", "Grid shape"));
-            }}><option value="orthogonal">{label("正交", "Orthogonal")}</option>
-              <option value="isometric">{label("2:1 等距", "2:1 isometric")}</option></select>
-          </label>
+          tile={<><div className="grid-shape"><span>{label("网格形态", "Grid shape")}</span>
+            <SegmentedControl size="xs" ariaLabel={label("网格形态", "Grid shape")} value={doc.tileConfig.gridKind ?? "orthogonal"}
+              options={[
+                { value: "orthogonal", label: label("正交", "Ortho") },
+                { value: "isometric", label: label("2:1 等距", "2:1 Iso") },
+              ]}
+              onChange={(val) => {
+                const iso = val === "isometric";
+                editDocument((doc) => ({ ...doc, tileConfig: { ...doc.tileConfig, showGrid: true,
+                  gridKind: iso ? "isometric" : "orthogonal",
+                  gridW: iso && !doc.tileConfig.gridKind && doc.tileConfig.gridW === 16 ? 32 : doc.tileConfig.gridW } }),
+                tabId, label("网格形态", "Grid shape"));
+              }} />
+          </div>
           <LazyTiles width={doc.width} height={doc.height} pixels={rendered.diffuse} tileConfig={doc.tileConfig}
             view={editor.tile} onViewChange={(tile) => patchEditor({ tile })}
             onTileConfigChange={(tileConfig) => editDocument((doc) => ({ ...doc, tileConfig }), tabId, label("瓦片网格设置", "Tile grid settings"))}
@@ -2387,21 +2762,38 @@ export function App() {
             }} onDocumentChange={(next, title) => editDocument(() => next, tabId, title)} />
             : <p role="status" className="panel-loading">{label("正在加载…", "Loading…")}</p>} />}
       </div>
-      <footer className="status">
-        <span className={"save-status" + (dirty ? " dirty" : "")}>{dirty ? label("未保存", "Unsaved")
-          : active?.path ? label("已保存", "Saved") : active ? label("未指定路径", "No path") : label("就绪", "Ready")}</span>
-        <span className="separator" /><span className={"status-hint" + (notice?.error ? " field-error" : "")}
-          role="status" title={notice?.text}>{notice?.text ?? (floating
-            ? [shortcutTitle(label("落位", "Commit"), "enter"), shortcutTitle(t("common.cancel"), "cancel")].join(" · ")
-            : description(tool, editor))}</span>
-        <span className="spacer" /><CursorStatus ref={cursorStatus} width={doc?.width ?? 1} pixels={rendered.diffuse} />
-        <button type="button" className="language-button" aria-label={t("settings.language")}
-          onClick={() => changeSettings({ ...settingsRef.current, locale: settings.locale === "zh-CN" ? "en-US" : "zh-CN" })}>
-          {settings.locale === "zh-CN" ? "中文 / EN" : "EN / 中文"}
-        </button>
+      <footer className={"status" + (focus || noDoc ? " focus-mode" : "")}>
+        <div className="status-cell status-save">
+          <span
+            className={"save-status" + (dirty ? " dirty" : "")}
+            data-tip={active?.path
+              ?? (dirty
+                ? label("有未保存的更改", "Unsaved changes")
+                : active
+                  ? label("新建草稿 · 尚未保存到本地", "New draft · Not saved to disk yet")
+                  : undefined)}
+          >
+            <span className="status-label">{dirty ? label("未保存", "Unsaved")
+              : active?.path ? label("已保存", "Saved") : active ? label("草稿", "Draft") : label("就绪", "Ready")}</span>
+          </span>
+        </div>
+        <div className="status-cell status-main">
+          <span className={"status-hint" + (notice?.error ? " field-error" : "")}
+            role="status" data-tip={notice?.text}>{notice?.text ?? (floating
+              ? [shortcutTitle(label("落位", "Commit"), "enter"), shortcutTitle(t("common.cancel"), "cancel")].join(" · ")
+              : description(tool, editor))}</span>
+        </div>
+        <div className="status-cell status-meta">
+          <CursorStatus ref={cursorStatus} width={doc?.width ?? 1} pixels={rendered.diffuse} />
+          <button type="button" className="language-button" aria-label={t("settings.language")} data-tip={t("settings.language")}
+            onClick={() => changeSettings({ ...settingsRef.current, locale: settings.locale === "zh-CN" ? "en-US" : "zh-CN" })}>
+            {settings.locale === "zh-CN" ? "中文 / EN" : "EN / 中文"}
+          </button>
+        </div>
       </footer>
     </div>
     {menu && <Popup menu={menu} close={closeMenu} />}
+    <PixelTooltipHost />
     {paletteOpen && <Suspense fallback={null}>
       <LazyCommandPalette open={paletteOpen} items={paletteItems} locale={settings.locale} onClose={() => setPaletteOpen(false)} />
     </Suspense>}
@@ -2416,7 +2808,7 @@ export function App() {
     <Suspense fallback={<div className="app-overlay-loading" role="status">{label("正在加载…", "Loading…")}</div>}>
       {modal?.kind === "settings" && <LazyShortcutEditor settings={settings} commands={shortcutCommands()} onClose={closeModal}
         onCheckUpdates={() => { setModal(null); void runUpdateCheck(false); }}
-        onSettingsChange={(next) => changeSettings({ ...next, recentFiles: settingsRef.current.recentFiles })} />}
+        onSettingsChange={(next, options) => changeSettings({ ...next, recentFiles: settingsRef.current.recentFiles }, options)} />}
       {modal?.kind === "update" && <LazyUpdateDialog locale={settings.locale} installInfo={installInfo} state={updateState}
         onCheck={() => void runUpdateCheck(false)} onInstall={() => void installPendingUpdate()}
         onOpenRelease={openReleaseLink} onClose={closeModal} />}
@@ -2429,9 +2821,18 @@ export function App() {
       {macro && <LazyMacro draft={macro} onDraftChange={setMacro} canRunCurrent={Boolean(doc)}
         onRunCurrent={runCurrentMacro} onChooseFolder={() => chooseDirectory(label("选择动作宏目录", "Choose a macro folder"))}
         onRunFolder={runFolderMacro} onClose={() => setMacro(null)} locale={settings.locale} />}
-    {modal?.kind === "new" && <SizeDialog defaults={settings.defaultCanvas} chooseTemplate={createTemplate} cancel={closeModal} apply={(w, h, name) => {
-      setModal(null); addDocument(freshDocument(name, w, h, settings.defaultCanvas.fps), null, true);
-    }} />}
+    {modal?.kind === "new" && <SizeDialog
+      defaults={settings.defaultCanvas}
+      initialName={uniqueDocumentName(
+        t("document.untitled"),
+        state.tabs.map((item) => (item.path ? basename(item.path) : item.doc.name)),
+      )}
+      chooseTemplate={createTemplate}
+      cancel={closeModal}
+      apply={(w, h, name) => {
+        setModal(null); addDocument(freshDocument(name, w, h, settings.defaultCanvas.fps), null, true);
+      }}
+    />}
     {modal?.kind === "resize" && doc && <SizeDialog doc={doc} cancel={closeModal} apply={(w, h, _, anchor) => { resize(w, h, anchor); setModal(null); }} />}
     {modal?.kind === "operation" && <OperationDialog kind={modal.operation} doc={doc ?? undefined} fg={fg} bg={bg} cancel={closeModal}
       apply={(values) => applyOperation(modal.operation, values)} />}
@@ -2535,7 +2936,7 @@ function MotionPreviewContent({ preview, variant, cancel, apply }: {
   const { doc, frameIndex } = preview;
   const pixels = useMemo(() => compositeFrame(doc, frameIndex, { forExport: true, variantId: variant }), [doc, frameIndex, variant]);
   return <div className="dialog-form">
-    <div className="dialog-art checker checker-dark"><Artwork pixels={pixels} width={doc.width} height={doc.height} maxSide={256} /></div>
+    <div className="dialog-art checker checker-slate"><Artwork pixels={pixels} width={doc.width} height={doc.height} maxSide={256} /></div>
     <div className="dialog-footer"><button type="button" onClick={cancel}>{label("返回", "Back")}</button>
       <button type="button" className="primary" onClick={apply}>{label("应用", "Apply")}</button></div>
   </div>;

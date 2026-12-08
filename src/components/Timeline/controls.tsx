@@ -8,11 +8,12 @@ import type { AnimationDirection } from "../../core/types";
 import type { OnionSettings } from "../../core/timeline/onion";
 import type { TagDraft } from "../../core/timeline/ops";
 import { label as uiLabel } from "../../ui";
+import { ColorChipInput, FillSlider, ScrubNumber, SegmentedControl, ToggleSwitch } from "../ui/Controls";
 
 export function TimelineIcon({ title, action, children, disabled, pressed, audioToggle }: {
   title: string; action(): void; children: ReactNode; disabled?: boolean; pressed?: boolean; audioToggle?: boolean;
 }) {
-  return <button type="button" className="icon-button" title={title} aria-label={title}
+  return <button type="button" className="icon-button" data-tip={title} aria-label={title}
     data-audio-toggle={audioToggle ? "true" : undefined}
     onClick={action} disabled={disabled} aria-pressed={pressed}>{children}</button>;
 }
@@ -22,7 +23,7 @@ export function InlineNumber({ value, label, suffix, min, max, onCommit }: {
 }) {
   const [editing, setEditing] = useState(false);
   const cancelled = useRef(false);
-  if (!editing) return <button type="button" className="pp-timeline-number mono" title={label} aria-label={label}
+  if (!editing) return <button type="button" className="pp-timeline-number mono" data-tip={label} aria-label={label}
     onClick={() => { cancelled.current = false; setEditing(true); }}>{value} {suffix}</button>;
 
   return <input className="pp-timeline-number mono" type="number" min={min} max={max} aria-label={label}
@@ -49,7 +50,7 @@ export function ContextMenu({ menu, dismiss }: { menu: Menu; dismiss(): void }) 
     const popup = ref.current!;
     popup.style.left = Math.max(4, Math.min(menu.x, window.innerWidth - popup.offsetWidth - 4)) + "px";
     popup.style.top = Math.max(4, Math.min(menu.y, window.innerHeight - popup.offsetHeight - 4)) + "px";
-    popup.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+    popup.focus({ preventScroll: true });
   }, [menu]);
 
   useEffect(() => {
@@ -64,7 +65,8 @@ export function ContextMenu({ menu, dismiss }: { menu: Menu; dismiss(): void }) 
     };
   }, [dismiss]);
 
-  return createPortal(<div ref={ref} role="menu" aria-label={uiLabel("时间轴操作", "Timeline actions")} className="pp-timeline-context"
+  return createPortal(<div ref={ref} role="menu" tabIndex={-1} aria-label={uiLabel("时间轴操作", "Timeline actions")} className="pp-timeline-context"
+    onMouseLeave={() => ref.current?.focus({ preventScroll: true })}
     onContextMenu={(event) => event.preventDefault()} onKeyDown={(event) => {
       if (event.key === "Escape") { event.stopPropagation(); dismiss(); }
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
@@ -73,9 +75,12 @@ export function ContextMenu({ menu, dismiss }: { menu: Menu; dismiss(): void }) 
       const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
       if (!buttons.length) return;
       const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
-      buttons[(index + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length].focus();
+      const next = index < 0 ? (event.key === "ArrowUp" ? buttons.length - 1 : 0)
+        : (index + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
+      buttons[next]?.focus({ preventScroll: true });
     }}>
     {menu.items.map((item) => <button key={item.label} type="button" role="menuitem" disabled={item.disabled}
+      onMouseEnter={(event) => { if (!item.disabled) event.currentTarget.focus({ preventScroll: true }); }}
       onClick={() => { dismiss(); item.run(); }}>{item.label}</button>)}
   </div>, document.body);
 }
@@ -102,42 +107,58 @@ function TimelineDialog({ title, submit, close, children }: {
   </dialog>, document.body);
 }
 
-export const TAG_COLOR = "#80c4af";
+export const TAG_COLOR = "#30d158";
 
 export function TagForm({ tag, frameCount, apply, close }: {
   tag: TagDraft; frameCount: number; apply(tag: TagDraft): void; close(): void;
 }) {
-  const colorChanged = useRef(false);
+  const [name, setName] = useState(tag.name);
+  const [from, setFrom] = useState(tag.from + 1);
+  const [to, setTo] = useState(tag.to + 1);
+  const [direction, setDirection] = useState<AnimationDirection>(tag.direction);
+  const [color, setColor] = useState(/^#[a-f\d]{6}$/i.test(tag.color) ? tag.color : TAG_COLOR);
+  const [colorChanged, setColorChanged] = useState(false);
+  const [loop, setLoop] = useState(tag.loop);
   const [error, setError] = useState("");
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    const name = String(fields.get("name")).trim();
-    const from = Number(fields.get("from")) - 1;
-    const to = Number(fields.get("to")) - 1;
-    if (!name || from > to) {
-      setError(!name ? uiLabel("请输入 Tag 名称。", "Enter a tag name.") : uiLabel("起始帧不能晚于结束帧。", "Start frame cannot be after end frame."));
+    const trimmed = name.trim();
+    if (!trimmed || from > to) {
+      setError(!trimmed ? uiLabel("请输入 Tag 名称。", "Enter a tag name.") : uiLabel("起始帧不能晚于结束帧。", "Start frame cannot be after end frame."));
       return;
     }
     apply({
-      ...tag, name, from, to, direction: fields.get("direction") as AnimationDirection,
-      loop: fields.has("loop"), color: colorChanged.current ? String(fields.get("color")) : tag.color,
+      ...tag, name: trimmed, from: from - 1, to: to - 1, direction,
+      loop, color: colorChanged ? color : tag.color,
     });
   }
   return <TimelineDialog title={tag.id ? uiLabel("编辑动画 Tag", "Edit animation tag") : uiLabel("新建动画 Tag", "New animation tag")} submit={submit} close={close}>
-    <label>{uiLabel("名称", "Name")}<input name="name" required defaultValue={tag.name} autoFocus /></label>
+    <label>{uiLabel("名称", "Name")}<input name="name" required value={name} autoFocus onChange={(event) => setName(event.currentTarget.value)} /></label>
     <div className="pp-timeline-field-row">
-      <label>{uiLabel("起始帧", "Start frame")}<input name="from" type="number" min={1} max={frameCount} defaultValue={tag.from + 1} required /></label>
-      <label>{uiLabel("结束帧", "End frame")}<input name="to" type="number" min={1} max={frameCount} defaultValue={tag.to + 1} required /></label>
+      <ScrubNumber label={uiLabel("起始帧", "Start frame")} ariaLabel={uiLabel("起始帧", "Start frame")} value={from} min={1} max={frameCount} onChange={setFrom} />
+      <ScrubNumber label={uiLabel("结束帧", "End frame")} ariaLabel={uiLabel("结束帧", "End frame")} value={to} min={1} max={frameCount} onChange={setTo} />
     </div>
-    <div className="pp-timeline-field-row">
-      <label>{uiLabel("方向", "Direction")}<select name="direction" defaultValue={tag.direction}>
-        <option value="forward">{uiLabel("正放", "Forward")}</option><option value="reverse">{uiLabel("倒放", "Reverse")}</option><option value="pingpong">{uiLabel("往返", "Ping-pong")}</option>
-      </select></label>
-      <label>{uiLabel("颜色", "Color")}<input name="color" type="color" defaultValue={/^#[a-f\d]{6}$/i.test(tag.color) ? tag.color : TAG_COLOR}
-        onChange={() => { colorChanged.current = true; }} /></label>
+    <div style={{ display: "grid", gap: 4 }}>
+      <span className="pp-section-caption">{uiLabel("方向", "Direction")}</span>
+      <SegmentedControl
+        fullWidth
+        size="sm"
+        ariaLabel={uiLabel("方向", "Direction")}
+        value={direction}
+        options={[
+          { value: "forward", label: uiLabel("正放", "Forward") },
+          { value: "reverse", label: uiLabel("倒放", "Reverse") },
+          { value: "pingpong", label: uiLabel("往返", "Ping-pong") },
+        ]}
+        onChange={setDirection}
+      />
     </div>
-    <label className="pp-timeline-check"><input type="checkbox" name="loop" defaultChecked={tag.loop} />{uiLabel("循环播放", "Loop")}</label>
+    <ColorChipInput
+      label={uiLabel("颜色", "Color")}
+      value={color}
+      onChange={(next) => { setColor(next); setColorChanged(true); }}
+    />
+    <ToggleSwitch checked={loop} label={uiLabel("循环播放", "Loop")} onChange={setLoop} />
     {error && <p role="alert">{error}</p>}
   </TimelineDialog>;
 }
@@ -145,11 +166,12 @@ export function TagForm({ tag, frameCount, apply, close }: {
 export function DurationForm({ durationMs, count, apply, close }: {
   durationMs: number; count: number; apply(durationMs: number): void; close(): void;
 }) {
+  const [value, setValue] = useState(durationMs);
   return <TimelineDialog title={uiLabel("修改 " + count + " 帧时长", `Edit duration (${count} frame${count === 1 ? "" : "s"})`)} close={close} submit={(event) => {
     event.preventDefault();
-    apply(Number(new FormData(event.currentTarget).get("duration")));
+    apply(value);
   }}>
-    <label>{uiLabel("时长（毫秒）", "Duration (ms)")}<input name="duration" type="number" min={10} max={10000} defaultValue={durationMs} autoFocus required /></label>
+    <ScrubNumber label={uiLabel("时长", "Duration")} ariaLabel={uiLabel("时长（毫秒）", "Duration (ms)")} unit="ms" value={value} min={10} max={10000} step={10} onChange={setValue} />
   </TimelineDialog>;
 }
 
@@ -174,36 +196,80 @@ export function OnionControls({ enabled, settings, change }: {
         event.stopPropagation();
       }
     }}>
-      <summary className="icon-button" title={uiLabel("洋葱皮设置", "Onion skin settings")} aria-label={uiLabel("洋葱皮设置", "Onion skin settings")}><Settings2 /></summary>
+      <summary className="icon-button" data-tip={uiLabel("洋葱皮设置", "Onion skin settings")} aria-label={uiLabel("洋葱皮设置", "Onion skin settings")}><Settings2 /></summary>
       <div className="pp-timeline-onion-settings">
         <div className="pp-timeline-field-row">
-          {(["before", "after"] as const).map((side) => <label key={side}>{side === "before" ? uiLabel("前帧", "Before") : uiLabel("后帧", "After")}
-            <select value={settings[side]} onChange={(event) => update({ [side]: Number(event.currentTarget.value) })}>
-              {[0, 1, 2, 3].map((count) => <option key={count}>{count}</option>)}
-            </select>
-          </label>)}
+          {(["before", "after"] as const).map((side) => <div key={side} style={{ display: "grid", gap: 3 }}>
+            <span className="pp-section-caption">{side === "before" ? uiLabel("前帧", "Before") : uiLabel("后帧", "After")}</span>
+            <SegmentedControl
+              fullWidth
+              size="xs"
+              ariaLabel={side === "before" ? uiLabel("前帧", "Before") : uiLabel("后帧", "After")}
+              value={String(settings[side])}
+              options={["0", "1", "2", "3"].map((count) => ({ value: count, label: count }))}
+              onChange={(val) => update({ [side]: Number(val) })}
+            />
+          </div>)}
         </div>
         <div className="pp-timeline-field-row">
-          <label>{uiLabel("前帧色", "Prev tint")}<input type="color" value={settings.beforeTint ?? "#ec6090"}
-            onChange={(event) => update({ beforeTint: event.currentTarget.value })} /></label>
-          <label>{uiLabel("后帧色", "Next tint")}<input type="color" value={settings.afterTint ?? "#5bc5e8"}
-            onChange={(event) => update({ afterTint: event.currentTarget.value })} /></label>
+          <ColorChipInput
+            label={uiLabel("前帧色", "Prev tint")}
+            value={settings.beforeTint ?? "#ec6090"}
+            onChange={(beforeTint) => update({ beforeTint })}
+          />
+          <ColorChipInput
+            label={uiLabel("后帧色", "Next tint")}
+            value={settings.afterTint ?? "#5bc5e8"}
+            onChange={(afterTint) => update({ afterTint })}
+          />
         </div>
-        <label>{uiLabel("透明度", "Opacity")} ({Math.round(settings.opacity * 100)}%)
-          <input type="range" min={0} max={1} step={0.05} value={settings.opacity}
-            onChange={(event) => update({ opacity: event.currentTarget.valueAsNumber })} />
-        </label>
-        <label>{uiLabel("线性衰减", "Falloff")} ({Math.round(settings.falloff * 100)}%)
-          <input type="range" min={0} max={1} step={0.05} value={settings.falloff}
-            onChange={(event) => update({ falloff: event.currentTarget.valueAsNumber })} />
-        </label>
+        <FillSlider
+          label={uiLabel("透明度", "Opacity")}
+          value={settings.opacity}
+          min={0}
+          max={1}
+          step={0.05}
+          displayValue={`${Math.round(settings.opacity * 100)}%`}
+          onChange={(opacity) => update({ opacity })}
+        />
+        <FillSlider
+          label={uiLabel("线性衰减", "Falloff")}
+          value={settings.falloff}
+          min={0}
+          max={1}
+          step={0.05}
+          displayValue={`${Math.round(settings.falloff * 100)}%`}
+          onChange={(falloff) => update({ falloff })}
+        />
         <div className="pp-timeline-field-row">
-          <label>{uiLabel("图层", "Layers")}<select value={settings.layers} onChange={(event) => update({ layers: event.currentTarget.value as OnionSettings["layers"] })}>
-            <option value="visible">{uiLabel("可见层", "Visible")}</option><option value="active">{uiLabel("当前层", "Active")}</option>
-          </select></label>
-          <label>{uiLabel("位置", "Placement")}<select value={settings.placement} onChange={(event) => update({ placement: event.currentTarget.value as OnionSettings["placement"] })}>
-            <option value="below">{uiLabel("当前帧下方", "Below current")}</option><option value="above">{uiLabel("当前帧上方", "Above current")}</option>
-          </select></label>
+          <div style={{ display: "grid", gap: 3 }}>
+            <span className="pp-section-caption">{uiLabel("图层", "Layers")}</span>
+            <SegmentedControl
+              fullWidth
+              size="xs"
+              ariaLabel={uiLabel("图层", "Layers")}
+              value={settings.layers}
+              options={[
+                { value: "visible", label: uiLabel("可见", "Visible") },
+                { value: "active", label: uiLabel("当前", "Active") },
+              ]}
+              onChange={(layers) => update({ layers })}
+            />
+          </div>
+          <div style={{ display: "grid", gap: 3 }}>
+            <span className="pp-section-caption">{uiLabel("位置", "Placement")}</span>
+            <SegmentedControl
+              fullWidth
+              size="xs"
+              ariaLabel={uiLabel("位置", "Placement")}
+              value={settings.placement}
+              options={[
+                { value: "below", label: uiLabel("下方", "Below") },
+                { value: "above", label: uiLabel("上方", "Above") },
+              ]}
+              onChange={(placement) => update({ placement })}
+            />
+          </div>
         </div>
       </div>
     </details>

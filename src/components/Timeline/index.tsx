@@ -1,6 +1,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent, ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { AudioLines, ChevronLeft, ChevronRight, Copy, Film, Link2, Pause, Play, Plus, Trash2 } from "lucide-react";
 import { MAX_FRAMES } from "../../core/types";
 import type { AnimationTag, CelId, LayerId, PixelDocument } from "../../core/types";
@@ -15,6 +16,9 @@ import { label as uiLabel } from "../../ui";
 import { AudioTrack } from "./AudioTrack";
 import { ContextMenu, DurationForm, InlineNumber, OnionControls, TAG_COLOR, TagForm, TimelineIcon } from "./controls";
 import type { Menu, MenuItem } from "./controls";
+import { SegmentedControl, VisualSelect } from "../ui/Controls";
+import type { VisualSelectOption } from "../ui/Controls";
+import { computeReorderShift, computeReorderSlot } from "../../core/uiControlMath";
 import "./timeline.css";
 
 export type TimelineProps = {
@@ -40,7 +44,25 @@ export type TimelineProps = {
 
 type CellPoint = { row: number; frame: number };
 type DragBase = { pointerId: number; x: number; y: number; originX: number; originY: number; moved: boolean };
-type FrameDrag = DragBase & { kind: "frame"; from: number; shift: boolean };
+type FrameDrag = DragBase & {
+  kind: "frame";
+  from: number;
+  shift: boolean;
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  height: number;
+};
+type DragGhost = {
+  from: number;
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  outside: boolean;
+};
 type CellDrag = DragBase & {
   kind: "cell";
   start: CellPoint;
@@ -71,7 +93,7 @@ function tagTracks(tags: readonly AnimationTag[]) {
     ends[lane] = tag.to;
     return { tag, lane };
   });
-  return { tracks, height: Math.max(1, ends.length) * 21 };
+  return { tracks, height: Math.max(1, ends.length) * 24 };
 }
 
 /** Nonadjacent references get a line below the intervening cells. */
@@ -109,8 +131,11 @@ export function Timeline(props: TimelineProps) {
   const [feedback, setFeedback] = useState("");
   const [slot, setSlot] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [dragGhost, setDragGhost] = useState<DragGhost | null>(null);
+  const [resizing, setResizing] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const matrixRows = useRef<HTMLDivElement>(null);
+  const ghostRef = useRef<HTMLDivElement>(null);
   const gesture = useRef<Gesture | null>(null);
   const frameAnchor = useRef(frameIndex);
   const cellAnchor = useRef<CellPoint | null>(null);
@@ -374,14 +399,20 @@ export function Timeline(props: TimelineProps) {
     };
   }
 
-  function dropSlot(x: number): number {
+  const frameMetrics = useMemo(
+    () => Array.from({ length: total }, (_, index) => ({ left: index * column, width: column })),
+    [total, column],
+  );
+
+  function dropSlot(drag: Extract<Gesture, { kind: "frame" }>): number {
     const scroll = scroller.current!;
-    return clamp(Math.round((x - scroll.getBoundingClientRect().left + scroll.scrollLeft - gutter) / column), 0, total);
+    const ghostLeft = drag.x - drag.offsetX - scroll.getBoundingClientRect().left + scroll.scrollLeft - gutter;
+    return computeReorderSlot(frameMetrics, drag.from, ghostLeft);
   }
 
   function track(drag: Gesture) {
     if (drag.kind === "frame") {
-      setSlot(dropSlot(drag.x));
+      setSlot(dropSlot(drag));
     } else {
       const end = pointAt(drag.x, drag.y);
       if (sameCell(end, drag.end)) return;
@@ -417,7 +448,29 @@ export function Timeline(props: TimelineProps) {
     drag.x = event.clientX;
     drag.y = event.clientY;
     drag.moved ||= Math.abs(drag.x - drag.originX) >= 4 || Math.abs(drag.y - drag.originY) >= 4;
-    if (drag.moved) track(drag);
+    if (!drag.moved) return;
+    track(drag);
+    if (drag.kind === "frame") {
+      const rect = scroller.current!.getBoundingClientRect();
+      const outside = drag.y < rect.top || drag.y > rect.bottom;
+      if (ghostRef.current) {
+        ghostRef.current.style.transform = `translate3d(${Math.round(drag.x - drag.offsetX)}px, ${Math.round(drag.y - drag.offsetY)}px, 0)`;
+      }
+      setDragGhost((prev) => (
+        prev && prev.from === drag.from && prev.outside === outside
+          ? prev
+          : {
+              from: drag.from,
+              offsetX: drag.offsetX,
+              offsetY: drag.offsetY,
+              width: drag.width,
+              height: drag.height,
+              x: drag.x,
+              y: drag.y,
+              outside,
+            }
+      ));
+    }
   }
 
   function end(event: PointerEvent<HTMLDivElement>, cancelled = false) {
@@ -425,6 +478,7 @@ export function Timeline(props: TimelineProps) {
     if (!drag || drag.pointerId !== event.pointerId) return;
     gesture.current = null;
     setDragging(false);
+    setDragGhost(null);
     setSlot(null);
     if (cancelled) return;
     if (drag.kind === "cell") {
@@ -443,7 +497,9 @@ export function Timeline(props: TimelineProps) {
     }
     const rect = scroller.current!.getBoundingClientRect();
     if (event.clientY < rect.top || event.clientY > rect.bottom) return;
-    const to = dropSlot(event.clientX);
+    drag.x = event.clientX;
+    const to = dropSlot(drag);
+    if (to === drag.from || to === drag.from + 1) return;
     edit((base) => moveFrame(base, drag.from, to > drag.from ? to - 1 : to), uiLabel("调整帧序", "Reorder frames"));
   }
 
@@ -476,19 +532,21 @@ export function Timeline(props: TimelineProps) {
 
   const tagIndices = selectedFrames(frameIndex);
 
-  return <section className="pp-timeline" aria-label={uiLabel("动画时间轴", "Animation timeline")} style={{ height }} onKeyDown={keyboard}>
-    <div className="pp-timeline-resize" role="separator" aria-label={uiLabel("调整时间轴高度", "Resize timeline height")} aria-orientation="horizontal"
+  return <section className="pp-timeline" data-dragging-frame={dragGhost ? "true" : undefined} aria-label={uiLabel("动画时间轴", "Animation timeline")} style={{ height }} onKeyDown={keyboard}>
+    <div className="pp-timeline-resize" data-resizing={resizing || undefined} role="separator" aria-label={uiLabel("调整时间轴高度", "Resize timeline height")} aria-orientation="horizontal"
       aria-valuemin={MIN_HEIGHT} aria-valuemax={MAX_HEIGHT} aria-valuenow={height} tabIndex={0}
       onPointerDown={(event) => {
         if (event.button !== 0) return;
         resize.current = { pointerId: event.pointerId, startY: event.clientY, height };
+        setResizing(true);
         event.currentTarget.setPointerCapture(event.pointerId);
       }}
       onPointerMove={(event) => {
         const start = resize.current;
         if (start?.pointerId === event.pointerId) setHeight(start.height + start.startY - event.clientY);
       }}
-      onLostPointerCapture={() => { resize.current = null; }}
+      onPointerUp={() => { resize.current = null; setResizing(false); }}
+      onLostPointerCapture={() => { resize.current = null; setResizing(false); }}
       onKeyDown={(event) => {
         if (event.key === "ArrowUp" || event.key === "ArrowDown") {
           event.preventDefault();
@@ -498,11 +556,17 @@ export function Timeline(props: TimelineProps) {
       }} />
 
     <header className="pp-timeline-head">
-      <h2><Film />{uiLabel("时间轴", "Timeline")}</h2><span className="count">{uiLabel(`${total} 帧`, `${total}f`)}</span>
-      <div className="pp-timeline-toggle" role="group" aria-label={uiLabel("时间轴视图", "Timeline view")}>
-        <button type="button" aria-pressed={!matrix} onClick={() => setMatrix(false)}>{uiLabel("条状", "Strip")}</button>
-        <button type="button" aria-pressed={matrix} onClick={() => setMatrix(true)}>{uiLabel("矩阵", "Matrix")}</button>
-      </div>
+      <h2><Film />{uiLabel("时间轴", "Timeline")}</h2><span className="count">{uiLabel(`${total} 帧`, total === 1 ? "1 frame" : `${total} frames`)}</span>
+      <SegmentedControl
+        size="xs"
+        ariaLabel={uiLabel("时间轴视图", "Timeline view")}
+        value={matrix ? "matrix" : "strip"}
+        options={[
+          { value: "strip", label: uiLabel("条状", "Strip") },
+          { value: "matrix", label: uiLabel("矩阵", "Matrix") },
+        ]}
+        onChange={(mode) => setMatrix(mode === "matrix")}
+      />
       <div className="pp-timeline-controls">
         <TimelineIcon title={uiLabel("添加空白帧", "Insert blank frame")} disabled={total >= MAX_FRAMES}
           action={() => edit((base) => insertFrame(base, frameIndex + 1), uiLabel("添加帧", "Insert frame"))}><Plus /></TimelineIcon>
@@ -515,14 +579,26 @@ export function Timeline(props: TimelineProps) {
       <InlineNumber label={uiLabel("动画 FPS", "Animation FPS")} value={doc.fps} suffix="fps" min={1} max={0xffff_ffff}
         onCommit={(fps) => edit((base) => setTimelineFps(base, fps), uiLabel("设置动画 FPS", "Set animation FPS"))} />
       <span className="spacer" />
-      <select aria-label={uiLabel("播放范围", "Playback range")} value={selectedTag?.id ?? ""} onChange={(event) => onSelectedTagChange(event.currentTarget.value || null)}>
-        <option value="">{uiLabel("全部播放", "All frames")}</option>
-        {doc.tags.map((tag) => <option key={tag.id} value={tag.id}>{tag.name}</option>)}
-      </select>
+      <VisualSelect
+        size="xs"
+        align="right"
+        className="pp-timeline-range"
+        ariaLabel={uiLabel("播放范围", "Playback range")}
+        value={selectedTag?.id ?? ""}
+        options={[
+          { value: "", label: uiLabel("全部播放", "All frames"), icon: <Film size={12} /> },
+          ...doc.tags.map((tag): VisualSelectOption<string> => ({
+            value: tag.id,
+            label: tag.name,
+            icon: <span style={{ width: 8, height: 8, borderRadius: "50%", background: tag.color, display: "inline-block" }} />,
+          })),
+        ]}
+        onChange={(val) => onSelectedTagChange(val || null)}
+      />
       <div className="pp-timeline-controls">
         <TimelineIcon title={uiLabel("上一帧", "Previous frame")} disabled={total <= 1}
           action={() => chooseFrame((frameIndex + total - 1) % total)}><ChevronLeft /></TimelineIcon>
-        <button type="button" className="secondary" title={playing ? uiLabel("暂停", "Pause") : uiLabel("播放", "Play")} onClick={() => onPlayingChange(!playing)}>
+        <button type="button" className="secondary" data-tip={playing ? uiLabel("暂停", "Pause") : uiLabel("播放", "Play")} onClick={() => onPlayingChange(!playing)}>
           {playing ? <><Pause />{uiLabel("暂停", "Pause")}</> : <><Play />{uiLabel("播放", "Play")}</>}
         </button>
         <TimelineIcon title={uiLabel("下一帧", "Next frame")} disabled={total <= 1}
@@ -539,14 +615,14 @@ export function Timeline(props: TimelineProps) {
       <div style={{ width: contentWidth }}>
         <div className="pp-timeline-tag-lane" style={{ height: trackHeight }} aria-label={uiLabel("Tag 轨道", "Tag lane")}
           onContextMenu={(event) => openMenu(event, [{ label: uiLabel("从所选帧新建 Tag", "New tag from selection"), run: () => newTag(tagIndices, true) }])}>
-          {!tracks.length && <button type="button" className="pp-timeline-tag" title={uiLabel("从所选帧新建 Tag", "New tag from selection")}
-            style={{ position: "sticky", left: gutter + 3, marginLeft: gutter + 3, top: 1, "--tag-color": TAG_COLOR } as CSSProperties}
-            onClick={() => newTag(tagIndices, false)}>＋ Tag</button>}
+          {!tracks.length && <button type="button" className="pp-timeline-tag-add" data-tip={uiLabel("从所选帧新建 Tag", "New tag from selection")}
+            style={{ left: gutter + 6, marginLeft: gutter + 6 }}
+            onClick={() => newTag(tagIndices, false)}><Plus aria-hidden="true" /><span>Tag</span></button>}
           {tracks.map(({ tag, lane }) => <button key={tag.id} type="button" className="pp-timeline-tag"
-            aria-pressed={tag.id === selectedTagId} title={tag.name + " · " + (tag.from + 1) + "–" + (tag.to + 1)}
+            aria-pressed={tag.id === selectedTagId} data-tip={tag.name + " · " + (tag.from + 1) + "–" + (tag.to + 1)}
             style={{
               left: gutter + tag.from * column + 2, width: (tag.to - tag.from + 1) * column - 4,
-              top: lane * 21 + 1, "--tag-color": tag.color,
+              top: lane * 24 + 3, "--tag-color": tag.color,
             } as CSSProperties}
             onClick={() => { onSelectedTagChange(tag.id); onPlayingChange(true); }}
             onDoubleClick={() => { pause(); setTagEditor(tag); }}
@@ -562,14 +638,34 @@ export function Timeline(props: TimelineProps) {
           {columns.map((index) => {
             const frame = doc.frames[index];
             const picked = frameSpan && index >= frameSpan[0] && index <= frameSpan[1];
+            const isDraggedSource = dragGhost?.from === index;
+            const shiftX = dragGhost && !dragGhost.outside && slot !== null
+              ? computeReorderShift(frameMetrics, dragGhost.from, slot, index, 0)
+              : 0;
+            const frameTransform = dragGhost
+              ? (isDraggedSource ? `translate3d(${shiftX}px, 0, 0) scale(0.95)` : `translate3d(${shiftX}px, 0, 0)`)
+              : undefined;
             return <div key={frame.id} className={"pp-timeline-frame" + (matrix ? " matrix" : "")}
-              style={{ left: gutter + index * column + 2, width: column - 4 }}
+              style={{ left: gutter + index * column + 2, width: column - 4, transform: frameTransform }}
               aria-current={index === frameIndex ? "true" : undefined} data-selected={!!picked}
+              data-dragging={isDraggedSource ? "true" : undefined}
+              data-shift={shiftX ? (shiftX < 0 ? "left" : "right") : undefined}
               onContextMenu={(event) => openFrameMenu(event, index)}>
               <button type="button" className="pp-timeline-pick" aria-label={uiLabel("第 " + (index + 1) + " 帧", `Frame ${index + 1}`)}
-                title={frame.events.length ? frame.events.map(({ name }) => name).join(" · ") : matrix ? uiLabel("选择帧", "Select frame") : uiLabel("拖动排序，右键管理帧", "Drag to reorder, right-click for actions")}
-                onPointerDown={matrix ? undefined : (event) =>
-                  begin(event, { ...dragBase(event), kind: "frame", from: index, shift: event.shiftKey })}
+                data-tip={frame.events.length ? frame.events.map(({ name }) => name).join(" · ") : undefined}
+                onPointerDown={matrix ? undefined : (event) => {
+                  const card = event.currentTarget.closest<HTMLElement>(".pp-timeline-frame")?.getBoundingClientRect();
+                  begin(event, {
+                    ...dragBase(event),
+                    kind: "frame",
+                    from: index,
+                    shift: event.shiftKey,
+                    offsetX: card ? event.clientX - card.left : column / 2,
+                    offsetY: card ? event.clientY - card.top : 36,
+                    width: card ? card.width : column - 4,
+                    height: card ? card.height : 75,
+                  });
+                }}
                 onClick={(event) => { if (matrix || event.detail === 0) chooseFrame(index, event.shiftKey); }}>
                 {frame.events.length > 0 && <span className="pp-timeline-event" aria-label={uiLabel("有帧事件", "Has frame events")} />}
                 {doc.metadata.framePivots?.[index] && <span className="pp-timeline-pivot-mark" aria-label={uiLabel("逐帧锚点", "Per-frame pivot")} />}
@@ -582,7 +678,10 @@ export function Timeline(props: TimelineProps) {
               </div>
             </div>;
           })}
-          {slot !== null && <div className="pp-timeline-insertion" style={{ left: Math.min(contentWidth - 2, gutter + slot * column) }} />}
+          {slot !== null && dragGhost && !dragGhost.outside
+            && slot !== dragGhost.from && slot !== dragGhost.from + 1 && (
+            <div className="pp-timeline-insertion" style={{ left: Math.min(contentWidth - 2, gutter + slot * column) }} />
+          )}
         </div>
 
         {matrix && <div ref={matrixRows} aria-label={uiLabel("Cel 矩阵", "Cel matrix")}>
@@ -638,5 +737,28 @@ export function Timeline(props: TimelineProps) {
         edit((base) => setFrameDurations(base, durationEditor, ms), uiLabel("批量设置帧时长", "Set frame durations"));
         setDurationEditor(null);
       }} />}
+    {dragGhost && doc.frames[dragGhost.from] && createPortal(
+      <div
+        ref={ghostRef}
+        className={"pp-timeline-drag-ghost" + (dragGhost.outside ? " is-outside" : "")}
+        aria-hidden="true"
+        style={{
+          width: dragGhost.width,
+          height: dragGhost.height,
+          transform: `translate3d(${Math.round(dragGhost.x - dragGhost.offsetX)}px, ${Math.round(dragGhost.y - dragGhost.offsetY)}px, 0)`,
+        }}
+      >
+        <div className="pp-timeline-drag-ghost-card">
+          <div className="pp-timeline-pick">
+            <span className="pp-timeline-thumb checker checker-slate">{props.renderThumbnail(dragGhost.from)}</span>
+          </div>
+          <div className="pp-timeline-frame-meta mono">
+            <b>{frameLabel(dragGhost.from)}</b>
+            <span className="pp-timeline-ghost-ms">{doc.frames[dragGhost.from].durationMs} ms</span>
+          </div>
+        </div>
+      </div>,
+      document.body,
+    )}
   </section>;
 }
