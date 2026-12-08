@@ -31,6 +31,7 @@
   "bundle": {
     "active": true,
     "targets": "nsis",
+    "createUpdaterArtifacts": false,
     "icon": ["icons/icon.ico"],
     "fileAssociations": [
       {
@@ -44,6 +45,17 @@
         "uninstallerIcon": "icons/icon.ico",
         "displayLanguageSelector": false,
         "languages": ["SimpChinese", "English"]
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZEMzc5N0RBQzkyOUU2NzcKUldSMzVpbkoycGMzYmFVSWRFTS9jUStyUm50VmVSMktMeEg4d3VKOGRuNTRmdnN6VkFTa2VPV3kK",
+      "endpoints": [
+        "https://github.com/Bytehaven-dev/PixelPen/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

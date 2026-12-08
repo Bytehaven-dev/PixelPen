@@ -4,6 +4,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
+import type { Update } from "@tauri-apps/plugin-updater";
 import { Columns2, Contrast, Download, Focus, FolderOpen, Grid2X2, Grid3X3, History, PanelLeftOpen, Plus, Redo2, RefreshCw, Repeat2, Save, Sun, Undo2, X, FlipHorizontal2 } from "lucide-react";
 import { Drawing, usePbrPixels } from "./Drawing";
 import type { BrushSettings, FloatingEdit, PaintTarget, StrokeDraft, ViewActions } from "./Drawing";
@@ -22,7 +23,7 @@ import type { MacroDraft } from "./components/MacroDialog";
 import type { MotionPreview, MotionTracking } from "./components/MotionPanel";
 import type { TilemapPaletteView } from "./components/TilemapPalette";
 import * as bridge from "./core/bridge";
-import type { RecoverySnapshot } from "./core/bridge";
+import type { InstallInfo, RecoverySnapshot } from "./core/bridge";
 import { createWorkspace, openTab, closeTab, switchTab, markDirty, markSaved, isTabDirty, setTabSnapshot, setTabView } from "./core/workspace";
 import type { DocTab, SplitView, WorkspaceState } from "./core/workspace";
 import { applyCommand, captureCelPatch } from "./core/history";
@@ -72,12 +73,15 @@ import type { CapturedCustomBrush } from "./core/drawing/customBrush";
 import { addRecentFile, defaultSettings } from "./core/settings";
 import type { Settings } from "./core/settings";
 import { setLocale, t } from "./core/i18n";
+import { checkForUpdate, downloadUpdate, friendlyUpdateError, INITIAL_DOWNLOAD_PROGRESS, installUpdateAndRestart } from "./core/updater";
+import type { UpdateDialogState } from "./core/updater";
 import { basename, chooseSave, readPixels, stem, writePixels } from "./native";
 
 const LazyHistory = lazy(() => import("./components/HistoryPanel").then(({ HistoryPanel }) => ({ default: HistoryPanel })));
 const LazySplitViewport = lazy(() => import("./components/SplitViewport").then(({ SplitViewport }) => ({ default: SplitViewport })));
 const LazyProjectHub = lazy(() => import("./components/ProjectHubDrawer"));
 const LazyShortcutEditor = lazy(() => import("./components/ShortcutEditor"));
+const LazyUpdateDialog = lazy(() => import("./components/UpdateDialog"));
 const LazyMacro = lazy(() => import("./components/MacroDialog"));
 const LazyMotion = lazy(() => import("./components/MotionPanel"));
 const LazyTiles = lazy(() => import("./components/TileLightPanel").then((module) => ({ default: module.TileWorkshopPanel })));
@@ -101,7 +105,7 @@ const SizeDialog = lazy(() => loadDialogs().then(({ SizeDialog }) => ({ default:
 const TextDialog = lazy(() => loadDialogs().then(({ TextDialog }) => ({ default: TextDialog })));
 
 type Answer = "save" | "discard" | "cancel";
-type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" | "motion" | "batch" | "pixelate" | "pixelText" | "brushes" }
+type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" | "update" | "motion" | "batch" | "pixelate" | "pixelText" | "brushes" }
   | { kind: "export"; slotItems?: boolean }
   | { kind: "liveFx"; layerId: LayerId }
   | { kind: "pixelTextAt"; point: Point }
@@ -362,6 +366,15 @@ export function App() {
   const settingsRef = useRef(settings);
   const settingsReady = useRef<Promise<void>>(Promise.resolve());
   const settingsWrites = useRef<Promise<void>>(Promise.resolve());
+  const [installInfo, setInstallInfo] = useState<InstallInfo | null>(null);
+  const installInfoRef = useRef<InstallInfo | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateDialogState>({ kind: "idle" });
+  const updateStateRef = useRef<UpdateDialogState>(updateState);
+  updateStateRef.current = updateState;
+  const pendingUpdateRef = useRef<Update | null>(null);
+  const updateCheckBusyRef = useRef(false);
+  const startupUpdateTimerRef = useRef<number | null>(null);
+  const startupUpdateScheduledRef = useRef(false);
   const bindings = useMemo(() => mergeShortcuts(settings.customKeymap), [settings.customKeymap]);
   const bindingsRef = useRef(bindings);
   bindingsRef.current = bindings;
@@ -939,13 +952,142 @@ export function App() {
     }
   }
 
-  const lifecycle = useRef({ requestQuit, openFile, recoveryTick });
-  lifecycle.current = { requestQuit, openFile, recoveryTick };
+  function replacePendingUpdate(next: Update | null) {
+    const previous = pendingUpdateRef.current;
+    pendingUpdateRef.current = next;
+    if (previous && previous !== next) void previous.close().catch(() => {});
+  }
+
+  async function ensureInstallInfo(): Promise<InstallInfo | null> {
+    if (!runtime) return null;
+    if (installInfoRef.current) return installInfoRef.current;
+    const info = await bridge.updateInstallInfo();
+    installInfoRef.current = info;
+    setInstallInfo(info);
+    return info;
+  }
+
+  async function runUpdateCheck(silent: boolean) {
+    if (!runtime) {
+      if (!silent) {
+        setUpdateState({
+          kind: "error",
+          message: label("仅桌面客户端支持检查更新。", "Update checks are only available in the desktop app."),
+        });
+        showModal({ kind: "update" });
+      }
+      return;
+    }
+    if (updateCheckBusyRef.current) {
+      if (!silent) showModal({ kind: "update" });
+      return;
+    }
+    updateCheckBusyRef.current = true;
+    if (!silent) {
+      setUpdateState({ kind: "checking" });
+      showModal({ kind: "update" });
+    }
+    try {
+      await ensureInstallInfo();
+      const found = await checkForUpdate(silent ? 10_000 : 15_000);
+      if (found) {
+        replacePendingUpdate(found);
+        setUpdateState({
+          kind: "available",
+          version: found.version,
+          currentVersion: found.currentVersion,
+          date: found.date,
+          body: found.body,
+        });
+        if (silent) tell(t("update.toastAvailable", { version: found.version }));
+      } else {
+        replacePendingUpdate(null);
+        setUpdateState(silent ? { kind: "idle" } : { kind: "upToDate" });
+      }
+    } catch (error) {
+      if (!silent) {
+        setUpdateState({
+          kind: "error",
+          message: friendlyUpdateError(error, settingsRef.current.locale === "en-US"),
+        });
+      }
+    } finally {
+      updateCheckBusyRef.current = false;
+    }
+  }
+
+  function openUpdateDialog() {
+    const kind = updateStateRef.current.kind;
+    if (kind === "available" || kind === "downloading" || kind === "installing") {
+      showModal({ kind: "update" });
+      return;
+    }
+    void runUpdateCheck(false);
+  }
+
+  async function installPendingUpdate() {
+    const update = pendingUpdateRef.current;
+    const info = installInfoRef.current ?? await ensureInstallInfo().catch(() => null);
+    if (!update || !info?.canSelfUpdate || closeState.current.closing || closeState.current.quitting) return;
+    closeState.current.quitting = true;
+    settle();
+    try {
+      const approved = new Map<string, number>();
+      for (const item of workspace.current.tabs) {
+        if (!await protect(item.id)) {
+          setModal({ kind: "update" });
+          return;
+        }
+        const latest = tab(item.id);
+        if (latest) approved.set(item.id, latest.revision);
+      }
+      const tabs = workspace.current.tabs;
+      if (tabs.some((item) => approved.get(item.id) !== item.revision)) {
+        tell(label("保存期间又收到更改，已中止安装更新。", "Changes were made while saving; update installation was cancelled."));
+        setModal({ kind: "update" });
+        return;
+      }
+      setModal({ kind: "update" });
+      setUpdateState({ kind: "downloading", version: update.version, progress: INITIAL_DOWNLOAD_PROGRESS });
+      await downloadUpdate(update, (progress) => {
+        setUpdateState({ kind: "downloading", version: update.version, progress });
+      });
+      await Promise.all(tabs.map(({ id }) => bridge.clearRecoverySnapshot(id)));
+      setUpdateState({ kind: "installing", version: update.version });
+      await installUpdateAndRestart(update);
+    } catch (error) {
+      setUpdateState({
+        kind: "error",
+        message: friendlyUpdateError(error, settingsRef.current.locale === "en-US"),
+      });
+      setModal({ kind: "update" });
+    } finally {
+      closeState.current.quitting = false;
+    }
+  }
+
+  function openReleaseLink(url?: string) {
+    if (!runtime) {
+      window.open(url ?? "https://github.com/Bytehaven-dev/PixelPen/releases/latest", "_blank", "noopener,noreferrer");
+      return;
+    }
+    void bridge.openReleasesPage(url).catch(fail);
+  }
+
+  const lifecycle = useRef({ requestQuit, openFile, recoveryTick, runUpdateCheck });
+  lifecycle.current = { requestQuit, openFile, recoveryTick, runUpdateCheck };
   useEffect(() => {
     let stopped = false;
     function useStartupSettings(next: Settings) {
       if (stopped) return;
       publishSettings(next);
+      if (runtime && next.autoCheckUpdates && !startupUpdateScheduledRef.current) {
+        startupUpdateScheduledRef.current = true;
+        startupUpdateTimerRef.current = window.setTimeout(() => {
+          startupUpdateTimerRef.current = null;
+          if (!stopped) void lifecycle.current.runUpdateCheck(true);
+        }, 4000);
+      }
       const initial = tab(starterId.current);
       if (!initial || initial.revision || initial.path) return;
       const { width, height, fps } = next.defaultCanvas;
@@ -1000,6 +1142,11 @@ export function App() {
       stopped = true;
       cancelAnimationFrame(paint);
       cancelAnimationFrame(scan);
+      if (startupUpdateTimerRef.current !== null) {
+        clearTimeout(startupUpdateTimerRef.current);
+        startupUpdateTimerRef.current = null;
+      }
+      replacePendingUpdate(null);
       void close.then((unsubscribe) => unsubscribe()).catch(() => {});
       void drop.then((unsubscribe) => unsubscribe()).catch(() => {});
     };
@@ -1831,6 +1978,13 @@ export function App() {
     [label("帮助", "Help"), [
       { text: t("settings.title"), action: () => showModal({ kind: "settings" }) },
       { text: t("settings.shortcuts"), action: keys.help, keys: shortcut("help") },
+      null,
+      {
+        text: updateState.kind === "available"
+          ? `${t("update.check")} (v${updateState.version})`
+          : t("update.check"),
+        action: openUpdateDialog,
+      },
     ]],
   ];
 
@@ -2125,7 +2279,11 @@ export function App() {
       }} /></Suspense>}
     <Suspense fallback={<div className="app-overlay-loading" role="status">{label("正在加载…", "Loading…")}</div>}>
       {modal?.kind === "settings" && <LazyShortcutEditor settings={settings} commands={shortcutCommands()} onClose={closeModal}
+        onCheckUpdates={() => { setModal(null); void runUpdateCheck(false); }}
         onSettingsChange={(next) => changeSettings({ ...next, recentFiles: settingsRef.current.recentFiles })} />}
+      {modal?.kind === "update" && <LazyUpdateDialog locale={settings.locale} installInfo={installInfo} state={updateState}
+        onCheck={() => void runUpdateCheck(false)} onInstall={() => void installPendingUpdate()}
+        onOpenRelease={openReleaseLink} onClose={closeModal} />}
       {modal?.kind === "motion" && doc && editor && <Dialog title={label("像素动力学", "Pixel motion")} close={closeModal}
         className="motion-dialog" heading={false}>
         <LazyMotion doc={doc} activeFrame={frame} selection={selection}

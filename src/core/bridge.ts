@@ -307,6 +307,17 @@ export const loadSettings = (): Promise<Settings> => invoke<Settings>("load_sett
 export const saveSettings = (settings: Settings): Promise<void> => invoke<void>("save_settings", { settings });
 export const readBinaryFile = (path: string): Promise<ArrayBuffer> => invoke<ArrayBuffer>("read_binary_file", { path });
 
+export type InstallKind = "nsis" | "portable" | "dev";
+export type InstallInfo = {
+  currentVersion: string;
+  installKind: InstallKind;
+  canSelfUpdate: boolean;
+  releasesUrl: string;
+};
+
+export const updateInstallInfo = (): Promise<InstallInfo> => invoke<InstallInfo>("update_install_info");
+export const openReleasesPage = (url?: string): Promise<void> => invoke<void>("open_releases_page", { url });
+
 export type RecoverySnapshot = { docId: DocId; modifiedAtMs: number };
 
 const pendingRecoveryWrites = new Map<DocId, Promise<void>>();

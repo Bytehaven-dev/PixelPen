@@ -1,0 +1,114 @@
+name: Release PixelPen
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_draft:
+        description: "Publish as draft GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify signing key secret and version tag
+        shell: pwsh
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
+            throw "Missing GitHub Actions secret TAURI_SIGNING_PRIVATE_KEY. Generate a keypair via 'npm run tauri -- signer generate' and add the private key to repository secrets."
+          }
+          $pkg = Get-Content -Raw package.json | ConvertFrom-Json
+          $tauri = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
+          if ($pkg.version -ne $tauri.version) {
+            throw "Version mismatch: package.json ($($pkg.version)) != src-tauri/tauri.conf.json ($($tauri.version))."
+          }
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$($pkg.version)") {
+            throw "Git tag ($env:GITHUB_REF_NAME) must match package version (v$($pkg.version))."
+          }
+          "APP_VERSION=$($pkg.version)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend, Rust, and blend-parity tests
+        shell: pwsh
+        run: |
+          npm test
+          cargo test --manifest-path src-tauri/Cargo.toml
+          node tests/blend-parity.mjs
+
+      - name: Build & publish signed NSIS installer + latest.json
+        id: tauri_release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "PixelPen v__VERSION__"
+          releaseBody: |
+            ## PixelPen v__VERSION__
+
+            ### 📦 Downloads (Windows x64)
+            - **`PixelPen___VERSION___x64-setup.exe`** — Windows NSIS 安装包 / Installer（推荐，支持应用内自动更新与 `.pxp` 关联）
+            - **`PixelPen.exe`** — Windows 便携单文件版 / Portable executable
+            - **`PixelPen-__VERSION__-Engine-Plugins.zip`** — Godot 4.3+ & Unity 2D 官方插件包 / Official engine plugins
+            - **`latest.json` & `.sig`** — Tauri 2 自动更新器签名清单 / Signed updater manifest
+            - **`SHA256SUMS.txt`** — SHA-256 校验文件 / Checksums
+          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.release_draft || false }}
+          prerelease: false
+          uploadUpdaterJson: true
+          args: --bundles nsis --config src-tauri/tauri.release.conf.json
+
+      - name: Upload portable executable, engine plugins, and checksums
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = $env:APP_VERSION
+          $stage = Join-Path $env:RUNNER_TEMP "pixelpen-extra-$ver"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $portable = Join-Path $stage "PixelPen.exe"
+          Copy-Item "src-tauri/target/release/pixelpen.exe" $portable -Force
+
+          $pluginsZip = Join-Path $stage "PixelPen-$ver-Engine-Plugins.zip"
+          Compress-Archive -Path "plugins/godot", "plugins/unity" -DestinationPath $pluginsZip -CompressionLevel Optimal
+
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          $hashTargets = @($setup.FullName, $portable, $pluginsZip)
+          $lines = foreach ($file in $hashTargets) {
+            $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $file -Leaf)"
+          }
+          $sums = Join-Path $stage "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sums, (($lines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+
+          gh release upload "v$ver" $portable $pluginsZip $sums --clobber

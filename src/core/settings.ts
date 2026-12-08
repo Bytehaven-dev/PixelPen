@@ -12,6 +12,7 @@ export type Settings = {
   customKeymap: Record<string, string>;
   defaultCanvas: DefaultCanvas;
   themeChecker: ThemeChecker;
+  autoCheckUpdates: boolean;
 };
 
 export const MAX_RECENT_FILES = 15;
@@ -24,6 +25,7 @@ export function defaultSettings(): Settings {
     customKeymap: {},
     defaultCanvas: { width: 32, height: 32, fps: 8 },
     themeChecker: "slate",
+    autoCheckUpdates: true,
   };
 }
 

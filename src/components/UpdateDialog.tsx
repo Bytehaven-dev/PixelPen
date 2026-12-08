@@ -1,0 +1,137 @@
+import { useId, useLayoutEffect, useRef } from "react";
+import { Download, ExternalLink, RefreshCw, X } from "lucide-react";
+import type { InstallInfo } from "../core/bridge";
+import { t } from "../core/i18n";
+import type { Locale } from "../core/settings";
+import { formatBytes, releaseTagUrl } from "../core/updater";
+import type { UpdateDialogState } from "../core/updater";
+import "./panels.css";
+
+export type UpdateDialogProps = {
+  locale: Locale;
+  installInfo: InstallInfo | null;
+  state: UpdateDialogState;
+  onCheck: () => void;
+  onInstall: () => void;
+  onOpenRelease: (url?: string) => void;
+  onClose: () => void;
+};
+
+function installKindLabel(kind: InstallInfo["installKind"], english: boolean): string {
+  if (kind === "nsis") return english ? "Installer (NSIS)" : "NSIS 安装版";
+  if (kind === "portable") return english ? "Portable" : "便携版";
+  return english ? "Dev build" : "开发构建";
+}
+
+function formatDate(raw: string | undefined, english: boolean): string | null {
+  if (!raw) return null;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  return parsed.toLocaleDateString(english ? "en-US" : "zh-CN", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+}
+
+export function UpdateDialog({
+  locale,
+  installInfo,
+  state,
+  onCheck,
+  onInstall,
+  onOpenRelease,
+  onClose,
+}: UpdateDialogProps) {
+  const english = locale === "en-US";
+  const id = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const locked = state.kind === "downloading" || state.kind === "installing";
+
+  useLayoutEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
+  }, []);
+
+  const currentVersion = installInfo?.currentVersion ?? (state.kind === "available" ? state.currentVersion : "1.0.0");
+  const releaseUrl = state.kind === "available"
+    ? releaseTagUrl(state.version, installInfo?.releasesUrl)
+    : installInfo?.releasesUrl;
+
+  return <dialog ref={dialog} className="dialog pp-dialog pp-update-dialog" aria-labelledby={id + "-title"}
+    onCancel={(event) => {
+      event.preventDefault();
+      if (!locked) onClose();
+    }}>
+    <div className="pp-panel-head">
+      <h2 id={id + "-title"}>{t("update.title")}</h2>
+      <button type="button" className="pp-icon" aria-label={t("common.close")} title={t("common.close")}
+        disabled={locked} onClick={onClose}>
+        <X aria-hidden="true" />
+      </button>
+    </div>
+
+    <div className="pp-update-meta">
+      <span>{t("update.currentVersion")} · <strong>v{currentVersion}</strong></span>
+      {installInfo && <span className="pp-update-badge">{installKindLabel(installInfo.installKind, english)}</span>}
+    </div>
+
+    <div className="pp-update-body">
+      {state.kind === "checking" && <p className="pp-update-status" role="status">{t("update.checking")}</p>}
+
+      {state.kind === "upToDate" && <p className="pp-update-status" role="status">{t("update.upToDate")}</p>}
+
+      {state.kind === "available" && <>
+        <div className="pp-update-version-row">
+          <strong>{t("update.available")} · v{state.currentVersion} → v{state.version}</strong>
+          {formatDate(state.date, english) && <span className="pp-muted">{formatDate(state.date, english)}</span>}
+        </div>
+        <pre className="pp-update-notes">{state.body?.trim() || t("update.noNotes")}</pre>
+        {installInfo && !installInfo.canSelfUpdate && <p className="pp-update-callout">
+          {installInfo.installKind === "portable" ? t("update.portableNotice") : t("update.devNotice")}
+        </p>}
+      </>}
+
+      {state.kind === "downloading" && <div className="pp-update-progress" role="status">
+        <div className="pp-update-version-row">
+          <span>{t("update.downloading")} (v{state.version})</span>
+          <span className="mono">
+            {formatBytes(state.progress.downloaded)}
+            {state.progress.total ? ` / ${formatBytes(state.progress.total)}` : ""}
+            {state.progress.percent !== null ? ` · ${state.progress.percent}%` : ""}
+          </span>
+        </div>
+        <progress className="pp-progress-bar" max={100} value={state.progress.percent ?? undefined} />
+      </div>}
+
+      {state.kind === "installing" && <div className="pp-update-progress" role="status">
+        <span>{t("update.installing")} (v{state.version})</span>
+        <progress className="pp-progress-bar" />
+      </div>}
+
+      {state.kind === "error" && <p className="pp-error pp-update-error" role="alert">{state.message}</p>}
+    </div>
+
+    <div className="pp-dialog-actions">
+      <button type="button" className="pp-button" disabled={locked} onClick={() => onOpenRelease(releaseUrl)}>
+        <ExternalLink size={13} aria-hidden="true" /> {t("update.openRelease")}
+      </button>
+
+      {(state.kind === "upToDate" || state.kind === "error") && <button type="button" className="pp-button" onClick={onCheck}>
+        <RefreshCw size={13} aria-hidden="true" /> {state.kind === "error" ? t("update.retry") : t("update.check")}
+      </button>}
+
+      {state.kind === "available" && installInfo?.canSelfUpdate && <button type="button" className="primary" onClick={onInstall}>
+        <Download size={13} aria-hidden="true" /> {t("update.installNow")}
+      </button>}
+
+      <button type="button" className={state.kind === "available" && !installInfo?.canSelfUpdate ? "pp-button" : "pp-button"}
+        disabled={locked} onClick={onClose}>
+        {state.kind === "available" ? t("update.later") : t("common.close")}
+      </button>
+    </div>
+  </dialog>;
+}
+
+export default UpdateDialog;

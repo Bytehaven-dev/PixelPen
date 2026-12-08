@@ -13,6 +13,7 @@ mod recovery;
 mod schema;
 mod settings;
 mod sync;
+mod updater;
 mod workspace_scan;
 
 #[cfg(target_os = "windows")]
@@ -102,6 +103,8 @@ fn main() {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             project_io::launch_path,
             project_io::example_project,
@@ -122,7 +125,9 @@ fn main() {
             sync::batch_sync_workspace,
             macro_runner::run_macro,
             sync::run_export_profile,
-            sync::sync_all_profiles
+            sync::sync_all_profiles,
+            updater::update_install_info,
+            updater::open_releases_page
         ])
         .run(tauri::generate_context!())
         .expect("PixelPen could not start");

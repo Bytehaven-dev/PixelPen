@@ -62,6 +62,10 @@ impl Default for DefaultCanvas {
     }
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -72,6 +76,8 @@ pub struct Settings {
     pub custom_keymap: BTreeMap<String, String>,
     pub default_canvas: DefaultCanvas,
     pub theme_checker: ThemeChecker,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for Settings {
@@ -83,6 +89,7 @@ impl Default for Settings {
             custom_keymap: BTreeMap::new(),
             default_canvas: DefaultCanvas::default(),
             theme_checker: ThemeChecker::default(),
+            auto_check_updates: true,
         }
     }
 }
@@ -205,6 +212,7 @@ mod tests {
             locale: Locale::EnUs,
             theme_checker: ThemeChecker::Dark,
             recovery_interval_sec: 0,
+            auto_check_updates: false,
             default_canvas: DefaultCanvas {
                 width: 64,
                 height: 128,
@@ -256,5 +264,16 @@ mod tests {
             assert_eq!(read(&path).unwrap(), Settings::default());
             assert_eq!(fs::read_to_string(&path).unwrap(), contents);
         }
+
+        // Legacy settings without autoCheckUpdates default to enabled.
+        atomic_write(&path, |file| {
+            file.write_all(br#"{"locale":"en-US","themeChecker":"dark"}"#)?;
+            Ok(())
+        })
+        .unwrap();
+        let legacy = read(&path).unwrap();
+        assert_eq!(legacy.locale, Locale::EnUs);
+        assert_eq!(legacy.theme_checker, ThemeChecker::Dark);
+        assert!(legacy.auto_check_updates);
     }
 }
