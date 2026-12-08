@@ -32,12 +32,12 @@
 ---
 
 <a id="features"></a>
-## ✨ 核心特性
+## 核心特性
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🎨 专业像素绘制引擎</h3>
+      <h3>专业像素绘制引擎</h3>
       <ul>
         <li><b>丰富工具组</b>：铅笔（支持像素完美模式与压感）、橡皮擦、自定义印章笔刷（最多 16 个）、抖动、喷枪、明暗、噪点涂抹、油漆桶、像素渐变、直线、贝塞尔曲线、像素文字、矩形、椭圆、对称绘制与等距网格。</li>
         <li><b>选区与变换</b>：矩选、套索、魔棒、<b>RotSprite</b> 高质量像素旋转自由变换，以及跨图层/跨帧批量变换。</li>
@@ -46,18 +46,18 @@
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🎬 帧动画与运动辅助</h3>
+      <h3>帧动画与运动辅助</h3>
       <ul>
         <li><b>双模式时间轴</b>：在帧条与 Cel 矩阵之间自由切换，支持每帧独立时长、关联 Cel、动画标签（正向 / 反向 / 往返、循环控制）与洋葱皮。</li>
         <li><b>运动表现工具</b>：支持运动轨迹（<code>A</code>）、涂抹帧（Smear）与次级运动辅助，内置音频轨道同步以便精准卡点。</li>
-        <li><b>高效工作台</b>：多标签页工程管理、项目资产抽屉（<code>Ctrl+Shift+B</code>）、双视口对照（<code>Shift+V</code>）、专注绘制模式（<code>F4</code>）、历史快照与自定义快捷键（<code>F1</code>）。</li>
+        <li><b>可定制工作台</b>：支持深色 / 浅色 / 跟随系统主题平滑切换、画布操作条四向停靠（上/下/左/右）、命令面板（<code>Ctrl+K</code>）、悬浮项目资产抽屉（<code>Ctrl+Shift+B</code>）、双视口对照（<code>Shift+V</code>）、专注模式（<code>F4</code>）、历史快照与自定义快捷键（<code>F1</code>）。</li>
         <li><b>数据安全保障</b>：原子写入 <code>.pxp</code> 工程文件，并按间隔自动写入崩溃恢复快照。</li>
       </ul>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🧱 瓦片地图与 2D PBR 光照</h3>
+      <h3>瓦片地图与 2D PBR 光照</h3>
       <ul>
         <li><b>无缝瓦片工作流</b>：实时平铺预览与环绕绘制（<code>T</code>）、像素/瓦片网格（<code>K</code> / <code>Shift+K</code>）、Tilemap 图层刷（旋转/翻转）、瓦片集提取及自动瓦片沙盒。</li>
         <li><b>2D 法线与 PBR 材质</b>：内置法线球取色器与自动法线生成，可同步管理法线（<code>_n</code>）、高光/光滑度（<code>_s</code>）与自发光（<code>_e</code>）通道。</li>
@@ -65,7 +65,7 @@
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🎮 游戏元数据与纸娃娃系统</h3>
+      <h3>游戏元数据与纸娃娃系统</h3>
       <ul>
         <li><b>引擎级标注</b>：可视化编辑逐帧 Pivot 锚点、UI 九宫格（9-Slice）、判定框/受击框（Hitbox / Hurtbox）、带旋转角度的命名挂点（Socket）以及帧事件（Frame Event）。</li>
         <li><b>纸娃娃换装</b>：将图层组设为槽位（Slot），编排部位部件与套装预设（Outfit），导出时可按 <code>bySlotItem</code> 自动拆件并生成清单。</li>
@@ -78,7 +78,7 @@
 ---
 
 <a id="architecture"></a>
-## 🏗️ 架构概览
+## 架构概览
 
 PixelPen 采用前后端职责清晰分离的混合原生架构，前端专注实时画布交互，Rust 原生层负责高性能像素管线、图集打包、文件原子读写与无头 CLI：
 
@@ -116,7 +116,7 @@ flowchart LR
 ---
 
 <a id="pipeline"></a>
-## 📦 导入与导出管线
+## 导入与导出管线
 
 ### 支持的导入格式
 
@@ -147,7 +147,7 @@ flowchart LR
 ---
 
 <a id="plugins"></a>
-## 🧩 配套游戏引擎插件
+## 配套游戏引擎插件
 
 仓库内置可直接用于生产环境的官方配套插件，均采用 MIT 协议开源：
 
@@ -159,7 +159,7 @@ flowchart LR
 ---
 
 <a id="cli"></a>
-## ⚙️ 无头 CLI 与自动化管线
+## 无头 CLI 与自动化管线
 
 `PixelPen.exe` 同时提供完整的 `--cli` 命令行模式，所有命令均输出格式化 JSON 并返回确定性退出码（`0` 成功 / `1` 执行失败 / `2` 参数错误），适合直接接入 CI/CD 与资产构建脚本：
 
@@ -185,7 +185,7 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 ---
 
 <a id="shortcuts"></a>
-## ⌨️ 快捷键速查
+## 快捷键速查
 
 编辑软件内按 **`F1`** 可随时查看并自定义全部快捷键。
 
@@ -210,13 +210,13 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 | | 灰度明度检视 / 双视口 / 专注模式 | `V` / `Shift+V` / `F4` |
 | | 瓦片刷旋转 / 水平翻转 / 垂直翻转 | `R` / `F` / `Shift+F` |
 | **文件与同步** | 新建 / 打开 / 保存 / 另存为 / 关闭标签 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+W` |
-| | 导出设置 / 同步全部预设 / 项目资产抽屉 | `Ctrl+E` / `Ctrl+Shift+E` / `Ctrl+Shift+B` |
+| | 命令面板 / 导出设置 / 同步全部预设 / 项目资产抽屉 | `Ctrl+K` / `Ctrl+E` / `Ctrl+Shift+E` / `Ctrl+Shift+B` |
 
 </details>
 
 ---
 
-## 🚀 获取与安装
+## 获取与安装
 
 ### 直接使用（Windows / macOS）
 
@@ -233,7 +233,7 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 ---
 
 <a id="build"></a>
-## 🛠️ 从源码构建与测试
+## 从源码构建与测试
 
 ### 环境要求
 
@@ -260,7 +260,7 @@ npm run tauri -- build --bundles nsis
 
 构建产物默认输出在 `dist/` 与 `src-tauri/target/release/`（安装包位于 `src-tauri/target/release/bundle/nsis/`）。
 
-> **版本号单一数据源与多平台自动发版**：版本号统一由根目录 `package.json` 管理（`src-tauri/tauri.conf.json` 直接引用 `../package.json`，前端通过 Vite 自动注入）。发版时只需运行 `npm version 1.0.2`（或修改 `package.json` 后执行 `npm run version:sync` 同步 `Cargo.toml`），推送 `v*` 标签即可由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 并行完成 **Windows x64 + macOS Apple Silicon** 测试、签名打包、合并双平台 `latest.json` 与发布。
+> **版本号单一数据源与多平台自动发版**：版本号统一由根目录 `package.json` 管理（`src-tauri/tauri.conf.json` 直接引用 `../package.json`，前端通过 Vite 自动注入）。发版时只需运行 `npm version 1.0.x`（或修改 `package.json` 后执行 `npm run version:sync` 同步 `Cargo.toml`），推送 `v*` 标签即可由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 并行完成 **Windows x64 + macOS Apple Silicon** 测试、签名打包、合并双平台 `latest.json` 与发布。
 
 ### 运行测试与跨端校验
 
@@ -277,7 +277,7 @@ node tests/blend-parity.mjs
 
 ---
 
-## 📁 项目结构
+## 项目结构
 
 ```text
 PixelPen/
@@ -298,6 +298,6 @@ PixelPen/
 
 ---
 
-## 📄 开源协议
+## 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源。
