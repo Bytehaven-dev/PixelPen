@@ -1,6 +1,6 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
-import pkg from "./package.json";
+import pkg from "./package.json" with { type: "json" };
 
 export default defineConfig({
   plugins: [react()],
@@ -9,13 +9,19 @@ export default defineConfig({
   },
   build: {
     target: "es2022",
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        onlyExplicitManualChunks: true,
-        manualChunks(id) {
-          const file = id.replaceAll("\\", "/");
-          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(file)) return "react-runtime";
-          if (file.includes("/node_modules/@tauri-apps/")) return "tauri-api";
+        codeSplitting: {
+          groups: [
+            {
+              name: "react-runtime",
+              test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+            },
+            {
+              name: "tauri-api",
+              test: /[\\/]node_modules[\\/]@tauri-apps[\\/]/,
+            },
+          ],
         },
       },
     },
