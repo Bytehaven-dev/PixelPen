@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/version-1.0.0-a3e635?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-38bdf8?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
 [![Tauri](https://img.shields.io/badge/Tauri-2.x-f59e0b?style=flat-square&labelColor=181e26)](https://tauri.app/)
-[![Rust](https://img.shields.io/badge/Rust-2021-f97316?style=flat-square&labelColor=181e26)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-2024-f97316?style=flat-square&labelColor=181e26)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61dafb?style=flat-square&labelColor=181e26)](https://react.dev/)
 [![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square&labelColor=181e26)](LICENSE)
 
@@ -233,7 +233,7 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 
 - **OS**：Windows 10 / 11 (x64) + WebView2 Runtime
 - **Node.js**：LTS (v20+ 推荐)
-- **Rust**：MSVC 工具链（`stable-x86_64-pc-windows-msvc`）
+- **Rust**：1.85+，MSVC 工具链（`stable-x86_64-pc-windows-msvc`）
 - **Visual Studio C++ Build Tools**（桌面 C++ 开发工作负载）
 
 ### 启动开发与打包
