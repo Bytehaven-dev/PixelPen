@@ -9,6 +9,7 @@ import {
   addTile, addTilemapLayer, addTilesetAsset, createTilesetAsset, deleteTiles, duplicateTile, updateTileMetadata,
 } from "../core/tiles/tilesetOps";
 import type { JsonValue, PixelDocument, Pixels, TileCollision, TileEntry, Tileset } from "../core/types";
+import { label as uiLabel } from "../ui";
 
 export type TilemapEditMode = "stamp" | "pixel" | "terrain";
 export type TilemapPaletteView = { tilesetId: string | null; stamp: TileStamp | null; mode: TilemapEditMode };
@@ -26,9 +27,11 @@ const row: CSSProperties = { display: "flex", alignItems: "center", flexWrap: "w
 const control: CSSProperties = {
   minWidth: 0, border: "1px solid var(--rule)", background: "var(--well)", borderRadius: 4, padding: "2px 4px",
 };
-const modes: ReadonlyArray<[TilemapEditMode, string]> = [["stamp", "贴图刷"], ["pixel", "原地改像素"], ["terrain", "地形刷"]];
-const collisions: ReadonlyArray<[TileCollision, string]> = [
-  ["none", "无"], ["full", "整格"], ["slopeL", "左斜坡"], ["slopeR", "右斜坡"], ["customRect", "自定义矩形"],
+const modes: ReadonlyArray<[TilemapEditMode, string, string]> = [
+  ["stamp", "贴图刷", "Stamp"], ["pixel", "原地改像素", "Edit pixels"], ["terrain", "地形刷", "Terrain"],
+];
+const collisions: ReadonlyArray<[TileCollision, string, string]> = [
+  ["none", "无", "None"], ["full", "整格", "Full"], ["slopeL", "左斜坡", "Slope L"], ["slopeR", "右斜坡", "Slope R"], ["customRect", "自定义矩形", "Custom rect"],
 ];
 
 function TileThumbnail({ pixels, tileW, tileH }: { pixels?: Pixels; tileW: number; tileH: number }) {
@@ -90,7 +93,7 @@ function TileProperties({ tileset, tile, change }: {
     let data: JsonValue = value;
     try {
       data = JSON.parse(value, (_key, item: JsonValue) => {
-        if (typeof item === "number" && !Number.isFinite(item)) throw new RangeError("属性需要有限数值。");
+        if (typeof item === "number" && !Number.isFinite(item)) throw new RangeError("Finite number required.");
         return item;
       }) as JsonValue;
     } catch { /* A plain string is also valid. */ }
@@ -99,9 +102,9 @@ function TileProperties({ tileset, tile, change }: {
     setValue("");
   }
   return <div style={rows}>
-    <label style={row}>碰撞
+    <label style={row}>{uiLabel("碰撞", "Collision")}
       <select style={control} value={tile.collision} onChange={(event) => change({ collision: event.target.value as TileCollision })}>
-        {collisions.map(([type, title]) => <option key={type} value={type}>{title}</option>)}
+        {collisions.map(([type, zh, en]) => <option key={type} value={type}>{uiLabel(zh, en)}</option>)}
       </select>
     </label>
     {tile.collision === "customRect" && <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 4 }}>
@@ -117,16 +120,16 @@ function TileProperties({ tileset, tile, change }: {
         </label>;
       })}
     </div>}
-    {layout && <label style={row}>地形掩码
+    {layout && <label style={row}>{uiLabel("地形掩码", "Terrain mask")}
       <select style={control} value={tile.terrainMask ?? ""} onChange={(event) => change({
         terrainMask: event.target.value === "" ? undefined : Number(event.target.value),
       })}>
-        <option value="">无</option>
+        <option value="">{uiLabel("无", "None")}</option>
         {layout.slots.map(({ mask }) => <option key={mask} value={mask}>{mask}</option>)}
       </select>
     </label>}
     <details>
-      <summary>自定义属性</summary>
+      <summary>{uiLabel("自定义属性", "Custom properties")}</summary>
       <div style={{ ...rows, marginTop: 6 }}>
         {Object.entries(tile.props).map(([name, data]) => {
           const text = JSON.stringify(data);
@@ -134,16 +137,16 @@ function TileProperties({ tileset, tile, change }: {
             <span className="mono" title={name + " = " + text} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {name} = {text}
             </span>
-            <button type="button" aria-label={"删除属性 " + name} onClick={() => {
+            <button type="button" aria-label={uiLabel("删除属性 " + name, "Delete property " + name)} onClick={() => {
               const props = { ...tile.props };
               delete props[name];
               change({ props });
             }}>×</button>
           </div>;
         })}
-        <input style={control} value={key} aria-label="属性名" placeholder="属性名" onChange={(event) => setKey(event.target.value)} />
-        <input style={control} value={value} aria-label="属性值" placeholder="文字或 JSON" onChange={(event) => setValue(event.target.value)} />
-        <button type="button" disabled={!key.trim()} onClick={addProp}>保存属性</button>
+        <input style={control} value={key} aria-label={uiLabel("属性名", "Property name")} placeholder={uiLabel("属性名", "Property name")} onChange={(event) => setKey(event.target.value)} />
+        <input style={control} value={value} aria-label={uiLabel("属性值", "Property value")} placeholder={uiLabel("文字或 JSON", "Text or JSON")} onChange={(event) => setValue(event.target.value)} />
+        <button type="button" disabled={!key.trim()} onClick={addProp}>{uiLabel("保存属性", "Save property")}</button>
       </div>
     </details>
   </div>;
@@ -228,28 +231,28 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
   }
 
   return <section className="inspector-card">
-    <header><h2>瓦片集</h2></header>
+    <header><h2>{uiLabel("瓦片集", "Tilesets")}</h2></header>
     <div style={rows}>
       <div style={row}>
-        <select style={{ ...control, flex: 1 }} value={tileset?.id ?? ""} aria-label="当前瓦片集"
+        <select style={{ ...control, flex: 1 }} value={tileset?.id ?? ""} aria-label={uiLabel("当前瓦片集", "Active tileset")}
           disabled={!tileset} onChange={(event) => {
             onViewChange({ tilesetId: event.target.value, stamp: null, mode: "stamp" });
           }}>
-          {!tileset && <option value="">无瓦片集</option>}
+          {!tileset && <option value="">{uiLabel("无瓦片集", "No tileset")}</option>}
           {doc.tilesets?.map((set) => <option key={set.id} value={set.id}>{set.name} · {set.tileW}×{set.tileH}</option>)}
         </select>
-        <button type="button" onClick={() => commit("新建瓦片集",
-          () => addTilesetAsset(doc, createTilesetAsset("瓦片集 " + ((doc.tilesets?.length ?? 0) + 1),
+        <button type="button" onClick={() => commit(uiLabel("新建瓦片集", "New tileset"),
+          () => addTilesetAsset(doc, createTilesetAsset(uiLabel("瓦片集 ", "Tileset ") + ((doc.tilesets?.length ?? 0) + 1),
             doc.tileConfig.gridW, doc.tileConfig.gridH), new Map()),
-          (next) => onViewChange({ tilesetId: next.tilesets?.at(-1)?.id ?? null, stamp: null, mode: "stamp" }))}>新建瓦片集</button>
+          (next) => onViewChange({ tilesetId: next.tilesets?.at(-1)?.id ?? null, stamp: null, mode: "stamp" }))}>{uiLabel("新建瓦片集", "New tileset")}</button>
       </div>
       {tileset && <>
-        {tiles.length > 0 && <div role="group" aria-label="瓦片缩略图。拖动可框选"
+        {tiles.length > 0 && <div role="group" aria-label={uiLabel("瓦片缩略图。拖动可框选", "Tile thumbnails. Drag to select a multi-tile stamp")}
           onPointerDown={start} onPointerMove={move} onPointerUp={(event) => end(event, true)}
           onPointerCancel={(event) => end(event, false)} onLostPointerCapture={(event) => end(event, false)}
           style={{ display: "grid", gridTemplateColumns: "repeat(" + columns + ", minmax(0, 1fr))", gap: 3, touchAction: "none" }}>
           {visibleTiles.map((tile, slot) => <button key={tile.index} type="button" data-tile-slot={slot}
-            aria-label={"瓦片 " + tile.index} title={"瓦片 " + tile.index}
+            aria-label={uiLabel("瓦片 " + tile.index, "Tile " + tile.index)} title={uiLabel("瓦片 " + tile.index, "Tile " + tile.index)}
             aria-pressed={drag ? insideSelection(slot, drag.first, drag.last, columns) : selected.has(tile.index)}
             style={{ aspectRatio: "1", display: "grid", placeItems: "center", padding: 1, minWidth: 0,
               borderColor: selected.has(tile.index) ? "var(--accent)" : "var(--rule)" }}
@@ -258,40 +261,40 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
           </button>)}
         </div>}
         {pageCount > 1 && <div style={row}>
-          <button type="button" disabled={page === 0} onClick={() => setPageView({ id: tileset.id, number: page - 1 })}>上一页</button>
+          <button type="button" disabled={page === 0} onClick={() => setPageView({ id: tileset.id, number: page - 1 })}>{uiLabel("上一页", "Prev")}</button>
           <output className="mono">{page + 1} / {pageCount}</output>
-          <button type="button" disabled={page === pageCount - 1} onClick={() => setPageView({ id: tileset.id, number: page + 1 })}>下一页</button>
+          <button type="button" disabled={page === pageCount - 1} onClick={() => setPageView({ id: tileset.id, number: page + 1 })}>{uiLabel("下一页", "Next")}</button>
         </div>}
         <div style={row}>
-          <button type="button" onClick={() => commit("新增瓦片", () => addTile(doc, tileset.id), selectAddedTile)}>新增瓦片</button>
+          <button type="button" onClick={() => commit(uiLabel("新增瓦片", "Add tile"), () => addTile(doc, tileset.id), selectAddedTile)}>{uiLabel("新增瓦片", "Add tile")}</button>
           <button type="button" disabled={!single} onClick={() => {
-            if (single) commit("复制瓦片", () => duplicateTile(doc, tileset.id, single.index), selectAddedTile);
-          }}>复制</button>
-          <button type="button" disabled={selected.size === 0} title="同时清除引用这些瓦片的地图格"
-            onClick={() => commit("删除瓦片", () => deleteTiles(doc, tileset.id, selected),
-              () => onViewChange({ ...view, stamp: null }))}>删除</button>
+            if (single) commit(uiLabel("复制瓦片", "Duplicate tile"), () => duplicateTile(doc, tileset.id, single.index), selectAddedTile);
+          }}>{uiLabel("复制", "Duplicate")}</button>
+          <button type="button" disabled={selected.size === 0} title={uiLabel("同时清除引用这些瓦片的地图格", "Also clears map cells referencing these tiles")}
+            onClick={() => commit(uiLabel("删除瓦片", "Delete tiles"), () => deleteTiles(doc, tileset.id, selected),
+              () => onViewChange({ ...view, stamp: null }))}>{uiLabel("删除", "Delete")}</button>
         </div>
         <div style={row}>
-          <button type="button" onClick={() => commit("新建瓦片地图图层", () => addTilemapLayer(doc, tileset.id),
-            () => onViewChange({ ...view, tilesetId: tileset.id }))}>新建地图图层</button>
-          {modes.map(([mode, name]) => <button key={mode} type="button" aria-pressed={view.mode === mode}
+          <button type="button" onClick={() => commit(uiLabel("新建瓦片地图图层", "New tilemap layer"), () => addTilemapLayer(doc, tileset.id),
+            () => onViewChange({ ...view, tilesetId: tileset.id }))}>{uiLabel("新建地图图层", "New map layer")}</button>
+          {modes.map(([mode, zh, en]) => <button key={mode} type="button" aria-pressed={view.mode === mode}
             disabled={!activeMap || (mode === "terrain" && !terrain)}
-            onClick={() => onViewChange({ ...view, tilesetId: tileset.id, mode })}>{name}</button>)}
+            onClick={() => onViewChange({ ...view, tilesetId: tileset.id, mode })}>{uiLabel(zh, en)}</button>)}
         </div>
-        {stamp && <div style={row} role="group" aria-label="瓦片笔刷变换">
-          <output className="mono" aria-label="笔刷尺寸">{stamp.width}×{stamp.height}</output>
-          <button type="button" title="顺时针旋转" aria-label="顺时针旋转" onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { rot90: true }) })}>
+        {stamp && <div style={row} role="group" aria-label={uiLabel("瓦片笔刷变换", "Tile stamp transform")}>
+          <output className="mono" aria-label={uiLabel("笔刷尺寸", "Stamp size")}>{stamp.width}×{stamp.height}</output>
+          <button type="button" title={uiLabel("顺时针旋转", "Rotate clockwise")} aria-label={uiLabel("顺时针旋转", "Rotate clockwise")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { rot90: true }) })}>
             <RotateCw size={14} aria-hidden="true" />
           </button>
-          <button type="button" title="水平翻转" aria-label="水平翻转" onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipH: true }) })}>
+          <button type="button" title={uiLabel("水平翻转", "Flip horizontally")} aria-label={uiLabel("水平翻转", "Flip horizontally")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipH: true }) })}>
             <FlipHorizontal size={14} aria-hidden="true" />
           </button>
-          <button type="button" title="垂直翻转" aria-label="垂直翻转" onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipV: true }) })}>
+          <button type="button" title={uiLabel("垂直翻转", "Flip vertically")} aria-label={uiLabel("垂直翻转", "Flip vertically")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipV: true }) })}>
             <FlipVertical size={14} aria-hidden="true" />
           </button>
         </div>}
         {single && <TileProperties key={tileset.id + "-" + single.index} tileset={tileset} tile={single}
-          change={(edit) => commit("编辑瓦片属性", () => updateTileMetadata(doc, tileset.id, single.index, edit))} />}
+          change={(edit) => commit(uiLabel("编辑瓦片属性", "Edit tile metadata"), () => updateTileMetadata(doc, tileset.id, single.index, edit))} />}
       </>}
       {error && <div role="alert">{error}</div>}
     </div>

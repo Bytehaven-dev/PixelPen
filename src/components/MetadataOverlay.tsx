@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { Artwork } from "../Artwork";
 import {
-  addBox, addSocket, BOX_LABELS, getBoxesAtFrame, getEffectivePivot, getPivotInPixels, getSocketAtFrame,
+  addBox, addSocket, getBoxesAtFrame, getEffectivePivot, getPivotInPixels, getSocketAtFrame,
   getSocketsAtFrame, normalizeAngle, setEffectivePivotInPixels, setSliceMargin, setSocketKeyframe, updateBox,
 } from "../core/metadata";
 import { getSocketAttachmentPlacements, loadSocketAttachmentAsset } from "../core/metadata/attachments";
@@ -11,6 +11,7 @@ import type { SocketAttachmentAsset, SocketAttachmentPlacement } from "../core/m
 import { getSocketMotionPath } from "../core/motion/motionPath";
 import type { MotionNode } from "../core/motion/motionPath";
 import type { BoxKind, GameMetadata, MetadataBox, Point, Rect, Slice9, SocketAttachment, SocketKeyframe } from "../core/types";
+import { label as uiLabel } from "../ui";
 
 export type AnnotationMode = "pivot" | "slice9" | BoxKind | "socket";
 export type MotionPathOverlay = {
@@ -45,6 +46,16 @@ export type MetadataOverlayProps = {
   onMetadataChange(metadata: GameMetadata, label: string): void;
 };
 
+export const BOX_LABEL_PAIRS: Record<BoxKind, readonly [string, string]> = {
+  hitbox: ["攻击框", "Hitbox"],
+  hurtbox: ["受击框", "Hurtbox"],
+  collider: ["碰撞框", "Collider"],
+  trigger: ["触发区", "Trigger"],
+};
+export function boxKindLabel(kind: BoxKind): string {
+  const [zh, en] = BOX_LABEL_PAIRS[kind];
+  return uiLabel(zh, en);
+}
 export const BOX_COLORS: Record<BoxKind, string> = {
   hitbox: "#f4777d", hurtbox: "#77b4ef", collider: "#a3da7d", trigger: "#f4cc69",
 };
@@ -312,7 +323,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
       });
       select(next.sockets[next.sockets.length - 1].id);
     }
-    if (next !== metadata) props.onMetadataChange(next, action.kind === "motion" ? "移动挂点轨迹节点" : "编辑游戏标注");
+    if (next !== metadata) props.onMetadataChange(next, action.kind === "motion" ? uiLabel("移动挂点轨迹节点", "Move socket path node") : uiLabel("编辑游戏标注", "Edit game annotation"));
   }
 
   const current = preview && isCurrent(preview.drag) ? preview : null;
@@ -346,7 +357,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
     {(attachmentLayer === "front" || attachmentLayer === "both")
       && <SocketAttachmentLayer placements={placements} zoom={zoom} layer="front" />}
     {(showAnnotations || nodes.length > 0) && <svg ref={overlay} viewBox={"0 0 " + width + " " + height} preserveAspectRatio="none"
-    tabIndex={active || motionEditable ? -1 : undefined} aria-label={active || motionEditable ? "游戏标注画布" : undefined}
+    tabIndex={active || motionEditable ? -1 : undefined} aria-label={active || motionEditable ? uiLabel("游戏标注画布", "Game annotation overlay") : undefined}
     aria-hidden={!active && !motionEditable}
     style={{
       position: "absolute", inset: 0, width: "100%", height: "100%", overflow: "visible",
@@ -377,7 +388,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
         <rect x={rect.x} y={rect.y} width={Math.max(0, rect.w)} height={Math.max(0, rect.h)}
           fill={color} fillOpacity={picked ? 0.22 : 0.12} stroke={color} strokeWidth={picked ? 2 : 1}
           vectorEffect="non-scaling-stroke" cursor={editable ? "move" : undefined}
-          onPointerDown={(event) => begin(event, { kind: "box", box })}><title>{BOX_LABELS[kind] + " · " + box.name}</title></rect>
+          onPointerDown={(event) => begin(event, { kind: "box", box })}><title>{uiLabel(...BOX_LABEL_PAIRS[kind]) + " · " + box.name}</title></rect>
         {labelText(rect.x + 3 * unit, rect.y + 11 * unit, unit, color, box.name)}
         {picked && editable && handles.map((handle) => <rect key={handle.x + "," + handle.y}
           x={rect.x + rect.w * handle.x - 3.5 * unit} y={rect.y + rect.h * handle.y - 3.5 * unit}
@@ -393,7 +404,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
     {getSocketsAtFrame(meta, frameIndex).filter(({ socket }) => !props.hiddenIds?.has(socket.id)).map(({ socket, position }) =>
       <g key={socket.id} transform={"translate(" + position.x + " " + position.y + ")"} pointerEvents={withHit(mode === "socket")}
         cursor="move" onPointerDown={(event) => begin(event, { kind: "socket", id: socket.id, pose: position })}>
-        <title>{socket.name + " · Shift 拖动调整角度"}</title>
+        <title>{socket.name + " · " + uiLabel("Shift 拖动调整角度", "Shift+drag to rotate")}</title>
         <circle r={11 * unit} fill="transparent" />
         <g stroke="#f4cc69" fill="var(--well)">
           <circle r={5 * unit} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
@@ -409,7 +420,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
       </g>)}
     <g transform={"translate(" + pivot.x + " " + pivot.y + ")"} pointerEvents={withHit(mode === "pivot")}
       cursor="move" onPointerDown={(event) => begin(event, { kind: "pivot", pivot, place: false })}>
-      <title>{pivotOverride ? "逐帧锚点" : "文档默认锚点"} · Shift 吸附中心或边缘</title>
+      <title>{(pivotOverride ? uiLabel("逐帧锚点", "Per-frame pivot") : uiLabel("文档默认锚点", "Default document pivot")) + " · " + uiLabel("Shift 吸附中心或边缘", "Shift to snap to center or edge")}</title>
       <circle r={11 * unit} fill="transparent" />
       {pivotOverride
         ? <rect x={-5 * unit} y={-5 * unit} width={10 * unit} height={10 * unit} transform="rotate(45)"
@@ -427,7 +438,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
       const color = now ? "var(--accent)" : node.frameIndex < frameIndex ? PAST : FUTURE;
       // Leave the live socket handle available to angular editing while the arc is open.
       const editable = motionEditable && (!defaultSocket || !now);
-      const label = "轨迹节点，第 " + (node.frameIndex + 1) + " 帧";
+      const label = uiLabel("轨迹节点，第 " + (node.frameIndex + 1) + " 帧", "Motion node, frame " + (node.frameIndex + 1));
       const offset = nodeOffsets.get(node.frameIndex) ?? { x: 0, y: 0 };
       return <g key={node.frameIndex} transform={"translate(" + (node.x + offset.x) + " " + (node.y + offset.y) + ")"}
         pointerEvents={editable ? "auto" : "none"} style={{ touchAction: "none", cursor: editable ? "move" : undefined }}
@@ -446,7 +457,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
           else if (defaultSocket) {
             const pose = getSocketAtFrame(defaultSocket, node.frameIndex);
             if (pose) props.onMetadataChange(setSocketKeyframe(metadata, defaultSocket.id, node.frameIndex,
-              { x: moved.x, y: moved.y, angle: pose.angle }), "移动挂点轨迹节点");
+              { x: moved.x, y: moved.y, angle: pose.angle }), uiLabel("移动挂点轨迹节点", "Move socket path node"));
           }
         } : undefined}>
         <title>{label}</title>
