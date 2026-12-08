@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Update } from "@tauri-apps/plugin-updater";
-import { Columns2, Contrast, Download, Focus, FolderOpen, Grid2X2, Grid3X3, History, PanelLeftOpen, Plus, Redo2, RefreshCw, Repeat2, Save, Sun, Undo2, X, FlipHorizontal2 } from "lucide-react";
+import { Columns2, Contrast, Focus, Grid2X2, Grid3X3, Plus, Repeat2, Sun, X, FlipHorizontal2 } from "lucide-react";
 import { Drawing, usePbrPixels } from "./Drawing";
 import type { BrushSettings, FloatingEdit, PaintTarget, StrokeDraft, ViewActions } from "./Drawing";
 import { Inspector, ToolControls, ToolRail } from "./Panels";
@@ -13,9 +13,12 @@ import type { InspectorTab } from "./Panels";
 import type { OneOffExport, OperationKind, OperationValues, SelectionOperation } from "./Dialogs";
 import { Dialog, IconButton, label, Popup, templateOptions, usePointerSort } from "./ui";
 import type { MenuItem, MenuState, OpenMenu, TemplateKind } from "./ui";
+import { TitleBar } from "./components/TitleBar";
+import type { CommandPaletteItem } from "./core/commandPalette";
+import { detectDesktopPlatform, formatWindowTitle } from "./core/windowState";
 import { Artwork, decodeLocalImage, FrameThumbnail, frameThumbnailSource } from "./Artwork";
 import type { ArtworkPatch } from "./Artwork";
-import { familyModes, installShortcuts, mergeShortcuts, shortcutCommands, shortcutLabel, toolFamily, toolName } from "./shortcuts";
+import { allTools, familyModes, installShortcuts, mergeShortcuts, shortcutCommands, shortcutLabel, toolFamily, toolName, toolSearchKeywords } from "./shortcuts";
 import type { ShortcutActions, ShortcutId, Tool } from "./shortcuts";
 import type { PbrLightingView, TileLightView } from "./components/TileLightPanel";
 import type { AnnotationMode } from "./components/MetadataOverlay";
@@ -78,6 +81,7 @@ import type { UpdateDialogState } from "./core/updater";
 import { basename, chooseSave, readPixels, stem, writePixels } from "./native";
 
 const LazyHistory = lazy(() => import("./components/HistoryPanel").then(({ HistoryPanel }) => ({ default: HistoryPanel })));
+const LazyCommandPalette = lazy(() => import("./components/CommandPalette"));
 const LazySplitViewport = lazy(() => import("./components/SplitViewport").then(({ SplitViewport }) => ({ default: SplitViewport })));
 const LazyProjectHub = lazy(() => import("./components/ProjectHubDrawer"));
 const LazyShortcutEditor = lazy(() => import("./components/ShortcutEditor"));
@@ -139,10 +143,13 @@ const initialBrush: BrushSettings = {
   pressure: "off", pressureCurve: "linear", gradientKind: "linear", gradientDither: "bayer4", gradientMidpoint: 50,
   curveDegree: 2, sprayRadius: 4, sprayDensity: 35, stampTint: "original", stampSpacing: 1, stampRandom: false,
 };
-const hints: Partial<Record<Tool, string>> = {
-  pencil: "左键绘制 · 右键背景色 · Alt 取色", lasso: "Shift 添加 · Alt 减去 · Shift+Alt 交集",
-  shade: "左键提亮 · 右键压暗", metadata: "拖动标注 · 引擎检查器可精确编辑",
-  hand: "拖动平移 · 0 适应窗口", select: "拖动选区像素 · Ctrl+T 自由变换",
+const hints: Partial<Record<Tool, readonly [string, string]>> = {
+  pencil: ["左键绘制 · 右键背景色 · Alt 取色", "Left draw · Right background · Alt pick"],
+  lasso: ["Shift 添加 · Alt 减去 · Shift+Alt 交集", "Shift add · Alt subtract · Shift+Alt intersect"],
+  shade: ["左键提亮 · 右键压暗", "Left lighten · Right darken"],
+  metadata: ["拖动标注 · 引擎检查器可精确编辑", "Drag annotations · Edit precisely in Engine inspector"],
+  hand: ["拖动平移 · 0 适应窗口", "Drag to pan · 0 to fit view"],
+  select: ["拖动选区像素 · Ctrl+T 自由变换", "Drag selection · Ctrl+T free transform"],
 };
 const runtime = isTauri();
 const OPEN_EXTENSIONS = [PROJECT_EXTENSION, "png", "ase", "aseprite", "gif"];
@@ -253,7 +260,7 @@ function documentDiff(before: PixelDocument, after: PixelDocument): DocPatchComm
 
 function checkCanvasBudget(w: number, h: number, cels: number) {
   if (w < 1 || h < 1 || w > MAX_SIDE || h > MAX_SIDE || w * h * cels > MAX_UNIQUE_CEL_PIXELS) {
-    throw new Error("画布尺寸或关联 Cel 像素总量超过工程上限。");
+    throw new Error(label("画布尺寸或关联 Cel 像素总量超过工程上限。", "Canvas dimensions or linked Cel pixels exceed project limits."));
   }
 }
 
@@ -329,16 +336,16 @@ function cropDocument(doc: PixelDocument, ids: string[], result: CanvasCrop) {
 }
 
 function syncDescription(results: SyncResult[]) {
-  if (!results.length) return "没有待同步的预设";
+  if (!results.length) return label("没有待同步的预设", "No profiles to sync");
   const errors = results.filter(({ success }) => !success);
   const total = results.reduce((elapsed, result) => elapsed + result.elapsedMs, 0);
   if (errors.length) {
-    const names = errors.map(({ profileName, error }) => profileName + " · " + (error ?? "同步失败")).join(" / ");
-    return (results.length - errors.length) + "/" + results.length + " 个预设完成 · " + names;
+    const names = errors.map(({ profileName, error }) => profileName + " · " + (error ?? label("同步失败", "Sync failed"))).join(" / ");
+    return (results.length - errors.length) + "/" + results.length + label(" 个预设完成 · ", " profiles synced · ") + names;
   }
-  const names = results.map(({ profileName }) => profileName).join("、");
+  const names = results.map(({ profileName }) => profileName).join(label("、", ", "));
   const files = results.flatMap((result) => result.files).map((path) => basename(path));
-  const outputs = files.length <= 3 ? files.join(" + ") : files.length + " 个文件";
+  const outputs = files.length <= 3 ? files.join(" + ") : files.length + label(" 个文件", " files");
   return names + " · " + outputs + " · " + total + " ms";
 }
 
@@ -353,7 +360,7 @@ async function imageReference(path: string): Promise<RgbaImage> {
     const data = Uint8Array.from(atob(encoded), (byte) => byte.charCodeAt(0));
     return decodeLocalImage(new Blob([data], { type: "image/png" }));
   }
-  if (!runtime || !/\.png$/i.test(path)) throw new Error("无法读取参考图，请重新导入。");
+  if (!runtime || !/\.png$/i.test(path)) throw new Error(label("无法读取参考图，请重新导入。", "Could not read reference image. Please re-import it."));
   const doc = await bridge.openProject(path);
   return { width: doc.width, height: doc.height, pixels: compositeFrame(doc, 0, { forExport: true }) };
 }
@@ -391,6 +398,11 @@ export function App() {
   const [space, setSpace] = useState(false);
   const [focus, setFocus] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const platform = useMemo(() => detectDesktopPlatform(), []);
+  const [windowFocused, setWindowFocused] = useState(true);
+  const [windowMaximized, setWindowMaximized] = useState(false);
+  const [windowFullscreen, setWindowFullscreen] = useState(false);
   const [timelineHeight, setTimelineHeight] = useState(window.innerHeight < 690 ? 143 : 171);
   const cursorStatus = useRef<(point: Point | null) => void>(null);
   const updateHover = useCallback((point: Point | null) => {
@@ -713,7 +725,7 @@ export function App() {
   function beginFloat(useAll = false): FloatingEdit | null {
     if (floatRef.current) return floatRef.current;
     if (!doc || !target) return null;
-    if (target.alphaLock) { tell("请先关闭当前图层的 Alpha Lock。"); return null; }
+    if (target.alphaLock) { tell(label("请先关闭当前图层的 Alpha Lock。", "Disable Alpha Lock on the current layer first.")); return null; }
     const mask = selection ?? (useAll ? rectangleSelection(fullCanvas(doc), doc.width, doc.height) : null);
     if (!mask?.bounds.w) return null;
     const image = extractFloating(target.pixels, doc.width, doc.height, mask);
@@ -785,12 +797,12 @@ export function App() {
         }
         return { ...previous, [snapshot.id]: { revisions, running: false, error: unsuccessful ? text : undefined } };
       });
-      tell((automatic ? "已保存 · " : unsuccessful ? "同步结果 · " : "已同步 · ") + text, unsuccessful);
+      tell((automatic ? label("已保存 · ", "Saved · ") : unsuccessful ? label("同步结果 · ", "Sync result · ") : label("已同步 · ", "Synced · ")) + text, unsuccessful);
     } catch (error) {
       const text = errorMessage(error);
       setSync((previous) => ({ ...previous, [snapshot.id]: { running: false,
         revisions: previous[snapshot.id]?.revisions ?? {}, error: text } }));
-      tell((automatic ? "已保存，自动同步失败 · " : "同步失败 · ") + text, true);
+      tell((automatic ? label("已保存，自动同步失败 · ", "Saved, auto-sync failed · ") : label("同步失败 · ", "Sync failed · ")) + text, true);
     }
   }
 
@@ -822,7 +834,7 @@ export function App() {
       const original = tab(id);
       if (!original) return false;
       const path = !as && original.path ? original.path
-        : await choose(() => chooseSave(original.path ? stem(original.path) : original.doc.name, PROJECT_EXTENSION, "保存工程", original.path ?? lastPath.current));
+        : await choose(() => chooseSave(original.path ? stem(original.path) : original.doc.name, PROJECT_EXTENSION, label("保存工程", "Save project"), original.path ?? lastPath.current));
       const snapshot = tab(id);
       if (!path || !snapshot) return false;
       const doc = currentDoc(snapshot);
@@ -835,9 +847,9 @@ export function App() {
         if (recoveryWrites.current.get(id) === snapshot.revision) recoveryWrites.current.delete(id);
       }).catch(fail);
       if (doc.exportProfiles.some(({ autoSyncOnSave }) => autoSyncOnSave)) {
-        tell("已保存 · 正在同步 " + basename(path));
+        tell(label("已保存 · 正在同步 ", "Saved · Syncing ") + basename(path));
         await syncDocument(snapshot, path, true);
-      } else tell("已保存 · " + basename(path));
+      } else tell(label("已保存 · ", "Saved · ") + basename(path));
       return true;
     }).catch((error) => { fail(error); return false; });
   }
@@ -878,7 +890,7 @@ export function App() {
     if (answer === "discard") return true;
     if (!await saveDocument(id)) return false;
     if (tab(id) && isTabDirty(tab(id)!)) {
-      tell("保存期间又收到更改，标签仍保持打开。");
+      tell(label("保存期间又收到更改，标签仍保持打开。", "Changes arrived while saving; keeping tab open."));
       return false;
     }
     return true;
@@ -919,7 +931,7 @@ export function App() {
       }
       const tabs = workspace.current.tabs;
       if (tabs.some((item) => approved.get(item.id) !== item.revision)) {
-        tell("关闭期间又收到更改，工程仍保持打开。");
+        tell(label("关闭期间又收到更改，工程仍保持打开。", "Changes arrived while closing; keeping projects open."));
         return;
       }
       await Promise.all(tabs.map(({ id }) => bridge.clearRecoverySnapshot(id)));
@@ -934,7 +946,7 @@ export function App() {
         else {
           const doc = await bridge.loadRecoverySnapshot(id);
           addDocument(doc, null, true, id);
-          tell("已恢复 · " + doc.name);
+          tell(label("已恢复 · ", "Recovered · ") + doc.name);
         }
         setRecoverySnapshots((previous) => previous.filter(({ docId }) => docId !== id));
       } catch (error) { fail(error); }
@@ -1108,7 +1120,25 @@ export function App() {
       return;
     }
     settingsReady.current = bridge.loadSettings().then(useStartupSettings).catch((error) => { if (!stopped) fail(error); });
-    const close = getCurrentWindow().onCloseRequested((event) => {
+    const win = getCurrentWindow();
+    const syncWindowState = () => {
+      void Promise.all([win.isMaximized(), win.isFullscreen(), win.isFocused()])
+        .then(([maximized, fullscreen, focused]) => {
+          if (stopped) return;
+          setWindowMaximized(maximized);
+          setWindowFullscreen(fullscreen);
+          setWindowFocused(focused);
+        })
+        .catch(() => {});
+    };
+    syncWindowState();
+    const focusChanged = win.onFocusChanged(({ payload }) => {
+      if (!stopped) setWindowFocused(Boolean(payload));
+    });
+    const resized = win.onResized(() => {
+      if (!stopped) syncWindowState();
+    });
+    const close = win.onCloseRequested((event) => {
       event.preventDefault();
       lifecycle.current.requestQuit();
     });
@@ -1118,6 +1148,8 @@ export function App() {
         void lifecycle.current.openFile(path).catch(fail);
       }
     });
+    void focusChanged.catch(() => {});
+    void resized.catch(() => {});
     void close.catch(fail);
     void drop.catch(fail);
     void bridge.launchPath().then(async (path) => {
@@ -1147,6 +1179,8 @@ export function App() {
         startupUpdateTimerRef.current = null;
       }
       replacePendingUpdate(null);
+      void focusChanged.then((unsubscribe) => unsubscribe()).catch(() => {});
+      void resized.then((unsubscribe) => unsubscribe()).catch(() => {});
       void close.then((unsubscribe) => unsubscribe()).catch(() => {});
       void drop.then((unsubscribe) => unsubscribe()).catch(() => {});
     };
@@ -1173,7 +1207,7 @@ export function App() {
     const host = timelineHost.current;
     if (!audioRequested || !host || focus) return;
     function openAudio() {
-      const button = host!.querySelector<HTMLButtonElement>('button[aria-label="音频轨"]');
+      const button = host!.querySelector<HTMLButtonElement>('button[data-audio-toggle="true"]');
       if (!button) return false;
       if (button.getAttribute("aria-pressed") !== "true") button.click();
       button.focus({ preventScroll: true });
@@ -1187,9 +1221,10 @@ export function App() {
   }, [audioRequested, focus, tabId]);
 
   const dirty = active && isTabDirty(active);
+  const windowTitle = formatWindowTitle(title, Boolean(active));
   useEffect(() => {
-    if (runtime) void getCurrentWindow().setTitle((dirty ? "● " : "") + title + " — PixelPen").catch(fail);
-  }, [title, dirty]);
+    if (runtime) void getCurrentWindow().setTitle(windowTitle).catch(fail);
+  }, [windowTitle]);
 
   useEffect(() => {
     if (!playing || !doc) return;
@@ -1220,7 +1255,7 @@ export function App() {
     void Promise.all(read).then((entries) => {
       if (disposed) return;
       setLoadedReferences({ paths: refKey, images: new Map(entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null)) });
-      if (entries.some((entry) => entry === null)) tell("部分参考图无法读取，可从图层面板重新导入。", true);
+      if (entries.some((entry) => entry === null)) tell(label("部分参考图无法读取，可从图层面板重新导入。", "Some reference images could not be loaded. Re-import them in the Layers panel."), true);
     });
     return () => { disposed = true; };
   }, [refKey]);
@@ -1352,7 +1387,7 @@ export function App() {
     void (async () => {
       if (runtime) await writePixels(image.pixels, width, height);
       if (cut) removeClipboardSource(source, paint, current, id);
-      tell(cut ? "已剪切像素" : "已复制像素");
+      tell(cut ? label("已剪切像素", "Cut pixels") : label("已复制像素", "Copied pixels"));
     })().catch(fail);
   }
 
@@ -1378,10 +1413,10 @@ export function App() {
       const material = channel && channel !== "diffuse" && materialChannelEnabled(doc, channel) ? channel : undefined;
       const layer = doc.layers[latest.activeLayer];
       if (!material && (layer.kind !== "raster" || layer.alphaLock || isLayerEffectivelyLocked(doc.layers, latest.activeLayer))) {
-        tell("请选择可编辑的光栅图层。");
+        tell(label("请选择可编辑的光栅图层。", "Select an editable raster layer."));
         return;
       }
-      if (data.width > MAX_SIDE || data.height > MAX_SIDE) throw new Error("剪贴板图像超过 1024 × 1024 像素。");
+      if (data.width > MAX_SIDE || data.height > MAX_SIDE) throw new Error(label("剪贴板图像超过 1024 × 1024 像素。", "Clipboard image exceeds 1024 × 1024 pixels."));
       const frameId = doc.frames[latest.activeFrame].id, layerId = material ? null : layer.id;
       const { id, buffer } = pixelsForFrame(doc, frameId, layerId, material);
       const box = latest.selection?.bounds;
@@ -1419,7 +1454,7 @@ export function App() {
       pickTool("select");
       return;
     }
-    tell("当前画布没有这个颜色");
+    tell(label("当前画布没有这个颜色", "Color not found on current canvas"));
   }
 
   function paintColor(index: number, color: string) {
@@ -1440,7 +1475,9 @@ export function App() {
     editDocument((doc) => {
       const selected = doc.layers[doc.activeLayer];
       const placement = { parentId: selected.kind === "group" ? selected.id : selected.parentId };
-      return group ? addGroup(doc, undefined, placement) : addLayer(doc, undefined, placement);
+      return group
+        ? addGroup(doc, label("新建图层组", "New group"), placement)
+        : addLayer(doc, label("新建图层", "New layer"), placement);
     });
   }
 
@@ -1503,13 +1540,13 @@ export function App() {
       return;
     }
     if (kind === "slice") {
-      void choose(() => open({ title: "选择 PNG 图集", filters: [{ name: "PNG", extensions: ["png"] }] }))
+      void choose(() => open({ title: label("选择 PNG 图集", "Choose PNG sprite sheet"), filters: [{ name: "PNG", extensions: ["png"] }] }))
         .then(async (path) => {
           if (typeof path !== "string") return;
           const sliced = await bridge.importSpriteSheet(path, a, b);
           lastPath.current = path;
           addDocument(sliced, null, true);
-          tell("已导入 " + sliced.frames.length + " 帧");
+          tell(label("已导入 " + sliced.frames.length + " 帧", "Imported " + sliced.frames.length + " frames"));
         }).catch(fail);
       return;
     }
@@ -1824,7 +1861,7 @@ export function App() {
   }
 
   const keys: ShortcutActions = {
-    blocked: () => Boolean(menu || modal || macro || historyAnchor || nativeDialogRef.current),
+    blocked: () => Boolean(menu || modal || macro || historyAnchor || paletteOpen || nativeDialogRef.current),
     available: (id) => !id.startsWith("tile") || id === "tileGrid" || doc?.layers[layer].kind === "tilemap",
     floating: () => Boolean(floatRef.current),
     selectTool: (next) => {
@@ -1850,6 +1887,12 @@ export function App() {
     actual: () => view.current?.scale(1), fit: () => view.current?.fit(),
     grid: () => { if (editor) patchEditor({ grid: !editor.grid }); },
     tileGrid: toggleTileGrid, wrap: toggleWrap, swap: swapColors, help: () => showModal({ kind: "keys" }),
+    commandPalette: () => {
+      setMenu(null);
+      setHistoryAnchor(null);
+      setComparingSlot(null);
+      setPaletteOpen((open) => !open);
+    },
     focus: () => setFocus((value) => !value), cancel: cancelInteraction,
     enter: () => { if (floatRef.current) dropFloat(); else if (!view.current?.confirm?.()) togglePlayback(); },
     previousFrame: () => frameStep(-1), nextFrame: () => frameStep(1),
@@ -1932,8 +1975,8 @@ export function App() {
       { text: label("实时图层特效…", "Live layer effects…"), action: () => { if (selectedLayer) showModal({ kind: "liveFx", layerId: selectedLayer.id }); },
         disabled: !selectedLayer || selectedLayer.kind === "reference" },
       { text: label("向下合并", "Merge down"), action: keys.merge, keys: shortcut("merge"), disabled: (doc?.layers.length ?? 0) < 2 },
-      { text: label("合并可见图层", "Merge visible"), action: () => editDocument(mergeVisible), disabled: noDoc },
-      { text: label("拼合图像", "Flatten image"), action: () => editDocument(flattenAll), disabled: noDoc },
+      { text: label("合并可见图层", "Merge visible"), action: () => editDocument((doc) => mergeVisible(doc, label("合并可见图层", "Merged layers"))), disabled: noDoc },
+      { text: label("拼合图像", "Flatten image"), action: () => editDocument((doc) => flattenAll(doc, label("拼合图像", "Flattened image"))), disabled: noDoc },
     ]],
     [label("滤镜", "Filters"), [
       { text: label("自动描边…", "Outline…"), action: () => op("outline"), disabled: noDoc },
@@ -2035,41 +2078,131 @@ export function App() {
 
   async function testExport(profile: ExportProfile, options?: OneOffExport) {
     const item = tab();
-    if (!item) throw new Error("工程已关闭。");
+    if (!item) throw new Error(label("工程已关闭。", "Project is closed."));
     const result = await enqueueFile(item.id, () => exportOne(currentDoc(item), item.path, profile, { options }));
-    if (!result.success) throw new Error(result.error ?? "导出失败。");
+    if (!result.success) throw new Error(result.error ?? label("导出失败。", "Export failed."));
     const message = syncDescription([result]);
-    tell("已导出 · " + message);
+    tell(label("已导出 · ", "Exported · ") + message);
     return message;
   }
 
+  function handleWindowMinimize() {
+    if (runtime) void getCurrentWindow().minimize().catch(fail);
+  }
+
+  function handleWindowToggleMaximize() {
+    if (runtime) void getCurrentWindow().toggleMaximize().catch(fail);
+  }
+
+  function handleWindowClose() {
+    if (!runtime) return;
+    setMenu(null);
+    setHistoryAnchor(null);
+    setComparingSlot(null);
+    setPaletteOpen(false);
+    void getCurrentWindow().close().catch(fail);
+  }
+
+  const paletteItems: CommandPaletteItem[] = useMemo(() => {
+    if (!paletteOpen) return [];
+    const items: CommandPaletteItem[] = [];
+    for (const [category, menuItems] of menus) {
+      for (let index = 0; index < menuItems.length; index++) {
+        const entry = menuItems[index];
+        if (!entry || !entry.action) continue;
+        items.push({
+          id: `menu:${category}:${index}:${entry.text}`,
+          category,
+          title: entry.text,
+          shortcut: entry.keys,
+          checked: entry.checked,
+          disabled: entry.disabled,
+          run: entry.action,
+        });
+      }
+    }
+    const toolCategory = t("palette.category.tools");
+    for (const toolId of allTools()) {
+      const unavailable = noDoc || (toolId === "stamp" && !stamp);
+      items.push({
+        id: `tool:${toolId}`,
+        category: toolCategory,
+        title: toolName(toolId),
+        shortcut: shortcut(("tool." + toolId) as ShortcutId) || undefined,
+        keywords: toolSearchKeywords(toolId),
+        checked: tool === toolId,
+        disabled: unavailable,
+        run: () => keys.selectTool(toolId),
+      });
+    }
+    const tabCategory = t("palette.category.tabs");
+    for (const item of state.tabs) {
+      const name = item.path ? basename(item.path) : item.doc.name;
+      items.push({
+        id: `tab:${item.id}`,
+        category: tabCategory,
+        title: name,
+        keywords: item.path ?? undefined,
+        checked: item.id === tabId,
+        disabled: false,
+        run: () => switchDocument(item.id),
+      });
+    }
+    return items;
+  }, [paletteOpen, menus, noDoc, stamp, tool, state.tabs, tabId]);
+
+  const shellClassName = "shell"
+    + (windowFocused ? "" : " is-unfocused")
+    + (windowFullscreen ? " is-fullscreen" : "")
+    + (runtime && platform === "macos" ? " is-macos" : "");
+
   return <>
-    <div className="shell" inert={nativeDialog} aria-busy={nativeDialog} data-checker={settings.themeChecker}>
-      <header className="topbar">
-        <button type="button" className="brand" ref={welcomeButton} aria-haspopup="menu" aria-label={t("document.recent")}
-          title={t("document.recent")} onClick={(event) => showWelcome(event.currentTarget)}>
-          <img src="/pixelpen.png" alt="" /><strong>PixelPen</strong>
-        </button>
-        <span className="separator" />
-        <nav aria-label={label("主菜单", "Main menu")}>{menus.map(([text, items]) => <button key={text} type="button" aria-haspopup="menu"
-          onClick={(e) => showMenu(e.currentTarget, items)}>{text}</button>)}</nav>
-        <span className="spacer" />
-        <div className="top-actions">
-          <IconButton icon={Undo2} title={shortcutTitle(t("edit.undo"), "undo")} click={keys.undo} disabled={!active?.history.undoDepth} />
-          <IconButton icon={Redo2} title={shortcutTitle(t("edit.redo"), "redo")} click={keys.redo} disabled={!active?.history.redoDepth} />
-          <IconButton icon={History} title={t("history.title")} active={Boolean(historyAnchor)}
-            click={(event) => { const anchor = event.currentTarget; setMenu(null); settle(); setHistoryAnchor(historyAnchor ? null : anchor); }} disabled={noDoc} />
-          <span className="separator" />
-          <IconButton icon={FolderOpen} title={shortcutTitle(t("document.open"), "open")} click={keys.open} disabled={!runtime} className="optional-top-action" />
-          <IconButton icon={Save} title={shortcutTitle(t("common.save"), "save")} click={keys.save} disabled={noDoc || !runtime} className="optional-top-action" />
-          <IconButton icon={PanelLeftOpen} title={shortcutTitle(label("项目抽屉", "Project assets"), "projectHub")} active={hubOpen} click={keys.projectHub} />
-          <IconButton icon={RefreshCw} title={label("一键同步引擎 · ", "Sync engines · ") + syncTitle} className={"sync-button sync-" + syncMode}
-            click={requestSync} disabled={!hasProfiles || currentSync?.running}><i aria-hidden /></IconButton>
-          <button type="button" className="primary export-button" title={shortcutTitle(label("导出与引擎预设", "Export and engine profiles"), "export")}
-            aria-label={label("导出与引擎预设", "Export and engine profiles")}
-            onClick={keys.export} disabled={noDoc}><Download size={15} /><span>{label("导出", "Export")}</span></button>
-        </div>
-      </header>
+    <div className={shellClassName} inert={nativeDialog} aria-busy={nativeDialog} data-checker={settings.themeChecker}>
+      <TitleBar
+        runtime={runtime}
+        platform={platform}
+        focused={windowFocused}
+        maximized={windowMaximized}
+        fullscreen={windowFullscreen}
+        focusMode={focus}
+        projectTitle={active ? title : ""}
+        menus={menus}
+        welcomeRef={welcomeButton}
+        onShowWelcome={showWelcome}
+        onShowMenu={showMenu}
+        onOpenCommandPalette={() => {
+          setMenu(null);
+          setHistoryAnchor(null);
+          setComparingSlot(null);
+          setPaletteOpen(true);
+        }}
+        onExitFocus={() => setFocus(false)}
+        canUndo={Boolean(active?.history.undoDepth)}
+        canRedo={Boolean(active?.history.redoDepth)}
+        historyOpen={Boolean(historyAnchor)}
+        hubOpen={hubOpen}
+        syncMode={syncMode}
+        syncTitle={syncTitle}
+        canSync={Boolean(hasProfiles && !currentSync?.running)}
+        noDoc={noDoc}
+        shortcutTitle={shortcutTitle}
+        commandShortcut={shortcut("commandPalette")}
+        focusShortcut={shortcut("focus")}
+        overlayBlocked={Boolean(menu || modal || macro || historyAnchor || paletteOpen || nativeDialog)}
+        onUndo={keys.undo}
+        onRedo={keys.redo}
+        onToggleHistory={(anchor) => {
+          setMenu(null);
+          settle();
+          setHistoryAnchor(historyAnchor ? null : anchor);
+        }}
+        onToggleHub={keys.projectHub}
+        onSync={requestSync}
+        onExport={keys.export}
+        onMinimize={handleWindowMinimize}
+        onToggleMaximize={handleWindowToggleMaximize}
+        onClose={handleWindowClose}
+      />
       <div className={"workspace" + (focus || noDoc ? " focus-mode" : "") + (hubOpen ? " with-project-hub" : "")}>
         {hubOpen && <div className="hub-dock">
           <Suspense fallback={<p role="status">{label("正在加载…", "Loading…")}</p>}>
@@ -2269,6 +2402,9 @@ export function App() {
       </footer>
     </div>
     {menu && <Popup menu={menu} close={closeMenu} />}
+    {paletteOpen && <Suspense fallback={null}>
+      <LazyCommandPalette open={paletteOpen} items={paletteItems} locale={settings.locale} onClose={() => setPaletteOpen(false)} />
+    </Suspense>}
     {historyAnchor && active && <Suspense fallback={null}><LazyHistory history={active.history} snapshots={active.historySnapshots} comparingSlot={comparingSlot}
       locale={settings.locale} anchor={historyAnchor} onJump={jumpHistory}
       onCompareSnapshot={setComparingSlot} onClose={() => { setHistoryAnchor(null); setComparingSlot(null); }}
@@ -2309,16 +2445,16 @@ export function App() {
       const target = modal.target;
       const value = typeof target === "number" ? doc?.paletteVariants.find(({ id }) => id === variant)?.colors[target] ?? doc?.palette[target]
         : target === "fg" ? materialColor ? formatColor(packRgba(...materialColor)) : fg : bg;
-      return value && <ColorDialog value={value} title={typeof target === "number" ? "编辑色块" : target === "fg" ? "编辑前景色" : "编辑背景色"}
-        submitLabel="应用颜色" cancel={closeModal} apply={(color) => {
+      return value && <ColorDialog value={value} title={typeof target === "number" ? label("编辑色块", "Edit swatch") : target === "fg" ? label("编辑前景色", "Edit foreground color") : label("编辑背景色", "Edit background color")}
+        submitLabel={label("应用颜色", "Apply color")} cancel={closeModal} apply={(color) => {
           if (typeof target === "number") paintColor(target, color); else pickColor(color, target === "bg");
           setModal(null);
         }} />;
     })()}
-    {modal?.kind === "rename" && doc && <TextDialog title="重命名图层" label="图层名称" value={doc.layers.find(({ id }) => id === modal.layerId)?.name ?? ""}
+    {modal?.kind === "rename" && doc && <TextDialog title={label("重命名图层", "Rename layer")} label={label("图层名称", "Layer name")} value={doc.layers.find(({ id }) => id === modal.layerId)?.name ?? ""}
       cancel={closeModal} apply={(name) => { editDocument((doc) => updateLayer(doc, modal.layerId, { name })); setModal(null); }} />}
-    {modal?.kind === "variant" && doc && <TextDialog title={modal.id ? "重命名皮肤" : "新建皮肤变体"} label="皮肤名称"
-      value={doc.paletteVariants.find(({ id }) => id === modal.id)?.name ?? "新皮肤"} cancel={closeModal} apply={(name) => {
+    {modal?.kind === "variant" && doc && <TextDialog title={modal.id ? label("重命名皮肤", "Rename skin") : label("新建皮肤变体", "New palette skin")} label={label("皮肤名称", "Skin name")}
+      value={doc.paletteVariants.find(({ id }) => id === modal.id)?.name ?? label("新皮肤", "New skin")} cancel={closeModal} apply={(name) => {
         const id = modal.id ?? crypto.randomUUID();
         editDocument((doc) => upsertPaletteVariant(doc, { id, name,
           colors: doc.paletteVariants.find((skin) => skin.id === id)?.colors ?? doc.palette.slice() }));
@@ -2389,8 +2525,8 @@ function description(tool: Tool, editor?: EditorView) {
   if (editor?.pbr && editor.pbr.channel !== "diffuse") return name + " · " + label("编辑材质", "Editing material");
   if (tool === "bezier") return name + " · " + label("拖出曲线，调整控制点后确认", "Drag a curve, adjust its handles, then confirm");
   if (tool === "text") return name + " · " + label("单击画布放置文字", "Click the canvas to place text");
-  if (document.documentElement.lang === "en-US") return name;
-  return hints[tool] ? name + " · " + hints[tool] : name;
+  const hint = hints[tool];
+  return hint ? name + " · " + label(...hint) : name;
 }
 
 function MotionPreviewContent({ preview, variant, cancel, apply }: {

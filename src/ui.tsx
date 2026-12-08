@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { MouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
-import { Check, X } from "lucide-react";
+import { Check, ChevronRight, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { getLocale } from "./core/i18n";
 
@@ -27,41 +27,210 @@ export function IconButton({ icon: Icon, title, click, active, disabled, classNa
     aria-pressed={active} disabled={disabled}><Icon aria-hidden />{children}</button>;
 }
 
-export type MenuItem = { text: string; action: () => void; keys?: string; checked?: boolean; disabled?: boolean } | null;
+export type MenuItem = {
+  text: string;
+  action?: () => void;
+  children?: MenuItem[];
+  keys?: string;
+  checked?: boolean;
+  disabled?: boolean;
+} | null;
 export type MenuState = { x: number; y: number; items: MenuItem[] };
 export type OpenMenu = (anchor: HTMLElement | { x: number; y: number }, items: MenuItem[]) => void;
-export function Popup({ menu, close }: { menu: MenuState; close: () => void }) {
+
+type SubmenuState = {
+  index: number;
+  x: number;
+  y: number;
+  anchorRight: number;
+  anchorLeft: number;
+  items: MenuItem[];
+};
+
+function MenuPane({
+  items, x, y, anchorLeft, focusFirst, onCloseAll, onCloseSelf, onRegisterBox,
+}: {
+  items: MenuItem[];
+  x: number;
+  y: number;
+  anchorLeft?: number;
+  focusFirst: boolean;
+  onCloseAll: () => void;
+  onCloseSelf: () => void;
+  onRegisterBox: (el: HTMLDivElement | null) => void;
+}) {
   const box = useRef<HTMLDivElement>(null);
+  const [submenu, setSubmenu] = useState<SubmenuState | null>(null);
+  const subBox = useRef<HTMLDivElement | null>(null);
+
   useLayoutEffect(() => {
     const element = box.current!;
-    const previous = document.activeElement;
-    element.style.left = Math.max(6, Math.min(menu.x, innerWidth - element.offsetWidth - 6)) + "px";
-    element.style.top = Math.max(6, Math.min(menu.y, innerHeight - element.offsetHeight - 6)) + "px";
-    element.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
+    onRegisterBox(element);
+    const fitsRight = x + element.offsetWidth + 6 <= innerWidth;
+    const left = anchorLeft !== undefined && !fitsRight
+      ? Math.max(6, anchorLeft - element.offsetWidth + 2)
+      : Math.max(6, Math.min(x, innerWidth - element.offsetWidth - 6));
+    const top = Math.max(6, Math.min(y, innerHeight - element.offsetHeight - 6));
+    element.style.left = left + "px";
+    element.style.top = top + "px";
+    if (focusFirst) {
+      element.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
+    }
+    return () => onRegisterBox(null);
+  }, [items, x, y, anchorLeft, focusFirst, onRegisterBox]);
+
+  useEffect(() => {
+    setSubmenu(null);
+  }, [items]);
+
+  function openSubmenu(index: number, button: HTMLButtonElement, children: MenuItem[]) {
+    const rect = button.getBoundingClientRect();
+    setSubmenu({
+      index,
+      x: rect.right - 2,
+      y: rect.top - 4,
+      anchorLeft: rect.left,
+      anchorRight: rect.right,
+      items: children,
+    });
+  }
+
+  return <>
+    <div className="popup" ref={box} role="menu" onKeyDown={(event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseSelf();
+        return;
+      }
+      if (event.key === "ArrowLeft" && anchorLeft !== undefined) {
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseSelf();
+        return;
+      }
+      if (event.key === "ArrowRight") {
+        const activeButton = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+        const buttons = [...box.current!.querySelectorAll<HTMLButtonElement>("button[data-menu-idx]")];
+        if (activeButton && buttons.includes(activeButton)) {
+          const idx = Number(activeButton.dataset.menuIdx);
+          const item = items[idx];
+          if (item?.children?.length && !item.disabled) {
+            event.preventDefault();
+            event.stopPropagation();
+            openSubmenu(idx, activeButton, item.children);
+          }
+        }
+        return;
+      }
+      if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const buttons = [...box.current!.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+      const selected = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+        : (selected + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
+      buttons[next]?.focus();
+    }}>
+      {items.map((item, i) => item ? (
+        <button
+          type="button"
+          key={i}
+          data-menu-idx={i}
+          role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+          aria-checked={item.checked}
+          aria-haspopup={item.children?.length ? "menu" : undefined}
+          aria-expanded={item.children?.length ? submenu?.index === i : undefined}
+          disabled={item.disabled}
+          onMouseEnter={(event) => {
+            if (item.children?.length && !item.disabled) {
+              openSubmenu(i, event.currentTarget, item.children);
+            } else {
+              setSubmenu(null);
+            }
+          }}
+          onClick={(event) => {
+            if (item.children?.length) {
+              event.stopPropagation();
+              openSubmenu(i, event.currentTarget, item.children);
+              return;
+            }
+            onCloseAll();
+            item.action?.();
+          }}
+        >
+          <span className="menu-check">{item.checked && <Check size={15} />}</span>
+          <span className="menu-text">{item.text}</span>
+          {item.keys && <kbd>{item.keys}</kbd>}
+          {item.children?.length ? <ChevronRight size={13} className="menu-arrow" aria-hidden="true" /> : null}
+        </button>
+      ) : <hr key={i} />)}
+    </div>
+    {submenu && (
+      <MenuPane
+        items={submenu.items}
+        x={submenu.x}
+        y={submenu.y}
+        anchorLeft={submenu.anchorLeft}
+        focusFirst
+        onCloseAll={onCloseAll}
+        onCloseSelf={() => {
+          const trigger = box.current?.querySelector<HTMLButtonElement>(`button[data-menu-idx="${submenu.index}"]`);
+          setSubmenu(null);
+          trigger?.focus({ preventScroll: true });
+        }}
+        onRegisterBox={(el) => { subBox.current = el; }}
+      />
+    )}
+  </>;
+}
+
+export function Popup({ menu, close }: { menu: MenuState; close: () => void }) {
+  const boxes = useRef(new Set<HTMLDivElement>());
+  const previousFocus = useRef<Element | null>(null);
+
+  useLayoutEffect(() => {
+    previousFocus.current = document.activeElement;
     return () => {
-      if (element.contains(document.activeElement) && previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+      const target = previousFocus.current;
+      if (target instanceof HTMLElement && document.contains(target)) {
+        target.focus({ preventScroll: true });
+      }
     };
   }, [menu]);
+
   useEffect(() => {
     const dismiss = (event: PointerEvent) => {
-      if (!box.current?.contains(event.target as Node)) close();
+      const target = event.target as Node;
+      for (const el of boxes.current) {
+        if (el.contains(target)) return;
+      }
+      close();
     };
     document.addEventListener("pointerdown", dismiss);
     return () => document.removeEventListener("pointerdown", dismiss);
   }, [close]);
-  return <div className="popup" ref={box} role="menu" onKeyDown={(event) => {
-    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); }
-    if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
-    event.preventDefault();
-    const buttons = [...box.current!.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
-    const selected = buttons.indexOf(document.activeElement as HTMLButtonElement);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
-      : (selected + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
-    buttons[next]?.focus();
-  }}>{menu.items.map((item, i) => item ? <button type="button" key={i} role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
-    aria-checked={item.checked} disabled={item.disabled} onClick={() => { close(); item.action(); }}>
-    <span className="menu-check">{item.checked && <Check size={15} />}</span>{item.text}{item.keys && <kbd>{item.keys}</kbd>}
-  </button> : <hr key={i} />)}</div>;
+
+  const registerBox = useRef((el: HTMLDivElement | null) => {
+    if (el) boxes.current.add(el);
+    else {
+      for (const existing of [...boxes.current]) {
+        if (!document.contains(existing)) boxes.current.delete(existing);
+      }
+    }
+  });
+
+  return (
+    <MenuPane
+      items={menu.items}
+      x={menu.x}
+      y={menu.y}
+      focusFirst
+      onCloseAll={close}
+      onCloseSelf={close}
+      onRegisterBox={registerBox.current}
+    />
+  );
 }
 
 export function Dialog({ title, children, close, className = "", heading = true }: {
