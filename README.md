@@ -1,0 +1,296 @@
+<div align="center">
+
+<img src="public/pixelpen.png" alt="PixelPen Logo" width="84" height="84" />
+
+# PixelPen
+
+**面向独立游戏开发者的原生像素艺术、2D 动画与游戏引擎管线工作台**
+
+[![Version](https://img.shields.io/badge/version-1.0.0-a3e635?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-38bdf8?style=flat-square&labelColor=181e26)](https://github.com/Bytehaven-dev/PixelPen/releases)
+[![Tauri](https://img.shields.io/badge/Tauri-2.x-f59e0b?style=flat-square&labelColor=181e26)](https://tauri.app/)
+[![Rust](https://img.shields.io/badge/Rust-2021-f97316?style=flat-square&labelColor=181e26)](https://www.rust-lang.org/)
+[![React](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61dafb?style=flat-square&labelColor=181e26)](https://react.dev/)
+[![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square&labelColor=181e26)](LICENSE)
+
+[![Godot](https://img.shields.io/badge/Godot-4.3%2B-478cbf?style=flat-square&logo=godotengine&logoColor=white)](plugins/godot/addons/pixelpen_runtime/README.md)
+[![Unity](https://img.shields.io/badge/Unity-2022.3%20%2F%206-222c37?style=flat-square&logo=unity&logoColor=white)](plugins/unity/com.pixelpen.importer/README.md)
+
+**简体中文** · [English](README_EN.md)
+
+[核心特性](#features) · [架构概览](#architecture) · [导入与导出管线](#pipeline) · [引擎插件](#plugins) · [CLI 自动化](#cli) · [快捷键](#shortcuts) · [从源码构建](#build)
+
+</div>
+
+---
+
+**PixelPen** 是一款基于 **Tauri 2 + Rust + React 19** 构建的轻量级离线像素创作桌面软件。它将像素绘制、帧动画、瓦片地图、2D PBR 法线/发光材质、游戏战斗元数据（锚点、九宫格、判定框、挂点、帧事件）、纸娃娃换装系统以及多引擎一键导出整合进同一套工作流——画完按下 `Ctrl+S`，即可直接同步到 Godot、Unity 等游戏工程中。
+
+软件内置开场示例工程 **「林间邮差」**（`fox.pxp`，包含多图层与六帧动画），并支持 **简体中文 / English** 双语界面切换。
+
+---
+
+<a id="features"></a>
+## ✨ 核心特性
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🎨 专业像素绘制引擎</h3>
+      <ul>
+        <li><b>丰富工具组</b>：铅笔（支持像素完美模式与压感）、橡皮擦、自定义印章笔刷（最多 16 个）、抖动、喷枪、明暗、噪点涂抹、油漆桶、像素渐变、直线、贝塞尔曲线、像素文字、矩形、椭圆、对称绘制与等距网格。</li>
+        <li><b>选区与变换</b>：矩选、套索、魔棒、<b>RotSprite</b> 高质量像素旋转自由变换，以及跨图层/跨帧批量变换。</li>
+        <li><b>完整图层系统</b>：支持栅格、分组、参考图、Tilemap 四类图层，提供剪贴蒙版、透明度锁、12 种混合模式（前端与 Rust 像素级一致）及实时描边（Solid / SelOut）。</li>
+        <li><b>色彩与调色板</b>：内置调色板预设、色彩和谐辅助、灰度明度检视（<code>V</code>），以及多皮肤变体与 LUT 换皮工作流。</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎬 帧动画与运动辅助</h3>
+      <ul>
+        <li><b>双模式时间轴</b>：在帧条与 Cel 矩阵之间自由切换，支持每帧独立时长、关联 Cel、动画标签（正向 / 反向 / 往返、循环控制）与洋葱皮。</li>
+        <li><b>运动表现工具</b>：支持运动轨迹（<code>A</code>）、涂抹帧（Smear）与次级运动辅助，内置音频轨道同步以便精准卡点。</li>
+        <li><b>高效工作台</b>：多标签页工程管理、项目资产抽屉（<code>Ctrl+Shift+B</code>）、双视口对照（<code>Shift+V</code>）、专注绘制模式（<code>F4</code>）、历史快照与自定义快捷键（<code>F1</code>）。</li>
+        <li><b>数据安全保障</b>：原子写入 <code>.pxp</code> 工程文件，并按间隔自动写入崩溃恢复快照。</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🧱 瓦片地图与 2D PBR 光照</h3>
+      <ul>
+        <li><b>无缝瓦片工作流</b>：实时平铺预览与环绕绘制（<code>T</code>）、像素/瓦片网格（<code>K</code> / <code>Shift+K</code>）、Tilemap 图层刷（旋转/翻转）、瓦片集提取及自动瓦片沙盒。</li>
+        <li><b>2D 法线与 PBR 材质</b>：内置法线球取色器与自动法线生成，可同步管理法线（<code>_n</code>）、高光/光滑度（<code>_s</code>）与自发光（<code>_e</code>）通道。</li>
+        <li><b>实时多光源预览</b>：在编辑器内直接预览 2D 多光源实时光照与自发光 Bloom 效果。</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎮 游戏元数据与纸娃娃系统</h3>
+      <ul>
+        <li><b>引擎级标注</b>：可视化编辑逐帧 Pivot 锚点、UI 九宫格（9-Slice）、判定框/受击框（Hitbox / Hurtbox）、带旋转角度的命名挂点（Socket）以及帧事件（Frame Event）。</li>
+        <li><b>纸娃娃换装</b>：将图层组设为槽位（Slot），编排部位部件与套装预设（Outfit），导出时可按 <code>bySlotItem</code> 自动拆件并生成清单。</li>
+        <li><b>保存即同步</b>：支持多套导出预设；勾选「保存时自动同步」后，每次 <code>Ctrl+S</code> 自动刷新对应引擎目录资源，也支持 <code>Ctrl+Shift+E</code> 手动全量同步。</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+---
+
+<a id="architecture"></a>
+## 🏗️ 架构概览
+
+PixelPen 采用前后端职责清晰分离的混合原生架构，前端专注实时画布交互，Rust 原生层负责高性能像素管线、图集打包、文件原子读写与无头 CLI：
+
+```mermaid
+flowchart LR
+    subgraph UI["前端交互层 · React 19 + TypeScript + WebView2"]
+        Canvas["像素画布 & 双视口预览"]
+        Tools["绘制 / 选区 / 动画 / 瓦片 / PBR 工具"]
+        Meta["游戏元数据 & 纸娃娃编辑器"]
+    end
+
+    subgraph Core["原生核心层 · Tauri 2 + Rust"]
+        IO["PXP 工程校验 · 原子写入 · 崩溃恢复"]
+        Importers["多格式导入器 (PNG / Aseprite / GIF / 智能切片)"]
+        Packer["Rust 图集打包 & 12 混合模式合成器"]
+        Exporters["14 种导出器 & 保存自动同步"]
+        CLI["无头 CLI · 资产质检 (Lint) · 批处理宏"]
+    end
+
+    subgraph Targets["下游引擎与产物"]
+        Godot["Godot 4 (SpriteFrames / TileMapLayer)"]
+        Unity["Unity 2D (Animator / SpriteData)"]
+        Other["Unreal Paper2D / Tiled / LDtk / Aseprite"]
+        Media["PNG 图集序列 / GIF / APNG / WebP"]
+    end
+
+    UI <-->|"Tauri IPC & 二进制数据包"| Core
+    Exporters --> Godot
+    Exporters --> Unity
+    Exporters --> Other
+    Exporters --> Media
+    CLI --> Exporters
+```
+
+---
+
+<a id="pipeline"></a>
+## 📦 导入与导出管线
+
+### 支持的导入格式
+
+| 格式 / 来源 | 说明 |
+| --- | --- |
+| **PixelPen 工程 (`.pxp`)** | 原生工程格式（v1），单画布最高支持 `1024×1024`、64 图层、512 帧，支持文件关联直接双击打开 |
+| **PNG 图片与精灵表** | 支持单帧透明 PNG 导入、固定网格切分，以及 **自动检测边界的智能切片**（Smart Slice） |
+| **Aseprite (`.ase` / `.aseprite`)** | 直接导入图层、帧、标签与调色板，也可通过 CLI 批量转为 `.pxp` |
+| **动画 GIF (`.gif`)** | 自动按帧拆解并保留帧延迟与像素去重 |
+| **音频参考轨道** | 支持 WAV / OGG / MP3 / FLAC / M4A / AAC / OPUS / AIFF / WebM 辅助动画对轨 |
+
+### 14 种导出目标
+
+内置 Rust 图集打包器支持 **自动裁边（Trim）、重复帧去重（Dedup）、边缘扩边（Extrude）、内边距（Padding）、1–8× 整数缩放、多种布局（`packed` / `grid` / `stripH` / `stripV`）、2 的幂次/方形约束**，以及按图层 / 标签 / 纸娃娃槽位拆分和 **Diffuse / 多变体 / LUT 换皮** 模式。
+
+| 分类 | 导出目标 (`--target`) | 输出说明 |
+| --- | --- | --- |
+| **Godot 4** | `godot-spriteframes` | `.tres` SpriteFrames、图集、`.meta.json`、可选 PBR 贴图及纸娃娃清单 |
+| | `godot-tileset` / `godot-tilemap` | 原生 Godot `TileSet` 资源与 `TileMapLayer` `.tscn` 场景 |
+| **Unity 2D** | `unity-2d` | 图集、`.pixelpen.json`、可选 `_n` / `_e` / `_s` / `_lut` 贴图，配合插件自动生成切片与 `.anim` |
+| **Unreal** | `unreal-paper2d` | Paper2D 兼容精灵图集与描述数据 |
+| **地图与互操作** | `tiled-tsx` / `tiled-tmx` | Tiled 瓦片集（`.tsx`）与地图文件（`.tmx`） |
+| | `ldtk-json` | LDtk 关卡编辑器兼容 JSON |
+| | `aseprite-json` | Aseprite JSON（支持 `hash` 与 `array` 两种格式） |
+| **通用媒体** | `png-sheet` / `png-sequence` | 合并图集或逐帧 PNG 序列 |
+| | `gif` / `apng` / `webp` | 动图与无损/透明静态及动画导出 |
+
+---
+
+<a id="plugins"></a>
+## 🧩 配套游戏引擎插件
+
+仓库内置可直接用于生产环境的官方配套插件，均采用 MIT 协议开源：
+
+| 引擎 | 插件目录 | 兼容版本 | 主要能力 |
+| --- | --- | --- | --- |
+| **Godot** | [`plugins/godot/addons/pixelpen_runtime`](plugins/godot/addons/pixelpen_runtime/README.md) | Godot 4.3+ | `PixelPenMetadataPlayer` 实时同步逐帧 Pivot、碰撞框、挂点与帧事件；支持 `TileMapLayer`、`PixelPenPaperDollRig` 纸娃娃换装、2D PBR 自发光及 LUT 换皮着色器 |
+| **Unity** | [`plugins/unity/com.pixelpen.importer`](plugins/unity/com.pixelpen.importer/README.md) | Unity 2022.3 LTS / Unity 6 | 基于 `AssetPostprocessor` 自动配置 Point/无压缩/PPU/切片/九宫格并保留 GUID；自动生成 `.anim` 与事件、`PixelPenSpriteData` 运行时资产、纸娃娃清单及 `PixelPen/Palette Swap` 着色器 |
+
+---
+
+<a id="cli"></a>
+## ⚙️ 无头 CLI 与自动化管线
+
+`PixelPen.exe` 同时提供完整的 `--cli` 命令行模式，所有命令均输出格式化 JSON 并返回确定性退出码（`0` 成功 / `1` 执行失败 / `2` 参数错误），适合直接接入 CI/CD 与资产构建脚本：
+
+```powershell
+# 1. 按目标格式导出（支持覆盖打包与引擎参数）
+PixelPen.exe --cli export .\hero.pxp --target godot-spriteframes --out .\export --trim --dedup --extrude 1
+
+# 2. 按工程内已保存的预设导出，或增量批量同步整个工作区
+PixelPen.exe --cli export .\hero.pxp --all-profiles
+PixelPen.exe --cli batch-export .\art --all-profiles --changed-only
+
+# 3. 批量将 Aseprite 工程转换为 PixelPen .pxp
+PixelPen.exe --cli import-aseprite .\hero.aseprite --out .\hero.pxp
+
+# 4. 资产规范质检（画布尺寸、图集内存预算、调色板约束、必填标签、判定框越界、同步状态）
+PixelPen.exe --cli validate .\art --rules .\asset-rules.json
+
+# 5. 检视工程结构与内存占用 / 执行批处理宏（描边、去杂点、自动裁边、生成法线、同步导出）
+PixelPen.exe --cli inspect .\hero.pxp
+PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
+```
+
+---
+
+<a id="shortcuts"></a>
+## ⌨️ 快捷键速查
+
+编辑软件内按 **`F1`** 可随时查看并自定义全部快捷键。
+
+<details>
+<summary><b>展开查看常用默认快捷键表</b></summary>
+
+| 分类 | 操作 | 默认快捷键 |
+| --- | --- | --- |
+| **绘制工具** | 铅笔 / 橡皮擦 / 抖动 / 明暗 | `B` / `E` / `D` / `S` |
+| | 油漆桶 / 像素渐变 / 吸管 | `G` / `Shift+G` / `I` |
+| | 直线 / 贝塞尔曲线 / 像素文字 | `L` / `Shift+L` / `Shift+T` |
+| | 矩形 / 椭圆（按住 `Shift` 约束比例） | `U` / `O` |
+| | 矩选 / 套索 / 魔棒 / 平移 / 游戏标注 | `M` / `Q` / `W` / `H` / `J` |
+| | 调节笔宽 / 捕获印章笔刷 / 交换前背景色 / 临时取色 | `[` `]` / `Ctrl+B` / `X` / `Alt+单击` |
+| **选区与编辑** | 自由变换 / 落位或播放 / 取消当前交互 | `Ctrl+T` / `Enter` / `Esc` |
+| | 剪切 / 复制 / 粘贴 / 全选 / 取消选区 / 反选 | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` / `Ctrl+D` / `Ctrl+Shift+I` |
+| | 撤销 / 重做 / 方向键微移 1px（`+Shift` 8px） | `Ctrl+Z` / `Ctrl+Y` 或 `Ctrl+Shift+Z` / `方向键` |
+| **图层与动画** | 新建图层 / 向下合并 / 剪贴蒙版 | `Ctrl+Shift+N` / `Ctrl+M` / `Ctrl+Alt+G` |
+| | 新建空白帧 / 上一帧 / 下一帧 / 运动轨迹 | `Alt+N` / `,` / `.` / `A` |
+| **视图与瓦片** | 缩放 / 适应窗口 / 实际像素 / 临时平移 | `滚轮` / `0` / `Ctrl+1` / `Space+拖动` 或 `中键拖动` |
+| | 像素网格 / 瓦片网格 / 平铺预览 | `K` / `Shift+K` / `T` |
+| | 灰度明度检视 / 双视口 / 专注模式 | `V` / `Shift+V` / `F4` |
+| | 瓦片刷旋转 / 水平翻转 / 垂直翻转 | `R` / `F` / `Shift+F` |
+| **文件与同步** | 新建 / 打开 / 保存 / 另存为 / 关闭标签 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+W` |
+| | 导出设置 / 同步全部预设 / 项目资产抽屉 | `Ctrl+E` / `Ctrl+Shift+E` / `Ctrl+Shift+B` |
+
+</details>
+
+---
+
+## 🚀 获取与安装
+
+### 直接使用（Windows）
+
+前往 [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases) 下载最新版的 **便携版 (`PixelPen.exe`)** 或 **NSIS 安装包 (`PixelPen_1.0.0_x64-setup.exe`)**。
+
+- 依赖 Windows 内置的 **WebView2 运行时**（Windows 11 默认自带），完全本地离线运行。
+- 安装包会自动注册 `.pxp` 文件关联。
+
+---
+
+<a id="build"></a>
+## 🛠️ 从源码构建与测试
+
+### 环境要求
+
+- **OS**：Windows 10 / 11 (x64) + WebView2 Runtime
+- **Node.js**：LTS (v20+ 推荐)
+- **Rust**：MSVC 工具链（`stable-x86_64-pc-windows-msvc`）
+- **Visual Studio C++ Build Tools**（桌面 C++ 开发工作负载）
+
+### 启动开发与打包
+
+```powershell
+# 克隆仓库
+git clone https://github.com/Bytehaven-dev/PixelPen.git
+cd PixelPen
+
+# 安装前端依赖
+npm ci
+
+# 启动桌面开发模式（热重载）
+npm run tauri -- dev
+
+# 构建生产版本与 Windows NSIS 安装包
+npm run tauri -- build --bundles nsis
+```
+
+构建产物默认输出在 `dist/` 与 `src-tauri/target/release/`（安装包位于 `src-tauri/target/release/bundle/nsis/`）。
+
+### 运行测试与跨端校验
+
+```powershell
+# 前端核心模块单元测试（绘制、选区、图层、时间轴、瓦片、法线、PBR、动画等）
+npm test
+
+# Rust 单元测试与 CLI / 导出端到端集成测试
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# 前端 TypeScript 与后端 Rust 混合模式像素级一致性对照
+node tests/blend-parity.mjs
+```
+
+---
+
+## 📁 项目结构
+
+```text
+PixelPen/
+├── src/                    # React 19 + TypeScript 编辑器界面与核心像素算法
+│   ├── components/         # 时间轴、引擎元数据、纸娃娃、瓦片光照、双视口等面板组件
+│   └── core/               # 绘制、选区、图层、动画、瓦片、法线/PBR、调色板、历史与国际化
+├── src-tauri/              # Tauri 2 + Rust 原生桌面层与核心管线
+│   ├── src/                # 工程读写、混合模式、图集打包、导入/导出器、CLI、Lint 与宏引擎
+│   ├── assets/             # 内置开场示例工程 fox.pxp（林间邮差）
+│   └── tests/              # 原生 CLI 与多引擎导出集成测试
+├── plugins/                # 官方配套游戏引擎插件源码
+│   ├── godot/              # Godot 4.3+ Runtime 插件
+│   └── unity/              # Unity 2D Importer UPM 插件
+├── tests/                  # 跨端像素一致性测试、共用 fixtures 与性能基准脚本
+├── public/                 # 前端静态资源与图标
+└── LICENSE                 # MIT 开源协议
+```
+
+---
+
+## 📄 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

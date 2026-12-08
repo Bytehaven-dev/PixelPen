@@ -1,0 +1,11 @@
+{
+  "name": "com.pixelpen.importer",
+  "version": "4.0.0",
+  "displayName": "PixelPen 2D Importer",
+  "description": "Imports PixelPen sprite sheets, 2D material maps, tag animations, and paper-doll metadata.",
+  "unity": "2022.3",
+  "license": "MIT",
+  "dependencies": {
+    "com.unity.2d.sprite": "1.0.0"
+  }
+}

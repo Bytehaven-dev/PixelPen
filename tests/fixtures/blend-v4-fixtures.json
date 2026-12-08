@@ -1,0 +1,79 @@
+{
+  "vectors": [
+    { "name": "dodge zero/one precedence", "mode": "colorDodge", "dst": [0, 1, 64, 255], "src": [255, 255, 128, 255], "opacity": 100, "result": [0, 255, 129, 255] },
+    { "name": "burn zero/one precedence", "mode": "colorBurn", "dst": [255, 254, 64, 255], "src": [0, 0, 128, 255], "opacity": 100, "result": [255, 0, 0, 255] },
+    { "name": "burn rounded complement", "mode": "colorBurn", "dst": [254, 253, 100, 255], "src": [2, 7, 200, 255], "opacity": 100, "result": [127, 182, 57, 255] },
+    { "name": "color clips highlights", "mode": "color", "dst": [100, 100, 100, 255], "src": [255, 0, 0, 255], "opacity": 100, "result": [255, 34, 34, 255] },
+    { "name": "color clips shadows", "mode": "color", "dst": [12, 12, 12, 255], "src": [255, 0, 0, 255], "opacity": 100, "result": [40, 0, 0, 255] },
+    { "name": "color uses source gray", "mode": "color", "dst": [0, 200, 50, 255], "src": [58, 58, 58, 255], "opacity": 100, "result": [124, 124, 124, 255] },
+    { "name": "luminosity keeps backdrop red", "mode": "luminosity", "dst": [255, 0, 0, 255], "src": [100, 100, 100, 255], "opacity": 100, "result": [255, 34, 34, 255] },
+    { "name": "luminosity keeps backdrop gray", "mode": "luminosity", "dst": [100, 100, 100, 255], "src": [0, 200, 50, 255], "opacity": 100, "result": [124, 124, 124, 255] }
+  ],
+  "colorPairs": [
+    [[0, 47, 255], [255, 200, 0]],
+    [[100, 177, 89], [20, 235, 254]],
+    [[160, 7, 41], [233, 90, 208]],
+    [[0, 0, 0], [254, 254, 254]],
+    [[254, 255, 252], [4, 0, 7]]
+  ],
+  "digest": 3607038169,
+  "alphas": [0, 1, 64, 128, 200, 255],
+  "opacities": [0, 1, 35, 75, 100],
+  "scene": {
+    "manifest": {
+      "format": "pixel-loom", "version": 3, "name": "Role 2 composite", "width": 5, "height": 3,
+      "fps": 8, "activeFrame": 0, "activeLayer": 0,
+      "palette": ["#10203080"], "paletteVariants": [{ "id": "ice", "name": "Ice", "colors": ["#302010BE"] }],
+      "layers": [
+        { "id": "orphan", "name": "Orphan", "kind": "raster", "parentId": null, "visible": true, "opacity": 100, "locked": false, "alphaLock": false, "blendMode": "normal", "clippingMask": true },
+        { "id": "stones", "name": "Stones", "kind": "tilemap", "parentId": null, "visible": true, "opacity": 67, "locked": false, "alphaLock": false, "blendMode": "multiply", "tilesetId": "stone",
+          "liveFx": [{ "id": "outline", "kind": "outline", "enabled": true, "mode": "selOut", "connectivity": 8, "inner": false, "thickness": 1, "color": "#000000" }] },
+        { "id": "shade", "name": "Shade", "kind": "raster", "parentId": null, "visible": true, "opacity": 86, "locked": false, "alphaLock": false, "blendMode": "color", "clippingMask": true,
+          "liveFx": [{ "id": "outline", "kind": "outline", "enabled": true, "mode": "solid", "connectivity": 4, "inner": false, "thickness": 2, "color": "#D060A090" }] },
+        { "id": "shine", "name": "Shine", "kind": "raster", "parentId": null, "visible": true, "opacity": 74, "locked": false, "alphaLock": false, "blendMode": "colorDodge", "clippingMask": true,
+          "liveFx": [{ "id": "tint", "kind": "colorOverlay", "enabled": true, "color": "#EEBD42", "opacity": 51 }] },
+        { "id": "equipment", "name": "Equipment", "kind": "group", "parentId": null, "visible": true, "opacity": 84, "locked": false, "alphaLock": false, "blendMode": "luminosity", "groupMode": "slot",
+          "liveFx": [{ "id": "shadow", "kind": "dropShadow", "enabled": true, "offsetX": -1, "offsetY": 1, "color": "#380A7880", "opacity": 73 }] },
+        { "id": "lower", "name": "Lower choice", "kind": "raster", "parentId": "equipment", "visible": true, "opacity": 100, "locked": false, "alphaLock": false, "blendMode": "normal" },
+        { "id": "upper", "name": "Upper choice", "kind": "raster", "parentId": "equipment", "visible": true, "opacity": 75, "locked": false, "alphaLock": false, "blendMode": "colorBurn",
+          "liveFx": [{ "id": "inner", "kind": "outline", "enabled": true, "mode": "selOut", "connectivity": 4, "inner": true, "thickness": 1, "color": "#000000" }] }
+      ],
+      "frames": [
+        { "id": "f0", "durationMs": 125, "events": [], "cels": { "orphan": "paint", "stones": "map_a", "shade": "paint", "shine": "paint", "lower": "paint", "upper": "detail" } },
+        { "id": "f1", "durationMs": 125, "events": [], "cels": { "orphan": "paint", "stones": "map_b", "shade": "paint", "shine": "paint", "lower": "paint", "upper": "detail" } }
+      ],
+      "tags": [],
+      "metadata": { "pivot": { "x": 0.5, "y": 1, "normalized": true }, "slice9": null, "boxes": [], "sockets": [] },
+      "tileConfig": { "gridW": 16, "gridH": 16, "showGrid": false, "wrapX": false, "wrapY": false, "autoTileMode": "none" },
+      "exportProfiles": [],
+      "tilesets": [{ "id": "stone", "name": "Stone", "tileW": 2, "tileH": 2, "autoTileMode": "none",
+        "tiles": [{ "index": 1, "celId": "tile", "collision": "none", "props": {} }] }]
+    },
+    "celStore": {
+      "paint": [
+        160, 80, 40, 128, 0, 0, 0, 0, 40, 160, 80, 255, 0, 0, 0, 0, 16, 32, 48, 128,
+        0, 0, 0, 0, 32, 60, 90, 128, 0, 0, 0, 0, 0, 0, 0, 0, 128, 90, 20, 200,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+      ],
+      "detail": [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 180, 40, 135, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 150, 80, 54, 170, 48, 99, 231, 210, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+      ]
+    },
+    "tilemapStore": {
+      "map_a": [1, 2684354561, 536870913, 0, 3221225473, 1073741825],
+      "map_b": [2147483649, 1610612737, 1, 3758096385, 0, 3221225473]
+    },
+    "tilePixelStore": {
+      "tile": [16, 32, 48, 128, 30, 190, 20, 180, 190, 20, 80, 255, 0, 0, 0, 0]
+    },
+    "renderCases": [
+      { "frameIndex": 0, "options": {} },
+      { "frameIndex": 1, "options": { "variantId": "ice" } },
+      { "frameIndex": 0, "options": { "rootLayerId": "stones", "variantId": "ice" } },
+      { "frameIndex": 1, "options": { "rootLayerId": "equipment" } },
+      { "frameIndex": 0, "options": { "rootLayerId": "shade" } }
+    ]
+  }
+}

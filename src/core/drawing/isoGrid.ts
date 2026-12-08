@@ -1,0 +1,81 @@
+import type { Point, Rect } from "../types";
+import { checkPixelPoint } from "./geometry";
+
+export type IsoGridOptions = { tileWidth?: number; origin?: Point };
+export type IsoCell = { col: number; row: number };
+export type IsoGridLine = { start: Point; end: Point };
+
+function grid({ tileWidth = 32, origin = { x: 0, y: 0 } }: IsoGridOptions) {
+  if (!Number.isSafeInteger(tileWidth) || tileWidth < 2 || tileWidth % 2 ||
+    !Number.isFinite(origin.x) || !Number.isFinite(origin.y)) {
+    throw new RangeError("The isometric grid requires an even positive tile width and a finite origin.");
+  }
+  return { origin, halfWidth: tileWidth / 2, halfHeight: tileWidth / 4 };
+}
+
+/** Integer grid coordinates give the top vertex of a cell. Add 0.5 on each axis for its center. */
+export function isoToPixel(col: number, row: number, options: IsoGridOptions = {}): Point {
+  const { origin, halfWidth, halfHeight } = grid(options);
+  return { x: origin.x + (col - row) * halfWidth, y: origin.y + (col + row) * halfHeight };
+}
+
+export function pixelToIso(px: number, py: number, options: IsoGridOptions = {}): IsoCell {
+  const { origin, halfWidth, halfHeight } = grid(options);
+  const x = (px - origin.x) / halfWidth;
+  const y = (py - origin.y) / halfHeight;
+  return { col: (x + y) / 2, row: (y - x) / 2 };
+}
+
+/** Pick the half-open cell containing a screen point, including negative indices. */
+export function pickIsoCell(px: number, py: number, options: IsoGridOptions = {}): IsoCell {
+  const { col, row } = pixelToIso(px, py, options);
+  return { col: Math.floor(col) + 0, row: Math.floor(row) + 0 };
+}
+
+/** Two families of clipped lines, without doubled edges between adjacent diamonds. */
+export function isoGridLines(bounds: Rect, options: IsoGridOptions = {}): IsoGridLine[] {
+  const { x, y, w, h } = bounds;
+  if (![x, y, w, h, x + w, y + h].every(Number.isFinite) || w < 0 || h < 0) {
+    throw new RangeError("Grid bounds must be finite and nonnegative in size.");
+  }
+  if (!w || !h) return [];
+  const { origin, halfWidth } = grid(options);
+  const lines: IsoGridLine[] = [];
+  const xMax = x + w;
+  const yMax = y + h;
+  const addFamily = (slope: number) => {
+    const left = (x - origin.x) * slope;
+    const right = (xMax - origin.x) * slope;
+    const start = Math.ceil((y - origin.y - Math.max(left, right)) / halfWidth);
+    const end = Math.floor((yMax - origin.y - Math.min(left, right)) / halfWidth);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+      throw new RangeError("Grid bounds exceed the supported coordinate range.");
+    }
+    for (let i = start; i <= end; i++) {
+      const intercept = origin.y + i * halfWidth;
+      const topX = origin.x + (y - intercept) / slope;
+      const bottomX = origin.x + (yMax - intercept) / slope;
+      const from = Math.max(x, Math.min(topX, bottomX));
+      const to = Math.min(xMax, Math.max(topX, bottomX));
+      if (from >= to) continue;
+      lines.push({
+        start: { x: from, y: intercept + (from - origin.x) * slope },
+        end: { x: to, y: intercept + (to - origin.x) * slope },
+      });
+    }
+  };
+  addFamily(0.5);
+  addFamily(-0.5);
+  return lines;
+}
+
+/** Snap a pixel line to integer steps along one of the two 2:1 diagonals. */
+export function snapIsoLineEndpoint(start: Point, end: Point): Point {
+  checkPixelPoint(start);
+  checkPixelPoint(end);
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const direction = dx * dy < 0 ? -1 : 1;
+  const steps = Math.round((2 * dx + direction * dy) / 5);
+  return { x: start.x + 2 * steps, y: start.y + direction * steps };
+}

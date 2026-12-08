@@ -1,0 +1,175 @@
+import type { Color, Pixels, Point, Rect, SelectionMask } from "../types";
+import { checkPixelPoint, intersectRects } from "../drawing/geometry";
+import { checkPixels, PixelEditor, readColor } from "../drawing/pixels";
+import type { PixelEdit } from "../drawing/pixels";
+import { createSelectionMask, isSelected } from "./mask";
+import type { ActiveSelection } from "./mask";
+import { flipRaster, resizeNearest, rotateNearest, rotateRasterQuarter, rotateRotSprite, skewRaster } from "./rotsprite";
+import type { FlipAxis, PixelRaster } from "./rotsprite";
+
+export type FloatingSelection = {
+  bounds: Rect;
+  pixels: Pixels;
+  mask: Uint8Array;
+  /** Canvas edge coordinates; stable across rotations with different parity. */
+  pivot: Point;
+};
+export type RotationMethod = "nearest" | "rotsprite";
+export type FloatingCommit = PixelEdit & { selection: ActiveSelection };
+export type CommitFloatingOptions = { cut?: SelectionMask };
+
+const transparent: Color = [0, 0, 0, 0];
+
+const center = (bounds: Rect): Point => ({ x: bounds.x + bounds.w / 2, y: bounds.y + bounds.h / 2 });
+
+export function createFloatingSelection(pixels: Pixels, width: number, height: number, origin: Point): FloatingSelection {
+  checkPixelPoint(origin);
+  checkPixels(pixels, width, height);
+  const bounds = { ...origin, w: width, h: height };
+  return { bounds, pixels, mask: new Uint8Array(width * height).fill(1), pivot: center(bounds) };
+}
+
+/** Copy active selection bytes without touching the canvas, including partially transparent pixels. */
+export function extractFloating(
+  pixels: Pixels, width: number, height: number, selection: SelectionMask,
+): FloatingSelection | null {
+  checkPixels(pixels, width, height);
+  if (!selection?.mask.length) return null;
+  const bounds = intersectRects(selection.bounds, { x: 0, y: 0, w: width, h: height });
+  if (bounds.w === 0 || bounds.h === 0) return null;
+
+  const output = new Uint8ClampedArray(bounds.w * bounds.h * 4);
+  const mask = new Uint8Array(bounds.w * bounds.h);
+  let occupied = false;
+  for (let row = 0; row < bounds.h; row++) {
+    const y = bounds.y + row;
+    for (let column = 0; column < bounds.w; column++) {
+      const x = bounds.x + column;
+      if (!isSelected(selection, x, y)) continue;
+      const index = row * bounds.w + column;
+      mask[index] = 1;
+      const from = (y * width + x) * 4;
+      output.set(pixels.subarray(from, from + 4), index * 4);
+      occupied = true;
+    }
+  }
+  return occupied ? { bounds, pixels: output, mask, pivot: center(bounds) } : null;
+}
+
+export function translateFloating(floating: FloatingSelection, dx: number, dy: number): FloatingSelection {
+  checkPixelPoint({ x: dx, y: dy });
+  return {
+    ...floating,
+    bounds: { ...floating.bounds, x: floating.bounds.x + dx, y: floating.bounds.y + dy },
+    pivot: { x: floating.pivot.x + dx, y: floating.pivot.y + dy },
+  };
+}
+
+function raster(floating: FloatingSelection): PixelRaster {
+  return {
+    pixels: floating.pixels,
+    mask: floating.mask,
+    width: floating.bounds.w,
+    height: floating.bounds.h,
+  };
+}
+
+function replaceRaster(result: PixelRaster, origin: Point, pivot: Point): FloatingSelection {
+  if (!result.mask) throw new Error("A floating result requires its coverage plane.");
+  return {
+    bounds: { ...origin, w: result.width, h: result.height },
+    pivot,
+    mask: result.mask,
+    pixels: result.pixels,
+  };
+}
+
+function placeRotation(floating: FloatingSelection, result: PixelRaster): FloatingSelection {
+  if (floating.pixels === result.pixels) return floating;
+  const { pivot } = floating;
+  return replaceRaster(result, {
+    x: Math.floor(pivot.x - result.width / 2),
+    y: Math.floor(pivot.y - result.height / 2),
+  }, pivot);
+}
+
+export function rotateFloatingQuarter(floating: FloatingSelection, clockwiseTurns: number): FloatingSelection {
+  return placeRotation(floating, rotateRasterQuarter(raster(floating), clockwiseTurns));
+}
+
+export function rotateFloating(
+  floating: FloatingSelection, angleDeg: number, method: RotationMethod = "rotsprite",
+): FloatingSelection {
+  const image = raster(floating);
+  const result = method === "nearest" ? rotateNearest(image, angleDeg) : rotateRotSprite(image, angleDeg);
+  return placeRotation(floating, result);
+}
+
+export function flipFloating(floating: FloatingSelection, axis: FlipAxis): FloatingSelection {
+  const { x, y } = floating.bounds;
+  return replaceRaster(flipRaster(raster(floating), axis), { x, y }, floating.pivot);
+}
+
+export function scaleFloating(floating: FloatingSelection, target: Rect): FloatingSelection {
+  const { x, y, w, h } = target;
+  checkPixelPoint({ x, y });
+  return replaceRaster(resizeNearest(raster(floating), w, h), { x, y }, center(target));
+}
+
+/** Factors are pixels of displacement per perpendicular pixel, applied X then Y about the pivot. */
+export function skewFloating(
+  floating: FloatingSelection, skewX: number, skewY: number, method: RotationMethod = "rotsprite",
+): FloatingSelection {
+  const { bounds, pivot } = floating;
+  const result = skewRaster(raster(floating), bounds, pivot, skewX, skewY, method);
+  if (result.pixels === floating.pixels) return floating;
+  return replaceRaster(result, { x: bounds.x + result.offset.x, y: bounds.y + result.offset.y }, pivot);
+}
+
+function sourceOver(source: Color, destination: Color): Color {
+  const alpha = source[3];
+  if (alpha === 255 || destination[3] === 0) return source;
+  const foreground = alpha * 255;
+  const background = destination[3] * (255 - alpha);
+  const sum = foreground + background;
+  const mix = (i: number) => Math.round((source[i] * foreground + destination[i] * background) / sum);
+  return [mix(0), mix(1), mix(2), Math.round(sum / 255)];
+}
+
+/** Clear original visible coverage for a move, then source-over the clipped floating raster. */
+export function commitFloating(
+  pixels: Pixels, width: number, height: number, floating: FloatingSelection, options: CommitFloatingOptions = {},
+): FloatingCommit {
+  const edit = new PixelEditor(pixels, width, height);
+  const canvas = { x: 0, y: 0, w: width, h: height };
+  checkPixels(floating.pixels, floating.bounds.w, floating.bounds.h);
+  if (floating.mask.length !== floating.bounds.w * floating.bounds.h) {
+    throw new RangeError("Floating coverage length must match its bounds.");
+  }
+  if (options.cut) {
+    const rect = intersectRects(canvas, options.cut.bounds);
+    for (let y = rect.y; y < rect.y + rect.h; y++) {
+      for (let x = rect.x; x < rect.x + rect.w; x++) {
+        const i = y * width + x;
+        if (pixels[i * 4 + 3] && isSelected(options.cut, x, y)) edit.write(i, transparent);
+      }
+    }
+  }
+
+  const bounds = intersectRects(canvas, floating.bounds);
+  const mask = new Uint8Array(bounds.w * bounds.h);
+  for (let row = 0; row < bounds.h; row++) {
+    const y = bounds.y + row;
+    for (let column = 0; column < bounds.w; column++) {
+      const x = bounds.x + column;
+      const from = (y - floating.bounds.y) * floating.bounds.w + x - floating.bounds.x;
+      if (!floating.mask[from]) continue;
+      mask[row * bounds.w + column] = 1;
+      const color = readColor(floating.pixels, from);
+      if (!color[3]) continue;
+      const i = y * width + x;
+      edit.write(i, sourceOver(color, readColor(edit.pixels, i)));
+    }
+  }
+  return { ...edit.finish(), selection: createSelectionMask(bounds, mask) };
+}

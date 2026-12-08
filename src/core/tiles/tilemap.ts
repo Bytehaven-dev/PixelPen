@@ -1,0 +1,323 @@
+import { PixelEditor, checkPixels, checkSize, pixelWords } from "../drawing/pixels";
+import { isLayerEffectivelyLocked } from "../layers/tree";
+import {
+  MAX_SIDE, MAX_TILEMAP_SIDE, TILE_FLIP_H, TILE_FLIP_V, TILE_INDEX_MASK, TILE_ROT_90,
+} from "../types";
+import type { CelId, Color, Frame, Layer, Pixels, PixelDocument, Point, Rect, TileEntry, Tileset } from "../types";
+import { tileCellAtPixel } from "./wrap";
+
+export type TileTransform = { flipH?: boolean; flipV?: boolean; rot90?: boolean };
+export type TileCell = Required<TileTransform> & { index: number };
+export type TileGrid = { width: number; height: number; cells: Uint32Array<ArrayBuffer> };
+export type TileStamp = TileGrid;
+export type TilemapContext = TileGrid & { celId?: CelId; frame: Frame; layer: Layer; tileset: Tileset };
+
+export function packTileCell(index: number, { flipH, flipV, rot90 }: TileTransform = {}): number {
+  if (!Number.isInteger(index) || index < 0 || index > TILE_INDEX_MASK) {
+    throw new RangeError("瓦片索引超出 24 位范围。");
+  }
+  return (index | (flipH ? TILE_FLIP_H : 0) | (flipV ? TILE_FLIP_V : 0) | (rot90 ? TILE_ROT_90 : 0)) >>> 0;
+}
+
+export function unpackTileCell(raw: number): TileCell {
+  return {
+    index: raw & TILE_INDEX_MASK,
+    flipH: (raw & TILE_FLIP_H) !== 0,
+    flipV: (raw & TILE_FLIP_V) !== 0,
+    rot90: (raw & TILE_ROT_90) !== 0,
+  };
+}
+
+export function getTilemapGridSize(
+  pixelWidth: number, pixelHeight: number, tileW: number, tileH: number,
+): Pick<TileGrid, "width" | "height"> {
+  checkSize(pixelWidth, pixelHeight);
+  checkSize(tileW, tileH);
+  if (tileW > MAX_SIDE || tileH > MAX_SIDE) throw new RangeError("瓦片宽高最多为 1024 像素。");
+  const width = Math.ceil(pixelWidth / tileW);
+  const height = Math.ceil(pixelHeight / tileH);
+  if (width > MAX_TILEMAP_SIDE || height > MAX_TILEMAP_SIDE) throw new RangeError("瓦片地图宽高最多为 256 格。");
+  return { width, height };
+}
+
+export function checkTileGrid({ width, height, cells }: TileGrid): void {
+  checkSize(width, height);
+  if (cells.length !== width * height) throw new RangeError("瓦片地图缓冲尺寸与网格不符。");
+}
+
+function contains(grid: Pick<TileGrid, "width" | "height">, x: number, y: number): boolean {
+  return Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0 && x < grid.width && y < grid.height;
+}
+
+function emptyToZero(raw: number): number {
+  return (raw & TILE_INDEX_MASK) !== 0 ? raw : 0;
+}
+
+/** Apply H/V flips in source axes, then rotate clockwise. Compose with each cell's own transform. */
+export function transformTileStamp(stamp: TileStamp, { flipH, flipV, rot90 }: TileTransform): TileStamp {
+  checkTileGrid(stamp);
+  if (!flipH && !flipV && !rot90) return stamp;
+  const width = rot90 ? stamp.height : stamp.width;
+  const height = rot90 ? stamp.width : stamp.height;
+  const cells = new Uint32Array(width * height);
+  for (let y = 0; y < stamp.height; y++) {
+    for (let x = 0; x < stamp.width; x++) {
+      const tile = unpackTileCell(stamp.cells[y * stamp.width + x]);
+      if (!tile.index) continue;
+      const fx = flipH ? stamp.width - 1 - x : x;
+      const fy = flipV ? stamp.height - 1 - y : y;
+      const target = rot90 ? fx * width + width - 1 - fy : fy * width + fx;
+      // Move outer flips past the inner rotation. Two quarter-turns invert both source axes.
+      const halfTurn = tile.rot90 && Boolean(rot90);
+      const outerH = tile.rot90 ? flipV : flipH;
+      const outerV = tile.rot90 ? flipH : flipV;
+      cells[target] = packTileCell(tile.index, {
+        flipH: tile.flipH !== (Boolean(outerH) !== halfTurn),
+        flipV: tile.flipV !== (Boolean(outerV) !== halfTurn),
+        rot90: tile.rot90 !== Boolean(rot90),
+      });
+    }
+  }
+  return { width, height, cells };
+}
+
+/** Paint with a top-left anchor in cells. A zero cell within the stamp erases. */
+export function paintTileStamp(grid: TileGrid, x: number, y: number, stamp: TileStamp, flags: TileTransform = {}): TileGrid["cells"] {
+  checkTileGrid(grid);
+  if (!Number.isInteger(x) || !Number.isInteger(y)) return grid.cells;
+  const brush = transformTileStamp(stamp, flags);
+  let result = grid.cells;
+  for (let gy = Math.max(0, y); gy < Math.min(grid.height, y + brush.height); gy++) {
+    for (let gx = Math.max(0, x); gx < Math.min(grid.width, x + brush.width); gx++) {
+      const target = gy * grid.width + gx;
+      const raw = emptyToZero(brush.cells[(gy - y) * brush.width + gx - x]);
+      if (raw === grid.cells[target]) continue;
+      if (result === grid.cells) result = grid.cells.slice();
+      result[target] = raw;
+    }
+  }
+  return result;
+}
+
+/** Raw cell under the pointer, including its transform bits. Undefined is outside the map. */
+export function pickTileAt(grid: TileGrid, x: number, y: number): number | undefined {
+  return contains(grid, x, y) ? grid.cells[y * grid.width + x] : undefined;
+}
+
+/** Four-connected fill. For a nonempty tile, its orientation is part of the matching value. */
+export function floodFillTiles(grid: TileGrid, x: number, y: number, replacement: number): TileGrid["cells"] {
+  checkTileGrid(grid);
+  const picked = pickTileAt(grid, x, y);
+  if (picked === undefined) return grid.cells;
+  const target = emptyToZero(picked);
+  const fill = emptyToZero(replacement >>> 0);
+  if (target === fill) return grid.cells;
+  const result = grid.cells.slice();
+  const queue = new Uint32Array(result.length);
+  let count = 0;
+  function visit(index: number) {
+    if (emptyToZero(result[index]) !== target) return;
+    result[index] = fill;
+    queue[count++] = index;
+  }
+  visit(y * grid.width + x);
+  for (let head = 0; head < count; head++) {
+    const index = queue[head];
+    const column = index % grid.width;
+    if (column > 0) visit(index - 1);
+    if (column + 1 < grid.width) visit(index + 1);
+    if (index >= grid.width) visit(index - grid.width);
+    if (index + grid.width < result.length) visit(index + grid.width);
+  }
+  return result;
+}
+
+/** Flips precede rotation. Rotated rectangular tiles are clipped to the top-left of the fixed cell. */
+function sourceIndex(x: number, y: number, tileW: number, tileH: number, cell: TileCell): number {
+  if (cell.rot90 && (x >= tileH || y >= tileW)) return -1;
+  const sx = cell.rot90 ? y : x;
+  const sy = cell.rot90 ? tileH - 1 - x : y;
+  return (cell.flipV ? tileH - 1 - sy : sy) * tileW + (cell.flipH ? tileW - 1 - sx : sx);
+}
+
+export function transformTilePixels(pixels: Pixels, tileW: number, tileH: number, flags: TileTransform): Pixels {
+  checkPixels(pixels, tileW, tileH);
+  if (!flags.flipH && !flags.flipV && !flags.rot90) return pixels;
+  const cell = unpackTileCell(packTileCell(1, flags));
+  const output = new Uint8ClampedArray(pixels.length);
+  const source = pixelWords(pixels);
+  const dest = pixelWords(output);
+  for (let y = 0, index = 0; y < tileH; y++) {
+    for (let x = 0; x < tileW; x++, index++) {
+      const from = sourceIndex(x, y, tileW, tileH, cell);
+      if (from >= 0) dest[index] = source[from];
+    }
+  }
+  return output;
+}
+
+export function getTilemapContext(
+  doc: PixelDocument, layerId = doc.layers[doc.activeLayer]?.id, frameIndex = doc.activeFrame,
+): TilemapContext | undefined {
+  const frame = doc.frames[frameIndex];
+  const layer = doc.layers.find((item) => item.id === layerId && item.kind === "tilemap");
+  const tileset = doc.tilesets?.find((item) => item.id === layer?.tilesetId);
+  if (!frame || !layer || !tileset) return;
+  const size = getTilemapGridSize(doc.width, doc.height, tileset.tileW, tileset.tileH);
+  const celId = Object.hasOwn(frame.cels, layer.id) ? frame.cels[layer.id] : undefined;
+  const cells = celId ? doc.tilemapStore?.get(celId) : new Uint32Array(size.width * size.height);
+  if (!cells) throw new RangeError("工程缺少瓦片地图缓冲。");
+  const context = { ...size, cells, celId, frame, layer, tileset };
+  checkTileGrid(context);
+  return context;
+}
+
+/** Keep links within this tileset, and detach when another tileset uses the same index buffer. */
+export function replaceTilesetTilemapCells(
+  doc: PixelDocument, tilesetId: string, edits: ReadonlyMap<CelId, TileGrid["cells"]>,
+): PixelDocument {
+  if (!edits.size) return doc;
+  const tileLayers = doc.layers.filter((layer) => layer.kind === "tilemap");
+  const externalLayers = tileLayers.filter((layer) => layer.tilesetId !== tilesetId);
+  const shared = new Set<CelId>();
+  for (const frame of doc.frames) {
+    for (const { id } of externalLayers) {
+      if (Object.hasOwn(frame.cels, id) && edits.has(frame.cels[id])) shared.add(frame.cels[id]);
+    }
+  }
+  const tilemapStore = new Map(doc.tilemapStore);
+  const detached = new Map<CelId, CelId>();
+  for (const [id, cells] of edits) {
+    const newId = shared.has(id) ? "tmap_" + crypto.randomUUID() : id;
+    tilemapStore.set(newId, cells);
+    if (newId !== id) detached.set(id, newId);
+  }
+  if (!detached.size) return { ...doc, tilemapStore };
+  const linkedLayers = tileLayers.filter((layer) => layer.tilesetId === tilesetId);
+  const frames = doc.frames.map((frame) => {
+    let cels = frame.cels;
+    for (const { id } of linkedLayers) {
+      const newId = Object.hasOwn(cels, id) ? detached.get(cels[id]) : undefined;
+      if (!newId) continue;
+      if (cels === frame.cels) cels = { ...cels };
+      cels[id] = newId;
+    }
+    return cels === frame.cels ? frame : { ...frame, cels };
+  });
+  return { ...doc, frames, tilemapStore };
+}
+
+/** Associate a grid edit with the document, allocating a cel for the first stroke. */
+export function updateTilemapCel(
+  doc: PixelDocument, edit: (grid: TilemapContext) => TileGrid["cells"],
+  layerId = doc.layers[doc.activeLayer]?.id, frameIndex = doc.activeFrame,
+): PixelDocument {
+  const context = getTilemapContext(doc, layerId, frameIndex);
+  if (!context || isLayerEffectivelyLocked(doc.layers, doc.layers.indexOf(context.layer))) return doc;
+  const cells = edit(context);
+  if (cells === context.cells) return doc;
+  checkTileGrid({ ...context, cells });
+  const indices = new Set(context.tileset.tiles.map(({ index }) => index));
+  const allowed = TILE_INDEX_MASK | TILE_FLIP_H | TILE_FLIP_V | TILE_ROT_90;
+  if (cells.some((raw) => {
+    const index = raw & TILE_INDEX_MASK;
+    return (raw & ~allowed) !== 0 || (index !== 0 && !indices.has(index));
+  })) throw new RangeError("瓦片地图含无效的瓦片索引或标志位。");
+  if (context.celId) return replaceTilesetTilemapCells(doc, context.tileset.id, new Map([[context.celId, cells]]));
+  const celId = "tmap_" + crypto.randomUUID();
+  const frames = doc.frames.slice();
+  frames[frameIndex] = { ...context.frame, cels: { ...context.frame.cels, [context.layer.id]: celId } };
+  return { ...doc, frames, tilemapStore: new Map(doc.tilemapStore).set(celId, cells) };
+}
+
+export type TilePixelHit = { tile: TileEntry; cell: Point; x: number; y: number };
+
+export function locateTilePixel(
+  grid: TilemapContext, pixelWidth: number, pixelHeight: number, px: number, py: number,
+): TilePixelHit | undefined {
+  if (!contains({ width: pixelWidth, height: pixelHeight }, px, py)) return;
+  const { tileW, tileH } = grid.tileset;
+  const cell = tileCellAtPixel(px, py, tileW, tileH);
+  const fields = unpackTileCell(pickTileAt(grid, cell.x, cell.y) ?? 0);
+  const tile = grid.tileset.tiles.find((item) => item.index === fields.index);
+  if (!tile) return;
+  const index = sourceIndex(px % tileW, py % tileH, tileW, tileH, fields);
+  if (index < 0) return;
+  return { tile, cell, x: index % tileW, y: Math.floor(index / tileW) };
+}
+
+/** Keep the tile CelId stable so every instance, including linked frames, sees the new pixels. */
+export function editTilePixelInPlace(
+  doc: PixelDocument, px: number, py: number, color: Color,
+  layerId = doc.layers[doc.activeLayer]?.id, frameIndex = doc.activeFrame,
+): PixelDocument {
+  const grid = getTilemapContext(doc, layerId, frameIndex);
+  if (!grid || isLayerEffectivelyLocked(doc.layers, doc.layers.indexOf(grid.layer))) return doc;
+  const hit = locateTilePixel(grid, doc.width, doc.height, px, py);
+  if (!hit) return doc;
+  const source = doc.tilePixelStore?.get(hit.tile.celId);
+  if (!source) throw new RangeError("工程缺少瓦片像素缓冲。");
+  const { tileW, tileH } = grid.tileset;
+  const editor = new PixelEditor(source, tileW, tileH);
+  editor.write(hit.y * tileW + hit.x, color, grid.layer.alphaLock);
+  const { pixels } = editor.finish();
+  return pixels === source ? doc : { ...doc, tilePixelStore: new Map(doc.tilePixelStore).set(hit.tile.celId, pixels) };
+}
+
+/** Render RGBA for a canvas-space rectangle (defaults to the whole canvas). Outside the map is transparent. */
+export function rasterizeTilemap(
+  grid: TileGrid, pixelWidth: number, pixelHeight: number, tileset: Tileset,
+  tilePixelStore: ReadonlyMap<CelId, Pixels>, region: Rect = { x: 0, y: 0, w: pixelWidth, h: pixelHeight },
+): Pixels {
+  checkTileGrid(grid);
+  const { tileW, tileH } = tileset;
+  const size = getTilemapGridSize(pixelWidth, pixelHeight, tileW, tileH);
+  if (size.width !== grid.width || size.height !== grid.height) throw new RangeError("瓦片网格与画布尺寸不符。");
+  checkSize(region.w, region.h);
+  if (!Number.isInteger(region.x) || !Number.isInteger(region.y)) throw new RangeError("瓦片预览区域需要整数坐标。");
+  const output = new Uint8ClampedArray(region.w * region.h * 4);
+  const target = pixelWords(output);
+  const right = Math.min(pixelWidth, region.x + region.w);
+  const bottom = Math.min(pixelHeight, region.y + region.h);
+  const xStart = Math.max(0, region.x);
+  const yStart = Math.max(0, region.y);
+  if (right <= xStart || bottom <= yStart) return output;
+  const celByIndex = new Map(tileset.tiles.map(({ index, celId }) => [index, celId]));
+  type TileRaster = { words: Uint32Array<ArrayBuffer>; rows?: Uint32Array<ArrayBuffer>[] };
+  const cache = new Map<number, TileRaster>();
+  for (let ty = Math.floor(yStart / tileH); ty < Math.ceil(bottom / tileH); ty++) {
+    for (let tx = Math.floor(xStart / tileW); tx < Math.ceil(right / tileW); tx++) {
+      const raw = grid.cells[ty * grid.width + tx];
+      if (!(raw & TILE_INDEX_MASK)) continue;
+      const cached = cache.get(raw);
+      let tile: TileRaster;
+      if (cached) {
+        tile = cached;
+        // Repeated cells share row views so blitting does not allocate a subarray per row.
+        tile.rows ??= Array.from({ length: tileH }, (_, row) => tile.words.subarray(row * tileW, (row + 1) * tileW));
+      } else {
+        const cell = unpackTileCell(raw);
+        const id = celByIndex.get(cell.index);
+        const pixels = id && tilePixelStore.get(id);
+        if (!pixels) throw new RangeError("工程缺少地图格引用的瓦片像素。");
+        tile = { words: pixelWords(transformTilePixels(pixels, tileW, tileH, cell)) };
+        cache.set(raw, tile);
+      }
+      const x = tx * tileW;
+      const y = ty * tileH;
+      const left = Math.max(x, xStart);
+      const end = Math.min(x + tileW, right);
+      const span = end - left;
+      for (let py = Math.max(y, yStart); py < Math.min(y + tileH, bottom); py++) {
+        const source = (py - y) * tileW + left - x;
+        const dest = (py - region.y) * region.w + left - region.x;
+        if (tile.rows && span === tileW) target.set(tile.rows[py - y], dest);
+        else if (span >= 64) target.set(tile.words.subarray(source, source + span), dest);
+        else {
+          for (let offset = 0; offset < span; offset++) target[dest + offset] = tile.words[source + offset];
+        }
+      }
+    }
+  }
+  return output;
+}

@@ -1,0 +1,6 @@
+{
+  "name": "PixelPen.Importer.Editor",
+  "rootNamespace": "PixelPen.Editor",
+  "references": ["PixelPen.Importer", "Unity.2D.Sprite.Editor"],
+  "includePlatforms": ["Editor"]
+}

@@ -1,0 +1,353 @@
+use std::io::{Seek, SeekFrom, Write};
+
+use gif::{DisposalMethod, Encoder, Frame, Repeat};
+use image::{codecs::png, imageops, ExtendedColorType, ImageEncoder, RgbaImage};
+
+use crate::atlas::{scaled_size, MAX_ATLAS_SIDE};
+
+pub fn scale(image: RgbaImage, scale: u32) -> Result<RgbaImage, String> {
+    let size = scaled_size(image.width(), image.height(), scale)?;
+    if size.w > MAX_ATLAS_SIDE || size.h > MAX_ATLAS_SIDE {
+        return Err("The scaled frame exceeds 4096 × 4096 pixels.".into());
+    }
+    if scale == 1 {
+        return Ok(image);
+    }
+    Ok(imageops::resize(
+        &image,
+        size.w,
+        size.h,
+        imageops::FilterType::Nearest,
+    ))
+}
+
+pub fn sequence_name(base: &str, tag: &str, frame: usize) -> String {
+    format!("{base}_{tag}_{frame:02}.png")
+}
+
+pub fn write_png(output: impl Write, image: &RgbaImage) -> Result<(), String> {
+    png::PngEncoder::new_with_quality(
+        output,
+        png::CompressionType::Fast,
+        png::FilterType::Adaptive,
+    )
+    .write_image(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        ExtendedColorType::Rgba8,
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub fn gif_delays(durations_ms: &[u32]) -> Result<Vec<u16>, String> {
+    let mut sum_ms = 0u64;
+    let mut written_cs = 0;
+    durations_ms
+        .iter()
+        .map(|&duration| {
+            sum_ms += u64::from(duration);
+            // Round the total elapsed time at each boundary. Rounding the
+            // individual delays would accumulate a drift over long animations.
+            let next_cs = (sum_ms + 5) / 10;
+            let delay = u16::try_from(next_cs - written_cs)
+                .map_err(|_| "A GIF frame delay exceeds 65535 centiseconds.")?;
+            written_cs = next_cs;
+            if delay == 0 {
+                return Err("GIF frames must last at least one centisecond.".into());
+            }
+            Ok(delay)
+        })
+        .collect()
+}
+
+pub fn write_gif(
+    output: impl Write,
+    durations_ms: &[u32],
+    frames: impl IntoIterator<Item = Result<RgbaImage, String>>,
+    looping: bool,
+) -> Result<(), String> {
+    let delays = gif_delays(durations_ms)?;
+    let mut images = frames.into_iter();
+    let first = images
+        .next()
+        .ok_or("No frames were selected for the GIF.")??;
+    let (width, height) = first.dimensions();
+    let valid_side = |n| {
+        u16::try_from(n)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or("GIF frame dimensions are invalid.")
+    };
+    let w = valid_side(width)?;
+    let h = valid_side(height)?;
+    let mut encoder = Encoder::new(output, w, h, &[]).map_err(|error| error.to_string())?;
+    if looping {
+        encoder
+            .set_repeat(Repeat::Infinite)
+            .map_err(|error| error.to_string())?;
+    }
+
+    let mut images = std::iter::once(Ok(first)).chain(images);
+    for delay in delays {
+        let image = images.next().ok_or("Missing GIF frame.")??;
+        if image.dimensions() != (width, height) {
+            return Err("GIF frames must have equal dimensions.".into());
+        }
+        let mut raw = image.into_raw();
+        let mut frame = Frame::from_rgba_speed(w, h, &mut raw, 10);
+        frame.delay = delay;
+        frame.dispose = DisposalMethod::Background;
+        encoder
+            .write_frame(&frame)
+            .map_err(|error| error.to_string())?;
+    }
+    if images.next().is_some() {
+        return Err("Missing GIF frame duration.".into());
+    }
+    encoder.into_inner().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub fn write_apng(
+    output: impl Write,
+    durations_ms: &[u32],
+    frames: impl IntoIterator<Item = Result<RgbaImage, String>>,
+    looping: bool,
+) -> Result<(), String> {
+    let (size, mut frames) = animation_frames(frames)?;
+    let encode = |error: ::png::EncodingError| error.to_string();
+    let mut encoder = ::png::Encoder::new(output, size.0, size.1);
+    encoder.set_color(::png::ColorType::Rgba);
+    encoder.set_depth(::png::BitDepth::Eight);
+    encoder
+        .set_animated(
+            durations_ms
+                .len()
+                .try_into()
+                .map_err(|_| "Too many APNG frames.")?,
+            u32::from(!looping),
+        )
+        .map_err(encode)?;
+    let mut writer = encoder.write_header().map_err(encode)?;
+    writer
+        .set_blend_op(::png::BlendOp::Source)
+        .map_err(encode)?;
+    writer
+        .set_dispose_op(::png::DisposeOp::None)
+        .map_err(encode)?;
+    for &duration in durations_ms {
+        let image = animation_frame(&mut frames, size)?;
+        let (mut numerator, mut denominator) = (duration, 1000);
+        while denominator != 0 {
+            (numerator, denominator) = (denominator, numerator % denominator);
+        }
+        let ticks = u16::try_from(duration / numerator)
+            .map_err(|_| "The APNG delay cannot be represented exactly.")?;
+        writer
+            .set_frame_delay(ticks, (1000 / numerator) as u16)
+            .map_err(encode)?;
+        writer.write_image_data(image.as_raw()).map_err(encode)?;
+    }
+    check_animation_end(&mut frames)?;
+    writer.finish().map_err(encode)
+}
+
+pub fn write_webp(
+    mut output: impl Write + Seek,
+    durations_ms: &[u32],
+    frames: impl IntoIterator<Item = Result<RgbaImage, String>>,
+    looping: bool,
+) -> Result<(), String> {
+    let (size, mut frames) = animation_frames(frames)?;
+    if durations_ms.is_empty() {
+        return Err("No frame durations were supplied for the WebP animation.".into());
+    }
+    let io_error = |error: std::io::Error| error.to_string();
+    let start = output.stream_position().map_err(io_error)?;
+    output.write_all(b"RIFF\0\0\0\0WEBP").map_err(io_error)?;
+    let mut extended = [0; 10];
+    extended[0] = 0x02;
+    extended[4..7].copy_from_slice(&uint24(size.0 - 1)?);
+    extended[7..10].copy_from_slice(&uint24(size.1 - 1)?);
+    write_chunk(&mut output, b"VP8X", &extended)?;
+    let mut anim = [0; 6];
+    anim[4..].copy_from_slice(&u16::from(!looping).to_le_bytes());
+    write_chunk(&mut output, b"ANIM", &anim)?;
+
+    let mut has_alpha = false;
+    let mut encoded = Vec::new();
+    for &duration in durations_ms {
+        let image = animation_frame(&mut frames, size)?;
+        has_alpha |= image.pixels().any(|pixel| pixel[3] != 255);
+        encoded.clear();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut encoded)
+            .write_image(image.as_raw(), size.0, size.1, ExtendedColorType::Rgba8)
+            .map_err(|error| error.to_string())?;
+        // The lossless encoder produces a one-frame RIFF whose VP8L chunk already includes padding.
+        let bitstream = encoded
+            .get(12..)
+            .filter(|chunk| chunk.starts_with(b"VP8L"))
+            .ok_or("The lossless encoder did not produce a VP8L chunk.")?;
+        let mut header = [0; 16];
+        header[6..12].copy_from_slice(&extended[4..10]);
+        header[12..15].copy_from_slice(&uint24(duration)?);
+        header[15] = 0x02; // Replace the whole frame, including transparent pixels.
+        output.write_all(b"ANMF").map_err(io_error)?;
+        let length = u32::try_from(header.len() + bitstream.len())
+            .map_err(|_| "The WebP frame is too large.")?;
+        output.write_all(&length.to_le_bytes()).map_err(io_error)?;
+        output.write_all(&header).map_err(io_error)?;
+        output.write_all(bitstream).map_err(io_error)?;
+    }
+    check_animation_end(&mut frames)?;
+    let end = output.stream_position().map_err(io_error)?;
+    let riff_size =
+        u32::try_from(end - start - 8).map_err(|_| "The WebP container is too large.")?;
+    output.seek(SeekFrom::Start(start + 4)).map_err(io_error)?;
+    output
+        .write_all(&riff_size.to_le_bytes())
+        .map_err(io_error)?;
+    if has_alpha {
+        output.seek(SeekFrom::Start(start + 20)).map_err(io_error)?;
+        output.write_all(&[extended[0] | 0x10]).map_err(io_error)?;
+    }
+    output.seek(SeekFrom::Start(end)).map_err(io_error)?;
+    Ok(())
+}
+
+type AnimationFrame = Result<RgbaImage, String>;
+
+fn animation_frames<I: IntoIterator<Item = AnimationFrame>>(
+    frames: I,
+) -> Result<((u32, u32), impl Iterator<Item = AnimationFrame>), String> {
+    let mut frames = frames.into_iter();
+    let first = frames
+        .next()
+        .ok_or("No frames were selected for the animation.")??;
+    let size = first.dimensions();
+    if size.0 == 0 || size.1 == 0 {
+        return Err("Animation frames must have positive dimensions.".into());
+    }
+    Ok((size, std::iter::once(Ok(first)).chain(frames)))
+}
+
+fn animation_frame(
+    frames: &mut impl Iterator<Item = AnimationFrame>,
+    size: (u32, u32),
+) -> AnimationFrame {
+    let image = frames.next().ok_or("Missing animation frame.")??;
+    if image.dimensions() != size {
+        return Err("Animation frames must have equal dimensions.".into());
+    }
+    Ok(image)
+}
+
+fn check_animation_end(frames: &mut impl Iterator<Item = AnimationFrame>) -> Result<(), String> {
+    if frames.next().is_some() {
+        return Err("Missing animation frame duration.".into());
+    }
+    Ok(())
+}
+
+fn uint24(value: u32) -> Result<[u8; 3], String> {
+    let [a, b, c, high] = value.to_le_bytes();
+    if high != 0 {
+        return Err("A WebP frame dimension or delay exceeds the 24-bit range.".into());
+    }
+    Ok([a, b, c])
+}
+
+fn write_chunk(output: &mut impl Write, tag: &[u8; 4], payload: &[u8]) -> Result<(), String> {
+    let size = u32::try_from(payload.len()).map_err(|_| "The WebP chunk is too large.")?;
+    output
+        .write_all(tag)
+        .and_then(|()| output.write_all(&size.to_le_bytes()))
+        .and_then(|()| output.write_all(payload))
+        .and_then(|()| output.write_all(&[0][..payload.len() % 2]))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{AnimationDecoder, Rgba};
+    use std::io::Cursor;
+
+    fn transparent_frames() -> [RgbaImage; 2] {
+        [
+            RgbaImage::from_pixel(2, 1, Rgba([31, 55, 121, 128])),
+            RgbaImage::from_pixel(2, 1, Rgba([9, 23, 39, 63])),
+        ]
+    }
+
+    fn check_frames(frames: Vec<image::Frame>) {
+        assert_eq!(frames.len(), 2);
+        for ((frame, source), duration) in frames.iter().zip(transparent_frames()).zip([17, 123]) {
+            let (numerator, denominator) = frame.delay().numer_denom_ms();
+            assert_eq!(numerator, duration * denominator);
+            assert_eq!(frame.buffer(), &source);
+        }
+    }
+
+    #[test]
+    fn apng_control_chunks_and_half_alpha_survive_decoding() {
+        let mut bytes = Vec::new();
+        write_apng(
+            &mut bytes,
+            &[17, 123],
+            transparent_frames().into_iter().map(Ok),
+            true,
+        )
+        .unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        for (chunk, count) in [(b"acTL", 1), (b"fcTL", 2), (b"fdAT", 1)] {
+            assert_eq!(
+                bytes.windows(4).filter(|window| *window == chunk).count(),
+                count
+            );
+        }
+        let reader = png::PngDecoder::new(Cursor::new(bytes)).unwrap();
+        check_frames(
+            reader
+                .apng()
+                .unwrap()
+                .into_frames()
+                .collect_frames()
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn webp_lossless_animation_preserves_rgba_and_millisecond_delays() {
+        let mut bytes = Cursor::new(Vec::new());
+        write_webp(
+            &mut bytes,
+            &[17, 123],
+            transparent_frames().into_iter().map(Ok),
+            false,
+        )
+        .unwrap();
+        assert_eq!(bytes.get_ref()[20], 0x12);
+        bytes.set_position(0);
+        let reader = image::codecs::webp::WebPDecoder::new(bytes).unwrap();
+        check_frames(reader.into_frames().collect_frames().unwrap());
+    }
+
+    #[test]
+    fn gif_rounds_cumulative_delays_and_writes_them_to_frames() {
+        let durations = [23, 23, 23, 41, 45];
+        let delays = gif_delays(&durations).unwrap();
+        assert_eq!(delays, [2, 3, 2, 4, 5]);
+        let frames = durations.iter().map(|_| Ok(RgbaImage::new(2, 2)));
+        let mut bytes = Vec::new();
+        write_gif(&mut bytes, &durations, frames, true).unwrap();
+        let mut decoded = gif::DecodeOptions::new()
+            .read_info(bytes.as_slice())
+            .unwrap();
+        for delay in delays {
+            assert_eq!(decoded.read_next_frame().unwrap().unwrap().delay, delay);
+        }
+        assert!(decoded.read_next_frame().unwrap().is_none());
+    }
+}

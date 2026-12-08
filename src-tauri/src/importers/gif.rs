@@ -1,0 +1,162 @@
+use std::{
+    fs::File,
+    io::{BufReader, Read},
+    path::Path,
+};
+
+use gif::{ColorOutput, DecodeOptions, DisposalMethod};
+use image::{Rgba, RgbaImage};
+
+use crate::{project_io::FileResult, schema::validate_size};
+
+use super::{append_image, color_string, extension, file_name, image_project, MAX_IMPORT_BYTES};
+
+pub fn import(path: &Path) -> FileResult<crate::schema::Project> {
+    if !extension(path, "gif") {
+        return Err("请选择 .gif 动图。".into());
+    }
+    let file = File::open(path)?;
+    if file.metadata()?.len() > MAX_IMPORT_BYTES {
+        return Err("GIF 大小超出导入上限。".into());
+    }
+    decode(BufReader::new(file), file_name(path))
+}
+
+fn decode(reader: impl Read, name: String) -> FileResult<crate::schema::Project> {
+    let mut options = DecodeOptions::new();
+    options.set_color_output(ColorOutput::RGBA);
+    options.check_frame_consistency(true);
+    let error = |error: gif::DecodingError| format!("无法解析 GIF：{error}");
+    let mut gif = options.read_info(reader).map_err(error)?;
+    let (width, height) = (u32::from(gif.width()), u32::from(gif.height()));
+    validate_size(width, height, 1, 1)?;
+    let mut project = image_project(name, width, height);
+    if let Some(palette) = gif.global_palette() {
+        project.manifest.palette = palette
+            .chunks_exact(3)
+            .map(|rgb| color_string([rgb[0], rgb[1], rgb[2], 255]))
+            .collect();
+    }
+    let background = gif
+        .bg_color()
+        .and_then(|i| gif.global_palette()?.get(i * 3..i * 3 + 3))
+        .map(|rgb| Rgba([rgb[0], rgb[1], rgb[2], 255]));
+    let mut canvas = RgbaImage::new(width, height);
+    while let Some(frame) = gif.read_next_frame().map_err(error)? {
+        let frame_bg = if frame.transparent.is_some() {
+            Rgba([0; 4])
+        } else {
+            background.unwrap_or(Rgba([0; 4]))
+        };
+        if project.manifest.frames.is_empty() && frame_bg[3] != 0 {
+            canvas.pixels_mut().for_each(|pixel| *pixel = frame_bg);
+        }
+        let [left, top, w, h] = [frame.left, frame.top, frame.width, frame.height].map(u32::from);
+        if left + w > width || top + h > height || frame.buffer.len() != w as usize * h as usize * 4
+        {
+            return Err("GIF 帧尺寸超出逻辑画布。".into());
+        }
+        let saved = (frame.dispose == DisposalMethod::Previous)
+            .then(|| image::imageops::crop_imm(&canvas, left, top, w, h).to_image());
+        for (pixel, rgba) in frame.buffer.chunks_exact(4).enumerate() {
+            if rgba[3] != 0 {
+                let (x, y) = (left + pixel as u32 % w, top + pixel as u32 / w);
+                canvas.put_pixel(x, y, Rgba([rgba[0], rgba[1], rgba[2], rgba[3]]));
+            }
+        }
+        let duration_ms = u32::from(frame.delay) * 10;
+        if !(10..=10000).contains(&duration_ms) {
+            return Err(format!(
+                "GIF 第 {} 帧时长为 {duration_ms} 毫秒，超出当前工程支持的 10–10000 毫秒。",
+                project.manifest.frames.len() + 1
+            )
+            .into());
+        }
+        append_image(&mut project, canvas.as_raw().clone(), duration_ms)?;
+        match frame.dispose {
+            DisposalMethod::Background => {
+                for y in top..top + h {
+                    for x in left..left + w {
+                        canvas.put_pixel(x, y, frame_bg);
+                    }
+                }
+            }
+            DisposalMethod::Previous => {
+                if let Some(saved) = saved {
+                    image::imageops::replace(&mut canvas, &saved, i64::from(left), i64::from(top));
+                }
+            }
+            DisposalMethod::Any | DisposalMethod::Keep => {}
+        }
+    }
+    project.manifest.validated_buffers()?;
+    Ok(project)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{borrow::Cow, io::Cursor};
+
+    #[test]
+    fn partial_frames_keep_clear_and_restore_the_previous_image() {
+        let mut bytes = Vec::new();
+        let mut encoder = gif::Encoder::new(
+            &mut bytes,
+            3,
+            1,
+            &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+        )
+        .unwrap();
+        for (x, color, disposal, delay) in [
+            (0, 1, DisposalMethod::Keep, 3),
+            (1, 2, DisposalMethod::Previous, 7),
+            (2, 3, DisposalMethod::Background, 19),
+            (1, 2, DisposalMethod::Keep, 4),
+        ] {
+            encoder
+                .write_frame(&gif::Frame {
+                    left: x,
+                    width: 1,
+                    height: 1,
+                    delay,
+                    dispose: disposal,
+                    transparent: Some(0),
+                    buffer: Cow::Owned(vec![color]),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        encoder.into_inner().unwrap();
+        let project = decode(Cursor::new(bytes), "fixture".into()).unwrap();
+        let alpha: Vec<Vec<u8>> = project
+            .manifest
+            .frames
+            .iter()
+            .map(|frame| {
+                project.cel_store[&frame.cels["import-layer"]]
+                    .chunks_exact(4)
+                    .map(|pixel| pixel[3])
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            alpha,
+            [
+                vec![255, 0, 0],
+                vec![255, 255, 0],
+                vec![255, 0, 255],
+                vec![255, 255, 0]
+            ]
+        );
+        assert_eq!(
+            project
+                .manifest
+                .frames
+                .iter()
+                .map(|f| f.duration_ms)
+                .collect::<Vec<_>>(),
+            [30, 70, 190, 40]
+        );
+    }
+}

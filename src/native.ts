@@ -1,0 +1,37 @@
+import { Image } from "@tauri-apps/api/image";
+import { readImage, writeImage } from "@tauri-apps/plugin-clipboard-manager";
+import { save } from "@tauri-apps/plugin-dialog";
+import { PROJECT_EXTENSION } from "./core/types";
+import type { Pixels } from "./model";
+
+export const basename = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
+export const stem = (path: string) => basename(path).replace(/\.[^.]+$/, "");
+
+export async function chooseSave(name: string, extension: string, title: string, previousPath: string | null) {
+  const safe = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/, "") || "未命名精灵";
+  const directory = previousPath?.slice(0, previousPath.length - basename(previousPath).length) ?? "";
+  const path = await save({ title, defaultPath: directory + safe + "." + extension, filters: [
+    { name: extension === PROJECT_EXTENSION ? "PixelPen 工程" : extension.toUpperCase() + " 图像", extensions: [extension] },
+  ] });
+  if (path && !path.toLowerCase().endsWith("." + extension)) throw new Error(`请使用 .${extension} 扩展名保存文件。`);
+  return path;
+}
+
+export async function writePixels(pixels: Pixels, width: number, height: number) {
+  const image = await Image.new(new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength), width, height);
+  try {
+    await writeImage(image);
+  } finally {
+    await image.close();
+  }
+}
+
+export async function readPixels() {
+  const image = await readImage();
+  try {
+    const { width, height } = await image.size();
+    return { width, height, pixels: new Uint8ClampedArray(await image.rgba()) };
+  } finally {
+    await image.close();
+  }
+}

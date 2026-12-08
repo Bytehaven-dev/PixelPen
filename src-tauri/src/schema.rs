@@ -1,0 +1,1306 @@
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use serde::{de, Deserialize, Deserializer, Serialize};
+use serde_json::{value::RawValue, Value};
+
+pub const PROJECT_FORMAT: &str = "pixel-pen";
+pub const PROJECT_VERSION: u32 = 1;
+pub const PROJECT_EXTENSION: &str = "pxp";
+
+pub const MAX_SIDE: u32 = 1024;
+pub const MAX_TILEMAP_SIDE: u32 = 256;
+pub const MAX_LAYERS: usize = 64;
+pub const MAX_FRAMES: usize = 512;
+pub const MAX_UNIQUE_CEL_PIXELS: usize = 64 * 1024 * 1024;
+pub const MAX_CUSTOM_BRUSHES: usize = 16;
+pub const TILE_INDEX_MASK: u32 = 0x00ff_ffff;
+pub const TILE_FLIP_H: u32 = 1 << 29;
+pub const TILE_FLIP_V: u32 = 1 << 30;
+pub const TILE_ROT_90: u32 = 1 << 31;
+
+pub type LayerId = String;
+pub type FrameId = String;
+pub type CelId = String;
+pub type CelStore<P = Vec<u8>> = BTreeMap<CelId, P>;
+pub type TilemapStore = BTreeMap<CelId, Vec<u32>>;
+pub type TilePixelStore<P = Vec<u8>> = BTreeMap<CelId, P>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Project<P = Vec<u8>> {
+    pub manifest: ProjectManifest,
+    pub cel_store: CelStore<P>,
+    pub tilemap_store: TilemapStore,
+    pub tile_pixel_store: TilePixelStore<P>,
+}
+
+impl<P> Project<P> {
+    pub fn from_cels(manifest: ProjectManifest, cel_store: CelStore<P>) -> Self {
+        Self {
+            manifest,
+            cel_store,
+            tilemap_store: Default::default(),
+            tile_pixel_store: Default::default(),
+        }
+    }
+}
+
+impl Project<&[u8]> {
+    pub fn into_owned(self) -> Project {
+        Project {
+            manifest: self.manifest,
+            cel_store: self
+                .cel_store
+                .into_iter()
+                .map(|(id, bytes)| (id, bytes.to_vec()))
+                .collect(),
+            tilemap_store: self.tilemap_store,
+            tile_pixel_store: self
+                .tile_pixel_store
+                .into_iter()
+                .map(|(id, bytes)| (id, bytes.to_vec()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectManifest {
+    pub format: String,
+    pub version: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub active_frame: usize,
+    pub active_layer: usize,
+    pub palette: Vec<String>,
+    pub palette_variants: Vec<PaletteVariant>,
+    pub layers: Vec<Layer>,
+    pub frames: Vec<Frame>,
+    pub tags: Vec<AnimationTag>,
+    pub metadata: GameMetadata,
+    pub tile_config: TileConfig,
+    /// Runtime projection of the normal channel for exporters.
+    #[serde(skip)]
+    pub normal_map: NormalMapData,
+    pub export_profiles: Vec<ExportProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tilesets: Vec<Tileset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outfit_presets: Vec<OutfitPreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_brushes: Vec<CustomBrush>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub material_maps: Option<MaterialMapsData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_track: Option<AudioTrackRef>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Add,
+    Darken,
+    Lighten,
+    SoftLight,
+    ColorDodge,
+    ColorBurn,
+    Color,
+    Luminosity,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LayerKind {
+    #[default]
+    Raster,
+    Group,
+    Reference,
+    Tilemap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GroupMode {
+    Normal,
+    Slot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OutlineMode {
+    Solid,
+    SelOut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum LiveLayerFx {
+    Outline {
+        id: String,
+        enabled: bool,
+        mode: OutlineMode,
+        connectivity: u8,
+        inner: bool,
+        thickness: u8,
+        color: String,
+    },
+    DropShadow {
+        id: String,
+        enabled: bool,
+        offset_x: i8,
+        offset_y: i8,
+        color: String,
+        opacity: u8,
+    },
+    ColorOverlay {
+        id: String,
+        enabled: bool,
+        color: String,
+        opacity: u8,
+    },
+}
+
+impl LiveLayerFx {
+    fn valid_parameters(&self) -> bool {
+        match *self {
+            Self::Outline {
+                connectivity,
+                thickness,
+                ..
+            } => matches!(connectivity, 4 | 8) && matches!(thickness, 1 | 2),
+            Self::DropShadow {
+                offset_x,
+                offset_y,
+                opacity,
+                ..
+            } => (-16..=16).contains(&offset_x) && (-16..=16).contains(&offset_y) && opacity <= 100,
+            Self::ColorOverlay { opacity, .. } => opacity <= 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceImage {
+    pub path: String,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub x: f64,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub y: f64,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub scale: f64,
+    pub opacity: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Layer {
+    pub id: LayerId,
+    pub name: String,
+    pub kind: LayerKind,
+    pub parent_id: Option<LayerId>,
+    pub visible: bool,
+    pub opacity: u8,
+    pub locked: bool,
+    pub alpha_lock: bool,
+    pub blend_mode: BlendMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ref_image: Option<ReferenceImage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clipping_mask: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_mode: Option<GroupMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tileset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height_bias: Option<i8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_fx: Vec<LiveLayerFx>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameEvent {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Frame {
+    pub id: FrameId,
+    pub duration_ms: u32,
+    pub cels: BTreeMap<LayerId, CelId>,
+    pub events: Vec<FrameEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnimationDirection {
+    Forward,
+    Reverse,
+    Pingpong,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimationTag {
+    pub id: String,
+    pub name: String,
+    pub from: usize,
+    pub to: usize,
+    pub direction: AnimationDirection,
+    #[serde(rename = "loop")]
+    pub r#loop: bool,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaletteVariant {
+    pub id: String,
+    pub name: String,
+    pub colors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rect {
+    #[serde(deserialize_with = "deserialize_number")]
+    pub x: f64,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub y: f64,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub w: f64,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub h: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pivot {
+    #[serde(deserialize_with = "deserialize_number")]
+    pub x: f64,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub y: f64,
+    pub normalized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Slice9 {
+    pub l: u32,
+    pub r: u32,
+    pub t: u32,
+    pub b: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BoxKind {
+    Hitbox,
+    Hurtbox,
+    Collider,
+    Trigger,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetadataBox {
+    pub id: String,
+    pub kind: BoxKind,
+    pub name: String,
+    pub from_frame: usize,
+    pub to_frame: usize,
+    pub rect: Rect,
+    #[serde(deserialize_with = "deserialize_props")]
+    pub props: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocketKeyframe {
+    #[serde(deserialize_with = "deserialize_number")]
+    pub x: f64,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub y: f64,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub angle: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Socket {
+    pub id: String,
+    pub name: String,
+    pub keyframes: BTreeMap<usize, SocketKeyframe>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttachmentZOrder {
+    Front,
+    Back,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocketAttachment {
+    pub socket_id: String,
+    pub source_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub anchor_x: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub anchor_y: Option<f64>,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub offset_x: f64,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub offset_y: f64,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub angle_offset: f64,
+    pub z_order: AttachmentZOrder,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameMetadata {
+    pub pivot: Pivot,
+    pub slice9: Option<Slice9>,
+    pub boxes: Vec<MetadataBox>,
+    pub sockets: Vec<Socket>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frame_pivots: BTreeMap<usize, Pivot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub socket_attachments: Vec<SocketAttachment>,
+}
+
+impl Default for GameMetadata {
+    fn default() -> Self {
+        Self {
+            pivot: Pivot {
+                x: 0.5,
+                y: 1.0,
+                normalized: true,
+            },
+            slice9: None,
+            boxes: Vec::new(),
+            sockets: Vec::new(),
+            frame_pivots: BTreeMap::new(),
+            socket_attachments: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoTileMode {
+    None,
+    Blob16,
+    Blob47,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GridKind {
+    Orthogonal,
+    Isometric,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TileConfig {
+    pub grid_w: u32,
+    pub grid_h: u32,
+    #[serde(default)]
+    pub show_grid: bool,
+    pub wrap_x: bool,
+    pub wrap_y: bool,
+    pub auto_tile_mode: AutoTileMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid_kind: Option<GridKind>,
+}
+
+impl Default for TileConfig {
+    fn default() -> Self {
+        Self {
+            grid_w: 16,
+            grid_h: 16,
+            show_grid: false,
+            wrap_x: false,
+            wrap_y: false,
+            auto_tile_mode: AutoTileMode::None,
+            grid_kind: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalMapData {
+    pub enabled: bool,
+    pub cels: BTreeMap<FrameId, CelId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MaterialCels {
+    pub normal: BTreeMap<FrameId, CelId>,
+    pub emission: BTreeMap<FrameId, CelId>,
+    pub specular: BTreeMap<FrameId, CelId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MaterialMapsData {
+    pub normal_enabled: bool,
+    pub emission_enabled: bool,
+    pub specular_enabled: bool,
+    pub cels: MaterialCels,
+}
+
+impl MaterialMapsData {
+    pub fn from_normal_map(normal: &NormalMapData) -> Self {
+        let mut materials = Self::default();
+        materials.set_normal_map(normal);
+        materials
+    }
+
+    pub fn set_normal_map(&mut self, normal: &NormalMapData) {
+        self.normal_enabled = normal.enabled;
+        self.cels.normal.clone_from(&normal.cels);
+    }
+
+    pub fn to_normal_map(&self) -> NormalMapData {
+        NormalMapData {
+            enabled: self.normal_enabled,
+            cels: self.cels.normal.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TileCollision {
+    #[default]
+    None,
+    Full,
+    SlopeL,
+    SlopeR,
+    CustomRect,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TileEntry {
+    pub index: u32,
+    pub cel_id: CelId,
+    #[serde(default)]
+    pub collision: TileCollision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collision_rect: Option<Rect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terrain_mask: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_props")]
+    pub props: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tileset {
+    pub id: String,
+    pub name: String,
+    pub tile_w: u32,
+    pub tile_h: u32,
+    pub auto_tile_mode: AutoTileMode,
+    pub tiles: Vec<TileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutfitPreset {
+    pub id: String,
+    pub name: String,
+    pub active_items: BTreeMap<LayerId, Option<LayerId>>,
+    pub variant_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BrushTintMode {
+    Original,
+    FgTint,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomBrush {
+    pub id: String,
+    pub name: String,
+    pub w: u32,
+    pub h: u32,
+    pub cel_id: CelId,
+    pub tint_mode: BrushTintMode,
+    pub spacing: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrackRef {
+    pub path: String,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub offset_ms: f64,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub volume: f64,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportTarget {
+    GodotSpriteframes,
+    GodotTileset,
+    #[serde(rename = "unity-2d")]
+    Unity2d,
+    UnrealPaper2d,
+    AsepriteJson,
+    TiledTsx,
+    PngSheet,
+    PngSequence,
+    Gif,
+    TiledTmx,
+    GodotTilemap,
+    LdtkJson,
+    Apng,
+    Webp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PackingLayout {
+    Grid,
+    StripH,
+    StripV,
+    Packed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LayerSplit {
+    Merged,
+    ByTopLevelLayer,
+    ByTag,
+    BySlotItem,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackingOptions {
+    pub layout: PackingLayout,
+    pub pot: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub square: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u32>,
+    pub trim: bool,
+    pub padding: u32,
+    pub extrude: u32,
+    pub dedup: bool,
+    pub layer_split: LayerSplit,
+    pub scale: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineOptions {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ppu: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub res_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportProfile {
+    pub id: String,
+    pub name: String,
+    pub target: ExportTarget,
+    pub output_dir: String,
+    pub base_name: String,
+    pub packing_options: PackingOptions,
+    pub engine_options: EngineOptions,
+    pub auto_sync_on_save: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "mode",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SmartSheetOptions {
+    Grid { cell_w: u32, cell_h: u32 },
+    AutoDetect,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroDef {
+    pub name: String,
+    pub steps: Vec<MacroStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum MacroStep {
+    Outline {
+        mode: OutlineMode,
+        connectivity: u8,
+        inner: bool,
+        thickness: u8,
+        color: String,
+    },
+    Cleanup {
+        max_island_size: u32,
+    },
+    AutoTrim {
+        margin: u32,
+    },
+    GenerateNormals {
+        bevel: u32,
+    },
+    SyncAllProfiles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkspaceAssetKind {
+    Pxp,
+    Aseprite,
+    Png,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkspaceSyncStatus {
+    Synced,
+    Stale,
+    Unconfigured,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceAsset {
+    pub path: String,
+    pub relative_path: String,
+    pub name: String,
+    pub kind: WorkspaceAssetKind,
+    pub modified_at_ms: u64,
+    pub sync_status: WorkspaceSyncStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_png: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BatchSyncStatus {
+    Synced,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSyncEntry {
+    pub path: String,
+    pub status: BatchSyncStatus,
+    pub files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSyncReport {
+    pub entries: Vec<BatchSyncEntry>,
+}
+
+// Read JSON decimal tokens directly to retain the same f64 value on disk and over IPC.
+fn parse_number<E: de::Error>(token: &str) -> Result<f64, E> {
+    token
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| E::custom("invalid JSON number"))
+}
+
+fn deserialize_number<'de, D: Deserializer<'de>>(decoder: D) -> Result<f64, D::Error> {
+    parse_number(Box::<RawValue>::deserialize(decoder)?.get())
+}
+
+fn deserialize_optional_number<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<f64>, D::Error> {
+    Option::<Box<RawValue>>::deserialize(decoder)?
+        .as_deref()
+        .map(|raw| parse_number(raw.get()))
+        .transpose()
+}
+
+fn deserialize_props<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> Result<BTreeMap<String, Value>, D::Error> {
+    let props = BTreeMap::<String, Box<RawValue>>::deserialize(decoder)?;
+    props
+        .into_iter()
+        .map(|(key, raw)| Ok((key, read_property(&raw, 128)?)))
+        .collect()
+}
+
+fn read_property<E: de::Error>(raw: &RawValue, remaining_depth: usize) -> Result<Value, E> {
+    if remaining_depth == 0 {
+        return Err(E::custom("property nesting limit exceeded"));
+    }
+    let token = raw.get();
+    let nested = |value| read_property(value, remaining_depth - 1);
+    match token.as_bytes().first() {
+        Some(b'[') => {
+            let items: Vec<&RawValue> = serde_json::from_str(token).map_err(E::custom)?;
+            items
+                .into_iter()
+                .map(nested)
+                .collect::<Result<_, _>>()
+                .map(Value::Array)
+        }
+        Some(b'{') => {
+            let fields: BTreeMap<String, &RawValue> =
+                serde_json::from_str(token).map_err(E::custom)?;
+            fields
+                .into_iter()
+                .map(|(key, value)| Ok((key, nested(value)?)))
+                .collect::<Result<_, _>>()
+                .map(Value::Object)
+        }
+        Some(b'-' | b'0'..=b'9') => {
+            if let Ok(integer) = token.parse::<i64>() {
+                Ok(Value::from(integer))
+            } else if let Ok(integer) = token.parse::<u64>() {
+                Ok(Value::from(integer))
+            } else {
+                Ok(Value::from(parse_number::<E>(token)?))
+            }
+        }
+        _ => serde_json::from_str(token).map_err(E::custom),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CelLocation {
+    Raster,
+    Normal,
+    Emission,
+    Specular,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BufferSize(pub u32, pub u32);
+
+impl BufferSize {
+    pub fn area(self) -> usize {
+        self.0 as usize * self.1 as usize
+    }
+
+    pub fn bytes(self) -> usize {
+        self.area() * 4
+    }
+
+    fn is_raster_size(self) -> bool {
+        (1..=MAX_SIDE).contains(&self.0) && (1..=MAX_SIDE).contains(&self.1)
+    }
+}
+
+pub(crate) struct TilemapLayout<'a> {
+    pub size: BufferSize,
+    tilesets: BTreeSet<&'a str>,
+}
+
+#[derive(Default)]
+pub(crate) struct BufferLayout<'a> {
+    pub cels: BTreeMap<&'a str, (BufferSize, CelLocation)>,
+    pub tilemaps: BTreeMap<&'a str, TilemapLayout<'a>>,
+    pub tile_pixels: BTreeMap<&'a str, BufferSize>,
+    tile_indices: BTreeMap<&'a str, BTreeSet<u32>>,
+}
+
+impl<'a> BufferLayout<'a> {
+    fn add_cel(
+        &mut self,
+        id: &'a str,
+        size: BufferSize,
+        location: CelLocation,
+    ) -> Result<(), &'static str> {
+        if !valid_storage_id(id) {
+            return Err("Cel ID 无效。");
+        }
+        // Affinity order is raster/brush, normal, emission, specular. Linked IDs share one file.
+        let (previous, _) = self.cels.entry(id).or_insert((size, location));
+        if *previous != size {
+            return Err("共享 Cel 的像素尺寸不一致。");
+        }
+        Ok(())
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.cels
+            .values()
+            .map(|(size, _)| size.bytes())
+            .sum::<usize>()
+            + self
+                .tilemaps
+                .values()
+                .map(|tilemap| tilemap.size.bytes())
+                .sum::<usize>()
+            + self
+                .tile_pixels
+                .values()
+                .map(|size| size.bytes())
+                .sum::<usize>()
+    }
+
+    pub fn validate_tilemap(&self, id: &str, cells: &[u32]) -> Result<(), &'static str> {
+        let tilemap = &self.tilemaps[id];
+        if cells.len() != tilemap.size.area() {
+            return Err("瓦片地图缓冲尺寸与网格不符。");
+        }
+        let indices: Vec<_> = tilemap
+            .tilesets
+            .iter()
+            .map(|tileset| &self.tile_indices[tileset])
+            .collect();
+        let allowed_bits = TILE_INDEX_MASK | TILE_FLIP_H | TILE_FLIP_V | TILE_ROT_90;
+        if cells.iter().any(|&cell| {
+            let index = cell & TILE_INDEX_MASK;
+            cell & !allowed_bits != 0
+                || (index != 0 && indices.iter().any(|set| !set.contains(&index)))
+        }) {
+            return Err("瓦片地图含无效的瓦片索引或标志位。");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn valid_storage_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+pub(crate) fn validate_size(
+    width: u32,
+    height: u32,
+    layers: usize,
+    frames: usize,
+) -> Result<(), &'static str> {
+    if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
+        return Err("画布宽高须在 1 到 1024 像素之间。");
+    }
+    if !(1..=MAX_LAYERS).contains(&layers) || !(1..=MAX_FRAMES).contains(&frames) {
+        return Err("每个工程须有 1 到 64 个图层和 1 到 512 帧。");
+    }
+    Ok(())
+}
+
+impl ProjectManifest {
+    pub fn cel_byte_len(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+
+    pub fn effective_material_maps(&self) -> Cow<'_, MaterialMapsData> {
+        match &self.material_maps {
+            Some(maps) => Cow::Borrowed(maps),
+            None => Cow::Owned(MaterialMapsData::from_normal_map(&self.normal_map)),
+        }
+    }
+
+    pub fn set_material_maps(&mut self, maps: MaterialMapsData) {
+        self.normal_map = maps.to_normal_map();
+        self.material_maps = Some(maps);
+    }
+
+    pub(crate) fn with_material_maps(mut self) -> Self {
+        let maps = self
+            .material_maps
+            .take()
+            .unwrap_or_else(|| MaterialMapsData::from_normal_map(&self.normal_map));
+        self.set_material_maps(maps);
+        self
+    }
+
+    pub(crate) fn validated_cels(&self) -> Result<BTreeMap<&str, CelLocation>, &'static str> {
+        Ok(self
+            .validated_buffers()?
+            .cels
+            .into_iter()
+            .map(|(id, (_, location))| (id, location))
+            .collect())
+    }
+
+    pub(crate) fn validated_buffers(&self) -> Result<BufferLayout<'_>, &'static str> {
+        if self.format != PROJECT_FORMAT || self.version != PROJECT_VERSION {
+            return Err("无法识别此工程版本。");
+        }
+        let has_tilemap = self
+            .layers
+            .iter()
+            .any(|layer| layer.kind == LayerKind::Tilemap);
+        let material_cels = self.material_maps.as_ref().map(|maps| &maps.cels);
+        let normal_cels = material_cels.map_or(&self.normal_map.cels, |cels| &cels.normal);
+        let needs_canvas_rgba = self
+            .layers
+            .iter()
+            .any(|layer| layer.kind == LayerKind::Raster)
+            || self
+                .material_maps
+                .as_ref()
+                .map_or(self.normal_map.enabled, |maps| {
+                    maps.normal_enabled
+                        || maps.emission_enabled
+                        || maps.specular_enabled
+                        || !maps.cels.emission.is_empty()
+                        || !maps.cels.specular.is_empty()
+                })
+            || !normal_cels.is_empty();
+        if !has_tilemap || needs_canvas_rgba {
+            validate_size(
+                self.width,
+                self.height,
+                self.layers.len(),
+                self.frames.len(),
+            )?;
+        } else if self.width == 0 || self.height == 0 {
+            return Err("瓦片地图画布宽高须大于 0。");
+        } else if !(1..=MAX_LAYERS).contains(&self.layers.len())
+            || !(1..=MAX_FRAMES).contains(&self.frames.len())
+        {
+            return Err("每个工程须有 1 到 64 个图层和 1 到 512 帧。");
+        }
+        if self.fps == 0
+            || self.active_frame >= self.frames.len()
+            || self.active_layer >= self.layers.len()
+        {
+            return Err("帧率或当前图层、帧索引无效。");
+        }
+
+        let mut layout = BufferLayout::default();
+        let tilesets = self.validate_tilesets(&mut layout)?;
+        let mut layers = BTreeMap::new();
+        let mut tile_layers = BTreeMap::new();
+        for layer in &self.layers {
+            if layer.id.is_empty()
+                || layer.opacity > 100
+                || layers.insert(layer.id.as_str(), layer).is_some()
+            {
+                return Err("图层 ID 或不透明度无效。");
+            }
+            if layer.height_bias.is_some_and(|h| !(-16..=16).contains(&h))
+                || layer.live_fx.iter().any(|fx| !fx.valid_parameters())
+            {
+                return Err("图层的高度偏差或实时特效参数无效。");
+            }
+            if layer.kind == LayerKind::Tilemap {
+                let tileset = layer
+                    .tileset_id
+                    .as_deref()
+                    .and_then(|id| tilesets.get(id))
+                    .ok_or("瓦片地图图层必须关联现有瓦片集。")?;
+                let size = BufferSize(
+                    self.width.div_ceil(tileset.tile_w),
+                    self.height.div_ceil(tileset.tile_h),
+                );
+                if size.0 > MAX_TILEMAP_SIDE || size.1 > MAX_TILEMAP_SIDE {
+                    return Err("瓦片地图网格宽高最多为 256 格。");
+                }
+                tile_layers.insert(layer.id.as_str(), (tileset.id.as_str(), size));
+            }
+            if let Some(image) = &layer.ref_image {
+                if !image.x.is_finite()
+                    || !image.y.is_finite()
+                    || !image.scale.is_finite()
+                    || image.scale <= 0.0
+                    || image.opacity > 100
+                {
+                    return Err("参考图层的位置、缩放或不透明度无效。");
+                }
+            }
+        }
+        for layer in &self.layers {
+            let mut node = layer;
+            let mut depth = 0;
+            while let Some(parent_id) = &node.parent_id {
+                depth += 1;
+                let Some(parent) = layers.get(parent_id.as_str()) else {
+                    return Err("图层组不存在。");
+                };
+                if parent.kind != LayerKind::Group || depth >= self.layers.len() {
+                    return Err("图层组关系无效。");
+                }
+                node = parent;
+            }
+        }
+
+        let mut frames = BTreeSet::new();
+        let canvas = BufferSize(self.width, self.height);
+        for frame in &self.frames {
+            if frame.id.is_empty()
+                || !frames.insert(frame.id.as_str())
+                || !(10..=10000).contains(&frame.duration_ms)
+            {
+                return Err("帧 ID 或时长无效。");
+            }
+            for (layer_id, cel_id) in &frame.cels {
+                match layers.get(layer_id.as_str()).map(|layer| layer.kind) {
+                    Some(LayerKind::Raster) => {
+                        layout.add_cel(cel_id, canvas, CelLocation::Raster)?
+                    }
+                    Some(LayerKind::Tilemap) => {
+                        if !valid_storage_id(cel_id) {
+                            return Err("瓦片地图 Cel ID 无效。");
+                        }
+                        let (tileset, size) = tile_layers[layer_id.as_str()];
+                        let reference =
+                            layout
+                                .tilemaps
+                                .entry(cel_id)
+                                .or_insert_with(|| TilemapLayout {
+                                    size,
+                                    tilesets: BTreeSet::new(),
+                                });
+                        if reference.size != size {
+                            return Err("共享瓦片地图 Cel 的网格尺寸不一致。");
+                        }
+                        reference.tilesets.insert(tileset);
+                    }
+                    _ => return Err("Cel 必须关联现有的光栅图层或瓦片地图图层。"),
+                }
+            }
+        }
+        self.validate_brushes(&mut layout)?;
+        let candidates = [
+            (CelLocation::Normal, Some(normal_cels)),
+            (
+                CelLocation::Emission,
+                material_cels.map(|cels| &cels.emission),
+            ),
+            (
+                CelLocation::Specular,
+                material_cels.map(|cels| &cels.specular),
+            ),
+        ];
+        for (location, cels) in candidates {
+            for (frame_id, cel_id) in cels.into_iter().flatten() {
+                if !frames.contains(frame_id.as_str()) {
+                    return Err(if location == CelLocation::Normal {
+                        "法线 Cel 关联了不存在的帧。"
+                    } else {
+                        "材质 Cel 关联了不存在的帧。"
+                    });
+                }
+                layout.add_cel(cel_id, canvas, location)?;
+            }
+        }
+        let total_pixels = layout
+            .cels
+            .values()
+            .map(|(size, _)| size.area() as u64)
+            .sum::<u64>()
+            + layout
+                .tilemaps
+                .values()
+                .map(|layout| layout.size.area() as u64)
+                .sum::<u64>()
+            + layout
+                .tile_pixels
+                .values()
+                .map(|size| size.area() as u64)
+                .sum::<u64>();
+        if total_pixels > MAX_UNIQUE_CEL_PIXELS as u64 {
+            return Err("工程去重后的总像素数超出上限。");
+        }
+
+        self.validate_metadata()?;
+        Ok(layout)
+    }
+
+    fn validate_tilesets<'a>(
+        &'a self,
+        layout: &mut BufferLayout<'a>,
+    ) -> Result<BTreeMap<&'a str, &'a Tileset>, &'static str> {
+        let mut tilesets = BTreeMap::new();
+        for tileset in &self.tilesets {
+            let size = BufferSize(tileset.tile_w, tileset.tile_h);
+            if tileset.id.is_empty()
+                || !size.is_raster_size()
+                || tilesets.insert(tileset.id.as_str(), tileset).is_some()
+            {
+                return Err("瓦片集 ID 或瓦片尺寸无效。");
+            }
+            let mut indices = BTreeSet::new();
+            for tile in &tileset.tiles {
+                if !(1..=65535).contains(&tile.index)
+                    || !indices.insert(tile.index)
+                    || !valid_storage_id(&tile.cel_id)
+                {
+                    return Err("瓦片索引或像素 Cel ID 无效。");
+                }
+                if tile
+                    .collision_rect
+                    .is_some_and(|r| ![r.x, r.y, r.w, r.h].into_iter().all(f64::is_finite))
+                {
+                    return Err("瓦片碰撞矩形无效。");
+                }
+                let previous = layout.tile_pixels.entry(&tile.cel_id).or_insert(size);
+                if *previous != size {
+                    return Err("共享瓦片像素的尺寸不一致。");
+                }
+            }
+            layout.tile_indices.insert(tileset.id.as_str(), indices);
+        }
+        Ok(tilesets)
+    }
+
+    fn validate_brushes<'a>(&'a self, layout: &mut BufferLayout<'a>) -> Result<(), &'static str> {
+        if self.custom_brushes.len() > MAX_CUSTOM_BRUSHES {
+            return Err("工程最多包含 16 个自定义笔刷。");
+        }
+        let mut ids = BTreeSet::new();
+        for brush in &self.custom_brushes {
+            let size = BufferSize(brush.w, brush.h);
+            if brush.id.is_empty()
+                || !ids.insert(brush.id.as_str())
+                || !size.is_raster_size()
+                || !(1..=64).contains(&brush.spacing)
+            {
+                return Err("自定义笔刷的 ID、尺寸或间距无效。");
+            }
+            layout.add_cel(&brush.cel_id, size, CelLocation::Raster)?;
+        }
+        Ok(())
+    }
+
+    fn validate_metadata(&self) -> Result<(), &'static str> {
+        let metadata = &self.metadata;
+        let frame_count = self.frames.len();
+        let valid_span = |from, to| from <= to && to < frame_count;
+        if self.tags.iter().any(|tag| !valid_span(tag.from, tag.to))
+            || metadata
+                .boxes
+                .iter()
+                .any(|b| !valid_span(b.from_frame, b.to_frame))
+            || metadata
+                .sockets
+                .iter()
+                .any(|socket| socket.keyframes.keys().any(|&frame| frame >= frame_count))
+            || metadata
+                .frame_pivots
+                .keys()
+                .any(|&frame| frame >= frame_count)
+        {
+            return Err("动画标签、判定框或挂点的帧索引无效。");
+        }
+        if ![metadata.pivot.x, metadata.pivot.y]
+            .into_iter()
+            .all(f64::is_finite)
+            || metadata.boxes.iter().any(|b| {
+                ![b.rect.x, b.rect.y, b.rect.w, b.rect.h]
+                    .into_iter()
+                    .all(f64::is_finite)
+            })
+            || metadata
+                .sockets
+                .iter()
+                .flat_map(|socket| socket.keyframes.values())
+                .any(|key| ![key.x, key.y, key.angle].into_iter().all(f64::is_finite))
+            || metadata
+                .frame_pivots
+                .values()
+                .any(|p| !p.x.is_finite() || !p.y.is_finite())
+            || metadata.socket_attachments.iter().any(|attachment| {
+                attachment.source_path.is_empty()
+                    || !metadata
+                        .sockets
+                        .iter()
+                        .any(|socket| socket.id == attachment.socket_id)
+                    || ![
+                        attachment.offset_x,
+                        attachment.offset_y,
+                        attachment.angle_offset,
+                    ]
+                    .into_iter()
+                    .all(f64::is_finite)
+                    || attachment.anchor_x.is_some_and(|value| !value.is_finite())
+                    || attachment.anchor_y.is_some_and(|value| !value.is_finite())
+            })
+            || self.audio_track.as_ref().is_some_and(|track| {
+                track.path.is_empty()
+                    || !track.offset_ms.is_finite()
+                    || !(0.0..=1.0).contains(&track.volume)
+            })
+            || self.export_profiles.iter().any(|profile| {
+                profile
+                    .engine_options
+                    .ppu
+                    .is_some_and(|ppu| !ppu.is_finite())
+            })
+        {
+            return Err("游戏元数据或导出参数含无效的数值。");
+        }
+        Ok(())
+    }
+}
