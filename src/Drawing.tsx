@@ -871,11 +871,11 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
           <Suspense fallback={null}><LazyMetadataOverlay {...props.overlay} metadata={doc.metadata} width={width} height={height}
             zoom={zoom} frameIndex={props.frame} frameCount={doc.frames.length} active={tool === "metadata" && !space && !floating} /></Suspense>}
         {(symmetry.mode === "horizontal" || symmetry.mode === "both") &&
-          <button type="button" className="symmetry-axis axis-x" data-canvas-handle="axisX" title="拖动水平对称轴"
-            aria-label="水平对称轴" tabIndex={-1} style={{ left: (symmetry.axisX ?? width / 2) * zoom }} />}
+          <button type="button" className="symmetry-axis axis-x" data-canvas-handle="axisX" title={label("拖动水平对称轴", "Drag horizontal symmetry axis")}
+            aria-label={label("水平对称轴", "Horizontal symmetry axis")} tabIndex={-1} style={{ left: (symmetry.axisX ?? width / 2) * zoom }} />}
         {(symmetry.mode === "vertical" || symmetry.mode === "both") &&
-          <button type="button" className="symmetry-axis axis-y" data-canvas-handle="axisY" title="拖动垂直对称轴"
-            aria-label="垂直对称轴" tabIndex={-1} style={{ top: (symmetry.axisY ?? height / 2) * zoom }} />}
+          <button type="button" className="symmetry-axis axis-y" data-canvas-handle="axisY" title={label("拖动垂直对称轴", "Drag vertical symmetry axis")}
+            aria-label={label("垂直对称轴", "Vertical symmetry axis")} tabIndex={-1} style={{ top: (symmetry.axisY ?? height / 2) * zoom }} />}
         {radial && <button type="button" className="canvas-dot" data-canvas-handle="center" tabIndex={-1}
           aria-label={label("径向对称中心", "Radial symmetry center")} style={{ left: center.x * zoom, top: center.y * zoom }} />}
         {curvePoints.map(({ x, y }, index) => <button key={index} type="button" className="canvas-dot"
@@ -889,7 +889,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         {floatStyle && <div className="floating-frame" style={floatStyle} data-canvas-handle="move">
           {["nw", "ne", "sw", "se", "rotate", "shear-n", "shear-s", "shear-w", "shear-e"].map((corner) =>
             <button key={corner} type="button" className={"transform-handle " + corner} data-canvas-handle={corner}
-              aria-label={corner === "rotate" ? "自由旋转手柄" : "缩放手柄 " + corner} tabIndex={-1} />)}
+              aria-label={corner === "rotate" ? label("自由旋转手柄", "Free rotate handle") : label("缩放手柄 ", "Transform handle ") + corner} tabIndex={-1} />)}
         </div>}
       </div>
     </div>

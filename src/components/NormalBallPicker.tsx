@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
 import { FLAT_NORMAL_COLOR, normalBallPoint, normalBallRgb, normalRgbToHex } from "../core/normal/encoding";
+import { label } from "../ui";
 
 export type NormalBallPickerProps = {
   value: string;
@@ -76,8 +77,8 @@ export function NormalBallPicker({ value, onChange, invertY = false }: NormalBal
 
   return <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
     <div style={{ position: "relative", flex: "none" }}>
-      <canvas ref={canvas} width={size} height={size} tabIndex={0} aria-label="法线方向色盘"
-        title="拖动或用方向键选择法线方向"
+      <canvas ref={canvas} width={size} height={size} tabIndex={0} aria-label={label("法线方向色盘", "Normal direction wheel")}
+        title={label("拖动或用方向键选择法线方向", "Drag or use arrow keys to pick normal direction")}
         onPointerDown={start}
         onPointerMove={(event) => { if (pointer.current === event.pointerId) choose(event); }}
         onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end} onKeyDown={onKeyDown}
@@ -90,13 +91,13 @@ export function NormalBallPicker({ value, onChange, invertY = false }: NormalBal
       }} />
     </div>
     <div style={{ display: "grid", gap: 4, justifyItems: "start" }}>
-      <output className="mono" aria-label="画笔法线色" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+      <output className="mono" aria-label={label("画笔法线色", "Normal brush color")} style={{ display: "flex", alignItems: "center", gap: 6 }}>
         <span aria-hidden="true" style={{
           width: 16, height: 16, borderRadius: 3, background: value, border: "1px solid var(--rule)",
         }} />
         {value}
       </output>
-      <button type="button" onClick={() => onChange(FLAT_NORMAL_COLOR)} title="重置为 #8080FF">重置平面法线</button>
+      <button type="button" onClick={() => onChange(FLAT_NORMAL_COLOR)} title={label("重置为 #8080FF", "Reset to #8080FF")}>{label("重置平面法线", "Reset flat normal")}</button>
     </div>
   </div>;
 }

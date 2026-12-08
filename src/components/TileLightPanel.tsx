@@ -22,6 +22,7 @@ import { addTilesetAsset } from "../core/tiles/tilesetOps";
 import type { TileGridPlacement } from "../core/tiles/wrap";
 import { MAX_SIDE } from "../core/types";
 import type { AutoTileMode, PixelDocument, Pixels, TileConfig } from "../core/types";
+import { label as uiLabel } from "../ui";
 import { AutoTileSandbox } from "./AutoTileSandbox";
 import { NormalBallPicker } from "./NormalBallPicker";
 import { TilemapPalette } from "./TilemapPalette";
@@ -129,10 +130,10 @@ const wrapModes = [
 ] as const;
 
 const gridFields = [
-  { key: "offsetX", label: "偏移 X", min: -MAX_SIDE },
-  { key: "offsetY", label: "偏移 Y", min: -MAX_SIDE },
-  { key: "spacingX", label: "间距 X", min: 0 },
-  { key: "spacingY", label: "间距 Y", min: 0 },
+  { key: "offsetX", label: ["偏移 X", "Offset X"] as const, min: -MAX_SIDE },
+  { key: "offsetY", label: ["偏移 Y", "Offset Y"] as const, min: -MAX_SIDE },
+  { key: "spacingX", label: ["间距 X", "Spacing X"] as const, min: 0 },
+  { key: "spacingY", label: ["间距 Y", "Spacing Y"] as const, min: 0 },
 ] as const;
 
 export function TileWorkshopPanel({
@@ -155,7 +156,7 @@ export function TileWorkshopPanel({
     try {
       const next = convertRasterLayerToTilemap(nativeTiles.doc, activeLayer.id, tileConfig.gridW, tileConfig.gridH, dedupTransforms);
       if (next !== nativeTiles.doc) {
-        nativeTiles.onDocumentChange(next, "转换栅格层为瓦片地图");
+        nativeTiles.onDocumentChange(next, uiLabel("转换栅格层为瓦片地图", "Convert raster layer to tilemap"));
         nativeTiles.onViewChange({ tilesetId: next.tilesets?.at(-1)?.id ?? null, stamp: null, mode: "stamp" });
       }
       setError("");
@@ -167,7 +168,7 @@ export function TileWorkshopPanel({
     if (!nativeTiles || mode === "none" || !atlasLayout) return;
     try {
       const asset = extractTerrainTilesetFromAtlas(pixels, width, height, tileConfig.gridW, tileConfig.gridH, mode);
-      nativeTiles.onDocumentChange(addTilesetAsset(nativeTiles.doc, asset.tileset, asset.tilePixelStore), "导入地形瓦片集");
+      nativeTiles.onDocumentChange(addTilesetAsset(nativeTiles.doc, asset.tileset, asset.tilePixelStore), uiLabel("导入地形瓦片集", "Import terrain tileset"));
       nativeTiles.onViewChange({ tilesetId: asset.tileset.id, stamp: null, mode: "stamp" });
       setError("");
     } catch (cause) {
@@ -177,62 +178,62 @@ export function TileWorkshopPanel({
 
   return <>
     {nativeTiles && <TilemapPalette {...nativeTiles} />}
-    <Card icon={<Grid2X2 aria-hidden="true" />} title="平铺与瓦片网格">
-      <div style={row} role="group" aria-label="无缝平铺轴">
+    <Card icon={<Grid2X2 aria-hidden="true" />} title={uiLabel("平铺与瓦片网格", "Tiling & Tile Grid")}>
+      <div style={row} role="group" aria-label={uiLabel("无缝平铺轴", "Seamless tiling axes")}>
         {wrapModes.map(({ label, x, y }) => {
           const pressed = tileConfig.wrapX === x && tileConfig.wrapY === y;
           return <button type="button" key={label} aria-pressed={pressed}
             onClick={() => updateTile({ wrapX: !pressed && x, wrapY: !pressed && y })}>{label}</button>;
         })}
       </div>
-      <Slider label="副本透明度" value={view.wrapOpacity} min={0} max={1} step={0.05}
+      <Slider label={uiLabel("副本透明度", "Ghost opacity")} value={view.wrapOpacity} min={0} max={1} step={0.05}
         text={percent(view.wrapOpacity)} onChange={(wrapOpacity) => updateView({ wrapOpacity })} />
       <div style={row}>
-        <Check label="显示瓦片网格" checked={tileConfig.showGrid} onChange={(showGrid) => updateTile({ showGrid })} />
+        <Check label={uiLabel("显示瓦片网格", "Show tile grid")} checked={tileConfig.showGrid} onChange={(showGrid) => updateTile({ showGrid })} />
         {[8, 16, 32].map((size) => <button type="button" key={size}
-          aria-label={size + "×" + size + " 瓦片"}
+          aria-label={uiLabel(size + "×" + size + " 瓦片", `${size}×${size} tile`)}
           aria-pressed={tileConfig.gridW === size && tileConfig.gridH === size}
           onClick={() => updateTile({ gridW: size, gridH: size })}>{size}</button>)}
       </div>
       <div style={columns}>
-        <NumberField label="宽" value={tileConfig.gridW} min={1} max={MAX_SIDE} onChange={(gridW) => updateTile({ gridW })} />
-        <NumberField label="高" value={tileConfig.gridH} min={1} max={MAX_SIDE} onChange={(gridH) => updateTile({ gridH })} />
+        <NumberField label={uiLabel("宽", "W")} value={tileConfig.gridW} min={1} max={MAX_SIDE} onChange={(gridW) => updateTile({ gridW })} />
+        <NumberField label={uiLabel("高", "H")} value={tileConfig.gridH} min={1} max={MAX_SIDE} onChange={(gridH) => updateTile({ gridH })} />
       </div>
       {nativeTiles && activeLayer?.kind === "raster" && <div style={row}>
         <button type="button" disabled={isLayerEffectivelyLocked(nativeTiles.doc.layers, nativeTiles.doc.activeLayer)}
-          onClick={convertLayer}>转换当前栅格层</button>
-        <Check label="识别翻转和旋转" checked={dedupTransforms} onChange={setDedupTransforms} />
+          onClick={convertLayer}>{uiLabel("转换当前栅格层", "Convert raster layer")}</button>
+        <Check label={uiLabel("识别翻转和旋转", "Deduplicate flips & rotations")} checked={dedupTransforms} onChange={setDedupTransforms} />
       </div>}
       {error && <div role="alert">{error}</div>}
       {tileConfig.showGrid && <details>
-        <summary>网格偏移与间距</summary>
+        <summary>{uiLabel("网格偏移与间距", "Grid offset & spacing")}</summary>
         <div style={{ ...columns, marginTop: 5 }}>
-          {gridFields.map(({ key, label, min }) => <NumberField key={key} label={label}
+          {gridFields.map(({ key, label, min }) => <NumberField key={key} label={uiLabel(label[0], label[1])}
             value={view.gridPlacement[key]} min={min} max={MAX_SIDE}
             onChange={(value) => updateView({ gridPlacement: { ...view.gridPlacement, [key]: value } })} />)}
         </div>
       </details>}
     </Card>
 
-    <Card icon={<Layers3 aria-hidden="true" />} title="Auto-Tile 沙盒">
+    <Card icon={<Layers3 aria-hidden="true" />} title={uiLabel("Auto-Tile 沙盒", "Auto-Tile Sandbox")}>
       <label style={row}>
-        模式
+        {uiLabel("模式", "Mode")}
         <select value={mode} style={inputStyle} onChange={(event) => updateTile({
           autoTileMode: event.target.value as AutoTileMode,
         })}>
-          <option value="none">无</option>
-          <option value="blob16">16 格 · 4-bit</option>
-          <option value="blob47">47 格 · 3×3 Minimal</option>
+          <option value="none">{uiLabel("无", "None")}</option>
+          <option value="blob16">{uiLabel("16 格 · 4-bit", "16-tile · 4-bit")}</option>
+          <option value="blob47">{uiLabel("47 格 · 3×3 Minimal", "47-tile · 3×3 Minimal")}</option>
         </select>
       </label>
       {mode !== "none" && <>
         <div style={row}>
           <button className="secondary" type="button" disabled={!canCreateTemplate}
             onClick={() => onCreateTemplate(createAutoTileTemplate(mode, templateSize))}>
-            新建 {templateSize}×{templateSize} 模板
+            {uiLabel(`新建 ${templateSize}×${templateSize} 模板`, `New ${templateSize}×${templateSize} template`)}
           </button>
-          <Check label="显示引导" checked={view.showGuide} onChange={(showGuide) => updateView({ showGuide })} />
-          {nativeTiles && atlasLayout && <button type="button" onClick={importTerrainAtlas}>导入为地形瓦片集</button>}
+          <Check label={uiLabel("显示引导", "Show guides")} checked={view.showGuide} onChange={(showGuide) => updateView({ showGuide })} />
+          {nativeTiles && atlasLayout && <button type="button" onClick={importTerrainAtlas}>{uiLabel("导入为地形瓦片集", "Import as terrain tileset")}</button>}
         </div>
         <AutoTileSandbox mode={mode} pixels={pixels} width={width} height={height}
           tileWidth={tileConfig.gridW} tileHeight={tileConfig.gridH} />
@@ -253,47 +254,47 @@ function LegacyLightingPanel({
   const updateLight = (change: Partial<TileLightView["light"]>) => updateView({ light: { ...view.light, ...change } });
   const { generation, light } = view;
   const lighting = normalEnabled && view.previewLighting;
-  return <Card icon={<Sun aria-hidden="true" />} title="2D 法线与打光">
+  return <Card icon={<Sun aria-hidden="true" />} title={uiLabel("2D 法线与打光", "2D Normal & Lighting")}>
       <div style={row}>
-        <Check label="启用法线层" checked={normalEnabled} onChange={onNormalEnabledChange} />
-        <Check label="编辑法线" checked={normalEnabled && view.normalEditing} disabled={!normalEnabled}
+        <Check label={uiLabel("启用法线层", "Enable normal map")} checked={normalEnabled} onChange={onNormalEnabledChange} />
+        <Check label={uiLabel("编辑法线", "Edit normals")} checked={normalEnabled && view.normalEditing} disabled={!normalEnabled}
           onChange={(normalEditing) => updateView({ normalEditing })} />
       </div>
       {normalEnabled && <>
         <label style={row}>
-          轮廓
+          {uiLabel("轮廓", "Profile")}
           <select value={generation.profile} style={inputStyle}
             onChange={(event) => updateGeneration({ profile: event.target.value as NormalProfile })}>
-            <option value="smooth">平滑</option>
-            <option value="bevel">斜角</option>
-            <option value="pillow">鼓起</option>
+            <option value="smooth">{uiLabel("平滑", "Smooth")}</option>
+            <option value="bevel">{uiLabel("斜角", "Bevel")}</option>
+            <option value="pillow">{uiLabel("鼓起", "Pillow")}</option>
           </select>
         </label>
-        <Slider label="斜角宽度" value={generation.bevelWidth} min={1} max={16} step={1}
+        <Slider label={uiLabel("斜角宽度", "Bevel width")} value={generation.bevelWidth} min={1} max={16} step={1}
           text={generation.bevelWidth + " px"} onChange={(bevelWidth) => updateGeneration({ bevelWidth })} />
-        <Slider label="凹凸强度" value={generation.strength} min={0.1} max={2} step={0.1}
+        <Slider label={uiLabel("凹凸强度", "Bump strength")} value={generation.strength} min={0.1} max={2} step={0.1}
           text={generation.strength.toFixed(1)} onChange={(strength) => updateGeneration({ strength })} />
         <button type="button" className="secondary" disabled={pixels.length !== width * height * 4}
           onClick={() => onGenerateNormal(generateNormalMap(pixels, width, height, { ...generation, invertY: view.invertY }))}>
-          从剪影生成法线
+          {uiLabel("从剪影生成法线", "Generate from silhouette")}
         </button>
         {view.normalEditing && <NormalBallPicker value={view.normalColor} invertY={view.invertY}
           onChange={(normalColor) => updateView({ normalColor })} />}
       </>}
       <div style={row}>
-        <Check label="光照预览" checked={lighting} disabled={!normalEnabled}
+        <Check label={uiLabel("光照预览", "Lighting preview")} checked={lighting} disabled={!normalEnabled}
           onChange={(previewLighting) => updateView({ previewLighting })} />
-        <Check label="翻转 Y（DirectX）" checked={view.invertY} disabled={!normalEnabled}
+        <Check label={uiLabel("翻转 Y（DirectX）", "Invert Y (DirectX)")} checked={view.invertY} disabled={!normalEnabled}
           onChange={(invertY) => updateView({ invertY })} />
       </div>
       {lighting && <>
-        <Slider label="光源高度" value={light.lz} min={1} max={Math.max(32, width, height, light.lz)} step={1}
+        <Slider label={uiLabel("光源高度", "Light height")} value={light.lz} min={1} max={Math.max(32, width, height, light.lz)} step={1}
           text={light.lz + " px"} onChange={(lz) => updateLight({ lz })} />
-        <Slider label="环境光" value={light.ambient} min={0} max={1} step={0.01} text={percent(light.ambient)}
+        <Slider label={uiLabel("环境光", "Ambient")} value={light.ambient} min={0} max={1} step={0.01} text={percent(light.ambient)}
           onChange={(ambient) => updateLight({ ambient })} />
-        <Slider label="高光" value={light.specular} min={0} max={1} step={0.01} text={percent(light.specular)}
+        <Slider label={uiLabel("高光", "Specular")} value={light.specular} min={0} max={1} step={0.01} text={percent(light.specular)}
           onChange={(specular) => updateLight({ specular })} />
-        <label style={row}>光色
+        <label style={row}>{uiLabel("光色", "Light color")}
           <input type="color" value={normalRgbToHex(light.color)} onChange={(event) => {
             const rgb = parseInt(event.target.value.slice(1), 16);
             updateLight({ color: [rgb >> 16, (rgb >> 8) & 255, rgb & 255] });
@@ -337,12 +338,14 @@ export function createPbrLightingView(width: number, height: number): PbrLightin
 }
 
 const materialChannels = [
-  ["diffuse", "漫反射"], ["normal", "法线"], ["emission", "自发光"], ["specular", "高光"],
+  ["diffuse", "漫反射", "Diffuse"], ["normal", "法线", "Normal"], ["emission", "自发光", "Emission"], ["specular", "高光", "Specular"],
 ] as const;
-const scenery: ReadonlyArray<[PbrPreset, string]> = [
-  ["daylight", "白昼"], ["dungeonTorch", "地牢火把"], ["moonlight", "月夜"], ["cyberNeon", "赛博霓虹"],
+const scenery: ReadonlyArray<[PbrPreset, string, string]> = [
+  ["daylight", "白昼", "Daylight"], ["dungeonTorch", "地牢火把", "Dungeon torch"], ["moonlight", "月夜", "Moonlight"], ["cyberNeon", "赛博霓虹", "Cyber neon"],
 ];
-const specularNames: Record<SpecularPreset, string> = { metal: "金属", leather: "皮革", cloth: "布料", glass: "玻璃" };
+const specularNames: Record<SpecularPreset, readonly [string, string]> = {
+  metal: ["金属", "Metal"], leather: ["皮革", "Leather"], cloth: ["布料", "Cloth"], glass: ["玻璃", "Glass"],
+};
 
 function ColorField({ label, color, onChange }: { label: string; color: LightColor; onChange: (value: LightColor) => void }) {
   return <label style={row}>{label}
@@ -401,10 +404,10 @@ function LightingViewport({
       position: "relative", justifySelf: "center", width: Math.min(250, width * 6, 180 * width / height),
       maxWidth: "100%", aspectRatio: width + " / " + height, border: "1px solid var(--rule)", background: "var(--well)",
     }}>
-      <canvas ref={canvas} width={width} height={height} aria-label="材质光照预览"
+      <canvas ref={canvas} width={width} height={height} aria-label={uiLabel("材质光照预览", "Material lighting preview")}
         style={{ display: "block", width: "100%", height: "100%", imageRendering: "pixelated" }} />
-      {scene.points?.map((light, index) => <button key={index} type="button" title={"拖动点光源 " + (index + 1)}
-        aria-label={"点光源 " + (index + 1)} aria-pressed={selected === index}
+      {scene.points?.map((light, index) => <button key={index} type="button" title={uiLabel("拖动点光源 " + (index + 1), `Drag point light ${index + 1}`)}
+        aria-label={uiLabel("点光源 " + (index + 1), `Point light ${index + 1}`)} aria-pressed={selected === index}
         style={{
           position: "absolute", left: Math.min(100, Math.max(0, 100 * light.lx / width)) + "%",
           top: Math.min(100, Math.max(0, 100 * light.ly / height)) + "%", transform: "translate(-50%, -50%)",
@@ -463,46 +466,46 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
     }
   }
 
-  return <Card icon={<Sun aria-hidden="true" />} title="2D PBR 材质">
-    <div style={row} role="group" aria-label="材质通道">
-      {materialChannels.map(([id, title]) => <button key={id} type="button" aria-pressed={channel === id}
-        disabled={id !== "diffuse" && !canBake} onClick={() => updateView({ channel: id })}>{title}</button>)}
+  return <Card icon={<Sun aria-hidden="true" />} title={uiLabel("2D PBR 材质", "2D PBR Materials")}>
+    <div style={row} role="group" aria-label={uiLabel("材质通道", "Material channels")}>
+      {materialChannels.map(([id, zh, en]) => <button key={id} type="button" aria-pressed={channel === id}
+        disabled={id !== "diffuse" && !canBake} onClick={() => updateView({ channel: id })}>{uiLabel(zh, en)}</button>)}
     </div>
-    {material && <Check label="启用通道" checked={materialChannelEnabled(doc, material)} disabled={!canBake}
-      onChange={(value) => commit("切换材质通道", () => setMaterialChannelEnabled(doc, material, value))} />}
+    {material && <Check label={uiLabel("启用通道", "Enable channel")} checked={materialChannelEnabled(doc, material)} disabled={!canBake}
+      onChange={(value) => commit(uiLabel("切换材质通道", "Toggle material channel"), () => setMaterialChannelEnabled(doc, material, value))} />}
     {channel === "normal" && <>
-      <label style={row}>轮廓
+      <label style={row}>{uiLabel("轮廓", "Profile")}
         <select value={generation.profile} style={inputStyle}
           onChange={(event) => updateGeneration({ profile: event.target.value as NormalProfile })}>
-          <option value="smooth">平滑</option><option value="bevel">斜角</option><option value="pillow">鼓起</option>
+          <option value="smooth">{uiLabel("平滑", "Smooth")}</option><option value="bevel">{uiLabel("斜角", "Bevel")}</option><option value="pillow">{uiLabel("鼓起", "Pillow")}</option>
         </select>
       </label>
-      <Slider label="斜角宽度" value={generation.bevelWidth} min={1} max={16} step={1} text={generation.bevelWidth + " px"}
+      <Slider label={uiLabel("斜角宽度", "Bevel width")} value={generation.bevelWidth} min={1} max={16} step={1} text={generation.bevelWidth + " px"}
         onChange={(bevelWidth) => updateGeneration({ bevelWidth })} />
-      <Slider label="凹凸强度" value={generation.strength} min={0.1} max={2} step={0.1} text={generation.strength.toFixed(1)}
+      <Slider label={uiLabel("凹凸强度", "Bump strength")} value={generation.strength} min={0.1} max={2} step={0.1} text={generation.strength.toFixed(1)}
         onChange={(strength) => updateGeneration({ strength })} />
       {(layer?.kind === "raster" || layer?.kind === "tilemap" || layer?.kind === "group")
         && !isLayerEffectivelyLocked(doc.layers, doc.activeLayer) &&
-        <NumberField label="当前图层高度偏差" value={layer.heightBias ?? 0} min={-16} max={16}
-          onChange={(heightBias) => commit("图层高度偏差",
+        <NumberField label={uiLabel("当前图层高度偏差", "Layer height bias")} value={layer.heightBias ?? 0} min={-16} max={16}
+          onChange={(heightBias) => commit(uiLabel("图层高度偏差", "Layer height bias"),
             () => ({ ...doc, layers: doc.layers.map((item) => item === layer ? { ...layer, heightBias } : item) }))} />}
       <div style={row}>
-        <button type="button" disabled={!canBake} onClick={() => commit("生成当前帧法线",
-          () => generateFrameNormal(doc, doc.activeFrame, { ...generation, invertY: scene.invertY }))}>生成当前帧</button>
-        <button type="button" disabled={!canBake} onClick={() => commit("生成全帧法线",
-          () => generateAllFramesNormal(doc, { ...generation, invertY: scene.invertY }))}>生成全帧</button>
+        <button type="button" disabled={!canBake} onClick={() => commit(uiLabel("生成当前帧法线", "Generate frame normal"),
+          () => generateFrameNormal(doc, doc.activeFrame, { ...generation, invertY: scene.invertY }))}>{uiLabel("生成当前帧", "Current frame")}</button>
+        <button type="button" disabled={!canBake} onClick={() => commit(uiLabel("生成全帧法线", "Generate all frame normals"),
+          () => generateAllFramesNormal(doc, { ...generation, invertY: scene.invertY }))}>{uiLabel("生成全帧", "All frames")}</button>
       </div>
       <NormalBallPicker value={view.normalColor} invertY={scene.invertY} onChange={(normalColor) => updateView({ normalColor })} />
-      <Check label="翻转 Y（DirectX）" checked={scene.invertY ?? false} onChange={(invertY) => updateScene({ invertY })} />
+      <Check label={uiLabel("翻转 Y（DirectX）", "Invert Y (DirectX)")} checked={scene.invertY ?? false} onChange={(invertY) => updateScene({ invertY })} />
     </>}
     {channel === "emission" && <>
-      <label style={row}>画笔发光色
+      <label style={row}>{uiLabel("画笔发光色", "Emission brush color")}
         <input type="color" value={view.emissionColor} onChange={(event) => updateView({ emissionColor: event.target.value })} />
       </label>
-      <Slider label="发光强度" value={view.emissionStrength} min={0} max={1} step={0.01}
+      <Slider label={uiLabel("发光强度", "Emission strength")} value={view.emissionStrength} min={0} max={1} step={0.01}
         text={percent(view.emissionStrength)} onChange={(emissionStrength) => updateView({ emissionStrength })} />
-      {palette.length > 0 && <div style={row} role="group" aria-label="提取为自发光的调色板颜色">
-        {palette.map((color) => <button key={color} type="button" title={color} aria-label={"发光色 " + color}
+      {palette.length > 0 && <div style={row} role="group" aria-label={uiLabel("提取为自发光的调色板颜色", "Palette colors to extract as emission")}>
+        {palette.map((color) => <button key={color} type="button" title={color} aria-label={uiLabel("发光色 " + color, "Emission color " + color)}
           aria-pressed={selectedColors.includes(color)}
           style={{ width: 21, height: 21, background: color, borderColor: selectedColors.includes(color) ? "var(--accent)" : "var(--rule)",
             boxShadow: selectedColors.includes(color) ? "inset 0 0 0 2px var(--top)" : undefined }}
@@ -510,79 +513,79 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
             ? previous.filter((item) => item !== color) : [...previous, color])} />)}
       </div>}
       <button type="button" disabled={!canBake || emissionColors.length === 0}
-        onClick={() => commit("从调色板提取全帧自发光", () => extractEmissionByColors(doc, emissionColors))}>提取选中色到全帧</button>
+        onClick={() => commit(uiLabel("从调色板提取全帧自发光", "Extract emission from palette"), () => extractEmissionByColors(doc, emissionColors))}>{uiLabel("提取选中色到全帧", "Extract selected colors")}</button>
     </>}
-    {channel === "specular" && <div style={row} role="group" aria-label="高光与光滑度画笔">
+    {channel === "specular" && <div style={row} role="group" aria-label={uiLabel("高光与光滑度画笔", "Specular & smoothness brush")}>
       {(Object.keys(SPECULAR_PRESETS) as SpecularPreset[]).map((preset) => <button key={preset} type="button"
-        title={"高光 " + SPECULAR_PRESETS[preset][0] + " / 光滑度 " + SPECULAR_PRESETS[preset][1]}
+        title={uiLabel("高光 " + SPECULAR_PRESETS[preset][0] + " / 光滑度 " + SPECULAR_PRESETS[preset][1], `Specular ${SPECULAR_PRESETS[preset][0]} / Smoothness ${SPECULAR_PRESETS[preset][1]}`)}
         aria-pressed={view.specularPreset === preset} onClick={() => updateView({ specularPreset: preset })}>
-        {specularNames[preset]}
+        {uiLabel(specularNames[preset][0], specularNames[preset][1])}
       </button>)}
     </div>}
     {error && <div role="alert">{error}</div>}
     <div style={row}>
-      <Check label="光照预览" disabled={!canPreview} checked={view.previewLighting && canPreview}
+      <Check label={uiLabel("光照预览", "Lighting preview")} disabled={!canPreview} checked={view.previewLighting && canPreview}
         onChange={(previewLighting) => updateView({ previewLighting })} />
-      <select aria-label="光照情景" value={view.preset} style={inputStyle} onChange={(event) => {
+      <select aria-label={uiLabel("光照情景", "Lighting preset")} value={view.preset} style={inputStyle} onChange={(event) => {
         const preset = event.target.value as PbrPreset | "";
         if (preset) {
           setSelectedLight(0);
           updateView({ preset, scene: { ...createPbrScene(preset, width, height), invertY: scene.invertY } });
         }
       }}>
-        <option value="" disabled>自定义</option>
-        {scenery.map(([preset, title]) => <option key={preset} value={preset}>{title}</option>)}
+        <option value="" disabled>{uiLabel("自定义", "Custom")}</option>
+        {scenery.map(([preset, zh, en]) => <option key={preset} value={preset}>{uiLabel(zh, en)}</option>)}
       </select>
     </div>
     {rendered && <>
       <LightingViewport frame={rendered} width={width} height={height} scene={scene} selected={selected}
         onSelect={setSelectedLight} onMove={(index, lx, ly) => updatePoint(index, { lx, ly })} />
       <div style={row}>
-        <Check label="辉光" checked={Boolean(scene.bloom)}
+        <Check label={uiLabel("辉光", "Bloom")} checked={Boolean(scene.bloom)}
           onChange={(enabled) => updateScene({ bloom: enabled ? { radius: 2, intensity: 0.85 } : false })} />
         <Check label="CRT" checked={Boolean(scene.crt)} onChange={(crt) => updateScene({ crt })} />
       </div>
       <details>
-        <summary>环境光与方向光</summary>
+        <summary>{uiLabel("环境光与方向光", "Ambient & Directional Light")}</summary>
         <div style={{ ...rows, marginTop: 5 }}>
-          <Slider label="环境光" value={scene.ambient} min={0} max={1} step={0.01} text={percent(scene.ambient)}
+          <Slider label={uiLabel("环境光", "Ambient")} value={scene.ambient} min={0} max={1} step={0.01} text={percent(scene.ambient)}
             onChange={(ambient) => updateScene({ ambient })} />
-          <ColorField label="环境光色" color={scene.ambientColor ?? [255, 255, 255]}
+          <ColorField label={uiLabel("环境光色", "Ambient color")} color={scene.ambientColor ?? [255, 255, 255]}
             onChange={(ambientColor) => updateScene({ ambientColor })} />
-          <Check label="方向光" checked={Boolean(scene.directional)} onChange={(enabled) => updateScene({
+          <Check label={uiLabel("方向光", "Directional light")} checked={Boolean(scene.directional)} onChange={(enabled) => updateScene({
             directional: enabled ? { azimuth: 110, elevation: 55, intensity: 0.65, color: [255, 245, 228] } : undefined,
           })} />
           {directional && <>
-            <NumberField label="方位角" value={directional.azimuth} min={0} max={360}
+            <NumberField label={uiLabel("方位角", "Azimuth")} value={directional.azimuth} min={0} max={360}
               onChange={(azimuth) => updateScene({ directional: { ...directional, azimuth } })} />
-            <NumberField label="仰角" value={directional.elevation} min={0} max={90}
+            <NumberField label={uiLabel("仰角", "Elevation")} value={directional.elevation} min={0} max={90}
               onChange={(elevation) => updateScene({ directional: { ...directional, elevation } })} />
-            <Slider label="方向光强度" value={directional.intensity} min={0} max={2} step={0.01}
+            <Slider label={uiLabel("方向光强度", "Intensity")} value={directional.intensity} min={0} max={2} step={0.01}
               text={percent(directional.intensity)} onChange={(intensity) => updateScene({ directional: { ...directional, intensity } })} />
-            <ColorField label="方向光色" color={directional.color}
+            <ColorField label={uiLabel("方向光色", "Color")} color={directional.color}
               onChange={(color) => updateScene({ directional: { ...directional, color } })} />
           </>}
-          <Slider label="轮廓光" value={scene.rim?.intensity ?? 0} min={0} max={1} step={0.01}
+          <Slider label={uiLabel("轮廓光", "Rim light")} value={scene.rim?.intensity ?? 0} min={0} max={1} step={0.01}
             text={percent(scene.rim?.intensity ?? 0)}
             onChange={(intensity) => updateScene({ rim: { color: scene.rim?.color ?? [255, 255, 255], intensity } })} />
-          {rim && <ColorField label="轮廓光色" color={rim.color}
+          {rim && <ColorField label={uiLabel("轮廓光色", "Rim color")} color={rim.color}
             onChange={(color) => updateScene({ rim: { ...rim, color } })} />}
-          {bloom && <Slider label="辉光半径" value={bloom.radius} min={1} max={8} step={1}
+          {bloom && <Slider label={uiLabel("辉光半径", "Bloom radius")} value={bloom.radius} min={1} max={8} step={1}
             text={bloom.radius + " px"} onChange={(radius) => updateScene({ bloom: { ...bloom, radius } })} />}
         </div>
       </details>
       <details>
-        <summary>点光源 {points.length} / 3</summary>
+        <summary>{uiLabel(`点光源 ${points.length} / 3`, `Point Lights ${points.length} / 3`)}</summary>
         <div style={{ ...rows, marginTop: 5 }}>
           <div style={row}>
             {points.map((_, index) => <button key={index} type="button" aria-pressed={selected === index}
-              onClick={() => setSelectedLight(index)}>点光 {index + 1}</button>)}
+              onClick={() => setSelectedLight(index)}>{uiLabel("点光 " + (index + 1), `Light ${index + 1}`)}</button>)}
             <button type="button" disabled={points.length >= 3} onClick={() => {
               setSelectedLight(points.length);
               updateScene({ points: [...points, { lx: width / 2, ly: height / 2,
                 lz: Math.max(1, extent / 3), radius: extent, intensity: 0.75, color: [255, 255, 255] }] });
-            }}>添加点光</button>
-            {point && <button type="button" onClick={() => updateScene({ points: points.filter((_, index) => index !== selected) })}>移除点光</button>}
+            }}>{uiLabel("添加点光", "Add light")}</button>
+            {point && <button type="button" onClick={() => updateScene({ points: points.filter((_, index) => index !== selected) })}>{uiLabel("移除点光", "Remove light")}</button>}
           </div>
           {point && <>
             <div style={columns}>
@@ -590,14 +593,14 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
                 onChange={(lx) => updatePoint(selected, { lx })} />
               <NumberField label="Y" value={Math.round(point.ly)} min={-height} max={height * 2}
                 onChange={(ly) => updatePoint(selected, { ly })} />
-              <NumberField label="高度" value={Math.round(point.lz)} min={0} max={extent * 2}
+              <NumberField label={uiLabel("高度", "Height")} value={Math.round(point.lz)} min={0} max={extent * 2}
                 onChange={(lz) => updatePoint(selected, { lz })} />
-              <NumberField label="半径" value={Math.max(1, Math.round(point.radius))} min={1} max={extent * 3}
+              <NumberField label={uiLabel("半径", "Radius")} value={Math.max(1, Math.round(point.radius))} min={1} max={extent * 3}
                 onChange={(radius) => updatePoint(selected, { radius })} />
             </div>
-            <Slider label="点光强度" value={point.intensity} min={0} max={2} step={0.01} text={percent(point.intensity)}
+            <Slider label={uiLabel("点光强度", "Intensity")} value={point.intensity} min={0} max={2} step={0.01} text={percent(point.intensity)}
               onChange={(intensity) => updatePoint(selected, { intensity })} />
-            <ColorField label="点光颜色" color={point.color} onChange={(color) => updatePoint(selected, { color })} />
+            <ColorField label={uiLabel("点光颜色", "Light color")} color={point.color} onChange={(color) => updatePoint(selected, { color })} />
           </>}
         </div>
       </details>

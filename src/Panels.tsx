@@ -302,7 +302,7 @@ function Preview({ doc, frame, pixels, variant, blankPreview, valueCheck, themeC
       <div className="preview-tools"><select className="grow" aria-label={label("预览动画标签", "Preview animation tag")} value={tagData?.id ?? ""}
         onChange={(e) => setTag(e.currentTarget.value)}>
         <option value="">{label("全部帧", "All frames")}</option>{doc.tags.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}</select>
-        <IconButton icon={playing ? Pause : Play} title={playing ? "暂停实时预览" : "播放实时预览"} active={playing}
+        <IconButton icon={playing ? Pause : Play} title={playing ? label("暂停实时预览", "Pause live preview") : label("播放实时预览", "Play live preview")} active={playing}
           click={() => setPlaying(!playing)} disabled={doc.frames.length < 2} /></div>
     </>}
   </section>;
@@ -334,7 +334,7 @@ function PaletteCard(props: PanelProps) {
         const text = await file.text();
         colors = suffix === "gpl" ? parseGpl(text).colors : suffix === "pal" ? parsePal(text) : parseHex(text);
       }
-      if (!colors.length) throw new Error("选中的文件没有可导入的颜色。");
+      if (!colors.length) throw new Error(label("选中的文件没有可导入的颜色。", "No importable colors found in the selected file."));
       edit((latest) => replaceSlots(latest, colors));
     } catch (error) { props.error(error); }
   }
@@ -352,25 +352,27 @@ function PaletteCard(props: PanelProps) {
   }
   function menu(): MenuItem[] {
     return [
-      { text: "导入 GPL / HEX / PAL / PNG", action: () => source.current?.click() },
-      ...(["gpl", "hex", "pal", "png"] as const).map((kind) => ({ text: "导出 " + kind.toUpperCase(), disabled: !colors.length,
+      { text: label("导入 GPL / HEX / PAL / PNG", "Import GPL / HEX / PAL / PNG"), action: () => source.current?.click() },
+      ...(["gpl", "hex", "pal", "png"] as const).map((kind) => ({ text: label("导出 ", "Export ") + kind.toUpperCase(), disabled: !colors.length,
         action: () => exportPalette(kind) })),
       null,
-      { text: "提取当前帧色板", action: () => edit((doc) => replaceSlots(doc, extractPalette(doc, { maxColors: 256 }))) },
-      { text: "提取全工程色板", action: () => edit((doc) => replaceSlots(doc, extractPalette(doc, { source: "project", maxColors: 256 }))) },
+      { text: label("提取当前帧色板", "Extract palette from current frame"), action: () => edit((doc) => replaceSlots(doc, extractPalette(doc, { maxColors: 256 }))) },
+      { text: label("提取全工程色板", "Extract palette from project"), action: () => edit((doc) => replaceSlots(doc, extractPalette(doc, { source: "project", maxColors: 256 }))) },
       { text: label("按色相排序", "Sort by hue"), action: () => edit((doc) => sortPalette(doc, "hue")) },
       { text: label("按亮度排序", "Sort by luminance"), action: () => edit((doc) => sortPalette(doc, "luminance")) },
-      { text: "清理未使用颜色", action: () => edit(removeUnusedColors) }, null,
-      { text: "新建皮肤变体", action: () => props.editVariant() },
-      { text: "重命名当前皮肤", disabled: !activeVariant, action: () => props.editVariant(variant ?? undefined) },
-      { text: "删除当前皮肤", disabled: !activeVariant, action: () => { if (variant) edit((doc) => removePaletteVariant(doc, variant)); } },
+      { text: label("清理未使用颜色", "Remove unused colors"), action: () => edit(removeUnusedColors) }, null,
+      { text: label("新建皮肤变体", "New palette skin"), action: () => props.editVariant() },
+      { text: label("重命名当前皮肤", "Rename current skin"), disabled: !activeVariant, action: () => props.editVariant(variant ?? undefined) },
+      { text: label("删除当前皮肤", "Delete current skin"), disabled: !activeVariant, action: () => { if (variant) edit((doc) => removePaletteVariant(doc, variant)); } },
     ];
   }
   function swatchMenu(index: number, color: string): MenuItem[] {
     return [
-      { text: "编辑颜色", action: () => editColor(index) }, { text: "设为前景色", action: () => choose(color, false) },
-      { text: "设为背景色", action: () => choose(color, true) }, { text: "选中该颜色的像素", action: () => selectColor(color) }, null,
-      { text: "删除色块", action: () => edit((doc) => removePaletteColor(doc, index)) },
+      { text: label("编辑颜色", "Edit color"), action: () => editColor(index) },
+      { text: label("设为前景色", "Set as foreground"), action: () => choose(color, false) },
+      { text: label("设为背景色", "Set as background"), action: () => choose(color, true) },
+      { text: label("选中该颜色的像素", "Select pixels of this color"), action: () => selectColor(color) }, null,
+      { text: label("删除色块", "Delete swatch"), action: () => edit((doc) => removePaletteColor(doc, index)) },
     ];
   }
   return <section className="inspector-card">
@@ -475,10 +477,10 @@ function LayersCard(props: PanelProps) {
         data-sort-key={layer.id} style={{ paddingInlineStart: 3 + depth * 10 }} onContextMenu={(event) => {
           event.preventDefault(); selectLayer(layer.id); showMenu({ x: event.clientX, y: event.clientY }, layerMenu(layer));
         }}>
-        <IconButton icon={layer.visible ? Eye : EyeOff} title={(layer.visible ? "隐藏 " : "显示 ") + layer.name}
+        <IconButton icon={layer.visible ? Eye : EyeOff} title={(layer.visible ? label("隐藏 ", "Hide ") : label("显示 ", "Show ")) + layer.name}
           click={(event) => event.altKey ? solo(layer.id) : edit((doc) => updateLayer(doc, layer.id, { visible: !layer.visible }))} />
         {layer.kind === "group" && <IconButton icon={layer.collapsed ? ChevronRight : ChevronDown}
-          title={(layer.collapsed ? "展开 " : "收起 ") + layer.name}
+          title={(layer.collapsed ? label("展开 ", "Expand ") : label("收起 ", "Collapse ")) + layer.name}
           click={() => edit((doc) => updateLayer(doc, layer.id, { collapsed: !layer.collapsed }))} />}
         <button type="button" className="layer-select" aria-current={layer.id === selected.id} title={layer.name}
           onPointerDown={(event) => layerSort.start(event, layer.id)} onClick={() => selectLayer(layer.id)} onDoubleClick={() => props.renameLayer(layer)}>
@@ -494,7 +496,7 @@ function LayersCard(props: PanelProps) {
           click={() => props.openFx(layer.id)} />}
         {layer.kind === "raster" && <IconButton icon={Grid2X2} title={"Alpha Lock · " + layer.name} active={layer.alphaLock}
           click={() => edit((doc) => updateLayer(doc, layer.id, { alphaLock: !layer.alphaLock }))} />}
-        <IconButton icon={layer.locked ? Lock : LockOpen} title={(layer.locked ? "解锁 " : "锁定 ") + layer.name} active={layer.locked}
+        <IconButton icon={layer.locked ? Lock : LockOpen} title={(layer.locked ? label("解锁 ", "Unlock ") : label("锁定 ", "Lock ")) + layer.name} active={layer.locked}
           click={() => edit((doc) => updateLayer(doc, layer.id, { locked: !layer.locked }))} />
       </div>;
       return layer.kind === "group" && !layer.collapsed ? [row, ...rows(layer.id, depth + 1)] : [row];
@@ -504,12 +506,13 @@ function LayersCard(props: PanelProps) {
   return <section className="inspector-card">
     <header><h2><Layers />{label("图层", "Layers")}</h2><span className="spacer" />
       <IconButton icon={Plus} title={[label("新建图层", "New layer"), props.shortcut("layer")].filter(Boolean).join(" · ")}
-        disabled={overLimit} click={() => edit((doc) => addLayer(doc, undefined, placement))} />
-      <IconButton icon={Folder} title={label("新建图层组", "New layer group")} disabled={overLimit} click={() => edit((doc) => addGroup(doc, undefined, placement))} />
+        disabled={overLimit} click={() => edit((doc) => addLayer(doc, label("新建图层", "New layer"), placement))} />
+      <IconButton icon={Folder} title={label("新建图层组", "New layer group")} disabled={overLimit} click={() => edit((doc) => addGroup(doc, label("新建图层组", "New group"), placement))} />
       <IconButton icon={ImagePlus} title={label("导入参考图层", "Import reference layer")} disabled={overLimit} click={() => source.current?.click()} />
       <IconButton icon={Ellipsis} title={label("图层菜单", "Layer menu")} click={(event) => showMenu(event.currentTarget, [
         ...layerMenu(selected), null,
-        { text: label("合并可见图层", "Merge visible layers"), action: () => edit(mergeVisible) }, { text: label("拼合图像", "Flatten image"), action: () => edit(flattenAll) },
+        { text: label("合并可见图层", "Merge visible layers"), action: () => edit((doc) => mergeVisible(doc, label("合并可见图层", "Merged layers"))) },
+        { text: label("拼合图像", "Flatten image"), action: () => edit((doc) => flattenAll(doc, label("拼合图像", "Flattened image"))) },
       ])} /></header>
     <div className="layer-list" data-sort-list onClickCapture={layerSort.guardClick}>{rows(null, 0)}</div>
     <div className="layer-controls">
@@ -520,8 +523,8 @@ function LayersCard(props: PanelProps) {
         <IconButton icon={ArrowDown} title={label("图层下移", "Move layer down")} disabled={selectionAt <= 0} click={() => shift(-1)} /></div>
       <Opacity key={selected.id} layer={selected} edit={edit} preview={setOpacityDraft} />
       {ref && <details className="reference-options"><summary>{label("参考图位置与缩放", "Reference position and scale")}</summary>
-        <div className="reference-fields">{(["x", "y", "scale"] as const).map((key) => <label key={key}>{key === "scale" ? "倍率" : key.toUpperCase()}
-          <input key={ref[key]} type="number" step="any" aria-label={"参考图 " + key} defaultValue={ref[key]}
+        <div className="reference-fields">{(["x", "y", "scale"] as const).map((key) => <label key={key}>{key === "scale" ? label("倍率", "Scale") : key.toUpperCase()}
+          <input key={ref[key]} type="number" step="any" aria-label={label("参考图 ", "Reference ") + key} defaultValue={ref[key]}
             onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
             onBlur={(e) => {
               const next = e.currentTarget.valueAsNumber;

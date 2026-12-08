@@ -4,6 +4,7 @@ import { autoTileMaskAt, getAutoTileSlot, resolveAutoTileLayout } from "../core/
 import type { AutoTileKind } from "../core/tiles/autotile";
 import { createSandboxIsland, paintSandboxTerrain, SANDBOX_SIDE } from "../core/tiles/sandbox";
 import type { Pixels, Point } from "../core/types";
+import { label } from "../ui";
 
 export type AutoTileSandboxProps = {
   mode: AutoTileKind;
@@ -96,15 +97,17 @@ export function AutoTileSandbox({ mode, pixels, width, height, tileWidth, tileHe
 
   if (!layout) {
     return <p role="status" style={{ color: "var(--muted)" }}>
-      {mode === "blob16" ? "沙盒需要 4×4 格图集。" : "沙盒需要 8×6 或 12×4 格图集。"}
+      {mode === "blob16"
+        ? label("沙盒需要 4×4 格图集。", "Sandbox requires a 4×4 tile atlas.")
+        : label("沙盒需要 8×6 或 12×4 格图集。", "Sandbox requires an 8×6 or 12×4 tile atlas.")}
     </p>;
   }
 
   return <div style={{ display: "grid", gap: 7, minWidth: 0 }}>
     <div style={{ display: "flex", gap: 3, flexWrap: "wrap", alignItems: "center" }}>
-      <button type="button" onClick={() => setTerrain(Array<boolean>(cellCount).fill(true))}>填满</button>
-      <button type="button" onClick={() => setTerrain(Array<boolean>(cellCount).fill(false))}>清空</button>
-      <button type="button" onClick={() => setTerrain(createSandboxIsland(Math.random() * 0x100000000))}>随机岛屿</button>
+      <button type="button" onClick={() => setTerrain(Array<boolean>(cellCount).fill(true))}>{label("填满", "Fill")}</button>
+      <button type="button" onClick={() => setTerrain(Array<boolean>(cellCount).fill(false))}>{label("清空", "Clear")}</button>
+      <button type="button" onClick={() => setTerrain(createSandboxIsland(Math.random() * 0x100000000))}>{label("随机岛屿", "Random island")}</button>
       <span className="spacer" />
       {[1, 2].map((value) => <button key={value} type="button" aria-pressed={zoom === value}
         onClick={() => setZoom(value === 1 ? 1 : 2)}>{value}×</button>)}
@@ -114,7 +117,7 @@ export function AutoTileSandbox({ mode, pixels, width, height, tileWidth, tileHe
     }}>
       <canvas
         ref={canvas} width={outputWidth} height={outputHeight}
-        aria-label="8×8 地形沙盒" title="左键绘制，右键擦除"
+        aria-label={label("8×8 地形沙盒", "8×8 terrain sandbox")} title={label("左键绘制，右键擦除", "Left-click to paint, right-click to erase")}
         onPointerDown={start} onPointerMove={move} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end}
         onContextMenu={(event) => event.preventDefault()}
         style={{

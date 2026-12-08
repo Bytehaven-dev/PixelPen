@@ -3,10 +3,12 @@ import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Trash2, Volume2, VolumeX } from "lucide-react";
 import { readBinaryFile } from "../../core/bridge";
+import { getLocale } from "../../core/i18n";
 import { projectRelativeAssetPath, resolveProjectAssetPath } from "../../core/metadata/assetPaths";
 import { decodeAudio, getFrameStartTimes, playAudioScrub, playSyncedAudio, sampleWaveformPeaks } from "../../core/motion/audioSync";
 import { observePlayback } from "../../core/timeline/playback";
 import type { AudioTrackRef, Frame } from "../../core/types";
+import { label as uiLabel } from "../../ui";
 import { InlineNumber, TimelineIcon } from "./controls";
 
 type AudioSource = File | string;
@@ -71,6 +73,7 @@ export type AudioTrackProps = {
 
 export function AudioTrack(props: AudioTrackProps) {
   const { frames, frameIndex, playing, gutter, column, viewport, projectPath } = props;
+  const locale = getLocale();
   const [local, setLocal] = useState<{ track: AudioTrackRef; source: AudioSource }>();
   const [scrub, setScrub] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -166,9 +169,9 @@ export function AudioTrack(props: AudioTrackProps) {
       painter.fillRect(0, 0, gutter - 1, height);
       painter.fillStyle = styles.getPropertyValue("--muted");
       painter.font = "11px " + styles.getPropertyValue("--mono");
-      painter.fillText("音频", 6, 18);
+      painter.fillText(locale === "en-US" ? "Audio" : "音频", 6, 18);
     }
-  }, [props.expanded, column, frameIndex, frames.length, gutter, viewport, waveform]);
+  }, [props.expanded, column, frameIndex, frames.length, gutter, locale, viewport, waveform]);
 
   function replace(next: AudioTrackRef) {
     if (local) setLocal({ ...local, track: next });
@@ -184,7 +187,7 @@ export function AudioTrack(props: AudioTrackProps) {
     setLoading(true);
     setError("");
     try {
-      const path = picked ?? await open({ multiple: false, filters: [{ name: "音频", extensions: ["wav", "ogg", "mp3"] }] });
+      const path = picked ?? await open({ multiple: false, filters: [{ name: uiLabel("音频", "Audio"), extensions: ["wav", "ogg", "mp3"] }] });
       if (!path || Array.isArray(path) || !alive.current) return;
       const chosen = typeof path === "string" ? resolveProjectAssetPath(path) : path;
       await loadAudio(chosen);
@@ -198,43 +201,43 @@ export function AudioTrack(props: AudioTrackProps) {
         latest.current.onTrackChange(next);
       } else setLocal({ track: next, source: chosen });
     } catch (cause) {
-      if (alive.current) setError("无法打开音频 · " + errorText(cause));
+      if (alive.current) setError(uiLabel("无法打开音频 · ", "Unable to open audio · ") + errorText(cause));
     } finally {
       if (alive.current) setLoading(false);
     }
   }
 
   if (!props.expanded) return null;
-  return <div className="pp-timeline-audio" aria-label="时间轴音频参考轨">
+  return <div className="pp-timeline-audio" aria-label={uiLabel("时间轴音频参考轨", "Timeline reference audio track")}>
     <div className="pp-timeline-audio-controls">
       <input type="file" hidden ref={filePicker} accept=".wav,.ogg,.mp3,audio/wav,audio/ogg,audio/mpeg" onChange={(event) => {
         const picked = event.currentTarget.files?.[0];
         event.currentTarget.value = "";
         if (picked) void choose(picked);
       }} />
-      <TimelineIcon title="打开本地音频" disabled={loading} action={() => void choose()}><FolderOpen /></TimelineIcon>
+      <TimelineIcon title={uiLabel("打开本地音频", "Open local audio")} disabled={loading} action={() => void choose()}><FolderOpen /></TimelineIcon>
       {track && <>
-        <TimelineIcon title={track.muted ? "取消音轨静音" : "音轨静音"} action={() => replace({ ...track, muted: !track.muted })}>
+        <TimelineIcon title={track.muted ? uiLabel("取消音轨静音", "Unmute audio track") : uiLabel("音轨静音", "Mute audio track")} action={() => replace({ ...track, muted: !track.muted })}>
           {track.muted ? <VolumeX /> : <Volume2 />}
         </TimelineIcon>
-        <InlineNumber label="音轨偏移（毫秒）" value={track.offsetMs} suffix="ms" min={-Number.MAX_SAFE_INTEGER} max={Number.MAX_SAFE_INTEGER}
+        <InlineNumber label={uiLabel("音轨偏移（毫秒）", "Audio offset (ms)")} value={track.offsetMs} suffix="ms" min={-Number.MAX_SAFE_INTEGER} max={Number.MAX_SAFE_INTEGER}
           onCommit={(offsetMs) => replace({ ...track, offsetMs })} />
-        <InlineNumber label="音轨音量（百分比）" value={Math.round(track.volume * 100)} suffix="%" min={0} max={100}
+        <InlineNumber label={uiLabel("音轨音量（百分比）", "Audio volume (%)")} value={Math.round(track.volume * 100)} suffix="%" min={0} max={100}
           onCommit={(volume) => replace({ ...track, volume: volume / 100 })} />
         <label className="pp-timeline-audio-scrub"><input type="checkbox" checked={scrub}
-          onChange={(event) => setScrub(event.currentTarget.checked)} />切帧试听</label>
-        <span className="pp-timeline-audio-name" title={track.path}>{track.path.split(/[\\/]/).at(-1)}{local && " · 临时"}</span>
-        <TimelineIcon title="移除音轨" action={() => {
+          onChange={(event) => setScrub(event.currentTarget.checked)} />{uiLabel("切帧试听", "Scrub audio")}</label>
+        <span className="pp-timeline-audio-name" title={track.path}>{track.path.split(/[\\/]/).at(-1)}{local && uiLabel(" · 临时", " · Temp")}</span>
+        <TimelineIcon title={uiLabel("移除音轨", "Remove audio track")} action={() => {
           setLocal(undefined);
           setError("");
           if (props.track) props.onTrackChange(undefined);
         }}><Trash2 /></TimelineIcon>
       </>}
-      {loading && <span role="status">正在解码…</span>}
+      {loading && <span role="status">{uiLabel("正在解码…", "Decoding…")}</span>}
       {(error || resource?.error) && <span role="alert" title={error || resource?.error}>{error || resource?.error}</span>}
     </div>
     <canvas ref={canvas} className="pp-timeline-audio-waveform" height={28} width={Math.max(1, Math.round(viewport.width))}
-      role="img" aria-label="按帧时长对齐的音频波形" onClick={(event) => {
+      role="img" aria-label={uiLabel("按帧时长对齐的音频波形", "Audio waveform aligned to frame durations")} onClick={(event) => {
         const x = event.clientX - event.currentTarget.getBoundingClientRect().left;
         const index = Math.floor((x + viewport.left - gutter) / column);
         if (x >= gutter && index >= 0 && index < frames.length) props.onSelect(index);

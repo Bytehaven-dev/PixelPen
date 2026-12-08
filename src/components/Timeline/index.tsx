@@ -11,6 +11,7 @@ import {
 } from "../../core/timeline/ops";
 import type { CelAddress, CelClipboard, TagDraft } from "../../core/timeline/ops";
 import { normalizeDurationMs } from "../../core/timeline/playback";
+import { label as uiLabel } from "../../ui";
 import { AudioTrack } from "./AudioTrack";
 import { ContextMenu, DurationForm, InlineNumber, OnionControls, TAG_COLOR, TagForm, TimelineIcon } from "./controls";
 import type { Menu, MenuItem } from "./controls";
@@ -240,7 +241,7 @@ export function Timeline(props: TimelineProps) {
       name: "tag_" + suffix, from: Math.min(...indices), to: Math.max(...indices),
       direction: "forward", loop: true, color: TAG_COLOR,
     };
-    if (immediate) edit((base) => saveTag(base, draft), "新建动画 Tag");
+    if (immediate) edit((base) => saveTag(base, draft), uiLabel("新建动画 Tag", "New animation tag"));
     else { pause(); setTagEditor(draft); }
   }
 
@@ -250,19 +251,19 @@ export function Timeline(props: TimelineProps) {
     const to = indices[indices.length - 1];
     if (indices.length === 1) chooseFrame(index);
     openMenu(event, [
-      { label: "从所选帧新建 Tag", run: () => newTag(indices, true) },
-      { label: "修改所选帧时长", run: () => setDurationEditor(indices) },
-      { label: "全部帧沿用 FPS", run: () => edit(
-        (base) => setFrameDurations(base, base.frames.map((_, i) => i), 1000 / base.fps), "按 FPS 同步时长",
+      { label: uiLabel("从所选帧新建 Tag", "New tag from selection"), run: () => newTag(indices, true) },
+      { label: uiLabel("修改所选帧时长", "Edit frame duration"), run: () => setDurationEditor(indices) },
+      { label: uiLabel("全部帧沿用 FPS", "Sync all frames to FPS"), run: () => edit(
+        (base) => setFrameDurations(base, base.frames.map((_, i) => i), 1000 / base.fps), uiLabel("按 FPS 同步时长", "Sync durations to FPS"),
       ) },
-      { label: "反转所选帧区间", disabled: from === to, run: () => edit((base) => reverseFrames(base, from, to), "反转帧序") },
-      { label: "复制此帧", disabled: total >= MAX_FRAMES, run: () => duplicate(index) },
-      { label: "删除此帧", disabled: total === 1, run: () => edit((base) => deleteFrame(base, index), "删除帧") },
+      { label: uiLabel("反转所选帧区间", "Reverse selected frames"), disabled: from === to, run: () => edit((base) => reverseFrames(base, from, to), uiLabel("反转帧序", "Reverse frames")) },
+      { label: uiLabel("复制此帧", "Duplicate frame"), disabled: total >= MAX_FRAMES, run: () => duplicate(index) },
+      { label: uiLabel("删除此帧", "Delete frame"), disabled: total === 1, run: () => edit((base) => deleteFrame(base, index), uiLabel("删除帧", "Delete frame")) },
     ]);
   }
 
   function duplicate(index: number) {
-    if (!edit((base) => duplicateFrame(base, index), "复制帧")) setFeedback("已达到工程容量上限");
+    if (!edit((base) => duplicateFrame(base, index), uiLabel("复制帧", "Duplicate frame"))) setFeedback(uiLabel("已达到工程容量上限", "Project capacity limit reached"));
   }
 
   function addresses(selection: ReadonlySet<number>): CelAddress[] {
@@ -284,14 +285,14 @@ export function Timeline(props: TimelineProps) {
     if (!clipboard) return;
     if (clipboard.kind === "move" && (clipboard.frames !== doc.frames || clipboard.layers !== doc.layers)) {
       setClipboard(null);
-      setFeedback("原单元格已变动，请重新选择");
+      setFeedback(uiLabel("原单元格已变动，请重新选择", "Source cels changed; please re-select"));
       return;
     }
     const next = clipboard.kind === "copy"
-      ? edit((base) => pasteCels(base, clipboard.content, target), "粘贴单元格")
-      : edit((base) => moveCels(base, clipboard.addresses, target), "移动单元格");
+      ? edit((base) => pasteCels(base, clipboard.content, target), uiLabel("粘贴单元格", "Paste cels"))
+      : edit((base) => moveCels(base, clipboard.addresses, target), uiLabel("移动单元格", "Move cels"));
     if (next && clipboard.kind === "move") setClipboard(null);
-    if (!next) setFeedback("目标单元格不可用");
+    if (!next) setFeedback(uiLabel("目标单元格不可用", "Target cel is unavailable"));
   }
 
   function openCellMenu(event: MouseEvent<HTMLElement>, point: CellPoint) {
@@ -311,19 +312,19 @@ export function Timeline(props: TimelineProps) {
     });
     const indices = [...new Set(selection.map((cell) => cell.frameIndex))].sort((a, b) => a - b);
     openMenu(event, [
-      { label: "关联选中单元格", disabled: ![...rowCounts.values()].some((count) => count >= 2), run: () => {
-        if (!edit((base) => linkSelectedCels(base, selection), "关联单元格")) setFeedback("单元格已关联或已达到工程容量上限");
+      { label: uiLabel("关联选中单元格", "Link selected cels"), disabled: ![...rowCounts.values()].some((count) => count >= 2), run: () => {
+        if (!edit((base) => linkSelectedCels(base, selection), uiLabel("关联单元格", "Link cels"))) setFeedback(uiLabel("单元格已关联或已达到工程容量上限", "Cels already linked or capacity limit reached"));
       } },
-      { label: "解除关联", disabled: !canUnlink, run: () => {
-        if (!edit((base) => unlinkSelectedCels(base, selection), "解除关联")) setFeedback("已达到工程容量上限");
+      { label: uiLabel("解除关联", "Unlink cels"), disabled: !canUnlink, run: () => {
+        if (!edit((base) => unlinkSelectedCels(base, selection), uiLabel("解除关联", "Unlink cels"))) setFeedback(uiLabel("已达到工程容量上限", "Project capacity limit reached"));
       } },
-      { label: "复制单元格", run: () => copySelection(selection) },
-      { label: "剪切单元格", disabled: writable.length !== selection.length, run: () => copySelection(selection, true) },
-      { label: "粘贴到此处", disabled: !clipboard || doc.layers[point.row].locked, run: () => pasteSelection(current) },
-      { label: "清空单元格", disabled: !writable.length, run: () => edit((base) => clearCels(base, selection), "清空单元格") },
-      { label: "从所选帧新建 Tag", run: () => newTag(indices, true) },
-      { label: "反转所选帧区间", disabled: indices.length < 2, run: () =>
-        edit((base) => reverseFrames(base, indices[0], indices[indices.length - 1]), "反转帧序") },
+      { label: uiLabel("复制单元格", "Copy cels"), run: () => copySelection(selection) },
+      { label: uiLabel("剪切单元格", "Cut cels"), disabled: writable.length !== selection.length, run: () => copySelection(selection, true) },
+      { label: uiLabel("粘贴到此处", "Paste here"), disabled: !clipboard || doc.layers[point.row].locked, run: () => pasteSelection(current) },
+      { label: uiLabel("清空单元格", "Clear cels"), disabled: !writable.length, run: () => edit((base) => clearCels(base, selection), uiLabel("清空单元格", "Clear cels")) },
+      { label: uiLabel("从所选帧新建 Tag", "New tag from selection"), run: () => newTag(indices, true) },
+      { label: uiLabel("反转所选帧区间", "Reverse selected frames"), disabled: indices.length < 2, run: () =>
+        edit((base) => reverseFrames(base, indices[0], indices[indices.length - 1]), uiLabel("反转帧序", "Reverse frames")) },
     ]);
   }
 
@@ -443,7 +444,7 @@ export function Timeline(props: TimelineProps) {
     const rect = scroller.current!.getBoundingClientRect();
     if (event.clientY < rect.top || event.clientY > rect.bottom) return;
     const to = dropSlot(event.clientX);
-    edit((base) => moveFrame(base, drag.from, to > drag.from ? to - 1 : to), "调整帧序");
+    edit((base) => moveFrame(base, drag.from, to > drag.from ? to - 1 : to), uiLabel("调整帧序", "Reorder frames"));
   }
 
   function keyboard(event: KeyboardEvent<HTMLElement>) {
@@ -460,7 +461,7 @@ export function Timeline(props: TimelineProps) {
     if (event.key === "Delete") {
       event.preventDefault();
       event.stopPropagation();
-      edit((base) => clearCels(base, selected), "清空单元格");
+      edit((base) => clearCels(base, selected), uiLabel("清空单元格", "Clear cels"));
       return;
     }
     if (!event.ctrlKey && !event.metaKey) return;
@@ -475,8 +476,8 @@ export function Timeline(props: TimelineProps) {
 
   const tagIndices = selectedFrames(frameIndex);
 
-  return <section className="pp-timeline" aria-label="动画时间轴" style={{ height }} onKeyDown={keyboard}>
-    <div className="pp-timeline-resize" role="separator" aria-label="调整时间轴高度" aria-orientation="horizontal"
+  return <section className="pp-timeline" aria-label={uiLabel("动画时间轴", "Animation timeline")} style={{ height }} onKeyDown={keyboard}>
+    <div className="pp-timeline-resize" role="separator" aria-label={uiLabel("调整时间轴高度", "Resize timeline height")} aria-orientation="horizontal"
       aria-valuemin={MIN_HEIGHT} aria-valuemax={MAX_HEIGHT} aria-valuenow={height} tabIndex={0}
       onPointerDown={(event) => {
         if (event.button !== 0) return;
@@ -497,34 +498,34 @@ export function Timeline(props: TimelineProps) {
       }} />
 
     <header className="pp-timeline-head">
-      <h2><Film />时间轴</h2><span className="count">{total} 帧</span>
-      <div className="pp-timeline-toggle" role="group" aria-label="时间轴视图">
-        <button type="button" aria-pressed={!matrix} onClick={() => setMatrix(false)}>条状</button>
-        <button type="button" aria-pressed={matrix} onClick={() => setMatrix(true)}>矩阵</button>
+      <h2><Film />{uiLabel("时间轴", "Timeline")}</h2><span className="count">{uiLabel(`${total} 帧`, `${total}f`)}</span>
+      <div className="pp-timeline-toggle" role="group" aria-label={uiLabel("时间轴视图", "Timeline view")}>
+        <button type="button" aria-pressed={!matrix} onClick={() => setMatrix(false)}>{uiLabel("条状", "Strip")}</button>
+        <button type="button" aria-pressed={matrix} onClick={() => setMatrix(true)}>{uiLabel("矩阵", "Matrix")}</button>
       </div>
       <div className="pp-timeline-controls">
-        <TimelineIcon title="添加空白帧" disabled={total >= MAX_FRAMES}
-          action={() => edit((base) => insertFrame(base, frameIndex + 1), "添加帧")}><Plus /></TimelineIcon>
-        <TimelineIcon title="复制当前帧" disabled={total >= MAX_FRAMES} action={() => duplicate(frameIndex)}><Copy /></TimelineIcon>
-        <TimelineIcon title="删除当前帧" disabled={total <= 1}
-          action={() => edit((base) => deleteFrame(base, frameIndex), "删除帧")}><Trash2 /></TimelineIcon>
+        <TimelineIcon title={uiLabel("添加空白帧", "Insert blank frame")} disabled={total >= MAX_FRAMES}
+          action={() => edit((base) => insertFrame(base, frameIndex + 1), uiLabel("添加帧", "Insert frame"))}><Plus /></TimelineIcon>
+        <TimelineIcon title={uiLabel("复制当前帧", "Duplicate current frame")} disabled={total >= MAX_FRAMES} action={() => duplicate(frameIndex)}><Copy /></TimelineIcon>
+        <TimelineIcon title={uiLabel("删除当前帧", "Delete current frame")} disabled={total <= 1}
+          action={() => edit((base) => deleteFrame(base, frameIndex), uiLabel("删除帧", "Delete frame"))}><Trash2 /></TimelineIcon>
       </div>
       <OnionControls enabled={props.onionEnabled} settings={props.onionSettings} change={props.onOnionChange} />
-      <TimelineIcon title="音频轨" pressed={audioOpen} action={() => setAudioOpen(!audioOpen)}><AudioLines /></TimelineIcon>
-      <InlineNumber label="动画 FPS" value={doc.fps} suffix="fps" min={1} max={0xffff_ffff}
-        onCommit={(fps) => edit((base) => setTimelineFps(base, fps), "设置动画 FPS")} />
+      <TimelineIcon audioToggle title={uiLabel("音频轨", "Audio track")} pressed={audioOpen} action={() => setAudioOpen(!audioOpen)}><AudioLines /></TimelineIcon>
+      <InlineNumber label={uiLabel("动画 FPS", "Animation FPS")} value={doc.fps} suffix="fps" min={1} max={0xffff_ffff}
+        onCommit={(fps) => edit((base) => setTimelineFps(base, fps), uiLabel("设置动画 FPS", "Set animation FPS"))} />
       <span className="spacer" />
-      <select aria-label="播放范围" value={selectedTag?.id ?? ""} onChange={(event) => onSelectedTagChange(event.currentTarget.value || null)}>
-        <option value="">全部播放</option>
+      <select aria-label={uiLabel("播放范围", "Playback range")} value={selectedTag?.id ?? ""} onChange={(event) => onSelectedTagChange(event.currentTarget.value || null)}>
+        <option value="">{uiLabel("全部播放", "All frames")}</option>
         {doc.tags.map((tag) => <option key={tag.id} value={tag.id}>{tag.name}</option>)}
       </select>
       <div className="pp-timeline-controls">
-        <TimelineIcon title="上一帧" disabled={total <= 1}
+        <TimelineIcon title={uiLabel("上一帧", "Previous frame")} disabled={total <= 1}
           action={() => chooseFrame((frameIndex + total - 1) % total)}><ChevronLeft /></TimelineIcon>
-        <button type="button" className="secondary" title={playing ? "暂停" : "播放"} onClick={() => onPlayingChange(!playing)}>
-          {playing ? <><Pause />暂停</> : <><Play />播放</>}
+        <button type="button" className="secondary" title={playing ? uiLabel("暂停", "Pause") : uiLabel("播放", "Play")} onClick={() => onPlayingChange(!playing)}>
+          {playing ? <><Pause />{uiLabel("暂停", "Pause")}</> : <><Play />{uiLabel("播放", "Play")}</>}
         </button>
-        <TimelineIcon title="下一帧" disabled={total <= 1}
+        <TimelineIcon title={uiLabel("下一帧", "Next frame")} disabled={total <= 1}
           action={() => chooseFrame((frameIndex + 1) % total)}><ChevronRight /></TimelineIcon>
       </div>
       {feedback && <span className="pp-timeline-feedback" role="status">{feedback}</span>}
@@ -536,9 +537,9 @@ export function Timeline(props: TimelineProps) {
     }} onPointerMove={move} onPointerUp={(event) => end(event)} onPointerCancel={(event) => end(event, true)}
       onLostPointerCapture={(event) => end(event, true)}>
       <div style={{ width: contentWidth }}>
-        <div className="pp-timeline-tag-lane" style={{ height: trackHeight }} aria-label="Tag 轨道"
-          onContextMenu={(event) => openMenu(event, [{ label: "从所选帧新建 Tag", run: () => newTag(tagIndices, true) }])}>
-          {!tracks.length && <button type="button" className="pp-timeline-tag" title="从所选帧新建 Tag"
+        <div className="pp-timeline-tag-lane" style={{ height: trackHeight }} aria-label={uiLabel("Tag 轨道", "Tag lane")}
+          onContextMenu={(event) => openMenu(event, [{ label: uiLabel("从所选帧新建 Tag", "New tag from selection"), run: () => newTag(tagIndices, true) }])}>
+          {!tracks.length && <button type="button" className="pp-timeline-tag" title={uiLabel("从所选帧新建 Tag", "New tag from selection")}
             style={{ position: "sticky", left: gutter + 3, marginLeft: gutter + 3, top: 1, "--tag-color": TAG_COLOR } as CSSProperties}
             onClick={() => newTag(tagIndices, false)}>＋ Tag</button>}
           {tracks.map(({ tag, lane }) => <button key={tag.id} type="button" className="pp-timeline-tag"
@@ -550,14 +551,14 @@ export function Timeline(props: TimelineProps) {
             onClick={() => { onSelectedTagChange(tag.id); onPlayingChange(true); }}
             onDoubleClick={() => { pause(); setTagEditor(tag); }}
             onContextMenu={(event) => openMenu(event, [
-              { label: "编辑 Tag", run: () => setTagEditor(tag) },
-              { label: "删除 Tag", run: () => edit((base) => removeTag(base, tag.id), "删除动画 Tag") },
-              { label: "从所选帧新建 Tag", run: () => newTag(tagIndices, true) },
+              { label: uiLabel("编辑 Tag", "Edit tag"), run: () => setTagEditor(tag) },
+              { label: uiLabel("删除 Tag", "Delete tag"), run: () => edit((base) => removeTag(base, tag.id), uiLabel("删除动画 Tag", "Delete animation tag")) },
+              { label: uiLabel("从所选帧新建 Tag", "New tag from selection"), run: () => newTag(tagIndices, true) },
             ])}>{tag.name}</button>)}
         </div>
 
         <div className={"pp-timeline-frame-row" + (matrix ? " matrix" : "")}>
-          {matrix && <span className="pp-timeline-layer" style={{ width: gutter, padding: "6px 5px" }}>图层</span>}
+          {matrix && <span className="pp-timeline-layer" style={{ width: gutter, padding: "6px 5px" }}>{uiLabel("图层", "Layers")}</span>}
           {columns.map((index) => {
             const frame = doc.frames[index];
             const picked = frameSpan && index >= frameSpan[0] && index <= frameSpan[1];
@@ -565,26 +566,26 @@ export function Timeline(props: TimelineProps) {
               style={{ left: gutter + index * column + 2, width: column - 4 }}
               aria-current={index === frameIndex ? "true" : undefined} data-selected={!!picked}
               onContextMenu={(event) => openFrameMenu(event, index)}>
-              <button type="button" className="pp-timeline-pick" aria-label={"第 " + (index + 1) + " 帧"}
-                title={frame.events.length ? frame.events.map(({ name }) => name).join(" · ") : matrix ? "选择帧" : "拖动排序，右键管理帧"}
+              <button type="button" className="pp-timeline-pick" aria-label={uiLabel("第 " + (index + 1) + " 帧", `Frame ${index + 1}`)}
+                title={frame.events.length ? frame.events.map(({ name }) => name).join(" · ") : matrix ? uiLabel("选择帧", "Select frame") : uiLabel("拖动排序，右键管理帧", "Drag to reorder, right-click for actions")}
                 onPointerDown={matrix ? undefined : (event) =>
                   begin(event, { ...dragBase(event), kind: "frame", from: index, shift: event.shiftKey })}
                 onClick={(event) => { if (matrix || event.detail === 0) chooseFrame(index, event.shiftKey); }}>
-                {frame.events.length > 0 && <span className="pp-timeline-event" aria-label="有帧事件" />}
-                {doc.metadata.framePivots?.[index] && <span className="pp-timeline-pivot-mark" aria-label="逐帧锚点" />}
+                {frame.events.length > 0 && <span className="pp-timeline-event" aria-label={uiLabel("有帧事件", "Has frame events")} />}
+                {doc.metadata.framePivots?.[index] && <span className="pp-timeline-pivot-mark" aria-label={uiLabel("逐帧锚点", "Per-frame pivot")} />}
                 {matrix ? frameLabel(index) : <span className="pp-timeline-thumb checker checker-slate">{props.renderThumbnail(index)}</span>}
               </button>
               <div className="pp-timeline-frame-meta mono">
                 {!matrix && <b>{frameLabel(index)}</b>}
-                <InlineNumber label={"第 " + (index + 1) + " 帧时长"} value={frame.durationMs} suffix="ms" min={10} max={10000}
-                  onCommit={(ms) => edit((base) => setFrameDurations(base, [index], ms), "设置帧时长")} />
+                <InlineNumber label={uiLabel("第 " + (index + 1) + " 帧时长", `Frame ${index + 1} duration`)} value={frame.durationMs} suffix="ms" min={10} max={10000}
+                  onCommit={(ms) => edit((base) => setFrameDurations(base, [index], ms), uiLabel("设置帧时长", "Set frame duration"))} />
               </div>
             </div>;
           })}
           {slot !== null && <div className="pp-timeline-insertion" style={{ left: Math.min(contentWidth - 2, gutter + slot * column) }} />}
         </div>
 
-        {matrix && <div ref={matrixRows} aria-label="Cel 矩阵">
+        {matrix && <div ref={matrixRows} aria-label={uiLabel("Cel 矩阵", "Cel matrix")}>
           {doc.layers.map((layer, row) => <div key={layer.id} className="pp-timeline-cel-row">
             <button type="button" className="pp-timeline-layer" title={layer.name} style={{ width: gutter }}
               aria-current={layer.id === activeLayerId ? "true" : undefined}
@@ -599,11 +600,11 @@ export function Timeline(props: TimelineProps) {
               const linked = references > 1;
               const previous = linked && index > 0 && getCelId(doc.frames[index - 1], layer.id) === id;
               const next = linked && index < total - 1 && getCelId(doc.frames[index + 1], layer.id) === id;
-              const description = linked ? "关联 Cel，" + references + " 个引用" : id ? "独立 Cel" : "空 Cel";
+              const description = linked ? uiLabel("关联 Cel，" + references + " 个引用", `Linked cel, ${references} refs`) : id ? uiLabel("独立 Cel", "Unique cel") : uiLabel("空 Cel", "Empty cel");
               return <button type="button" key={doc.frames[index].id} className="pp-timeline-cel"
                 style={{ left: gutter + index * column, width: column }} data-selected={cellSelection.has(matrixKey(point))}
                 aria-current={layer.id === activeLayerId && index === frameIndex ? "true" : undefined}
-                aria-label={layer.name + "，第 " + (index + 1) + " 帧，" + description} title={description}
+                aria-label={uiLabel(layer.name + "，第 " + (index + 1) + " 帧，" + description, `${layer.name}, frame ${index + 1}, ${description}`)} title={description}
                 onPointerDown={(event) => startCell(event, point)}
                 onClick={(event) => {
                   if (event.detail === 0) {
@@ -625,16 +626,16 @@ export function Timeline(props: TimelineProps) {
 
     <AudioTrack expanded={audioOpen} frames={doc.frames} frameIndex={frameIndex} playing={playing} track={doc.audioTrack}
       projectPath={props.projectPath} gutter={gutter} column={column} viewport={viewport} onSelect={(index) => chooseFrame(index)}
-      onTrackChange={(audioTrack) => edit((base) => ({ ...base, audioTrack }), audioTrack ? "设置参考音轨" : "移除参考音轨")} />
+      onTrackChange={(audioTrack) => edit((base) => ({ ...base, audioTrack }), audioTrack ? uiLabel("设置参考音轨", "Set reference audio") : uiLabel("移除参考音轨", "Remove reference audio"))} />
 
     {menu && <ContextMenu menu={menu} dismiss={dismissMenu} />}
     {tagEditor && <TagForm tag={tagEditor} frameCount={total} close={() => setTagEditor(null)} apply={(draft) => {
-      edit((base) => saveTag(base, draft), draft.id ? "编辑动画 Tag" : "新建动画 Tag");
+      edit((base) => saveTag(base, draft), draft.id ? uiLabel("编辑动画 Tag", "Edit animation tag") : uiLabel("新建动画 Tag", "New animation tag"));
       setTagEditor(null);
     }} />}
     {durationEditor && <DurationForm durationMs={normalizeDurationMs(doc.frames[durationEditor[0]]?.durationMs)}
       count={durationEditor.length} close={() => setDurationEditor(null)} apply={(ms) => {
-        edit((base) => setFrameDurations(base, durationEditor, ms), "批量设置帧时长");
+        edit((base) => setFrameDurations(base, durationEditor, ms), uiLabel("批量设置帧时长", "Set frame durations"));
         setDurationEditor(null);
       }} />}
   </section>;
