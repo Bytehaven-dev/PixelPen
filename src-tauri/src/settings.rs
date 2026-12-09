@@ -56,6 +56,15 @@ pub enum ControlBarPosition {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RightClickAction {
+    #[default]
+    Bg,
+    Eraser,
+    Picker,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentFile {
@@ -99,8 +108,12 @@ pub struct Settings {
     pub theme_mode: ThemeMode,
     #[serde(default)]
     pub control_bar_position: ControlBarPosition,
+    #[serde(default)]
+    pub right_click_action: RightClickAction,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for Settings {
@@ -114,7 +127,9 @@ impl Default for Settings {
             theme_checker: ThemeChecker::default(),
             theme_mode: ThemeMode::default(),
             control_bar_position: ControlBarPosition::default(),
+            right_click_action: RightClickAction::default(),
             auto_check_updates: true,
+            onboarding_completed: false,
         }
     }
 }
@@ -238,8 +253,10 @@ mod tests {
             theme_checker: ThemeChecker::Dark,
             theme_mode: ThemeMode::Light,
             control_bar_position: ControlBarPosition::Right,
+            right_click_action: RightClickAction::Eraser,
             recovery_interval_sec: 0,
             auto_check_updates: false,
+            onboarding_completed: true,
             default_canvas: DefaultCanvas {
                 width: 64,
                 height: 128,
@@ -303,6 +320,8 @@ mod tests {
         assert_eq!(legacy.theme_checker, ThemeChecker::Dark);
         assert_eq!(legacy.theme_mode, ThemeMode::Dark);
         assert_eq!(legacy.control_bar_position, ControlBarPosition::Bottom);
+        assert_eq!(legacy.right_click_action, RightClickAction::Bg);
         assert!(legacy.auto_check_updates);
+        assert!(!legacy.onboarding_completed);
     }
 }

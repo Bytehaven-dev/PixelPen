@@ -73,14 +73,15 @@ export function sortPalette(doc: PixelDocument, by: "hue" | "luminance"): PixelD
 
 export type RecolorScope =
   | { kind: "project" }
+  | { kind: "frame"; frameIndex: number }
   | { kind: "layer"; layerId: LayerId }
   | { kind: "cel"; layerId: LayerId; frameIndex: number };
 
 function rasterCelIds(doc: PixelDocument, scope: RecolorScope): Set<CelId> {
   const layers = doc.layers.filter((layer) =>
-    layer.kind === "raster" && (scope.kind === "project" || layer.id === scope.layerId));
+    layer.kind === "raster" && (scope.kind === "project" || scope.kind === "frame" || layer.id === scope.layerId));
   const ids = new Set<CelId>();
-  const frames = scope.kind === "cel" ? [doc.frames[scope.frameIndex]] : doc.frames;
+  const frames = scope.kind === "cel" || scope.kind === "frame" ? [doc.frames[scope.frameIndex]] : doc.frames;
   for (const frame of frames) {
     if (!frame) continue;
     for (const { id } of layers) {
@@ -88,6 +89,37 @@ function rasterCelIds(doc: PixelDocument, scope: RecolorScope): Set<CelId> {
     }
   }
   return ids;
+}
+
+export function countPaletteColorPixels(
+  doc: PixelDocument,
+  index: number,
+  scope: RecolorScope = { kind: "project" },
+): number {
+  if (!Number.isInteger(index) || index < 0 || index >= doc.palette.length) return 0;
+  const source = parseColor(doc.palette[index]);
+  let count = 0;
+  for (const id of rasterCelIds(doc, scope)) {
+    const pixels = doc.celStore.get(id);
+    if (!pixels) continue;
+    for (let i = 0; i < pixels.length; i += 4) {
+      if (readColor(pixels, i) === source) count++;
+    }
+  }
+  return count;
+}
+
+export function recolorPixelsPreview(pixels: Pixels, sourceHex: string, targetHex: string): Pixels {
+  const source = parseColor(sourceHex);
+  const target = parseColor(targetHex);
+  if (source === target) return pixels;
+  let updated: Pixels | undefined;
+  for (let i = 0; i < pixels.length; i += 4) {
+    if (readColor(pixels, i) !== source) continue;
+    updated ??= pixels.slice();
+    writeColor(updated, i, target);
+  }
+  return updated ?? pixels;
 }
 
 function celPixels(doc: PixelDocument, id: CelId): Pixels {

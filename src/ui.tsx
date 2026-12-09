@@ -20,10 +20,10 @@ export function templateOptions(): ReadonlyArray<readonly [TemplateKind, string]
 
 type ButtonProps = {
   icon: LucideIcon; title: string; click: (event: MouseEvent<HTMLButtonElement>) => void;
-  active?: boolean; disabled?: boolean; className?: string; children?: ReactNode;
+  active?: boolean; disabled?: boolean; className?: string; tourId?: string; children?: ReactNode;
 };
-export function IconButton({ icon: Icon, title, click, active, disabled, className = "", children }: ButtonProps) {
-  return <button type="button" className={"icon-button " + className} aria-label={title} data-tip={title} onClick={click}
+export function IconButton({ icon: Icon, title, click, active, disabled, className = "", tourId, children }: ButtonProps) {
+  return <button type="button" className={"icon-button " + className} aria-label={title} data-tip={title} data-tour={tourId} onClick={click}
     aria-pressed={active} disabled={disabled}><Icon aria-hidden />{children}</button>;
 }
 

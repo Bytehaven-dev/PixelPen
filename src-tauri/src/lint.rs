@@ -33,6 +33,20 @@ pub struct Rules {
     pub require_fresh_sync: bool,
 }
 
+#[tauri::command]
+pub(crate) async fn validate_workspace(
+    path: String,
+    rules: Rules,
+) -> Result<Vec<FileFindings>, String> {
+    if rules.max_canvas_side == Some(0) || rules.max_atlas_memory_kb == Some(0) {
+        return Err("画布与图集预算须大于 0。".into());
+    }
+    crate::project_io::run_file(move || {
+        validate(Path::new(&path), &rules).map_err(|error| error.into())
+    })
+    .await
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileFindings {

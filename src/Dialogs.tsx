@@ -10,7 +10,7 @@ import {
 import { Dialog, label, templateOptions } from "./ui";
 import type { TemplateKind } from "./ui";
 import {
-  ColorChipInput, FillSlider, ScrubNumber, SegmentedControl, ToggleSwitch, VisualSelect,
+  ColorChipInput, FillSlider, ScrubNumber, SegmentedControl, ToggleChip, ToggleSwitch, VisualSelect,
 } from "./components/ui/Controls";
 import type { VisualSelectOption } from "./components/ui/Controls";
 import {
@@ -33,6 +33,8 @@ import { getLocale, t } from "./core/i18n";
 import type { DefaultCanvas } from "./core/settings";
 import { MAX_CUSTOM_BRUSHES, MAX_SIDE } from "./core/types";
 import type { ExportProfile, ExportTarget, LiveLayerFx, PackingOptions, PixelDocument, Pixels, Point } from "./core/types";
+import { buildAtlasPreview } from "./core/atlasPreview";
+import { detectSheetGridRects, detectSmartSheetRects, sliceSheetToDocument } from "./core/sheetSlicer";
 import type { RecoverySnapshot } from "./core/bridge";
 
 type Buttons = { cancel: () => void };
@@ -208,6 +210,8 @@ export function ExportDialog({ doc, path, frame, slotItems, cancel, saveProfile,
   const [profile, setProfile] = useState<ExportProfile>(initialProfile);
   const [scope, setScope] = useState("all");
   const [oneOff, setOneOff] = useState<OneOffExport>({ paletteMode: "diffuse" });
+  const [previewZoom, setPreviewZoom] = useState<"fit" | "1" | "2">("fit");
+  const [showBounds, setShowBounds] = useState(true);
   const [status, setStatus] = useState<{ text: string; error: boolean }>();
   const [busy, setBusy] = useState(false);
   const [choosing, setChoosing] = useState(false);
@@ -289,9 +293,38 @@ export function ExportDialog({ doc, path, frame, slotItems, cancel, saveProfile,
     { value: "stripH", label: label("横向条带", "H-Strip") },
     { value: "stripV", label: label("纵向条带", "V-Strip") },
   ];
+  const atlasPreview = useMemo(
+    () => buildAtlasPreview(doc, p, {
+      frame: !mapTarget && scope === "current" ? frame : undefined,
+      variantId: oneOff.paletteMode === "diffuse" ? oneOff.variantId ?? null : null,
+    }),
+    [doc, p, mapTarget, scope, frame, oneOff.paletteMode, oneOff.variantId],
+  );
+  const atlasCanvasRef = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const canvas = atlasCanvasRef.current;
+    if (!canvas) return;
+    canvas.width = atlasPreview.width;
+    canvas.height = atlasPreview.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(atlasPreview.pixels), atlasPreview.width, atlasPreview.height), 0, 0);
+  }, [atlasPreview]);
+  const dedupSlots = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const r of atlasPreview.rects) counts.set(r.slot, (counts.get(r.slot) ?? 0) + 1);
+    return counts;
+  }, [atlasPreview.rects]);
+  const previewScaleStyle = previewZoom === "fit"
+    ? undefined
+    : { width: atlasPreview.width * Number(previewZoom), height: atlasPreview.height * Number(previewZoom) };
+  const vramLabel = atlasPreview.vramBytes >= 1024 * 1024
+    ? `${(atlasPreview.vramBytes / (1024 * 1024)).toFixed(2)} MB`
+    : `${(atlasPreview.vramBytes / 1024).toFixed(1)} KB`;
 
   return <Dialog title={label("导出与引擎预设", "Export and engine profiles")} icon={Download} close={cancel} className="export-dialog">
     <form className="dialog-form" onSubmit={(event) => { event.preventDefault(); void execute(false); }}>
+      <div className="export-body">
       <div className="dialog-scroll" aria-busy={busy}>
         <fieldset className="export-fields" disabled={busy || choosing}>
           <div className="two-fields">
@@ -396,17 +429,83 @@ export function ExportDialog({ doc, path, frame, slotItems, cancel, saveProfile,
         </fieldset>
         {status && <output className={status.error ? "export-result field-error" : "export-result"} role={status.error ? "alert" : "status"}>{status.text}</output>}
       </div>
+      <aside className="export-preview-pane" aria-label={label("实时图集预览", "Live atlas preview")}>
+        <div className="export-preview-head">
+          <strong>{label("图集打包预览", "Atlas preview")}</strong>
+          <div className="export-preview-tools">
+            <SegmentedControl size="xs" ariaLabel={label("预览缩放", "Preview zoom")} value={previewZoom}
+              options={[
+                { value: "fit", label: "Fit" },
+                { value: "1", label: "1×" },
+                { value: "2", label: "2×" },
+              ]}
+              onChange={setPreviewZoom} />
+            <ToggleChip label={label("框线", "Boxes")} checked={showBounds} onChange={setShowBounds} />
+          </div>
+        </div>
+        <div className={"export-preview-stage checker checker-slate" + (previewZoom === "fit" ? " is-fit" : "")}>
+          <div className="export-preview-frame" style={previewScaleStyle ?? { aspectRatio: `${atlasPreview.width} / ${atlasPreview.height}` }}>
+            <canvas ref={atlasCanvasRef} className="export-preview-canvas" />
+            {showBounds && (
+              <svg className="export-preview-boxes" viewBox={`0 0 ${atlasPreview.width} ${atlasPreview.height}`} preserveAspectRatio="none" aria-hidden="true">
+                {atlasPreview.rects.filter((r) => r.duplicateOf === undefined).map((rect) => {
+                  const shared = (dedupSlots.get(rect.slot) ?? 1) > 1;
+                  return <g key={rect.slot}>
+                    <rect
+                      x={rect.x + 0.25}
+                      y={rect.y + 0.25}
+                      width={Math.max(0.5, rect.w - 0.5)}
+                      height={Math.max(0.5, rect.h - 0.5)}
+                      className={shared ? "atlas-box is-shared" : "atlas-box"}
+                    />
+                  </g>;
+                })}
+              </svg>
+            )}
+          </div>
+        </div>
+        <div className="export-preview-stats">
+          <div>
+            <span>{label("图集尺寸", "Atlas size")}</span>
+            <strong className="mono">{atlasPreview.width}×{atlasPreview.height}</strong>
+          </div>
+          <div>
+            <span>{label("空间利用率", "Occupancy")}</span>
+            <strong className="mono">{atlasPreview.occupancyPct}%</strong>
+          </div>
+          <div>
+            <span>{label("有效槽位", "Packed slots")}</span>
+            <strong className="mono">
+              {atlasPreview.uniqueSlots}/{atlasPreview.totalFrames}
+              {atlasPreview.deduplicatedCount > 0 && ` (-${atlasPreview.deduplicatedCount})`}
+            </strong>
+          </div>
+          <div>
+            <span>{label("预计显存", "Est. VRAM")}</span>
+            <strong className="mono">{vramLabel}</strong>
+          </div>
+        </div>
+        {atlasPreview.deduplicatedCount > 0 && (
+          <p className="export-preview-note">
+            {label(`琥珀色框线表示去重复用槽位（节省 ${atlasPreview.deduplicatedCount} 帧空间）`,
+              `Amber outlines mark deduplicated slots (${atlasPreview.deduplicatedCount} duplicate frame(s) merged)`)}
+          </p>
+        )}
+      </aside>
+      </div>
       <div className="dialog-footer"><button type="button" onClick={cancel}>{label("关闭", "Close")}</button>
         <button type="submit" className="primary" disabled={!canRun || busy || choosing}>{busy ? label("正在导出…", "Exporting…") : label("立即导出", "Export now")}</button></div>
     </form>
   </Dialog>;
 }
 
-export type OperationKind = "outline" | "hsv" | "contrast" | "replace" | "offset" | "trim" | "scale" | "template" | "slice";
+export type OperationKind = "outline" | "dropShadow" | "quantize" | "hsv" | "contrast" | "replace" | "offset" | "trim" | "scale" | "template" | "slice";
 export type OperationValues = { a: number; b: number; c: number; mode: string; scope: string; source: string; color: string };
 
 const operationLabels: Record<OperationKind, readonly [string, string]> = {
   outline: ["自动描边", "Outline"],
+  dropShadow: ["像素投影", "Drop shadow"],
+  quantize: ["颜色量化到调色板", "Quantize to palette"],
   hsv: ["HSV 色彩调整", "Adjust HSV"],
   contrast: ["亮度与对比度", "Brightness & contrast"],
   replace: ["颜色替换", "Replace color"],
@@ -428,13 +527,27 @@ function Options({ label: text, value, options, change }: {
 }
 
 export function OperationDialog({ kind, doc, fg, bg, cancel, apply }: Buttons & {
-  kind: OperationKind; doc?: Pick<PixelDocument, "width" | "height">; fg: string; bg: string; apply: (operation: OperationValues) => void;
+  kind: OperationKind; doc?: Pick<PixelDocument, "width" | "height" | "palette">; fg: string; bg: string; apply: (operation: OperationValues) => void;
 }) {
   const [values, setValues] = useState<OperationValues>(() => ({
-    a: kind === "scale" ? (doc?.width ?? 32) : kind === "slice" || kind === "template" ? 16 : kind === "outline" ? 4 : 0,
-    b: kind === "scale" ? (doc?.height ?? 32) : kind === "slice" ? 16 : kind === "offset" ? 0 : 0,
-    c: 0, mode: kind === "template" ? "blob16" : kind === "outline" ? "outer" : "nearest",
-    scope: "cel", source: fg, color: bg,
+    a: kind === "scale" ? (doc?.width ?? 32)
+      : kind === "slice" || kind === "template" ? 16
+      : kind === "outline" ? 4
+      : kind === "dropShadow" ? 1
+      : kind === "quantize" ? 64
+      : 0,
+    b: kind === "scale" ? (doc?.height ?? 32)
+      : kind === "slice" ? 16
+      : kind === "dropShadow" ? 1
+      : 0,
+    c: kind === "dropShadow" ? 55 : 0,
+    mode: kind === "template" ? "blob16"
+      : kind === "outline" ? "outer"
+      : kind === "quantize" ? "bayer4"
+      : "nearest",
+    scope: "cel",
+    source: fg,
+    color: kind === "dropShadow" ? "#141020" : bg,
   }));
   const patch = (fields: Partial<OperationValues>) => setValues((previous) => ({ ...previous, ...fields }));
   const number = (fieldLabel: string, field: "a" | "b" | "c", min: number, max: number, unit?: string) =>
@@ -453,11 +566,74 @@ export function OperationDialog({ kind, doc, fg, bg, cancel, apply }: Buttons & 
       value={values.scope} options={list.map(([id, text]) => ({ value: id, label: text }))} onChange={(scope) => patch({ scope })} /></label>
   );
   const opIcons: Record<OperationKind, typeof Sparkles> = {
-    outline: Sparkles, hsv: SlidersHorizontal, contrast: SunMedium, replace: Palette,
+    outline: Sparkles, dropShadow: Layers, quantize: Palette, hsv: SlidersHorizontal, contrast: SunMedium, replace: Palette,
     offset: Repeat2, trim: Scissors, scale: Maximize2, template: Grid2X2, slice: Scissors,
   };
+  const shadowDirs: readonly (readonly [number, number, typeof ArrowUpLeft, string])[] = [
+    [-1, -1, ArrowUpLeft, label("左上 (-1, -1)", "Top-left (-1, -1)")],
+    [0, -1, ArrowUp, label("正上 (0, -1)", "Top (0, -1)")],
+    [1, -1, ArrowUpRight, label("右上 (1, -1)", "Top-right (1, -1)")],
+    [-1, 0, ArrowLeft, label("正左 (-1, 0)", "Left (-1, 0)")],
+    [0, 0, CircleDot, label("居中 (0, 0)", "Center (0, 0)")],
+    [1, 0, ArrowRight, label("正右 (1, 0)", "Right (1, 0)")],
+    [-1, 1, ArrowDownLeft, label("左下 (-1, 1)", "Bottom-left (-1, 1)")],
+    [0, 1, ArrowDown, label("正下 (0, 1)", "Bottom (0, 1)")],
+    [1, 1, ArrowDownRight, label("右下 (1, 1)", "Bottom-right (1, 1)")],
+  ];
   let content: ReactNode;
   switch (kind) {
+    case "dropShadow":
+      content = <>
+        <div className="shadow-dir-row">
+          <div className="shadow-dir-grid" role="group" aria-label={label("快速方向偏移", "Quick shadow direction")}>
+            {shadowDirs.map(([dx, dy, Icon, tip], idx) => (
+              <button
+                key={idx}
+                type="button"
+                aria-label={tip}
+                data-tip={tip}
+                aria-pressed={values.a === dx && values.b === dy}
+                onClick={() => patch({ a: dx, b: dy })}
+              >
+                <Icon size={13} aria-hidden="true" />
+              </button>
+            ))}
+          </div>
+          <div className="two-fields">
+            {number(label("X 偏移", "Offset X"), "a", -16, 16, "px")}
+            {number(label("Y 偏移", "Offset Y"), "b", -16, 16, "px")}
+          </div>
+        </div>
+        <ColorChipInput label={label("阴影颜色", "Shadow color")} value={values.color}
+          quickColors={[{ label: label("深墨色", "Ink shadow"), color: "#141020" }, ...quickSwatches]}
+          onChange={(color) => patch({ color })} />
+        <FillSlider label={label("阴影不透明度", "Shadow opacity")} min={5} max={100} value={values.c}
+          displayValue={`${values.c}%`} onChange={(c) => patch({ c })} />
+        {scopeControl()}
+      </>;
+      break;
+    case "quantize":
+      content = <>
+        <p className="confirm-message" style={{ margin: 0 }}>
+          {label(`将像素量化映射到当前调色板（共 ${doc?.palette.length ?? 0} 色）。`,
+            `Map pixels to the active palette (${doc?.palette.length ?? 0} colors).`)}
+        </p>
+        <label>{label("抖动算法", "Dithering")}<SegmentedControl fullWidth size="sm" ariaLabel={label("抖动算法", "Dithering")}
+          value={values.mode}
+          options={[
+            { value: "none", label: label("无抖动", "None") },
+            { value: "bayer2", label: "Bayer 2×2" },
+            { value: "bayer4", label: "Bayer 4×4" },
+            { value: "floydSteinberg", label: label("误差扩散", "Floyd-S") },
+          ]}
+          onChange={(mode) => patch({ mode })} /></label>
+        {values.mode !== "none" && (
+          <FillSlider label={label("抖动强度", "Dither strength")} min={0} max={128} value={values.a}
+            displayValue={`${Math.round(values.a * 100 / 128)}%`} onChange={(a) => patch({ a })} />
+        )}
+        {scopeControl()}
+      </>;
+      break;
     case "outline":
       content = <>
         <label>{label("描边位置", "Placement")}<SegmentedControl fullWidth size="md" ariaLabel={label("描边位置", "Placement")}
@@ -558,6 +734,147 @@ export function OperationDialog({ kind, doc, fg, bg, cancel, apply }: Buttons & 
   }}>{content}<FormFooter cancel={cancel} label={kind === "slice" ? label("选择 PNG", "Choose PNG") : kind === "template" ? label("创建模板", "Create template") : label("应用", "Apply")} /></form></Dialog>;
 }
 
+export function SheetSliceDialog({ defaultFps, cancel, onImport }: Buttons & {
+  defaultFps: number;
+  onImport: (doc: PixelDocument) => void;
+}) {
+  const [source, setSource] = useState<{ name: string; width: number; height: number; pixels: Pixels } | null>(null);
+  const [mode, setMode] = useState<"grid" | "smart">("grid");
+  const [cellW, setCellW] = useState(16);
+  const [cellH, setCellH] = useState(16);
+  const [offsetX, setOffsetX] = useState(0);
+  const [offsetY, setOffsetY] = useState(0);
+  const [spacingX, setSpacingX] = useState(0);
+  const [spacingY, setSpacingY] = useState(0);
+  const [skipEmpty, setSkipEmpty] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const rects = useMemo(() => {
+    if (!source) return [];
+    return mode === "smart"
+      ? detectSmartSheetRects(source.pixels, source.width, source.height)
+      : detectSheetGridRects(source.pixels, source.width, source.height, {
+        cellW, cellH, offsetX, offsetY, spacingX, spacingY, skipEmpty,
+      });
+  }, [source, mode, cellW, cellH, offsetX, offsetY, spacingX, spacingY, skipEmpty]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !source) return;
+    canvas.width = source.width;
+    canvas.height = source.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(source.pixels), source.width, source.height), 0, 0);
+  }, [source]);
+
+  async function loadFile(file: File) {
+    setError(null);
+    try {
+      const decoded = await decodeLocalImage(file);
+      const name = file.name.replace(/\.[^.]+$/, "") || "SpriteSheet";
+      setSource({ name, ...decoded });
+      setCellW(Math.min(MAX_SIDE, Math.max(1, decoded.height <= 64 ? decoded.height : 16)));
+      setCellH(Math.min(MAX_SIDE, Math.max(1, decoded.height <= 64 ? decoded.height : 16)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  const maxW = rects.length ? Math.max(...rects.map((r) => r.w)) : 0;
+  const maxH = rects.length ? Math.max(...rects.map((r) => r.h)) : 0;
+
+  return <Dialog title={label("精灵表可视化切片导入", "Visual sprite sheet slicer")} icon={Scissors} close={cancel} className="sheet-slice-dialog">
+    <form className="dialog-form" onSubmit={(event) => {
+      event.preventDefault();
+      if (!source || !rects.length) return;
+      try {
+        onImport(sliceSheetToDocument(source.name, source.pixels, source.width, source.height, rects, defaultFps));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    }}>
+      <input
+        ref={fileRef}
+        type="file"
+        accept="image/png,image/webp,image/gif"
+        hidden
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file) void loadFile(file);
+        }}
+      />
+      <div className="sheet-slice-body">
+        <div className="sheet-slice-controls">
+          <button type="button" className="secondary sheet-pick-btn" onClick={() => fileRef.current?.click()}>
+            <FolderOpen size={14} aria-hidden="true" />
+            <span>{source ? `${source.name} (${source.width}×${source.height})` : label("选择精灵表图片 (PNG / WebP)", "Choose sprite sheet (PNG / WebP)")}</span>
+          </button>
+          <label>{label("切分模式", "Slice mode")}
+            <SegmentedControl fullWidth size="md" ariaLabel={label("切分模式", "Slice mode")} value={mode}
+              options={[
+                { value: "grid", label: label("固定网格", "Grid") },
+                { value: "smart", label: label("智能识别", "Smart detect") },
+              ]}
+              onChange={setMode} />
+          </label>
+          {mode === "grid" && <>
+            <div className="two-fields">
+              <NumberField label={label("单格宽", "Cell W")} unit="px" value={cellW} min={1} max={MAX_SIDE} change={setCellW} />
+              <NumberField label={label("单格高", "Cell H")} unit="px" value={cellH} min={1} max={MAX_SIDE} change={setCellH} />
+            </div>
+            <div className="two-fields">
+              <NumberField label={label("X 偏移", "Offset X")} unit="px" value={offsetX} min={0} max={MAX_SIDE} change={setOffsetX} />
+              <NumberField label={label("Y 偏移", "Offset Y")} unit="px" value={offsetY} min={0} max={MAX_SIDE} change={setOffsetY} />
+            </div>
+            <div className="two-fields">
+              <NumberField label={label("横向间距", "Space X")} unit="px" value={spacingX} min={0} max={128} change={setSpacingX} />
+              <NumberField label={label("纵向间距", "Space Y")} unit="px" value={spacingY} min={0} max={128} change={setSpacingY} />
+            </div>
+            <Check label={label("跳过空白格", "Skip empty cells")} checked={skipEmpty} change={setSkipEmpty} />
+          </>}
+          {source && (
+            <div className="sheet-slice-summary mono">
+              {rects.length
+                ? label(`检测到 ${rects.length} 帧 · 输出画布 ${maxW}×${maxH}px`, `${rects.length} frame(s) detected · ${maxW}×${maxH}px`)
+                : label("未检测到有效切片，请调整格宽/偏移", "No slices found — adjust cell size or offset")}
+            </div>
+          )}
+          {error && <p className="field-error" role="alert">{error}</p>}
+        </div>
+        <div className="sheet-slice-preview checker checker-slate">
+          {source ? (
+            <div className="export-preview-frame" style={{ aspectRatio: `${source.width} / ${source.height}` }}>
+              <canvas ref={canvasRef} className="export-preview-canvas" />
+              <svg className="export-preview-boxes" viewBox={`0 0 ${source.width} ${source.height}`} preserveAspectRatio="none" aria-hidden="true">
+                {rects.map((rect) => (
+                  <rect
+                    key={rect.index}
+                    x={rect.x + 0.25}
+                    y={rect.y + 0.25}
+                    width={Math.max(0.5, rect.w - 0.5)}
+                    height={Math.max(0.5, rect.h - 0.5)}
+                    className={rect.empty ? "atlas-box is-shared" : "atlas-box"}
+                  />
+                ))}
+              </svg>
+            </div>
+          ) : (
+            <button type="button" className="sheet-empty-trigger" onClick={() => fileRef.current?.click()}>
+              <Image size={24} aria-hidden="true" />
+              <span>{label("点击选择 PNG 精灵表以实时预览切片网格", "Click to pick a PNG sprite sheet for live slice preview")}</span>
+            </button>
+          )}
+        </div>
+      </div>
+      <FormFooter cancel={cancel} disabled={!source || !rects.length} label={label(`导入 ${rects.length} 帧`, `Import ${rects.length} frame(s)`)} />
+    </form>
+  </Dialog>;
+}
+
 export function DitherDialog({ cancel, apply, initial }: Buttons & {
   initial?: readonly (readonly boolean[])[]; apply: (matrix: boolean[][]) => void;
 }) {
@@ -640,14 +957,39 @@ function hexFromPicker({ hue, saturation, brightness, alpha }: PickerValue) {
   return colorHex([byte(red), byte(green), byte(blue), alpha]);
 }
 
-export function ColorDialog({ value, title, submitLabel, cancel, apply }: Buttons & {
-  value: string; title: string; submitLabel: string; apply: (color: string) => void;
+export function ColorDialog({
+  value, title, submitLabel, cancel, apply,
+  allowRemap = false, initialRemap = false, matchCounts, onLivePreview,
+}: Buttons & {
+  value: string;
+  title: string;
+  submitLabel: string;
+  allowRemap?: boolean;
+  initialRemap?: boolean;
+  matchCounts?: { project: number; frame: number };
+  onLivePreview?: (preview: { color: string; scope: "project" | "frame" } | null) => void;
+  apply: (color: string, remapOptions?: { remap: boolean; scope: "project" | "frame" }) => void;
 }) {
   const [picker, setPicker] = useState(() => pickerFromHex(value));
   const [input, setInput] = useState(normalizeColor(value));
+  const [remap, setRemap] = useState(initialRemap);
+  const [remapScope, setRemapScope] = useState<"project" | "frame">("project");
+  const onPreviewRef = useRef(onLivePreview);
+  onPreviewRef.current = onLivePreview;
   let canonical: string | null = null;
   try { canonical = normalizeColor(input); } catch { /* Preserve the partial text while typing. */ }
   const currentColor = canonical ?? hexFromPicker(picker);
+
+  useEffect(() => {
+    if (!allowRemap) return;
+    if (remap && canonical && canonical !== normalizeColor(value)) {
+      onPreviewRef.current?.({ color: canonical, scope: remapScope });
+    } else {
+      onPreviewRef.current?.(null);
+    }
+  }, [allowRemap, remap, canonical, remapScope, value]);
+
+  useEffect(() => () => { onPreviewRef.current?.(null); }, []);
 
   function updateColor(change: Partial<PickerValue>) {
     const next = { ...picker, ...change };
@@ -663,8 +1005,11 @@ export function ColorDialog({ value, title, submitLabel, cancel, apply }: Button
     });
   }
 
+  const matched = matchCounts ? (remapScope === "project" ? matchCounts.project : matchCounts.frame) : 0;
+
   return <Dialog title={title} close={cancel}><form className="dialog-form" onSubmit={(e) => {
-    e.preventDefault(); if (canonical) apply(canonical);
+    e.preventDefault();
+    if (canonical) apply(canonical, allowRemap ? { remap, scope: remapScope } : undefined);
   }}>
     <div className="color-plane" role="group" aria-label={label("饱和度与明度", "Saturation and value")} tabIndex={0}
       style={{ backgroundColor: `hsl(${picker.hue} 100% 50%)` }}
@@ -701,6 +1046,40 @@ export function ColorDialog({ value, title, submitLabel, cancel, apply }: Button
     <label className="color-slider"><span>{label("不透明度 ", "Opacity ")}<output>{Math.round(picker.alpha * 100 / 255)}%</output></span>
       <input type="range" aria-label={label("不透明度", "Opacity")} min={0} max={255} value={picker.alpha}
         onChange={(event) => updateColor({ alpha: +event.currentTarget.value })} /></label>
+    {allowRemap && (
+      <div className="color-remap-box">
+        <ToggleSwitch
+          checked={remap}
+          label={label("实时联动替换画布中对应像素", "Live remap matching canvas pixels")}
+          onChange={setRemap}
+        />
+        {remap && (
+          <>
+            <SegmentedControl
+              fullWidth
+              size="xs"
+              ariaLabel={label("联动替换范围", "Remap scope")}
+              value={remapScope}
+              options={[
+                { value: "project", label: label("全部帧", "All frames") },
+                { value: "frame", label: label("仅当前帧", "Current frame") },
+              ]}
+              onChange={setRemapScope}
+            />
+            <div className="color-remap-meta">
+              <span className="color-remap-pair">
+                <i className="color-remap-dot" style={{ background: normalizeColor(value) }} />
+                <span>→</span>
+                <i className="color-remap-dot" style={{ background: currentColor }} />
+              </span>
+              <span className="mono">
+                {label(`匹配 ${matched} 像素`, `${matched} matching pixel(s)`)}
+              </span>
+            </div>
+          </>
+        )}
+      </div>
+    )}
     <div className="dialog-footer"><button type="button" onClick={cancel}>{label("取消", "Cancel")}</button>
       <button type="submit" className="primary" disabled={!canonical}>{submitLabel}</button></div>
   </form></Dialog>;

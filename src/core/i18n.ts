@@ -51,7 +51,7 @@ const zh = {
   "update.downloading": "正在下载更新包…",
   "update.installNow": "下载并安装",
   "update.installing": "正在验证签名并启动安装程序…",
-  "update.later": "稍后提醒",
+  "update.later": "稍后再说",
   "update.newVersion": "最新版本",
   "update.noNotes": "该版本未附带更新说明。",
   "update.openRelease": "前往 GitHub Releases",

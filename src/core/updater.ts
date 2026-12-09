@@ -176,6 +176,19 @@ export function friendlyUpdateError(error: unknown, english: boolean): string {
   return raw || (english ? "Failed to check for updates." : "检查更新失败。");
 }
 
+export function shouldShowUpdateToast(options: {
+  state: UpdateDialogState;
+  dismissedVersion: string | null;
+  splashOpen: boolean;
+  tourOpen: boolean;
+  updateModalOpen: boolean;
+}): boolean {
+  if (options.state.kind !== "available") return false;
+  if (options.dismissedVersion === options.state.version) return false;
+  if (options.splashOpen || options.tourOpen || options.updateModalOpen) return false;
+  return true;
+}
+
 export async function checkForUpdate(timeout = 15_000): Promise<Update | null> {
   const { check } = await import("@tauri-apps/plugin-updater");
   return check({ timeout });

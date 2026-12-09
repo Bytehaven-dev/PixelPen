@@ -9,6 +9,7 @@ import {
   parseChangelogBlocks,
   parseInlineSpans,
   releaseTagUrl,
+  shouldShowUpdateToast,
 } from "./updater.ts";
 
 test("advanceDownloadProgress computes clamped percentages and finish state", () => {
@@ -101,4 +102,15 @@ test("parseChangelogBlocks and parseInlineSpans produce structured UI items", ()
     { kind: "text", text: " " },
     { kind: "code", text: "dmg" },
   ]);
+});
+
+test("shouldShowUpdateToast only shows when an undismissed update is available and unobstructed", () => {
+  const available = { kind: "available", version: "1.0.5", currentVersion: "1.0.4" };
+  assert.equal(shouldShowUpdateToast({ state: available, dismissedVersion: null, splashOpen: false, tourOpen: false, updateModalOpen: false }), true);
+  assert.equal(shouldShowUpdateToast({ state: available, dismissedVersion: "1.0.5", splashOpen: false, tourOpen: false, updateModalOpen: false }), false);
+  assert.equal(shouldShowUpdateToast({ state: available, dismissedVersion: "1.0.4", splashOpen: false, tourOpen: false, updateModalOpen: false }), true);
+  assert.equal(shouldShowUpdateToast({ state: available, dismissedVersion: null, splashOpen: true, tourOpen: false, updateModalOpen: false }), false);
+  assert.equal(shouldShowUpdateToast({ state: available, dismissedVersion: null, splashOpen: false, tourOpen: true, updateModalOpen: false }), false);
+  assert.equal(shouldShowUpdateToast({ state: available, dismissedVersion: null, splashOpen: false, tourOpen: false, updateModalOpen: true }), false);
+  assert.equal(shouldShowUpdateToast({ state: { kind: "idle" }, dismissedVersion: null, splashOpen: false, tourOpen: false, updateModalOpen: false }), false);
 });
