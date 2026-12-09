@@ -257,6 +257,17 @@ export function reverseFrames(doc: PixelDocument, from = 0, to = doc.frames.leng
   return reorderFrames(doc, order);
 }
 
+/** Reverses only the specified frame indices in place, leaving unselected intermediate frames untouched. */
+export function reverseFrameSelection(doc: PixelDocument, indices: readonly number[]): PixelDocument {
+  const sorted = [...new Set(indices.filter((index) => validFrame(doc, index)))].sort((a, b) => a - b);
+  if (sorted.length < 2) return doc;
+  const order = doc.frames.map((_, index) => index);
+  for (let i = 0; i < sorted.length; i++) {
+    order[sorted[i]] = sorted[sorted.length - 1 - i];
+  }
+  return reorderFrames(doc, order);
+}
+
 export function setFrameDurations(doc: PixelDocument, indices: readonly number[], durationMs: number): PixelDocument {
   if (!Number.isFinite(durationMs)) return doc;
   const value = normalizeDurationMs(durationMs);
@@ -607,4 +618,100 @@ export function moveCels(doc: PixelDocument, cells: readonly CelAddress[], targe
   return applyCelEdits(doc, [
     ...source.map((cell) => ({ ...cell, celId: null })), ...destination,
   ]);
+}
+
+export type GroundAlignMode = "bottom" | "pivot" | "pivotCenter";
+
+/**
+ * Aligns selected frames so every frame's non-transparent sprite silhouette snaps by integer pixels
+ * onto a unified ground baseline ("bottom" = lowest bottom pixel across selected frames, "pivot" =
+ * document pivot Y baseline, "pivotCenter" = ground Y + horizontal center on pivot X).
+ */
+export function alignFramesToGround(
+  doc: PixelDocument,
+  frameIndices: readonly number[],
+  mode: GroundAlignMode = "bottom",
+): PixelDocument {
+  const uniqueFrames = [...new Set(frameIndices)]
+    .filter((index) => validFrame(doc, index))
+    .sort((a, b) => a - b);
+  if (!uniqueFrames.length) return doc;
+
+  const editableLayers = doc.layers.filter(
+    (layer, index) => layer.kind === "raster" && !isLayerEffectivelyLocked(doc.layers, index),
+  );
+  if (!editableLayers.length) return doc;
+
+  const visibleLayerIds = new Set(editableLayers.filter((l) => l.visible).map((l) => l.id));
+  const measureLayers = visibleLayerIds.size
+    ? editableLayers.filter((l) => visibleLayerIds.has(l.id))
+    : editableLayers;
+
+  const { width, height } = doc;
+  const frameBounds = new Map<number, { minX: number; maxX: number; maxY: number }>();
+
+  for (const frameIndex of uniqueFrames) {
+    const frame = doc.frames[frameIndex];
+    let minX = width;
+    let maxX = -1;
+    let maxY = -1;
+    for (const layer of measureLayers) {
+      const celId = getCelId(frame, layer.id);
+      const buf = celId ? doc.celStore.get(celId) : undefined;
+      if (!buf) continue;
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          if (buf[(y * width + x) * 4 + 3] > 0) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+    }
+    if (maxY >= 0) frameBounds.set(frameIndex, { minX, maxX, maxY });
+  }
+
+  if (!frameBounds.size) return doc;
+
+  const pivot = doc.metadata.pivot;
+  const pivotX = Math.round(pivot.normalized ? pivot.x * width : pivot.x);
+  const pivotY = Math.max(0, Math.min(height - 1, Math.round((pivot.normalized ? pivot.y * height : pivot.y) - 1)));
+  const lowestBottom = Math.max(...[...frameBounds.values()].map((b) => b.maxY));
+  const targetBottom = mode === "bottom" ? lowestBottom : pivotY;
+
+  const writes: RasterCelWrite[] = [];
+  for (const frameIndex of uniqueFrames) {
+    const bounds = frameBounds.get(frameIndex);
+    if (!bounds) continue;
+    const dy = targetBottom - bounds.maxY;
+    const dx = mode === "pivotCenter" ? pivotX - Math.round((bounds.minX + bounds.maxX) / 2) : 0;
+    if (dx === 0 && dy === 0) continue;
+
+    const frame = doc.frames[frameIndex];
+    for (const layer of editableLayers) {
+      const celId = getCelId(frame, layer.id);
+      const src = celId ? doc.celStore.get(celId) : undefined;
+      if (!src) continue;
+      const dst = new Uint8ClampedArray(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (let x = 0; x < width; x++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= width) continue;
+          const s = (y * width + x) * 4;
+          if (src[s + 3] === 0) continue;
+          const d = (ny * width + nx) * 4;
+          dst[d] = src[s];
+          dst[d + 1] = src[s + 1];
+          dst[d + 2] = src[s + 2];
+          dst[d + 3] = src[s + 3];
+        }
+      }
+      writes.push({ frameIndex, layerId: layer.id, pixels: dst });
+    }
+  }
+
+  return writes.length ? writeRasterCels(doc, writes) : doc;
 }

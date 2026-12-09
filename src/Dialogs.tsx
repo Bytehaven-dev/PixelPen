@@ -499,13 +499,15 @@ export function ExportDialog({ doc, path, frame, slotItems, cancel, saveProfile,
   </Dialog>;
 }
 
-export type OperationKind = "outline" | "dropShadow" | "quantize" | "hsv" | "contrast" | "replace" | "offset" | "trim" | "scale" | "template" | "slice";
+export type OperationKind = "outline" | "dropShadow" | "quantize" | "shear" | "isoCube" | "hsv" | "contrast" | "replace" | "offset" | "trim" | "scale" | "template" | "slice";
 export type OperationValues = { a: number; b: number; c: number; mode: string; scope: string; source: string; color: string };
 
 const operationLabels: Record<OperationKind, readonly [string, string]> = {
   outline: ["自动描边", "Outline"],
   dropShadow: ["像素投影", "Drop shadow"],
   quantize: ["颜色量化到调色板", "Quantize to palette"],
+  shear: ["像素错切变形", "Pixel shear / skew"],
+  isoCube: ["2:1 等距立方体 / 菱形模板", "2:1 Isometric cube / diamond"],
   hsv: ["HSV 色彩调整", "Adjust HSV"],
   contrast: ["亮度与对比度", "Brightness & contrast"],
   replace: ["颜色替换", "Replace color"],
@@ -532,18 +534,22 @@ export function OperationDialog({ kind, doc, fg, bg, cancel, apply }: Buttons & 
   const [values, setValues] = useState<OperationValues>(() => ({
     a: kind === "scale" ? (doc?.width ?? 32)
       : kind === "slice" || kind === "template" ? 16
+      : kind === "isoCube" ? Math.min(doc?.width ?? 32, Math.max(8, Math.floor((doc?.width ?? 32) * 0.75 / 2) * 2))
+      : kind === "shear" ? 4
       : kind === "outline" ? 4
       : kind === "dropShadow" ? 1
       : kind === "quantize" ? 64
       : 0,
     b: kind === "scale" ? (doc?.height ?? 32)
       : kind === "slice" ? 16
+      : kind === "isoCube" ? Math.max(0, Math.min(64, Math.floor((doc?.height ?? 32) * 0.35)))
       : kind === "dropShadow" ? 1
       : 0,
-    c: kind === "dropShadow" ? 55 : 0,
+    c: kind === "dropShadow" ? 55 : kind === "isoCube" ? 1 : 0,
     mode: kind === "template" ? "blob16"
       : kind === "outline" ? "outer"
       : kind === "quantize" ? "bayer4"
+      : kind === "shear" ? "bottom"
       : "nearest",
     scope: "cel",
     source: fg,
@@ -566,7 +572,8 @@ export function OperationDialog({ kind, doc, fg, bg, cancel, apply }: Buttons & 
       value={values.scope} options={list.map(([id, text]) => ({ value: id, label: text }))} onChange={(scope) => patch({ scope })} /></label>
   );
   const opIcons: Record<OperationKind, typeof Sparkles> = {
-    outline: Sparkles, dropShadow: Layers, quantize: Palette, hsv: SlidersHorizontal, contrast: SunMedium, replace: Palette,
+    outline: Sparkles, dropShadow: Layers, quantize: Palette, shear: SlidersHorizontal, isoCube: Grid2X2,
+    hsv: SlidersHorizontal, contrast: SunMedium, replace: Palette,
     offset: Repeat2, trim: Scissors, scale: Maximize2, template: Grid2X2, slice: Scissors,
   };
   const shadowDirs: readonly (readonly [number, number, typeof ArrowUpLeft, string])[] = [
@@ -610,6 +617,43 @@ export function OperationDialog({ kind, doc, fg, bg, cancel, apply }: Buttons & 
         <FillSlider label={label("阴影不透明度", "Shadow opacity")} min={5} max={100} value={values.c}
           displayValue={`${values.c}%`} onChange={(c) => patch({ c })} />
         {scopeControl()}
+      </>;
+      break;
+    case "shear":
+      content = <>
+        <p className="confirm-message" style={{ margin: 0 }}>
+          {label("纯整数最近邻像素错切（零抗锯齿模糊），适合奔跑前倾、受击后仰、摆动草丛与斜投影。",
+            "Integer nearest-neighbor pixel shear with zero blur — ideal for running leans, hit recoil, swaying foliage, and cast shadows.")}
+        </p>
+        <div className="two-fields">
+          {number(label("水平错切 X", "Skew X"), "a", -64, 64, "px")}
+          {number(label("垂直错切 Y", "Skew Y"), "b", -64, 64, "px")}
+        </div>
+        <label>{label("固定锚点", "Stationary anchor")}<SegmentedControl fullWidth size="sm" ariaLabel={label("固定锚点", "Stationary anchor")}
+          value={values.mode}
+          options={[
+            { value: "bottom", label: label("脚底固定", "Bottom") },
+            { value: "center", label: label("居中对称", "Center") },
+            { value: "top", label: label("顶部固定", "Top") },
+          ]}
+          onChange={(mode) => patch({ mode })} /></label>
+        {scopeControl()}
+      </>;
+      break;
+    case "isoCube":
+      content = <>
+        <p className="confirm-message" style={{ margin: 0 }}>
+          {label("在当前图层绘制标准 2:1 像素等距立方体；将「挤出高度」设为 0 即生成纯平面等距菱形地砖。",
+            "Draws a crisp pixel-art 2:1 isometric cube on the active layer; set Height to 0 for a flat diamond tile.")}
+        </p>
+        <div className="two-fields">
+          {number(label("菱形宽（偶数）", "Tile width"), "a", 8, doc?.width ?? 256, "px")}
+          {number(label("挤出高度（0=平面）", "Height (0=flat)"), "b", 0, doc?.height ?? 128, "px")}
+        </div>
+        <ColorChipInput label={label("基色（自动生成顶/左/右明暗面）", "Base color (auto-shades faces)")} value={values.source}
+          quickColors={quickSwatches} onChange={(source) => patch({ source })} />
+        <Check label={label("自动绘制 1px 深色轮廓线", "Draw 1px dark pixel outline")} checked={values.c !== 0}
+          change={(checked) => patch({ c: checked ? 1 : 0 })} />
       </>;
       break;
     case "quantize":
@@ -895,8 +939,11 @@ export function DitherDialog({ cancel, apply, initial }: Buttons & {
 export function ConfirmDialog({ title, cancel, answer }: Buttons & { title: string; answer: (save: boolean) => void }) {
   return <Dialog title={label("保存更改？", "Save changes?")} close={cancel}>
     <p className="confirm-message">{label(`“${title}” 有未保存的更改。`, `"${title}" has unsaved changes.`)}</p>
-    <div className="dialog-footer"><button onClick={cancel}>{label("取消", "Cancel")}</button><button onClick={() => answer(false)}>{label("放弃更改", "Discard changes")}</button>
-      <button autoFocus className="primary" onClick={() => answer(true)}>{label("保存", "Save")}</button></div>
+    <div className="dialog-footer">
+      <button type="button" onClick={cancel}>{label("取消", "Cancel")}</button>
+      <button type="button" className="danger" onClick={() => answer(false)}>{label("放弃更改", "Discard changes")}</button>
+      <button type="button" autoFocus className="primary" onClick={() => answer(true)}>{label("保存", "Save")}</button>
+    </div>
   </Dialog>;
 }
 

@@ -1,28 +1,40 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
+use crate::agent_ops::{self, AgentOp, CreateProjectSpec, ImageImportMode};
+use crate::agent_preview::{self, CheckerTheme, PreviewOptions};
+use crate::exporters::bmfont::{export_bmfont, BmfontExportOptions};
 use crate::exporters::{ExportOptions, PaletteMode};
 use crate::importers::{aseprite, extension, read_limited};
 use crate::project_io::{open_project, write_project, FileResult};
 use crate::schema::{
-    BatchSyncStatus, EngineOptions, ExportProfile, ExportTarget, LayerSplit, MacroDef,
+    BatchSyncStatus, EngineOptions, ExportProfile, ExportTarget, LayerSplit, MacroDef, OutlineMode,
     PackingLayout, PackingOptions, PROJECT_EXTENSION,
 };
+use crate::style_pipeline::{self, StylePipelineOptions};
 use crate::sync::{run_profile, run_profiles, sync_workspace, ExportResult};
 use crate::{lint, macro_runner};
 
 const USAGE: &str = "\
-Usage: PixelPen --cli export <project.pxp> <selection>
+Usage: PixelPen --cli new <out.pxp> --width <w> --height <h> [--name <name>] [--fps <fps>] [--frames <n>] [--palette <#hex,...>] [--layers <a,b>]
+       PixelPen --cli import-image <in.png|gif|ase|aseprite> --out <out.pxp> [--mode auto|single|grid|smart-slice] [--cell-w <w> --cell-h <h>]
+       PixelPen --cli apply-ops <project.pxp> --ops <ops.json|-> [--out <out.pxp>] [--dry-run]
+       PixelPen --cli render-preview <project.pxp> --out <preview.png> [--frame <idx> | --contact-sheet] [--scale <1-16>] [--grid] [--overlays] [--checker dark|light|none] [--columns <n>] [--base64]
+       PixelPen --cli export <project.pxp> <selection>
+       PixelPen --cli export-bmfont <project.pxp> --out <dir> --charset <chars> [--name <font>] [--monospace] [--spacing <px>] [--padding <px>]
+       PixelPen --cli unify-assets <input_file_or_dir> --out <dir> [--size <px>] [--palette <#hex,...> | --palette-from <ref.pxp>] [--smart-slice] [--cleanup <n>] [--outline <#hex>] [--sel-out] [--trim <px>] [--no-png]
        PixelPen --cli batch-export <dir> [--all-profiles] [--changed-only]
        PixelPen --cli import-aseprite <in.aseprite> --out <out.pxp>
-       PixelPen --cli validate <path> --rules <rules.json>
-       PixelPen --cli inspect <project.pxp>
+       PixelPen --cli validate <path> --rules <rules.json> [--fix]
+       PixelPen --cli inspect <project.pxp> [--deep] [--ascii-frame <idx>]
        PixelPen --cli run-macro <path> --macro <macro.json>
+       PixelPen --cli schema
+       PixelPen --mcp   (Start embedded stdio MCP Server for AI Agents)
 
 Selections:
   --all-profiles
@@ -42,6 +54,7 @@ Temporary profile flags:
 One-shot options:
   --palette-mode <diffuse|variants|lut> --variant <id>
   --aseprite-format <hash|array> --frame <zero-based index>
+  --json-errors (Emit structured JSON error envelopes on failures)
 
 Relative output directories are based on the project file's directory.
 Outputs are reported as JSON. Exit 0 indicates success, 1 export failure, and 2 invalid arguments.
@@ -49,6 +62,37 @@ Outputs are reported as JSON. Exit 0 indicates success, 1 export failure, and 2 
 
 enum Command {
     Help,
+    Schema,
+    New {
+        output: PathBuf,
+        spec: CreateProjectSpec,
+    },
+    ImportImage {
+        input: PathBuf,
+        output: PathBuf,
+        mode: ImageImportMode,
+        cell_size: Option<(u32, u32)>,
+    },
+    ApplyOps {
+        project: PathBuf,
+        ops_source: String,
+        output: Option<PathBuf>,
+        dry_run: bool,
+    },
+    RenderPreview {
+        project: PathBuf,
+        output: Option<PathBuf>,
+        options: PreviewOptions,
+        include_base64: bool,
+    },
+    ExportBmfont {
+        project: PathBuf,
+        output_dir: PathBuf,
+        options: BmfontExportOptions,
+    },
+    UnifyAssets {
+        options: StylePipelineOptions,
+    },
     Export {
         project: PathBuf,
         selection: ProfileSelection,
@@ -66,9 +110,12 @@ enum Command {
     Validate {
         path: PathBuf,
         rules: PathBuf,
+        fix: bool,
     },
     Inspect {
         path: PathBuf,
+        deep: bool,
+        ascii_frame: Option<usize>,
     },
     Macro {
         path: PathBuf,
@@ -87,15 +134,32 @@ pub fn run(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> i32 {
-    let command = match parse(args) {
+    let mut raw_args: Vec<OsString> = args.into_iter().collect();
+    let json_errors = if let Some(idx) = raw_args.iter().position(|a| a == "--json-errors") {
+        raw_args.remove(idx);
+        true
+    } else {
+        false
+    };
+    let command = match parse(raw_args) {
         Ok(command) => command,
         Err(error) => {
-            let _ = writeln!(stderr, "{error}\n\n{USAGE}");
+            if json_errors {
+                let _ = write_report(
+                    stdout,
+                    stderr,
+                    &json!({"ok": false, "success": false, "code": "invalid_args", "error": error, "hint": "Run `PixelPen --cli schema` for full command & op schemas."}),
+                    true,
+                );
+            } else {
+                let _ = writeln!(stderr, "{error}\n\n{USAGE}");
+            }
             return 2;
         }
     };
     match command {
         Command::Help => i32::from(stdout.write_all(USAGE.as_bytes()).is_err()),
+        Command::Schema => write_report(stdout, stderr, &agent_ops::schema_json(), false),
         Command::Export {
             project,
             selection,
@@ -108,14 +172,26 @@ pub fn run(
                 results.iter().any(|result| !result.success),
             ),
             Err(error) => {
-                let _ = writeln!(stderr, "{error}");
+                if json_errors {
+                    let _ = write_report(
+                        stdout,
+                        stderr,
+                        &json!({"ok": false, "success": false, "code": "export_failed", "error": error}),
+                        true,
+                    );
+                } else {
+                    let _ = writeln!(stderr, "{error}");
+                }
                 1
             }
         },
         workflow => {
             let (report, failed) = match execute_workflow(workflow) {
                 Ok(result) => result,
-                Err(error) => (json!({"success":false,"error":error.to_string()}), true),
+                Err(error) => (
+                    json!({"ok": false, "success": false, "code": "workflow_failed", "error": error.to_string()}),
+                    true,
+                ),
             };
             write_report(stdout, stderr, &report, failed)
         }
@@ -140,6 +216,125 @@ fn write_report(
 
 fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
     match command {
+        Command::New { output, spec } => {
+            let project = agent_ops::create_project(spec)?;
+            if let Some(dir) = output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_project(&output, &project)?;
+            Ok((
+                json!({
+                    "success": true,
+                    "output": output,
+                    "name": project.manifest.name,
+                    "width": project.manifest.width,
+                    "height": project.manifest.height,
+                    "fps": project.manifest.fps,
+                    "frameCount": project.manifest.frames.len(),
+                    "layerCount": project.manifest.layers.len(),
+                    "paletteSize": project.manifest.palette.len()
+                }),
+                false,
+            ))
+        }
+        Command::ImportImage {
+            input,
+            output,
+            mode,
+            cell_size,
+        } => {
+            let project = agent_ops::import_image_project(&input, mode, cell_size)?;
+            if let Some(dir) = output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_project(&output, &project)?;
+            Ok((
+                json!({
+                    "success": true,
+                    "input": input,
+                    "output": output,
+                    "width": project.manifest.width,
+                    "height": project.manifest.height,
+                    "frameCount": project.manifest.frames.len(),
+                    "layerCount": project.manifest.layers.len()
+                }),
+                false,
+            ))
+        }
+        Command::ApplyOps {
+            project: project_path,
+            ops_source,
+            output,
+            dry_run,
+        } => {
+            let raw = if ops_source == "-" {
+                let mut buf = Vec::new();
+                std::io::stdin().take(16 * 1024 * 1024).read_to_end(&mut buf)?;
+                buf
+            } else {
+                read_limited(Path::new(&ops_source), 16 * 1024 * 1024)?
+            };
+            let ops = parse_ops_json(&raw)?;
+            let mut project = open_project(&project_path)?;
+            let report = agent_ops::apply_ops(&mut project, &ops, dry_run)?;
+            let target_path = output.unwrap_or(project_path);
+            if !dry_run {
+                if let Some(dir) = target_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                write_project(&target_path, &project)?;
+            }
+            Ok((
+                json!({
+                    "success": true,
+                    "path": target_path,
+                    "report": report
+                }),
+                false,
+            ))
+        }
+        Command::RenderPreview {
+            project: project_path,
+            output,
+            options,
+            include_base64,
+        } => {
+            let project = open_project(&project_path)?;
+            let rendered = agent_preview::render_preview(&project, &options)?;
+            if let Some(ref out_path) = output {
+                if let Some(dir) = out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(out_path, &rendered.png_bytes)?;
+            }
+            let mut value = json!({
+                "success": true,
+                "output": output,
+                "width": rendered.width,
+                "height": rendered.height,
+                "scale": rendered.scale,
+                "frames": rendered.frames,
+                "bytes": rendered.png_bytes.len()
+            });
+            if include_base64 || output.is_none() {
+                value["pngBase64"] = Value::String(rendered.png_base64());
+            }
+            Ok((value, false))
+        }
+        Command::ExportBmfont {
+            project: project_path,
+            output_dir,
+            options,
+        } => {
+            let project = open_project(&project_path)?;
+            let res = export_bmfont(&project, &output_dir, &options)?;
+            Ok((serde_json::to_value(res)?, false))
+        }
+        Command::UnifyAssets { options } => {
+            let report = style_pipeline::run_pipeline(&options)?;
+            let failed = report.failed > 0;
+            Ok((serde_json::to_value(report)?, failed))
+        }
         Command::BatchExport {
             root,
             all_profiles,
@@ -164,15 +359,30 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
                 false,
             ))
         }
-        Command::Validate { path, rules } => {
+        Command::Validate { path, rules, fix } => {
             let rules = lint::read_rules(&rules)?;
-            let projects = lint::validate(&path, &rules)?;
-            let failed = projects
-                .iter()
-                .any(|project| !project.violations.is_empty() || project.truncated);
-            Ok((json!({"success":!failed,"projects":projects}), failed))
+            if fix {
+                let (projects, fixes) = lint::validate_and_fix(&path, &rules)?;
+                let failed = projects
+                    .iter()
+                    .any(|project| !project.violations.is_empty() || project.truncated);
+                Ok((
+                    json!({"success": !failed, "projects": projects, "fixes": fixes}),
+                    failed,
+                ))
+            } else {
+                let projects = lint::validate(&path, &rules)?;
+                let failed = projects
+                    .iter()
+                    .any(|project| !project.violations.is_empty() || project.truncated);
+                Ok((json!({"success":!failed,"projects":projects}), failed))
+            }
         }
-        Command::Inspect { path } => Ok((lint::inspect(&path)?, false)),
+        Command::Inspect {
+            path,
+            deep,
+            ascii_frame,
+        } => Ok((lint::inspect_with_options(&path, deep, ascii_frame)?, false)),
         Command::Macro { path, definition } => {
             let definition: MacroDef =
                 serde_json::from_slice(&read_limited(&definition, 1024 * 1024)?)?;
@@ -197,10 +407,21 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             }
             Ok((json!({"success":!failed,"entries":entries}), failed))
         }
-        Command::Export { .. } | Command::Help => {
-            unreachable!("export and help are handled by run")
+        Command::Export { .. } | Command::Help | Command::Schema => {
+            unreachable!("export, schema, and help are handled by run")
         }
     }
+}
+
+fn parse_ops_json(raw: &[u8]) -> FileResult<Vec<AgentOp>> {
+    let val: Value = serde_json::from_slice(raw)?;
+    if val.is_array() {
+        return Ok(serde_json::from_value(val)?);
+    }
+    if let Some(ops) = val.get("ops") {
+        return Ok(serde_json::from_value(ops.clone())?);
+    }
+    Err("ops JSON 须为操作数组或包含 ops 数组字段的对象。".into())
 }
 
 fn execute(
@@ -367,9 +588,27 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
 }
 
 fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> {
+    if verb == "schema" {
+        if !args.is_empty() {
+            return Err("schema does not accept extra arguments.".into());
+        }
+        return Ok(Command::Schema);
+    }
     let known = matches!(
         verb.to_str(),
-        Some("batch-export" | "import-aseprite" | "validate" | "inspect" | "run-macro")
+        Some(
+            "new"
+                | "import-image"
+                | "apply-ops"
+                | "render-preview"
+                | "export-bmfont"
+                | "unify-assets"
+                | "batch-export"
+                | "import-aseprite"
+                | "validate"
+                | "inspect"
+                | "run-macro"
+        )
     );
     if !known {
         return Err(format!("Unknown CLI command {verb:?}."));
@@ -395,6 +634,356 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
         Ok(PathBuf::from(&flags[1]))
     };
     Ok(match verb.to_str() {
+        Some("new") => {
+            if !extension(&path, PROJECT_EXTENSION) {
+                return Err("new output path must end with .pxp.".into());
+            }
+            let mut width = None;
+            let mut height = None;
+            let mut name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("未命名精灵")
+                .to_string();
+            let mut fps = 8u32;
+            let mut frames = 1usize;
+            let mut palette = None;
+            let mut layers = None;
+            let mut it = flags.iter();
+            while let Some(flag) = it.next() {
+                let flag_str = flag.to_str().ok_or("CLI flag must be valid Unicode.")?;
+                let next_val = |it: &mut std::slice::Iter<'_, OsString>| -> Result<String, String> {
+                    it.next()
+                        .ok_or_else(|| format!("Expected a value after {flag_str}."))?
+                        .to_str()
+                        .map(|s| s.to_string())
+                        .ok_or_else(|| format!("Value after {flag_str} must be valid Unicode."))
+                };
+                match flag_str {
+                    "--width" => width = Some(number("--width", &next_val(&mut it)?)?),
+                    "--height" => height = Some(number("--height", &next_val(&mut it)?)?),
+                    "--name" => name = next_val(&mut it)?,
+                    "--fps" => fps = number("--fps", &next_val(&mut it)?)?,
+                    "--frames" => frames = number("--frames", &next_val(&mut it)?)? as usize,
+                    "--palette" => {
+                        let raw = next_val(&mut it)?;
+                        palette = Some(
+                            raw.split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect(),
+                        );
+                    }
+                    "--layers" => {
+                        let raw = next_val(&mut it)?;
+                        layers = Some(
+                            raw.split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect(),
+                        );
+                    }
+                    _ => return Err(format!("Unknown new flag {flag_str:?}.")),
+                }
+            }
+            let (Some(width), Some(height)) = (width, height) else {
+                return Err("new requires --width <w> and --height <h>.".into());
+            };
+            Command::New {
+                output: path,
+                spec: CreateProjectSpec {
+                    name,
+                    width,
+                    height,
+                    fps,
+                    frames,
+                    palette,
+                    layers,
+                    export_profiles: Vec::new(),
+                },
+            }
+        }
+        Some("import-image") => {
+            let mut out = None;
+            let mut mode = ImageImportMode::Auto;
+            let mut cell_w = None;
+            let mut cell_h = None;
+            let mut it = flags.iter();
+            while let Some(flag) = it.next() {
+                let flag_str = flag.to_str().ok_or("CLI flag must be valid Unicode.")?;
+                let next_os = it
+                    .next()
+                    .ok_or_else(|| format!("Expected a value after {flag_str}."))?;
+                match flag_str {
+                    "--out" => out = Some(PathBuf::from(next_os)),
+                    "--mode" => {
+                        let v = next_os.to_str().ok_or("--mode must be valid Unicode.")?;
+                        mode = enum_value("--mode", v.to_string())?;
+                    }
+                    "--cell-w" => {
+                        let v = next_os.to_str().ok_or("--cell-w must be valid Unicode.")?;
+                        cell_w = Some(number("--cell-w", v)?);
+                    }
+                    "--cell-h" => {
+                        let v = next_os.to_str().ok_or("--cell-h must be valid Unicode.")?;
+                        cell_h = Some(number("--cell-h", v)?);
+                    }
+                    _ => return Err(format!("Unknown import-image flag {flag_str:?}.")),
+                }
+            }
+            let out = out.ok_or("import-image requires --out <out.pxp>.")?;
+            if !extension(&out, PROJECT_EXTENSION) {
+                return Err("import-image --out must end with .pxp.".into());
+            }
+            let cell_size = match (cell_w, cell_h) {
+                (Some(w), Some(h)) => Some((w, h)),
+                (None, None) => None,
+                _ => return Err("Provide both --cell-w and --cell-h together.".into()),
+            };
+            Command::ImportImage {
+                input: path,
+                output: out,
+                mode,
+                cell_size,
+            }
+        }
+        Some("apply-ops") => {
+            if !extension(&path, PROJECT_EXTENSION) {
+                return Err("apply-ops input must be a .pxp project.".into());
+            }
+            let mut ops_source = None;
+            let mut out = None;
+            let mut dry_run = false;
+            let mut it = flags.iter();
+            while let Some(flag) = it.next() {
+                let flag_str = flag.to_str().ok_or("CLI flag must be valid Unicode.")?;
+                match flag_str {
+                    "--ops" => {
+                        let val = it
+                            .next()
+                            .ok_or("Expected a file path or '-' after --ops.")?
+                            .to_str()
+                            .ok_or("--ops path must be valid Unicode.")?;
+                        ops_source = Some(val.to_string());
+                    }
+                    "--out" => {
+                        let val = it.next().ok_or("Expected a .pxp path after --out.")?;
+                        let pb = PathBuf::from(val);
+                        if !extension(&pb, PROJECT_EXTENSION) {
+                            return Err("apply-ops --out must end with .pxp.".into());
+                        }
+                        out = Some(pb);
+                    }
+                    "--dry-run" => dry_run = true,
+                    _ => return Err(format!("Unknown apply-ops flag {flag_str:?}.")),
+                }
+            }
+            let ops_source = ops_source.ok_or("apply-ops requires --ops <ops.json|->.")?;
+            Command::ApplyOps {
+                project: path,
+                ops_source,
+                output: out,
+                dry_run,
+            }
+        }
+        Some("render-preview") => {
+            if !extension(&path, PROJECT_EXTENSION) {
+                return Err("render-preview input must be a .pxp project.".into());
+            }
+            let mut out = None;
+            let mut options = PreviewOptions::default();
+            let mut include_base64 = false;
+            let mut it = flags.iter();
+            while let Some(flag) = it.next() {
+                let flag_str = flag.to_str().ok_or("CLI flag must be valid Unicode.")?;
+                match flag_str {
+                    "--out" => {
+                        let val = it.next().ok_or("Expected a PNG path after --out.")?;
+                        out = Some(PathBuf::from(val));
+                    }
+                    "--frame" => {
+                        let v = it
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Expected an integer after --frame.")?;
+                        options.frame = Some(number("--frame", v)? as usize);
+                    }
+                    "--contact-sheet" => options.contact_sheet = true,
+                    "--scale" => {
+                        let v = it
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Expected 1-16 after --scale.")?;
+                        options.scale = Some(number("--scale", v)?);
+                    }
+                    "--columns" => {
+                        let v = it
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Expected positive integer after --columns.")?;
+                        options.columns = Some(number("--columns", v)?);
+                    }
+                    "--grid" => options.grid = true,
+                    "--overlays" => options.overlays = true,
+                    "--base64" => include_base64 = true,
+                    "--checker" => {
+                        let v = it
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Expected dark|light|none after --checker.")?;
+                        options.checker = enum_value::<CheckerTheme>("--checker", v.to_string())?;
+                    }
+                    _ => return Err(format!("Unknown render-preview flag {flag_str:?}.")),
+                }
+            }
+            if out.is_none() && !include_base64 {
+                return Err("render-preview requires --out <preview.png> or --base64.".into());
+            }
+            Command::RenderPreview {
+                project: path,
+                output: out,
+                options,
+                include_base64,
+            }
+        }
+        Some("export-bmfont") => {
+            if !extension(&path, PROJECT_EXTENSION) {
+                return Err("export-bmfont input must be a .pxp project.".into());
+            }
+            let mut out = None;
+            let mut charset = None;
+            let mut font_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("PixelPenFont")
+                .to_string();
+            let mut auto_advance = true;
+            let mut letter_spacing = 1i32;
+            let mut space_advance = 4u32;
+            let mut padding = 1u32;
+            let mut it = flags.iter();
+            while let Some(flag) = it.next() {
+                let f = flag.to_str().ok_or("CLI flag must be valid Unicode.")?;
+                match f {
+                    "--out" => out = Some(PathBuf::from(it.next().ok_or("Expected dir after --out.")?)),
+                    "--charset" => {
+                        charset = Some(
+                            it.next()
+                                .and_then(|s| s.to_str())
+                                .ok_or("Expected string after --charset.")?
+                                .to_string(),
+                        )
+                    }
+                    "--name" => {
+                        font_name = it
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Expected font name after --name.")?
+                            .to_string()
+                    }
+                    "--monospace" => auto_advance = false,
+                    "--spacing" => {
+                        let v = it
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Expected integer after --spacing.")?;
+                        letter_spacing = v
+                            .parse()
+                            .map_err(|_| "--spacing requires an integer.".to_string())?;
+                    }
+                    "--space-advance" => {
+                        let v = it
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Expected positive integer after --space-advance.")?;
+                        space_advance = number("--space-advance", v)?;
+                    }
+                    "--padding" => {
+                        let v = it
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Expected non-negative integer after --padding.")?;
+                        padding = number("--padding", v)?;
+                    }
+                    _ => return Err(format!("Unknown export-bmfont flag {f:?}.")),
+                }
+            }
+            Command::ExportBmfont {
+                project: path,
+                output_dir: out.ok_or("export-bmfont requires --out <dir>.")?,
+                options: BmfontExportOptions {
+                    font_name,
+                    charset: charset.ok_or("export-bmfont requires --charset <chars>.")?,
+                    auto_advance,
+                    letter_spacing,
+                    space_advance,
+                    padding,
+                },
+            }
+        }
+        Some("unify-assets") => {
+            let mut out = None;
+            let mut target_side = None;
+            let mut smart_slice = false;
+            let mut palette = Vec::new();
+            let mut palette_from = None;
+            let mut snap_alpha = true;
+            let mut cleanup_max_island = 1u32;
+            let mut outline_color = None;
+            let mut outline_mode = OutlineMode::Solid;
+            let mut auto_trim_margin = None;
+            let mut export_png = true;
+            let mut it = flags.iter();
+            while let Some(flag) = it.next() {
+                let f = flag.to_str().ok_or("CLI flag must be valid Unicode.")?;
+                match f {
+                    "--out" => out = Some(PathBuf::from(it.next().ok_or("Expected dir after --out.")?)),
+                    "--size" => {
+                        let v = it.next().and_then(|s| s.to_str()).ok_or("Expected integer after --size.")?;
+                        target_side = Some(number("--size", v)?);
+                    }
+                    "--smart-slice" => smart_slice = true,
+                    "--palette" => {
+                        let raw = it.next().and_then(|s| s.to_str()).ok_or("Expected colors after --palette.")?;
+                        palette = raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                    }
+                    "--palette-from" => {
+                        palette_from = Some(PathBuf::from(it.next().ok_or("Expected .pxp after --palette-from.")?));
+                    }
+                    "--no-snap-alpha" => snap_alpha = false,
+                    "--cleanup" => {
+                        let v = it.next().and_then(|s| s.to_str()).ok_or("Expected integer after --cleanup.")?;
+                        cleanup_max_island = number("--cleanup", v)?;
+                    }
+                    "--outline" => {
+                        outline_color = Some(it.next().and_then(|s| s.to_str()).ok_or("Expected hex color after --outline.")?.to_string());
+                    }
+                    "--sel-out" => outline_mode = OutlineMode::SelOut,
+                    "--trim" => {
+                        let v = it.next().and_then(|s| s.to_str()).ok_or("Expected margin px after --trim.")?;
+                        auto_trim_margin = Some(number("--trim", v)?);
+                    }
+                    "--no-png" => export_png = false,
+                    _ => return Err(format!("Unknown unify-assets flag {f:?}.")),
+                }
+            }
+            Command::UnifyAssets {
+                options: StylePipelineOptions {
+                    input_path: path,
+                    output_dir: out.ok_or("unify-assets requires --out <dir>.")?,
+                    target_side,
+                    smart_slice,
+                    palette,
+                    palette_from,
+                    snap_alpha,
+                    cleanup_max_island,
+                    outline_color,
+                    outline_mode,
+                    auto_trim_margin,
+                    export_png,
+                },
+            }
+        }
         Some("batch-export") => {
             let mut all_profiles = false;
             let mut changed_only = false;
@@ -427,19 +1016,60 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                 output: out,
             }
         }
-        Some("validate") => Command::Validate {
-            path,
-            rules: output("--rules")?,
-        },
+        Some("validate") => {
+            let mut rules_path = None;
+            let mut fix = false;
+            let mut it = flags.iter();
+            while let Some(flag) = it.next() {
+                if flag == "--rules" {
+                    let val = it
+                        .next()
+                        .ok_or("Use --rules followed by a file path.")?;
+                    if val.is_empty() || val.to_string_lossy().starts_with("--") {
+                        return Err("Use --rules followed by a file path.".into());
+                    }
+                    rules_path = Some(PathBuf::from(val));
+                } else if flag == "--fix" && !fix {
+                    fix = true;
+                } else {
+                    return Err(format!("Unknown or duplicate validate flag {flag:?}."));
+                }
+            }
+            Command::Validate {
+                path,
+                rules: rules_path.ok_or("Use --rules followed by a file path.")?,
+                fix,
+            }
+        }
         Some("run-macro") => Command::Macro {
             path,
             definition: output("--macro")?,
         },
         Some("inspect") => {
-            if !flags.is_empty() || !extension(&path, PROJECT_EXTENSION) {
+            if !extension(&path, PROJECT_EXTENSION) {
                 return Err("Use inspect with a single .pxp path.".into());
             }
-            Command::Inspect { path }
+            let mut deep = false;
+            let mut ascii_frame = None;
+            let mut it = flags.iter();
+            while let Some(flag) = it.next() {
+                if flag == "--deep" && !deep {
+                    deep = true;
+                } else if flag == "--ascii-frame" && ascii_frame.is_none() {
+                    let v = it
+                        .next()
+                        .and_then(|s| s.to_str())
+                        .ok_or("Expected a frame index after --ascii-frame.")?;
+                    ascii_frame = Some(number("--ascii-frame", v)? as usize);
+                } else {
+                    return Err("Use inspect with a single .pxp path.".into());
+                }
+            }
+            Command::Inspect {
+                path,
+                deep,
+                ascii_frame,
+            }
         }
         _ => unreachable!("the CLI verb was checked"),
     })

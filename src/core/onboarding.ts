@@ -19,6 +19,10 @@ export type TourStep = {
   /** CSS selector for the spotlighted UI region, or null for a centered welcome card. */
   selector: string | null;
   placement: TourPlacement;
+  /** Outward spotlight padding in px (0 for full-edge docked panels, 4 for compact buttons/bars). */
+  spotlightPadding?: number;
+  /** Optional border-radius override for the spotlight ring (e.g. 999 for pill buttons). */
+  spotlightRadius?: number;
   badgeZh: string;
   badgeEn: string;
   titleZh: string;
@@ -49,6 +53,8 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     id: "main-menu",
     selector: '[data-tour="main-menu"]',
     placement: "bottom",
+    spotlightPadding: 4,
+    spotlightRadius: 10,
     badgeZh: "顶部菜单",
     badgeEn: "Menu Bar",
     titleZh: "顶栏九大功能菜单",
@@ -66,6 +72,8 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     id: "tools",
     selector: ".rail",
     placement: "right",
+    spotlightPadding: 0,
+    spotlightRadius: 8,
     badgeZh: "绘制工具",
     badgeEn: "Drawing Tools",
     titleZh: "工具栏与高频手势",
@@ -82,6 +90,8 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     id: "canvas-actions",
     selector: ".canvas-actions",
     placement: "bottom",
+    spotlightPadding: 4,
+    spotlightRadius: 10,
     badgeZh: "辅助与校对",
     badgeEn: "Canvas Helpers",
     titleZh: "标尺参考线、差异检查与参考图板",
@@ -98,6 +108,8 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     id: "tool-controls",
     selector: ".controls",
     placement: "top",
+    spotlightPadding: 4,
+    spotlightRadius: 16,
     badgeZh: "工具参数",
     badgeEn: "Tool Options",
     titleZh: "悬浮操作条（可四向停靠）",
@@ -113,6 +125,8 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     id: "timeline",
     selector: ".timeline-host",
     placement: "top",
+    spotlightPadding: 0,
+    spotlightRadius: 8,
     badgeZh: "动画制作",
     badgeEn: "Animation",
     titleZh: "时间轴、多帧批量与位移补间",
@@ -128,6 +142,8 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     id: "inspector",
     selector: ".inspector",
     placement: "left",
+    spotlightPadding: 0,
+    spotlightRadius: 8,
     badgeZh: "检查器",
     badgeEn: "Inspector",
     titleZh: "联动改色、滤镜、瓦片与 2D 光照",
@@ -143,6 +159,8 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     id: "hub-and-slicer",
     selector: '[data-tour="project-hub"]',
     placement: "bottom",
+    spotlightPadding: 4,
+    spotlightRadius: 10,
     badgeZh: "资产工作流",
     badgeEn: "Asset Pipeline",
     titleZh: "项目资产抽屉、质检与精灵表切片",
@@ -158,6 +176,8 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     id: "export",
     selector: '[data-tour="export-btn"]',
     placement: "bottom",
+    spotlightPadding: 4,
+    spotlightRadius: 999,
     badgeZh: "引擎导出",
     badgeEn: "Export & Sync",
     titleZh: "实时图集预览与一键导出引擎",
@@ -170,6 +190,30 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     ],
   },
 ];
+
+/**
+ * Computes a viewport-clamped spotlight rectangle around a measured DOM element.
+ * Clamps all four edges independently before deriving width/height so edge clamping
+ * never shifts the opposite edge or desynchronizes centering.
+ */
+export function computeSpotlightRect(
+  raw: { left: number; top: number; width: number; height: number },
+  viewportWidth: number,
+  viewportHeight: number,
+  padding = 4,
+  minEdge = 2,
+): TourRect {
+  const left = Math.max(minEdge, Math.floor(raw.left - padding));
+  const top = Math.max(minEdge, Math.floor(raw.top - padding));
+  const right = Math.min(viewportWidth - minEdge, Math.ceil(raw.left + raw.width + padding));
+  const bottom = Math.min(viewportHeight - minEdge, Math.ceil(raw.top + raw.height + padding));
+  return {
+    x: left,
+    y: top,
+    width: Math.max(1, right - left),
+    height: Math.max(1, bottom - top),
+  };
+}
 
 export type PopoverPosition = {
   left: number;

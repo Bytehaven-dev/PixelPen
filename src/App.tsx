@@ -7,11 +7,11 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Update } from "@tauri-apps/plugin-updater";
 import {
-  Activity, Blend, Brush, Circle, Clipboard, Clock, Columns2, Contrast, Copy, CornerDownRight, Crop, Crosshair,
+  Activity, ArrowDownToLine, Blend, Brush, Circle, Clipboard, Clock, Columns2, Contrast, Copy, CornerDownRight, Cpu, Crop, Crosshair,
   Download, Eraser, Eye, FileImage, FilePlus2, Film, FlipHorizontal2, FlipVertical2, Focus, Folder, FolderOpen,
   Gamepad2, GitCompareArrows, Grid2X2, Grid3X3, Grip, Hand, Image, Keyboard, Lasso, Layers, Maximize2, Merge, Moon, Move, Music,
   PaintBucket, Palette, PanelLeftOpen, Pencil, PictureInPicture2, Pipette, Play, Plus, Redo2, RefreshCw, Repeat2, RotateCcw, RotateCw,
-  Ruler, Save, Scan, Scissors, Settings as SettingsIcon, Slash, SlidersHorizontal, Sparkles, Square, Stamp, Sun, Tag, Trash2, Undo2,
+  Ruler, Save, Scan, Scissors, Settings as SettingsIcon, Slash, SlidersHorizontal, Sparkles, Square, Stamp, Sun, Tag, Trash2, Type, Undo2,
   Wand2, WandSparkles, X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -63,7 +63,10 @@ import { DEFAULT_ONION_SETTINGS } from "./core/timeline/onion";
 import type { OnionSettings } from "./core/timeline/onion";
 import { computeFrameDiff } from "./core/timeline/frameDiff";
 import { createPlaybackPlan, startPlayback } from "./core/timeline/playback";
-import { insertFrame } from "./core/timeline/ops";
+import { alignFramesToGround, insertFrame } from "./core/timeline/ops";
+import { rasterizeIsoCube } from "./core/drawing/isoGrid";
+import { generateHueShiftRamp } from "./core/palette/hueShift";
+import { shearPixels } from "./core/selection/shear";
 import { setSlice9, transformMetadata } from "./core/metadata";
 import type { MetadataTransform } from "./core/metadata";
 import { changedBounds } from "./core/drawing/pixels";
@@ -116,6 +119,10 @@ const LazyTiles = lazy(() => import("./components/TileLightPanel").then((module)
 const LazyPbr = lazy(() => import("./components/TileLightPanel").then((module) => ({ default: module.PbrLightingPanel })));
 const LazyReferenceBoard = lazy(() => import("./components/ReferenceBoard").then(({ ReferenceBoard }) => ({ default: ReferenceBoard })));
 const LazyOnboardingTour = lazy(() => import("./components/OnboardingTour").then(({ OnboardingTour }) => ({ default: OnboardingTour })));
+const LazyAgentConnect = lazy(() => import("./components/AgentConnectDialog"));
+const LazyBmfont = lazy(() => import("./components/BmfontDialog"));
+const LazyStylePipeline = lazy(() => import("./components/StylePipelineDialog"));
+const LazyVisualDiff = lazy(() => import("./components/VisualDiffOverlay"));
 const LazyTimeline = lazy(() => import("./components/Timeline").then(({ Timeline }) => ({ default: Timeline })));
 const loadDialogs = () => import("./Dialogs");
 const BatchDialog = lazy(() => loadDialogs().then(({ BatchDialog }) => ({ default: BatchDialog })));
@@ -136,7 +143,7 @@ const SizeDialog = lazy(() => loadDialogs().then(({ SizeDialog }) => ({ default:
 const TextDialog = lazy(() => loadDialogs().then(({ TextDialog }) => ({ default: TextDialog })));
 
 type Answer = "save" | "discard" | "cancel";
-type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" | "update" | "motion" | "batch" | "pixelate" | "pixelText" | "brushes" }
+type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" | "update" | "motion" | "batch" | "pixelate" | "pixelText" | "brushes" | "agentConnect" | "bmfont" | "stylePipeline" }
   | { kind: "export"; slotItems?: boolean }
   | { kind: "liveFx"; layerId: LayerId }
   | { kind: "pixelTextAt"; point: Point }
@@ -412,6 +419,9 @@ export function App() {
   const [installInfo, setInstallInfo] = useState<InstallInfo | null>(null);
   const installInfoRef = useRef<InstallInfo | null>(null);
   const [updateState, setUpdateState] = useState<UpdateDialogState>({ kind: "idle" });
+  const [externalChange, setExternalChange] = useState<{ tabId: string; path: string; name: string } | null>(null);
+  const diffBaselineRef = useRef<Map<string, { width: number; height: number; pixels: Pixels; label: string }>>(new Map());
+  const [visualDiff, setVisualDiff] = useState<{ beforeLabel: string; beforePixels: Pixels; width: number; height: number } | null>(null);
   const updateStateRef = useRef<UpdateDialogState>(updateState);
   updateStateRef.current = updateState;
   const pendingUpdateRef = useRef<Update | null>(null);
@@ -955,6 +965,13 @@ export function App() {
       if (!path || !snapshot) return false;
       const doc = currentDoc(snapshot);
       await bridge.saveProject(path, doc);
+      diffBaselineRef.current.set(id, {
+        width: doc.width,
+        height: doc.height,
+        pixels: compositeFrame(doc, snapshot.activeFrame, { forExport: true }),
+        label: label("上次保存", "Last saved"),
+      });
+      if (runtime) void bridge.markSelfSavedPath(path).catch(() => {});
       lastPath.current = path;
       rememberPath(path);
       updateWorkspace((previous) => markSaved(previous, id, { revision: snapshot.revision, path }));
@@ -1203,8 +1220,95 @@ export function App() {
     void bridge.openReleasesPage(url).catch(fail);
   }
 
-  const lifecycle = useRef({ requestQuit, openFile, recoveryTick, runUpdateCheck });
-  lifecycle.current = { requestQuit, openFile, recoveryTick, runUpdateCheck };
+  async function reloadTabFromDisk(targetTabId: string, path: string, silent = false) {
+    await enqueueFile(targetTabId, async () => {
+      const current = tab(targetTabId);
+      if (!current) return;
+      const reloaded = await bridge.openProject(path);
+      editDocument(() => reloaded, targetTabId, label("外部热重载", "External hot-reload"));
+      const after = tab(targetTabId);
+      if (after) {
+        updateWorkspace((previous) => markSaved(previous, targetTabId, { revision: after.revision, path }));
+      }
+      setExternalChange((prev) => (prev && prev.tabId === targetTabId ? null : prev));
+      tell(
+        (silent
+          ? label("已自动热重载外部更新 · ", "Hot-reloaded external update · ")
+          : label("已从磁盘重新加载 · ", "Reloaded from disk · ")) + basename(path),
+      );
+    }).catch(fail);
+  }
+
+  async function handleAgentOpRequest(payload: {
+    requestId: string;
+    path?: string | null;
+    tabId?: string | null;
+    dryRun: boolean;
+    label?: string | null;
+  }) {
+    const target = payload.tabId
+      ? workspace.current.tabs.find((item) => item.id === payload.tabId)
+      : payload.path
+        ? workspace.current.tabs.find((item) => item.path && pathKey(item.path) === pathKey(payload.path!))
+        : tab();
+    if (!target) {
+      void bridge.rejectAgentOpRequest(payload.requestId, label("找不到目标打开工程标签页。", "Target open project tab was not found.")).catch(() => {});
+      return;
+    }
+    try {
+      await enqueueFile(target.id, async () => {
+        if (target.id === workspace.current.activeTabId) settle();
+        const snapshot = tab(target.id);
+        if (!snapshot) {
+          await bridge.rejectAgentOpRequest(payload.requestId, label("工程标签页已关闭。", "Project tab was closed."));
+          return;
+        }
+        const beforeDoc = currentDoc(snapshot);
+        if (!payload.dryRun) {
+          diffBaselineRef.current.set(snapshot.id, {
+            width: beforeDoc.width,
+            height: beforeDoc.height,
+            pixels: compositeFrame(beforeDoc, snapshot.activeFrame, { forExport: true }),
+            label: label("AI 修改前", "Before AI edit"),
+          });
+        }
+        const nextDoc = await bridge.completeAgentOpRequest(payload.requestId, beforeDoc);
+        if (!payload.dryRun) {
+          editDocument(() => nextDoc, snapshot.id, payload.label || label("AI Agent 编辑", "AI Agent edit"));
+          tell(label("AI Agent 已实时更新画布（可 Ctrl+Z 撤销）", "AI Agent updated canvas live (Ctrl+Z to undo)"));
+        }
+      });
+    } catch (error) {
+      void bridge.rejectAgentOpRequest(payload.requestId, errorMessage(error)).catch(() => {});
+    }
+  }
+
+  function handleExternalFileChange(payload: { path: string; modifiedMs: number }) {
+    const match = workspace.current.tabs.find((item) => item.path && pathKey(item.path) === pathKey(payload.path));
+    if (!match) return;
+    if (!isTabDirty(match)) {
+      void reloadTabFromDisk(match.id, payload.path, true);
+    } else {
+      setExternalChange({ tabId: match.id, path: payload.path, name: basename(payload.path) });
+    }
+  }
+
+  const lifecycle = useRef({
+    requestQuit,
+    openFile,
+    recoveryTick,
+    runUpdateCheck,
+    handleAgentOpRequest,
+    handleExternalFileChange,
+  });
+  lifecycle.current = {
+    requestQuit,
+    openFile,
+    recoveryTick,
+    runUpdateCheck,
+    handleAgentOpRequest,
+    handleExternalFileChange,
+  };
   useEffect(() => {
     let stopped = false;
     function useStartupSettings(next: Settings) {
@@ -1277,10 +1381,27 @@ export function App() {
         void lifecycle.current.openFile(path).catch(fail);
       }
     });
+    const agentOpSub = win.listen<{
+      requestId: string;
+      path?: string | null;
+      tabId?: string | null;
+      dryRun: boolean;
+      label?: string | null;
+    }>("pixelpen://agent-op-request", ({ payload }) => {
+      if (!stopped && payload?.requestId) void lifecycle.current.handleAgentOpRequest(payload);
+    });
+    const externalChangeSub = win.listen<{ path: string; modifiedMs: number }>(
+      "pixelpen://external-file-changed",
+      ({ payload }) => {
+        if (!stopped && payload?.path) lifecycle.current.handleExternalFileChange(payload);
+      },
+    );
     void focusChanged.catch(() => {});
     void resized.catch(() => {});
     void close.catch(fail);
     void drop.catch(fail);
+    void agentOpSub.catch(() => {});
+    void externalChangeSub.catch(() => {});
     void bridge.launchPath().then(async (path) => {
       if (stopped || !path) return;
       await lifecycle.current.openFile(path);
@@ -1312,8 +1433,29 @@ export function App() {
       void resized.then((unsubscribe) => unsubscribe()).catch(() => {});
       void close.then((unsubscribe) => unsubscribe()).catch(() => {});
       void drop.then((unsubscribe) => unsubscribe()).catch(() => {});
+      void agentOpSub.then((unsubscribe) => unsubscribe()).catch(() => {});
+      void externalChangeSub.then((unsubscribe) => unsubscribe()).catch(() => {});
     };
   }, []);
+
+  useEffect(() => {
+    if (!runtime) return;
+    const summaries: bridge.LiveTabSummary[] = state.tabs.map((item) => ({
+      id: item.id,
+      name: item.doc.name,
+      path: item.path,
+      width: item.doc.width,
+      height: item.doc.height,
+      frameCount: item.doc.frames.length,
+      layerCount: item.doc.layers.length,
+      activeFrame: item.activeFrame,
+      activeLayer: item.activeLayer,
+      dirty: isTabDirty(item),
+    }));
+    void bridge.updateLiveSessionState(state.activeTabId, summaries).catch(() => {});
+    const openPaths = state.tabs.map((item) => item.path).filter((p): p is string => Boolean(p));
+    void bridge.watchOpenPaths(openPaths).catch(() => {});
+  }, [state]);
 
   useEffect(() => {
     if (!runtime || !settings.recoveryIntervalSec) return;
@@ -1753,6 +1895,31 @@ export function App() {
             const dither: QuantizeDither = mode === "bayer2" || mode === "bayer4" || mode === "floydSteinberg" ? mode : "none";
             return quantizeToPalette(pixels, width, height, paletteColors, dither, a, mask).pixels;
           }
+          case "shear":
+            return shearPixels(
+              pixels,
+              width,
+              height,
+              { skewX: a, skewY: b, anchor: mode === "top" || mode === "center" ? mode : "bottom" },
+              mask?.bounds,
+            ).pixels;
+          case "isoCube": {
+            const ramp = generateHueShiftRamp(source, {
+              steps: 5,
+              shadowShiftDeg: 28,
+              highlightShiftDeg: 22,
+              contrast: 0.30,
+              saturationBoost: 0.14,
+              autoWarmCool: true,
+            });
+            const outlineRgba = c !== 0 ? unpackRgba(parseColor(ramp[0])) : null;
+            return rasterizeIsoCube(width, height, a, b, {
+              top: unpackRgba(parseColor(ramp[3])),
+              left: unpackRgba(parseColor(ramp[2])),
+              right: unpackRgba(parseColor(ramp[1])),
+              outline: outlineRgba,
+            }, pixels);
+          }
           case "hsv": return adjustHsv(pixels, width, height, { hue: a, saturation: b / 100, value: c / 100 }, mask).pixels;
           case "contrast": return adjustBrightnessContrast(pixels, width, height, { brightness: a, contrast: b }, mask).pixels;
           case "replace": return replaceColor(pixels, width, height, unpackRgba(parseColor(source)), unpackRgba(parseColor(color)), a, mask).pixels;
@@ -1885,6 +2052,7 @@ export function App() {
           const next = await bridge.runMacro(doc, definition, path);
           if (loaded && tab(loaded.id)?.revision !== loaded.revision) throw new Error(label("工程已修改", "Project changed"));
           await bridge.saveProject(path, next);
+          if (runtime) void bridge.markSelfSavedPath(path).catch(() => {});
           if (loaded && tab(loaded.id)?.revision === loaded.revision) {
             editDocument(() => next, loaded.id, definition.name);
             const tabAfter = tab(loaded.id)!;
@@ -2114,6 +2282,7 @@ export function App() {
       { text: t("common.save"), icon: Save, action: keys.save, keys: shortcut("save"), disabled: noDoc || !runtime },
       { text: label("另存为", "Save as"), icon: Save, action: keys.saveAs, keys: shortcut("saveAs"), disabled: noDoc || !runtime },
       { text: label("导出与引擎预设", "Export and engine profiles"), icon: Download, action: keys.export, keys: shortcut("export"), disabled: noDoc },
+      { text: label("导出位图字体…", "Export bitmap font…"), icon: Type, action: () => showModal({ kind: "bmfont" }), disabled: noDoc },
       { text: label("关闭标签", "Close tab"), icon: X, action: keys.close, keys: shortcut("close"), disabled: noDoc },
     ]],
     [label("编辑", "Edit"), [
@@ -2127,6 +2296,7 @@ export function App() {
       { text: label("取消选区", "Deselect"), icon: X, action: keys.deselect, keys: shortcut("deselect"), disabled: !selection && !floating },
       { text: label("反选", "Invert selection"), icon: Contrast, action: keys.invert, keys: shortcut("invert"), disabled: noDoc },
       { text: label("自由变换", "Free transform"), icon: Move, action: keys.transform, keys: shortcut("transform"), disabled: !target || target.alphaLock },
+      { text: label("像素错切变形…", "Pixel shear / skew…"), icon: SlidersHorizontal, action: () => op("shear"), disabled: noDoc },
       ...([["expand", label("扩展选区…", "Expand selection…")], ["contract", label("收缩选区…", "Contract selection…")],
         ["border", label("边界选区…", "Selection border…")], ["stroke", label("选区描边…", "Stroke selection…")]] as const)
         .map(([operation, text]) => ({ text, icon: Scan, action: () => showModal({ kind: "modifySelection", operation }),
@@ -2140,7 +2310,8 @@ export function App() {
       { text: label("整图缩放", "Scale image"), icon: Image, action: () => op("scale"), disabled: noDoc },
       { text: label("按选区裁切", "Crop to selection"), icon: Crop, action: cropSelection, disabled: !selection?.bounds.w },
       { text: label("自动裁切透明边缘", "Trim transparent edges"), icon: Scissors, action: () => op("trim"), disabled: noDoc },
-      { text: label("循环偏移", "Wrap offset"), icon: Repeat2, action: () => op("offset"), disabled: noDoc }, null,
+      { text: label("循环偏移", "Wrap offset"), icon: Repeat2, action: () => op("offset"), disabled: noDoc },
+      { text: label("2:1 等距立方体 / 菱形模板…", "2:1 Isometric cube / diamond…"), icon: Grid2X2, action: () => op("isoCube"), disabled: noDoc }, null,
       { text: label("旋转 90° 顺时针", "Rotate 90° clockwise"), icon: RotateCw, action: () => flipOrRotate(90), disabled: noDoc },
       { text: label("旋转 90° 逆时针", "Rotate 90° counterclockwise"), icon: RotateCcw, action: () => flipOrRotate(-90), disabled: noDoc },
       { text: label("旋转 180°", "Rotate 180°"), icon: RotateCw, action: () => flipOrRotate(180), disabled: noDoc },
@@ -2176,8 +2347,12 @@ export function App() {
       }, disabled: !target },
       { text: label("移除孤立像素", "Remove isolated pixels"), icon: Sparkles, action: () => runFilter("stray"), disabled: noDoc },
       { text: label("动作宏…", "Action macros…"), icon: Play, action: openMacro, disabled: !runtime },
+      { text: label("批量 AI 资产风格统一管线…", "Batch AI asset style pipeline…"), icon: Sparkles, action: () => showModal({ kind: "stylePipeline" }) },
     ]],
     [label("动画", "Animation"), [
+      { text: label("批量脚底贴地对齐（全部帧）", "Align all frames to ground"), icon: ArrowDownToLine,
+        action: () => editDocument((d) => alignFramesToGround(d, d.frames.map((_, i) => i), "bottom"), tabId, label("批量脚底贴地对齐", "Align frames to ground")),
+        disabled: noDoc || (doc?.frames.length ?? 0) < 2 },
       { text: label("残影、拉丝与二次运动…", "Afterimages, smears and secondary motion…"), icon: Activity, action: () => showModal({ kind: "motion" }), disabled: noDoc },
       { text: label("运动轨迹", "Motion path"), icon: Activity, action: keys.motionPath, keys: shortcut("motionPath"), checked: Boolean(motionTarget), disabled: noDoc },
       { text: label("音频轨", "Audio track"), icon: Music, action: showAudioTrack, disabled: noDoc },
@@ -2202,6 +2377,32 @@ export function App() {
         checked: editor?.guides.visible ?? false, disabled: noDoc },
       { text: label("帧差异高亮检查", "Frame diff highlight"), icon: GitCompareArrows, action: () => { if (editor) patchEditor({ frameDiff: !editor.frameDiff }); },
         checked: editor?.frameDiff ?? false, disabled: noDoc || (doc?.frames.length ?? 0) < 2 },
+      { text: label("卷帘视觉对比…", "Visual diff wipe compare…"), icon: Columns2, action: () => {
+        if (!active || !doc) return;
+        const snap = active.historySnapshots.find((s) => s && s.width === doc.width && s.height === doc.height);
+        const base = diffBaselineRef.current.get(active.id);
+        const matchBase = base && base.width === doc.width && base.height === doc.height ? base : null;
+        const prevFramePixels = frame > 0 ? compositeFrame(doc, frame - 1, { forExport: true, variantId: variant }) : null;
+        if (matchBase) {
+          setVisualDiff({ beforeLabel: matchBase.label, beforePixels: matchBase.pixels, width: doc.width, height: doc.height });
+        } else if (snap) {
+          setVisualDiff({ beforeLabel: snap.label || label("历史快照", "History snapshot"), beforePixels: snap.pixels, width: doc.width, height: doc.height });
+        } else if (prevFramePixels) {
+          setVisualDiff({ beforeLabel: label(`第 ${frame} 帧`, `Frame ${frame}`), beforePixels: prevFramePixels, width: doc.width, height: doc.height });
+        } else {
+          setVisualDiff({ beforeLabel: label("空白基线", "Blank baseline"), beforePixels: blankPixels(doc.width, doc.height), width: doc.width, height: doc.height });
+        }
+      }, disabled: noDoc },
+      { text: label("保存当前帧为对比基准", "Capture frame as visual diff baseline"), icon: Save, action: () => {
+        if (!active || !doc) return;
+        diffBaselineRef.current.set(active.id, {
+          width: doc.width,
+          height: doc.height,
+          pixels: rendered.diffuse.slice(),
+          label: label(`基准 · 第 ${frame + 1} 帧`, `Baseline · Frame ${frame + 1}`),
+        });
+        tell(label("已保存视觉对比基准，后续改动可通过「视图 → 卷帘视觉对比」验收", "Captured visual diff baseline — open View → Visual Diff anytime"));
+      }, disabled: noDoc },
       { text: label("悬浮参考图板", "Floating reference board"), icon: PictureInPicture2, action: () => setRefBoardOpen((open) => !open),
         checked: refBoardOpen },
       { text: label("专注模式", "Focus mode"), icon: Focus, action: keys.focus, keys: shortcut("focus"), checked: focus },
@@ -2216,6 +2417,7 @@ export function App() {
       { text: t("settings.title"), icon: SettingsIcon, action: () => showModal({ kind: "settings" }) },
       { text: t("settings.shortcuts"), icon: Keyboard, action: keys.help, keys: shortcut("help") },
       null,
+      { text: label("AI Agent 与 MCP 连接中心…", "AI Agent & MCP Hub…"), icon: Cpu, action: () => showModal({ kind: "agentConnect" }) },
       { text: label("新手引导与功能导览", "Interactive feature tour"), icon: Sparkles, action: openTour },
       null,
       {
@@ -2625,7 +2827,7 @@ export function App() {
         canSync={Boolean(hasProfiles && !currentSync?.running)}
         noDoc={noDoc}
         resolvedTheme={resolvedTheme}
-        appVersion={installInfo?.currentVersion ?? (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.0.5")}
+        appVersion={installInfo?.currentVersion ?? (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.1.0")}
         hasUpdate={updateState.kind === "available" || updateState.kind === "downloading" || updateState.kind === "installing"}
         updateVersion={updateState.kind === "available" || updateState.kind === "downloading" || updateState.kind === "installing" ? updateState.version : undefined}
         shortcutTitle={shortcutTitle}
@@ -2866,6 +3068,11 @@ export function App() {
           locale={settings.locale} paintReady={paintReady} recentColors={recentColors}
           addRamp={(colors) => editDocument((doc) => colors.reduce((next, color) =>
             next.palette.includes(color) ? next : addPaletteColor(next, color), doc), tabId, label("添加色阶", "Add palette ramp"))}
+          setShadingRamp={(ramp) => {
+            patchBrush({ ramp, shadeMode: "ramp" });
+            pickTool("shade");
+            tell(label("已设为明暗色带并切换至明暗笔", "Applied shading ramp and switched to Shade tool"));
+          }}
           openColor={(secondary) => showModal({ kind: "color", target: secondary ? "bg" : "fg" })}
           openFx={(layerId) => showModal({ kind: "liveFx", layerId })}
           onPaperDoll={(change) => {
@@ -2961,7 +3168,7 @@ export function App() {
     <PixelTooltipHost />
     {splashOpen && (
       <StartupSplash
-        version={installInfo?.currentVersion ?? (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.0.5")}
+        version={installInfo?.currentVersion ?? (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.1.0")}
         onFinish={() => {
           setSplashOpen(false);
           setSplashDone(true);
@@ -2973,7 +3180,44 @@ export function App() {
         <LazyOnboardingTour open={tourOpen} locale={settings.locale} onComplete={finishTour} />
       </Suspense>
     )}
-    {updateState.kind === "available" && shouldShowUpdateToast({
+    {externalChange && (
+      <aside className="pp-update-toast" role="status" aria-live="polite">
+        <div className="pp-update-toast-head">
+          <div className="pp-update-toast-icon" aria-hidden="true">
+            <RefreshCw size={15} />
+          </div>
+          <div className="pp-update-toast-copy">
+            <strong>{label("工程已被外部修改", "Project modified externally")}</strong>
+            <span>{label(`「${externalChange.name}」在磁盘上已更新，当前标签有未保存更改。`, `"${externalChange.name}" changed on disk while this tab has unsaved edits.`)}</span>
+          </div>
+          <button
+            type="button"
+            className="pp-update-toast-close"
+            aria-label={t("common.close")}
+            onClick={() => setExternalChange(null)}
+          >
+            <X size={13} />
+          </button>
+        </div>
+        <div className="pp-update-toast-actions">
+          <button type="button" className="secondary" onClick={() => setExternalChange(null)}>
+            {label("保留当前", "Keep current")}
+          </button>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              const pending = externalChange;
+              setExternalChange(null);
+              void reloadTabFromDisk(pending.tabId, pending.path, false);
+            }}
+          >
+            {label("重新加载", "Reload")}
+          </button>
+        </div>
+      </aside>
+    )}
+    {updateState.kind === "available" && !externalChange && shouldShowUpdateToast({
       state: updateState,
       dismissedVersion: dismissedUpdateVersion,
       splashOpen,
@@ -3008,6 +3252,21 @@ export function App() {
       {modal?.kind === "update" && <LazyUpdateDialog locale={settings.locale} installInfo={installInfo} state={updateState}
         onCheck={() => void runUpdateCheck(false)} onInstall={() => void installPendingUpdate()}
         onOpenRelease={openReleaseLink} onClose={closeModal} />}
+      {modal?.kind === "agentConnect" && <LazyAgentConnect onClose={closeModal} />}
+      {modal?.kind === "bmfont" && doc && <LazyBmfont doc={doc} onClose={closeModal} onDone={(msg) => tell(msg)} />}
+      {modal?.kind === "stylePipeline" && <LazyStylePipeline doc={doc} onClose={closeModal} onDone={(msg) => tell(msg)} />}
+      {visualDiff && doc && visualDiff.width === doc.width && visualDiff.height === doc.height && (
+        <LazyVisualDiff
+          open
+          width={doc.width}
+          height={doc.height}
+          beforeLabel={visualDiff.beforeLabel}
+          afterLabel={label(`当前 · 第 ${frame + 1} 帧`, `Current · Frame ${frame + 1}`)}
+          beforePixels={visualDiff.beforePixels}
+          afterPixels={rendered.diffuse}
+          onClose={() => setVisualDiff(null)}
+        />
+      )}
       {modal?.kind === "motion" && doc && editor && <Dialog title={label("像素动力学", "Pixel motion")} close={closeModal}
         className="motion-dialog" heading={false}>
         <LazyMotion doc={doc} activeFrame={frame} selection={selection}

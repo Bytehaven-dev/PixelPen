@@ -348,3 +348,110 @@ export async function loadRecoverySnapshot(docId: DocId): Promise<DecodedPixelDo
 export function clearRecoverySnapshot(docId: DocId): Promise<void> {
   return enqueueRecoveryWrite(docId, () => invoke<void>("clear_recovery_snapshot", { docId }));
 }
+
+export type LiveTabSummary = {
+  id: string;
+  name: string;
+  path: string | null;
+  width: number;
+  height: number;
+  frameCount: number;
+  layerCount: number;
+  activeFrame: number;
+  activeLayer: number;
+  dirty: boolean;
+};
+
+export const updateLiveSessionState = (activeTabId: string | null, tabs: LiveTabSummary[]): Promise<void> =>
+  invoke<void>("update_live_session_state", { activeTabId, tabs });
+
+export const watchOpenPaths = (paths: string[]): Promise<void> =>
+  invoke<void>("watch_open_paths", { paths });
+
+export const markSelfSavedPath = (path: string): Promise<void> =>
+  invoke<void>("mark_self_saved_path", { path });
+
+export async function completeAgentOpRequest(requestId: string, doc: PixelDocument): Promise<DecodedPixelDocument> {
+  const response = await invoke<ArrayBuffer>("complete_agent_op_request", encodeProjectPacket(doc, requestId));
+  return decodeProjectPacket(response).doc;
+}
+
+export const rejectAgentOpRequest = (requestId: string, error: string): Promise<void> =>
+  invoke<void>("reject_agent_op_request", { requestId, error });
+
+export type AgentConnectInfo = {
+  executablePath: string;
+  liveBridgeActive: boolean;
+  liveBridgePort: number | null;
+  sessionFilePath: string;
+  version: string;
+  platform: string;
+  skillMarkdown: string;
+};
+
+export const agentConnectInfo = (): Promise<AgentConnectInfo> =>
+  invoke<AgentConnectInfo>("agent_connect_info");
+
+export const exportSkillFile = (path: string): Promise<string> =>
+  invoke<string>("export_skill_file", { path });
+
+export type BmfontExportPayload = {
+  outputDir: string;
+  options: {
+    fontName: string;
+    charset: string;
+    autoAdvance: boolean;
+    letterSpacing: number;
+    spaceAdvance: number;
+    padding: number;
+  };
+};
+
+export type BmfontExportResult = {
+  fntPath: string;
+  pngPath: string;
+  glyphCount: number;
+  atlasWidth: number;
+  atlasHeight: number;
+};
+
+export function exportBmfontPacket(doc: PixelDocument, payload: BmfontExportPayload): Promise<BmfontExportResult> {
+  return invoke<BmfontExportResult>("export_bmfont_packet", encodeProjectPacket(doc, JSON.stringify(payload)));
+}
+
+export type StylePipelineOptions = {
+  inputPath: string;
+  outputDir: string;
+  targetSide?: number | null;
+  smartSlice?: boolean;
+  palette?: string[];
+  paletteFrom?: string | null;
+  snapAlpha?: boolean;
+  cleanupMaxIsland?: number;
+  outlineColor?: string | null;
+  outlineMode?: OutlineMode;
+  autoTrimMargin?: number | null;
+  exportPng?: boolean;
+};
+
+export type StylePipelineEntry = {
+  input: string;
+  outputPxp: string | null;
+  outputPng: string | null;
+  width: number;
+  height: number;
+  frameCount: number;
+  success: boolean;
+  error: string | null;
+};
+
+export type StylePipelineReport = {
+  processed: number;
+  succeeded: number;
+  failed: number;
+  paletteSize: number;
+  entries: StylePipelineEntry[];
+};
+
+export const runStylePipeline = (options: StylePipelineOptions): Promise<StylePipelineReport> =>
+  invoke<StylePipelineReport>("run_style_pipeline", { options });
