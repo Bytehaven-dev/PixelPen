@@ -186,7 +186,7 @@ function BoxProperties({ box, change }: { box: MetadataBox; change(props: Metada
           change(next);
         }}><Trash2 /></IconAction>
       </div>)}
-      <button type="button" style={smallButton} onClick={() => {
+      <button type="button" className="pp-panel-btn" onClick={() => {
         let suffix = Object.keys(props).length + 1;
         while (Object.hasOwn(props, "key_" + suffix)) suffix++;
         change({ ...props, ["key_" + suffix]: null });
@@ -485,7 +485,7 @@ export function EnginePanel(props: EnginePanelProps) {
             <div style={row}>
               <span style={quiet}>{keyed ? uiLabel("当前帧关键帧", "Keyed on this frame") : pose ? uiLabel("继承前一关键帧", "Inherited from previous key") : uiLabel("当前帧无位置", "Unpositioned on this frame")}</span>
               <span className="spacer" />
-              <button type="button" style={smallButton} onClick={() => {
+              <button type="button" className="pp-panel-btn" onClick={() => {
                 if (keyed) edit(removeSocketKeyframe(meta, socket.id, frameIndex), uiLabel("删除挂点关键帧", "Remove socket keyframe"));
                 else setKey({});
               }}>{keyed ? uiLabel("删除关键帧", "Remove key") : uiLabel("设为关键帧", "Set key")}</button>

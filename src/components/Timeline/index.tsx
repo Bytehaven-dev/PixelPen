@@ -2,19 +2,19 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AudioLines, ChevronLeft, ChevronRight, Copy, Film, Link2, Pause, Play, Plus, Trash2 } from "lucide-react";
+import { AudioLines, ChevronLeft, ChevronRight, Copy, Film, Link2, MoveRight, Pause, Play, Plus, Trash2, X } from "lucide-react";
 import { MAX_FRAMES } from "../../core/types";
 import type { AnimationTag, CelId, LayerId, PixelDocument } from "../../core/types";
 import type { OnionSettings } from "../../core/timeline/onion";
 import {
-  clearCels, copyCels, countCelReferences, deleteFrame, duplicateFrame, getCelId, insertFrame, linkSelectedCels,
-  moveCels, moveFrame, pasteCels, removeTag, reverseFrames, saveTag, setFrameDurations, setTimelineFps, unlinkSelectedCels,
+  clearCels, copyCels, countCelReferences, deleteFrame, deleteFrames, duplicateFrame, duplicateFrames, getCelId, insertFrame, linkSelectedCels,
+  moveCels, moveFrame, pasteCels, removeTag, reverseFrames, saveTag, scaleFrameDurations, setFrameDurations, setTimelineFps, tweenLayerPosition, unlinkSelectedCels,
 } from "../../core/timeline/ops";
 import type { CelAddress, CelClipboard, TagDraft } from "../../core/timeline/ops";
 import { normalizeDurationMs } from "../../core/timeline/playback";
 import { label as uiLabel } from "../../ui";
 import { AudioTrack } from "./AudioTrack";
-import { ContextMenu, DurationForm, InlineNumber, OnionControls, TAG_COLOR, TagForm, TimelineIcon } from "./controls";
+import { ContextMenu, DurationForm, InlineNumber, OnionControls, TAG_COLOR, TagForm, TimelineIcon, TweenForm } from "./controls";
 import type { Menu, MenuItem } from "./controls";
 import { SegmentedControl, VisualSelect } from "../ui/Controls";
 import type { VisualSelectOption } from "../ui/Controls";
@@ -126,6 +126,7 @@ export function Timeline(props: TimelineProps) {
   const [cellSelection, setCellSelection] = useState<ReadonlySet<number>>(new Set());
   const [tagEditor, setTagEditor] = useState<TagDraft | null>(null);
   const [durationEditor, setDurationEditor] = useState<readonly number[] | null>(null);
+  const [tweenEditor, setTweenEditor] = useState<{ from: number; to: number } | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [clipboard, setClipboard] = useState<Clipboard | null>(null);
   const [feedback, setFeedback] = useState("");
@@ -167,6 +168,7 @@ export function Timeline(props: TimelineProps) {
     setMenu(null);
     setTagEditor(null);
     setDurationEditor(null);
+    setTweenEditor(null);
     cellAnchor.current = null;
   }, [structure]);
 
@@ -274,16 +276,32 @@ export function Timeline(props: TimelineProps) {
     const indices = selectedFrames(index);
     const from = indices[0];
     const to = indices[indices.length - 1];
-    if (indices.length === 1) chooseFrame(index);
+    const multi = indices.length > 1;
+    if (!multi) chooseFrame(index);
+    const activeLayer = doc.layers.find(({ id }) => id === activeLayerId);
+    const canTween = activeLayer?.kind === "raster" && !activeLayer.locked && (multi ? from < to : index < total - 1);
+    const tweenSpan = multi ? { from, to } : { from: index, to: total - 1 };
     openMenu(event, [
       { label: uiLabel("从所选帧新建 Tag", "New tag from selection"), run: () => newTag(indices, true) },
-      { label: uiLabel("修改所选帧时长", "Edit frame duration"), run: () => setDurationEditor(indices) },
+      { label: multi ? uiLabel(`批量修改 ${indices.length} 帧时长…`, `Edit duration (${indices.length} frames)…`) : uiLabel("修改帧时长…", "Edit frame duration…"), run: () => setDurationEditor(indices) },
+      { label: uiLabel("速度加倍 (×0.5 时长)", "Double speed (×0.5 duration)"), run: () => edit((base) => scaleFrameDurations(base, indices, 0.5), uiLabel("批量加速帧时长", "Speed up frames")) },
+      { label: uiLabel("速度减半 (×2 时长)", "Half speed (×2 duration)"), run: () => edit((base) => scaleFrameDurations(base, indices, 2), uiLabel("批量减速帧时长", "Slow down frames")) },
       { label: uiLabel("全部帧沿用 FPS", "Sync all frames to FPS"), run: () => edit(
         (base) => setFrameDurations(base, base.frames.map((_, i) => i), 1000 / base.fps), uiLabel("按 FPS 同步时长", "Sync durations to FPS"),
       ) },
+      { label: uiLabel("位置位移补间…", "Integer position tween…"), disabled: !canTween, run: () => setTweenEditor(tweenSpan) },
       { label: uiLabel("反转所选帧区间", "Reverse selected frames"), disabled: from === to, run: () => edit((base) => reverseFrames(base, from, to), uiLabel("反转帧序", "Reverse frames")) },
-      { label: uiLabel("复制此帧", "Duplicate frame"), disabled: total >= MAX_FRAMES, run: () => duplicate(index) },
-      { label: uiLabel("删除此帧", "Delete frame"), disabled: total === 1, run: () => edit((base) => deleteFrame(base, index), uiLabel("删除帧", "Delete frame")) },
+      { label: multi ? uiLabel(`批量复制 ${indices.length} 帧`, `Duplicate ${indices.length} frames`) : uiLabel("复制此帧", "Duplicate frame"), disabled: total + indices.length > MAX_FRAMES, run: () => {
+        if (multi) {
+          if (!edit((base) => duplicateFrames(base, indices), uiLabel("批量复制帧", "Duplicate frames"))) setFeedback(uiLabel("已达到工程容量上限", "Project capacity limit reached"));
+        } else {
+          duplicate(index);
+        }
+      } },
+      { label: multi ? uiLabel(`批量删除 ${indices.length} 帧`, `Delete ${indices.length} frames`) : uiLabel("删除此帧", "Delete frame"), disabled: total - indices.length < 1, run: () => {
+        if (multi) edit((base) => deleteFrames(base, indices), uiLabel("批量删除帧", "Delete frames"));
+        else edit((base) => deleteFrame(base, index), uiLabel("删除帧", "Delete frame"));
+      } },
     ]);
   }
 
@@ -504,7 +522,7 @@ export function Timeline(props: TimelineProps) {
   }
 
   function keyboard(event: KeyboardEvent<HTMLElement>) {
-    if (menu || tagEditor || durationEditor || (event.target as Element).closest("input, select, textarea, [contenteditable]")) return;
+    if (menu || tagEditor || durationEditor || tweenEditor || (event.target as Element).closest("input, select, textarea, [contenteditable]")) return;
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
       event.stopPropagation();
@@ -531,6 +549,9 @@ export function Timeline(props: TimelineProps) {
   }
 
   const tagIndices = selectedFrames(frameIndex);
+  const multiSelected = tagIndices.length > 1;
+  const activeLayerObj = doc.layers.find(({ id }) => id === activeLayerId);
+  const canBatchTween = multiSelected && activeLayerObj?.kind === "raster" && !activeLayerObj.locked;
 
   return <section className="pp-timeline" data-dragging-frame={dragGhost ? "true" : undefined} aria-label={uiLabel("动画时间轴", "Animation timeline")} style={{ height }} onKeyDown={keyboard}>
     <div className="pp-timeline-resize" data-resizing={resizing || undefined} role="separator" aria-label={uiLabel("调整时间轴高度", "Resize timeline height")} aria-orientation="horizontal"
@@ -578,6 +599,31 @@ export function Timeline(props: TimelineProps) {
       <TimelineIcon audioToggle title={uiLabel("音频轨", "Audio track")} pressed={audioOpen} action={() => setAudioOpen(!audioOpen)}><AudioLines /></TimelineIcon>
       <InlineNumber label={uiLabel("动画 FPS", "Animation FPS")} value={doc.fps} suffix="fps" min={1} max={0xffff_ffff}
         onCommit={(fps) => edit((base) => setTimelineFps(base, fps), uiLabel("设置动画 FPS", "Set animation FPS"))} />
+      {multiSelected && (
+        <div className="pp-timeline-batch" role="toolbar" aria-label={uiLabel("多帧批量操作", "Batch frame actions")}>
+          <span className="pp-timeline-batch-count mono">{uiLabel(`已选 ${tagIndices.length} 帧`, `${tagIndices.length} sel`)}</span>
+          <button type="button" className="pp-timeline-batch-btn" onClick={() => setDurationEditor(tagIndices)}>{uiLabel("时长", "Time")}</button>
+          <button type="button" className="pp-timeline-batch-btn mono" data-tip={uiLabel("速度加倍（时长 ×0.5）", "Double speed (×0.5 ms)")}
+            onClick={() => edit((base) => scaleFrameDurations(base, tagIndices, 0.5), uiLabel("批量加速帧时长", "Speed up frames"))}>×0.5</button>
+          <button type="button" className="pp-timeline-batch-btn mono" data-tip={uiLabel("速度减半（时长 ×2）", "Half speed (×2 ms)")}
+            onClick={() => edit((base) => scaleFrameDurations(base, tagIndices, 2), uiLabel("批量减速帧时长", "Slow down frames"))}>×2</button>
+          <button type="button" className="pp-timeline-batch-btn" data-tip={uiLabel("反转所选帧顺序", "Reverse selected frames")}
+            onClick={() => edit((base) => reverseFrames(base, tagIndices[0], tagIndices[tagIndices.length - 1]), uiLabel("反转帧序", "Reverse frames"))}>{uiLabel("反转", "Rev")}</button>
+          <button type="button" className="pp-timeline-batch-btn" disabled={!canBatchTween}
+            data-tip={uiLabel("整数像素位置补间", "Integer position tween")}
+            onClick={() => setTweenEditor({ from: tagIndices[0], to: tagIndices[tagIndices.length - 1] })}>
+            <MoveRight aria-hidden="true" />{uiLabel("补间", "Tween")}
+          </button>
+          <button type="button" className="pp-timeline-batch-btn" disabled={total + tagIndices.length > MAX_FRAMES}
+            data-tip={uiLabel("批量复制所选帧", "Duplicate selected frames")}
+            onClick={() => { if (!edit((base) => duplicateFrames(base, tagIndices), uiLabel("批量复制帧", "Duplicate frames"))) setFeedback(uiLabel("已达到工程容量上限", "Project capacity limit reached")); }}>{uiLabel("复制", "Dup")}</button>
+          <button type="button" className="pp-timeline-batch-btn is-danger" disabled={total - tagIndices.length < 1}
+            data-tip={uiLabel("批量删除所选帧", "Delete selected frames")}
+            onClick={() => edit((base) => deleteFrames(base, tagIndices), uiLabel("批量删除帧", "Delete frames"))}>{uiLabel("删除", "Del")}</button>
+          <button type="button" className="pp-timeline-batch-close" aria-label={uiLabel("取消多选", "Clear selection")}
+            onClick={() => { setFrameSpan(null); setCellSelection(new Set()); }}><X aria-hidden="true" /></button>
+        </div>
+      )}
       <span className="spacer" />
       <VisualSelect
         size="xs"
@@ -737,6 +783,20 @@ export function Timeline(props: TimelineProps) {
         edit((base) => setFrameDurations(base, durationEditor, ms), uiLabel("批量设置帧时长", "Set frame durations"));
         setDurationEditor(null);
       }} />}
+    {tweenEditor && activeLayerObj && <TweenForm
+      fromFrame={tweenEditor.from}
+      toFrame={tweenEditor.to}
+      layerName={activeLayerObj.name}
+      close={() => setTweenEditor(null)}
+      apply={(dx, dy, ease) => {
+        const applied = edit(
+          (base) => tweenLayerPosition(base, activeLayerObj.id, tweenEditor.from, tweenEditor.to, dx, dy, ease),
+          uiLabel("整数像素位移补间", "Integer position tween"),
+        );
+        if (!applied) setFeedback(uiLabel("起始帧当前图层无像素，请先在起始帧绘制内容", "Start frame has no pixels on the active layer"));
+        setTweenEditor(null);
+      }}
+    />}
     {dragGhost && doc.frames[dragGhost.from] && createPortal(
       <div
         ref={ghostRef}

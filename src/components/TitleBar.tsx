@@ -182,6 +182,11 @@ export function TitleBar(props: TitleBarProps) {
       className={"titlebar" + (focused ? "" : " unfocused") + (reserveTrafficLights ? " mac-inset" : "")}
       onMouseDown={handleMouseDown}
     >
+      <div className="titlebar-wave-fx" aria-hidden="true">
+        <span className="titlebar-wave-origin" />
+        <span className="titlebar-wave-sweep" />
+        <span className="titlebar-wave-edge" />
+      </div>
       {reserveTrafficLights && <div className="titlebar-traffic-spacer" aria-hidden="true" />}
 
       <div className="titlebar-brand-group">
@@ -224,6 +229,7 @@ export function TitleBar(props: TitleBarProps) {
         <button
           type="button"
           className="titlebar-menu-button"
+          data-tour="main-menu"
           aria-haspopup="menu"
           aria-label={t("titlebar.mainMenu")}
           data-tip={t("titlebar.mainMenu")}
@@ -232,7 +238,7 @@ export function TitleBar(props: TitleBarProps) {
           <Menu size={15} aria-hidden="true" />
         </button>
       ) : (
-        <nav className="titlebar-nav" aria-label={t("titlebar.mainMenu")}>
+        <nav className="titlebar-nav" data-tour="main-menu" aria-label={t("titlebar.mainMenu")}>
           {menus.map(([text, items]) => (
             <button
               key={text}
@@ -316,6 +322,7 @@ export function TitleBar(props: TitleBarProps) {
           icon={PanelLeftOpen}
           title={props.shortcutTitle(label("项目抽屉", "Project assets"), "projectHub")}
           active={props.hubOpen}
+          tourId="project-hub"
           click={props.onToggleHub}
         />
         <IconButton
@@ -330,6 +337,7 @@ export function TitleBar(props: TitleBarProps) {
         <button
           type="button"
           className="primary export-button"
+          data-tour="export-btn"
           data-tip={props.shortcutTitle(label("导出与引擎预设", "Export and engine profiles"), "export")}
           aria-label={label("导出与引擎预设", "Export and engine profiles")}
           onClick={props.onExport}
@@ -342,6 +350,7 @@ export function TitleBar(props: TitleBarProps) {
 
       {showWindowControls && (
         <div className="window-controls" data-no-drag>
+          <span className="separator window-controls-sep" aria-hidden="true" />
           <button
             type="button"
             className="win-control"
@@ -349,8 +358,8 @@ export function TitleBar(props: TitleBarProps) {
             title={t("window.minimize")}
             onClick={props.onMinimize}
           >
-            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-              <path d="M1 5h8" stroke="currentColor" strokeWidth="1" fill="none" />
+            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M2.5 6h7" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" fill="none" />
             </svg>
           </button>
           <button
@@ -366,13 +375,19 @@ export function TitleBar(props: TitleBarProps) {
             onClick={props.onToggleMaximize}
           >
             {maximized ? (
-              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                <rect x="1.5" y="3" width="5.5" height="5.5" stroke="currentColor" strokeWidth="1" fill="none" />
-                <path d="M3.5 3V1.5h5v5H7" stroke="currentColor" strokeWidth="1" fill="none" />
+              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                <rect x="2" y="3.75" width="6.25" height="6.25" rx="1.4" stroke="currentColor" strokeWidth="1.2" fill="none" />
+                <path
+                  d="M4.25 3.75V3.1c0-.72.58-1.3 1.3-1.3h3.35c.72 0 1.3.58 1.3 1.3v3.35c0 .72-.58 1.3-1.3 1.3h-.65"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                  fill="none"
+                />
               </svg>
             ) : (
-              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                <rect x="1.5" y="1.5" width="7" height="7" stroke="currentColor" strokeWidth="1" fill="none" />
+              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                <rect x="2.25" y="2.25" width="7.5" height="7.5" rx="1.6" stroke="currentColor" strokeWidth="1.2" fill="none" />
               </svg>
             )}
           </button>
@@ -383,8 +398,8 @@ export function TitleBar(props: TitleBarProps) {
             title={t("window.close")}
             onClick={props.onClose}
           >
-            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-              <path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" strokeWidth="1.1" fill="none" />
+            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M2.75 2.75l6.5 6.5M9.25 2.75l-6.5 6.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" fill="none" />
             </svg>
           </button>
         </div>

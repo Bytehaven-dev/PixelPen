@@ -161,28 +161,33 @@ export function TileWorkshopPanel({
   return <>
     {nativeTiles && <TilemapPalette {...nativeTiles} />}
     <Card icon={<Grid2X2 aria-hidden="true" />} title={uiLabel("平铺与瓦片网格", "Tiling & Tile Grid")}>
-      <div style={row} role="group" aria-label={uiLabel("无缝平铺轴", "Seamless tiling axes")}>
-        {wrapModes.map(({ label, x, y }) => {
-          const pressed = tileConfig.wrapX === x && tileConfig.wrapY === y;
-          return <button type="button" key={label} aria-pressed={pressed}
-            onClick={() => updateTile({ wrapX: !pressed && x, wrapY: !pressed && y })}>{label}</button>;
-        })}
+      <div style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", alignItems: "center", gap: 8 }}>
+        <span className="pp-section-caption">{uiLabel("无缝平铺", "Wrap")}</span>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 4 }} role="group" aria-label={uiLabel("无缝平铺轴", "Seamless tiling axes")}>
+          {wrapModes.map(({ label, x, y }) => {
+            const pressed = tileConfig.wrapX === x && tileConfig.wrapY === y;
+            return <button type="button" className="pp-chip-btn" key={label} aria-pressed={pressed}
+              onClick={() => updateTile({ wrapX: !pressed && x, wrapY: !pressed && y })}>{label}</button>;
+          })}
+        </div>
       </div>
       <Slider label={uiLabel("副本透明度", "Ghost opacity")} value={view.wrapOpacity} min={0} max={1} step={0.05}
         text={percent(view.wrapOpacity)} onChange={(wrapOpacity) => updateView({ wrapOpacity })} />
-      <div style={row}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
         <Check label={uiLabel("显示瓦片网格", "Show tile grid")} checked={tileConfig.showGrid} onChange={(showGrid) => updateTile({ showGrid })} />
-        {[8, 16, 32].map((size) => <button type="button" key={size}
-          aria-label={uiLabel(size + "×" + size + " 瓦片", `${size}×${size} tile`)}
-          aria-pressed={tileConfig.gridW === size && tileConfig.gridH === size}
-          onClick={() => updateTile({ gridW: size, gridH: size })}>{size}</button>)}
+        <div style={{ display: "inline-flex", gap: 4 }}>
+          {[8, 16, 32].map((size) => <button type="button" className="pp-chip-btn mono" key={size}
+            aria-label={uiLabel(size + "×" + size + " 瓦片", `${size}×${size} tile`)}
+            aria-pressed={tileConfig.gridW === size && tileConfig.gridH === size}
+            onClick={() => updateTile({ gridW: size, gridH: size })}>{size}</button>)}
+        </div>
       </div>
       <div style={columns}>
         <NumberField label={uiLabel("宽", "W")} value={tileConfig.gridW} min={1} max={MAX_SIDE} onChange={(gridW) => updateTile({ gridW })} />
         <NumberField label={uiLabel("高", "H")} value={tileConfig.gridH} min={1} max={MAX_SIDE} onChange={(gridH) => updateTile({ gridH })} />
       </div>
       {nativeTiles && activeLayer?.kind === "raster" && <div style={row}>
-        <button type="button" disabled={isLayerEffectivelyLocked(nativeTiles.doc.layers, nativeTiles.doc.activeLayer)}
+        <button type="button" className="pp-panel-btn" disabled={isLayerEffectivelyLocked(nativeTiles.doc.layers, nativeTiles.doc.activeLayer)}
           onClick={convertLayer}>{uiLabel("转换当前栅格层", "Convert raster layer")}</button>
         <Check label={uiLabel("识别翻转和旋转", "Deduplicate flips & rotations")} checked={dedupTransforms} onChange={setDedupTransforms} />
       </div>}
@@ -212,7 +217,7 @@ export function TileWorkshopPanel({
             {uiLabel(`新建 ${templateSize}×${templateSize} 模板`, `New ${templateSize}×${templateSize} template`)}
           </button>
           <Check label={uiLabel("显示引导", "Show guides")} checked={view.showGuide} onChange={(showGuide) => updateView({ showGuide })} />
-          {nativeTiles && atlasLayout && <button type="button" onClick={importTerrainAtlas}>{uiLabel("导入为地形瓦片集", "Import as terrain tileset")}</button>}
+          {nativeTiles && atlasLayout && <button type="button" className="pp-panel-btn" onClick={importTerrainAtlas}>{uiLabel("导入为地形瓦片集", "Import as terrain tileset")}</button>}
         </div>
         <AutoTileSandbox mode={mode} pixels={pixels} width={width} height={height}
           tileWidth={tileConfig.gridW} tileHeight={tileConfig.gridH} />
@@ -491,10 +496,10 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
         <NumberField label={uiLabel("当前图层高度偏差", "Layer height bias")} value={layer.heightBias ?? 0} min={-16} max={16}
           onChange={(heightBias) => commit(uiLabel("图层高度偏差", "Layer height bias"),
             () => ({ ...doc, layers: doc.layers.map((item) => item === layer ? { ...layer, heightBias } : item) }))} />}
-      <div style={row}>
-        <button type="button" disabled={!canBake} onClick={() => commit(uiLabel("生成当前帧法线", "Generate frame normal"),
+      <div style={columns}>
+        <button type="button" className="pp-panel-btn" disabled={!canBake} onClick={() => commit(uiLabel("生成当前帧法线", "Generate frame normal"),
           () => generateFrameNormal(doc, doc.activeFrame, { ...generation, invertY: scene.invertY }))}>{uiLabel("生成当前帧", "Current frame")}</button>
-        <button type="button" disabled={!canBake} onClick={() => commit(uiLabel("生成全帧法线", "Generate all frame normals"),
+        <button type="button" className="pp-panel-btn" disabled={!canBake} onClick={() => commit(uiLabel("生成全帧法线", "Generate all frame normals"),
           () => generateAllFramesNormal(doc, { ...generation, invertY: scene.invertY }))}>{uiLabel("生成全帧", "All frames")}</button>
       </div>
       <NormalBallPicker value={view.normalColor} invertY={scene.invertY} onChange={(normalColor) => updateView({ normalColor })} />
@@ -514,7 +519,7 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
           onClick={() => setSelectedColors((previous) => previous.includes(color)
             ? previous.filter((item) => item !== color) : [...previous, color])} />)}
       </div>}
-      <button type="button" disabled={!canBake || emissionColors.length === 0}
+      <button type="button" className="pp-panel-btn" disabled={!canBake || emissionColors.length === 0}
         onClick={() => commit(uiLabel("从调色板提取全帧自发光", "Extract emission from palette"), () => extractEmissionByColors(doc, emissionColors))}>{uiLabel("提取选中色到全帧", "Extract selected colors")}</button>
     </>}
     {channel === "specular" && <SegmentedControl
@@ -595,14 +600,14 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
         <summary>{uiLabel(`点光源 ${points.length} / 3`, `Point Lights ${points.length} / 3`)}</summary>
         <div style={{ ...rows, marginTop: 5 }}>
           <div style={row}>
-            {points.map((_, index) => <button key={index} type="button" aria-pressed={selected === index}
+            {points.map((_, index) => <button key={index} type="button" className="pp-chip-btn" aria-pressed={selected === index}
               onClick={() => setSelectedLight(index)}>{uiLabel("点光 " + (index + 1), `Light ${index + 1}`)}</button>)}
-            <button type="button" disabled={points.length >= 3} onClick={() => {
+            <button type="button" className="pp-panel-btn" disabled={points.length >= 3} onClick={() => {
               setSelectedLight(points.length);
               updateScene({ points: [...points, { lx: width / 2, ly: height / 2,
                 lz: Math.max(1, extent / 3), radius: extent, intensity: 0.75, color: [255, 255, 255] }] });
             }}>{uiLabel("添加点光", "Add light")}</button>
-            {point && <button type="button" onClick={() => updateScene({ points: points.filter((_, index) => index !== selected) })}>{uiLabel("移除点光", "Remove light")}</button>}
+            {point && <button type="button" className="pp-panel-btn" onClick={() => updateScene({ points: points.filter((_, index) => index !== selected) })}>{uiLabel("移除点光", "Remove light")}</button>}
           </div>
           {point && <>
             <div style={columns}>

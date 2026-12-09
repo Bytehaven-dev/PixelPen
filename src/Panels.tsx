@@ -622,8 +622,8 @@ function LayersCard(props: PanelProps) {
               } else e.currentTarget.value = String(ref[key]);
             }} /></label>)}</div>
         <div className="reference-fields">
-          <button type="button" onClick={() => edit((doc) => placeReferenceLayer(doc, selected.id, "top"))}>{label("置顶", "Bring to top")}</button>
-          <button type="button" onClick={() => edit((doc) => placeReferenceLayer(doc, selected.id, "bottom"))}>{label("置底", "Send to bottom")}</button>
+          <button type="button" className="pp-panel-btn" style={{ flex: 1 }} onClick={() => edit((doc) => placeReferenceLayer(doc, selected.id, "top"))}>{label("置顶", "Bring to top")}</button>
+          <button type="button" className="pp-panel-btn" style={{ flex: 1 }} onClick={() => edit((doc) => placeReferenceLayer(doc, selected.id, "bottom"))}>{label("置底", "Send to bottom")}</button>
         </div>
       </details>}
     </div>

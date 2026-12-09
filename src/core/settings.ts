@@ -4,6 +4,7 @@ export type DefaultCanvas = { width: number; height: number; fps: number };
 export type ThemeChecker = "light" | "dark" | "slate";
 export type ThemeMode = "dark" | "light" | "system";
 export type ControlBarPosition = "top" | "bottom" | "left" | "right";
+export type RightClickAction = "bg" | "eraser" | "picker";
 
 export type Settings = {
   locale: Locale;
@@ -16,7 +17,9 @@ export type Settings = {
   themeChecker: ThemeChecker;
   themeMode: ThemeMode;
   controlBarPosition: ControlBarPosition;
+  rightClickAction: RightClickAction;
   autoCheckUpdates: boolean;
+  onboardingCompleted: boolean;
 };
 
 export const MAX_RECENT_FILES = 15;
@@ -31,7 +34,9 @@ export function defaultSettings(): Settings {
     themeChecker: "slate",
     themeMode: "dark",
     controlBarPosition: "bottom",
+    rightClickAction: "bg",
     autoCheckUpdates: true,
+    onboardingCompleted: false,
   };
 }
 
@@ -48,6 +53,14 @@ export function resolveControlBarPosition(position: unknown): ControlBarPosition
     return position;
   }
   return "bottom";
+}
+
+/** Validate and normalize right-click canvas action ("bg" | "eraser" | "picker"). */
+export function resolveRightClickAction(action: unknown): RightClickAction {
+  if (action === "bg" || action === "eraser" || action === "picker") {
+    return action;
+  }
+  return "bg";
 }
 
 export function addRecentFile(settings: Settings, path: string, openedAtMs = Date.now()): Settings {

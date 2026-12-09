@@ -151,7 +151,7 @@ function TileProperties({ tileset, tile, change }: {
             <span className="mono" title={name + " = " + text} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {name} = {text}
             </span>
-            <button type="button" aria-label={uiLabel("删除属性 " + name, "Delete property " + name)} onClick={() => {
+            <button type="button" className="pp-panel-btn is-icon" aria-label={uiLabel("删除属性 " + name, "Delete property " + name)} onClick={() => {
               const props = { ...tile.props };
               delete props[name];
               change({ props });
@@ -160,7 +160,7 @@ function TileProperties({ tileset, tile, change }: {
         })}
         <input style={control} value={key} aria-label={uiLabel("属性名", "Property name")} placeholder={uiLabel("属性名", "Property name")} onChange={(event) => setKey(event.target.value)} />
         <input style={control} value={value} aria-label={uiLabel("属性值", "Property value")} placeholder={uiLabel("文字或 JSON", "Text or JSON")} onChange={(event) => setValue(event.target.value)} />
-        <button type="button" disabled={!key.trim()} onClick={addProp}>{uiLabel("保存属性", "Save property")}</button>
+        <button type="button" className="pp-panel-btn" disabled={!key.trim()} onClick={addProp}>{uiLabel("保存属性", "Save property")}</button>
       </div>
     </details>
   </div>;
@@ -266,7 +266,7 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
             onChange={(val) => onViewChange({ tilesetId: val, stamp: null, mode: "stamp" })}
           />
         </div>
-        <button type="button" onClick={() => commit(uiLabel("新建瓦片集", "New tileset"),
+        <button type="button" className="pp-panel-btn" onClick={() => commit(uiLabel("新建瓦片集", "New tileset"),
           () => addTilesetAsset(doc, createTilesetAsset(uiLabel("瓦片集 ", "Tileset ") + ((doc.tilesets?.length ?? 0) + 1),
             doc.tileConfig.gridW, doc.tileConfig.gridH), new Map()),
           (next) => onViewChange({ tilesetId: next.tilesets?.at(-1)?.id ?? null, stamp: null, mode: "stamp" }))}>{uiLabel("新建瓦片集", "New tileset")}</button>
@@ -286,21 +286,21 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
           </button>)}
         </div>}
         {pageCount > 1 && <div style={row}>
-          <button type="button" disabled={page === 0} onClick={() => setPageView({ id: tileset.id, number: page - 1 })}>{uiLabel("上一页", "Prev")}</button>
+          <button type="button" className="pp-panel-btn" disabled={page === 0} onClick={() => setPageView({ id: tileset.id, number: page - 1 })}>{uiLabel("上一页", "Prev")}</button>
           <output className="mono">{page + 1} / {pageCount}</output>
-          <button type="button" disabled={page === pageCount - 1} onClick={() => setPageView({ id: tileset.id, number: page + 1 })}>{uiLabel("下一页", "Next")}</button>
+          <button type="button" className="pp-panel-btn" disabled={page === pageCount - 1} onClick={() => setPageView({ id: tileset.id, number: page + 1 })}>{uiLabel("下一页", "Next")}</button>
         </div>}
         <div style={row}>
-          <button type="button" onClick={() => commit(uiLabel("新增瓦片", "Add tile"), () => addTile(doc, tileset.id), selectAddedTile)}>{uiLabel("新增瓦片", "Add tile")}</button>
-          <button type="button" disabled={!single} onClick={() => {
+          <button type="button" className="pp-panel-btn" onClick={() => commit(uiLabel("新增瓦片", "Add tile"), () => addTile(doc, tileset.id), selectAddedTile)}>{uiLabel("新增瓦片", "Add tile")}</button>
+          <button type="button" className="pp-panel-btn" disabled={!single} onClick={() => {
             if (single) commit(uiLabel("复制瓦片", "Duplicate tile"), () => duplicateTile(doc, tileset.id, single.index), selectAddedTile);
           }}>{uiLabel("复制", "Duplicate")}</button>
-          <button type="button" disabled={selected.size === 0} data-tip={uiLabel("同时清除引用这些瓦片的地图格", "Also clears map cells referencing these tiles")}
+          <button type="button" className="pp-panel-btn" disabled={selected.size === 0} data-tip={uiLabel("同时清除引用这些瓦片的地图格", "Also clears map cells referencing these tiles")}
             onClick={() => commit(uiLabel("删除瓦片", "Delete tiles"), () => deleteTiles(doc, tileset.id, selected),
               () => onViewChange({ ...view, stamp: null }))}>{uiLabel("删除", "Delete")}</button>
         </div>
         <div style={row}>
-          <button type="button" onClick={() => commit(uiLabel("新建瓦片地图图层", "New tilemap layer"), () => addTilemapLayer(doc, tileset.id),
+          <button type="button" className="pp-panel-btn" onClick={() => commit(uiLabel("新建瓦片地图图层", "New tilemap layer"), () => addTilemapLayer(doc, tileset.id),
             () => onViewChange({ ...view, tilesetId: tileset.id }))}>{uiLabel("新建地图图层", "New map layer")}</button>
           <SegmentedControl
             size="xs"
@@ -317,13 +317,13 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
         </div>
         {stamp && <div style={row} role="group" aria-label={uiLabel("瓦片笔刷变换", "Tile stamp transform")}>
           <output className="mono" aria-label={uiLabel("笔刷尺寸", "Stamp size")}>{stamp.width}×{stamp.height}</output>
-          <button type="button" data-tip={uiLabel("顺时针旋转", "Rotate clockwise")} aria-label={uiLabel("顺时针旋转", "Rotate clockwise")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { rot90: true }) })}>
+          <button type="button" className="pp-panel-btn is-icon" data-tip={uiLabel("顺时针旋转", "Rotate clockwise")} aria-label={uiLabel("顺时针旋转", "Rotate clockwise")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { rot90: true }) })}>
             <RotateCw size={14} aria-hidden="true" />
           </button>
-          <button type="button" data-tip={uiLabel("水平翻转", "Flip horizontally")} aria-label={uiLabel("水平翻转", "Flip horizontally")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipH: true }) })}>
+          <button type="button" className="pp-panel-btn is-icon" data-tip={uiLabel("水平翻转", "Flip horizontally")} aria-label={uiLabel("水平翻转", "Flip horizontally")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipH: true }) })}>
             <FlipHorizontal size={14} aria-hidden="true" />
           </button>
-          <button type="button" data-tip={uiLabel("垂直翻转", "Flip vertically")} aria-label={uiLabel("垂直翻转", "Flip vertically")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipV: true }) })}>
+          <button type="button" className="pp-panel-btn is-icon" data-tip={uiLabel("垂直翻转", "Flip vertically")} aria-label={uiLabel("垂直翻转", "Flip vertically")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { flipV: true }) })}>
             <FlipVertical size={14} aria-hidden="true" />
           </button>
         </div>}

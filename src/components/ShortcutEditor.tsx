@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Keyboard, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
-import { resolveControlBarPosition } from "../core/settings";
-import type { ControlBarPosition, Settings, ThemeChecker, ThemeMode } from "../core/settings";
+import { resolveControlBarPosition, resolveRightClickAction } from "../core/settings";
+import type { ControlBarPosition, RightClickAction, Settings, ThemeChecker, ThemeMode } from "../core/settings";
 import { resolveElementCenter } from "../core/themeTransition";
 import type { ThemeOrigin } from "../core/themeTransition";
 import { MAX_SIDE } from "../core/types";
@@ -143,6 +143,12 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
     { value: "right", label: english ? "Right" : "右侧" },
   ];
   const controlBarPosition = resolveControlBarPosition(settings.controlBarPosition);
+  const rightClickAction = resolveRightClickAction(settings.rightClickAction);
+  const rightClickOptions: ReadonlyArray<{ value: RightClickAction; label: string }> = [
+    { value: "bg", label: english ? "Background color" : "绘制背景色" },
+    { value: "eraser", label: english ? "Quick eraser" : "临时橡皮擦" },
+    { value: "picker", label: english ? "Quick eyedropper" : "临时吸管" },
+  ];
   const filteredGroups = useMemo(() => {
     const q = shortcutQuery.trim().toLowerCase();
     if (!q) return [...groups];
@@ -247,6 +253,17 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
               </button>
             ))}
           </div>
+        </div>
+        <div className="pp-field">
+          <span>{english ? "Canvas right-click action" : "画布右键快捷行为"}</span>
+          <SegmentedControl
+            fullWidth
+            size="md"
+            ariaLabel={english ? "Canvas right-click action" : "画布右键快捷行为"}
+            value={rightClickAction}
+            options={rightClickOptions}
+            onChange={(value) => onSettingsChange({ ...settings, rightClickAction: value })}
+          />
         </div>
         <div className="pp-recovery-setting" style={{ marginBlock: 0 }}>
           <IntegerSetting label={english ? "Recovery interval" : "自动恢复间隔"} unit={english ? "s" : "秒"}

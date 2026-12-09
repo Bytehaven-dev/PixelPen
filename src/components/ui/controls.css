@@ -891,26 +891,56 @@
   height: 44px;
   border-radius: 6px;
   overflow: hidden;
-  border: 1px solid var(--border-control);
+  border: 0;
+  background-clip: padding-box;
+  isolation: isolate;
   display: grid;
   grid-template-rows: 11px 1fr;
+}
+.pp-appearance-thumb::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--border-control);
+  pointer-events: none;
+  z-index: 3;
 }
 .pp-appearance-thumb.is-dark {
   background: #141416;
 }
 .pp-appearance-thumb.is-light {
-  background: #d5d8e0;
+  background: #e2e5ee;
 }
 .pp-appearance-thumb.is-system {
-  background: linear-gradient(135deg, #141416 50%, #d5d8e0 50%);
+  background: linear-gradient(90deg, #141416 0 50%, #e2e5ee 50% 100%);
+}
+.pp-appearance-thumb.is-system::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  background: rgba(128, 128, 136, 0.28);
+  pointer-events: none;
+  z-index: 1;
 }
 .pp-appearance-bar {
   display: flex;
   align-items: center;
   gap: 3px;
   padding-inline: 5px;
-  background: rgba(128, 128, 134, 0.24);
-  border-bottom: 0.5px solid rgba(128, 128, 134, 0.25);
+  background: #232327;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.pp-appearance-thumb.is-light .pp-appearance-bar {
+  background: #f5f6fa;
+  border-bottom-color: rgba(15, 23, 42, 0.08);
+}
+.pp-appearance-thumb.is-system .pp-appearance-bar {
+  background: linear-gradient(90deg, #232327 0 50%, #f5f6fa 50% 100%);
+  border-bottom-color: rgba(128, 128, 136, 0.22);
 }
 .pp-appearance-bar i {
   width: 4px;
@@ -930,19 +960,115 @@
 .pp-appearance-panel {
   border-radius: 3px;
 }
-.is-dark .pp-appearance-panel { background: rgba(255, 255, 255, 0.09); }
-.is-light .pp-appearance-panel { background: #ffffff; }
-.is-system .pp-appearance-panel { background: rgba(128, 128, 136, 0.34); }
+.is-dark .pp-appearance-panel { background: #27272c; }
+.is-light .pp-appearance-panel { background: #ffffff; box-shadow: 0 0 0 0.5px rgba(15, 23, 42, 0.08); }
+.is-system .pp-appearance-panel:first-child { background: #27272c; }
+.is-system .pp-appearance-panel:last-child { background: #ffffff; box-shadow: 0 0 0 0.5px rgba(15, 23, 42, 0.08); }
 .pp-appearance-stage {
   display: grid;
   place-items: center;
 }
 .pp-appearance-accent {
+  position: relative;
+  z-index: 2;
   width: 14px;
   height: 14px;
   border-radius: 3px;
   background: #30d158;
   box-shadow: 0 2px 6px rgba(48, 209, 88, 0.4);
+}
+
+/* Tactile Inspector Action & Toggle Buttons */
+.pp-panel-btn,
+.pp-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 25px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-control);
+  background: var(--raised-solid);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 540;
+  line-height: 1;
+  white-space: nowrap;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+.pp-chip-btn {
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--well);
+  color: var(--text-soft);
+  box-shadow: none;
+}
+.pp-panel-btn.is-icon {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+}
+.pp-panel-btn svg,
+.pp-chip-btn svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+.pp-panel-btn:not(:disabled):hover {
+  background: var(--well-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.pp-chip-btn:not(:disabled):hover {
+  background: var(--well-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.pp-panel-btn[aria-pressed="true"],
+.pp-chip-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 0.5px var(--accent-border);
+}
+.pp-panel-btn[aria-pressed="true"]:not(:disabled):hover,
+.pp-chip-btn[aria-pressed="true"]:not(:disabled):hover {
+  background: var(--accent-soft-hover);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+:root[data-theme="light"] .pp-panel-btn {
+  background: #ffffff;
+  border-color: var(--border-control);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+:root[data-theme="light"] .pp-panel-btn:not(:disabled):hover {
+  background: #f5f7fb;
+  border-color: var(--border-strong);
+}
+:root[data-theme="light"] .pp-chip-btn {
+  background: #f4f5f9;
+  border-color: var(--border-control);
+  color: var(--text-soft);
+}
+:root[data-theme="light"] .pp-chip-btn:not(:disabled):hover {
+  background: #ffffff;
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+:root[data-theme="light"] .pp-panel-btn[aria-pressed="true"],
+:root[data-theme="light"] .pp-chip-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+:root[data-theme="light"] .pp-panel-btn[aria-pressed="true"]:not(:disabled):hover,
+:root[data-theme="light"] .pp-chip-btn[aria-pressed="true"]:not(:disabled):hover {
+  background: var(--accent-soft-hover);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
 }
 .pp-checker-preview {
   display: grid;

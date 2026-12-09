@@ -104,12 +104,12 @@ export function AutoTileSandbox({ mode, pixels, width, height, tileWidth, tileHe
   }
 
   return <div style={{ display: "grid", gap: 7, minWidth: 0 }}>
-    <div style={{ display: "flex", gap: 3, flexWrap: "wrap", alignItems: "center" }}>
-      <button type="button" onClick={() => setTerrain(Array<boolean>(cellCount).fill(true))}>{label("填满", "Fill")}</button>
-      <button type="button" onClick={() => setTerrain(Array<boolean>(cellCount).fill(false))}>{label("清空", "Clear")}</button>
-      <button type="button" onClick={() => setTerrain(createSandboxIsland(Math.random() * 0x100000000))}>{label("随机岛屿", "Random island")}</button>
+    <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+      <button type="button" className="pp-panel-btn" onClick={() => setTerrain(Array<boolean>(cellCount).fill(true))}>{label("填满", "Fill")}</button>
+      <button type="button" className="pp-panel-btn" onClick={() => setTerrain(Array<boolean>(cellCount).fill(false))}>{label("清空", "Clear")}</button>
+      <button type="button" className="pp-panel-btn" onClick={() => setTerrain(createSandboxIsland(Math.random() * 0x100000000))}>{label("随机岛屿", "Random island")}</button>
       <span className="spacer" />
-      {[1, 2].map((value) => <button key={value} type="button" aria-pressed={zoom === value}
+      {[1, 2].map((value) => <button key={value} type="button" className="pp-chip-btn mono" aria-pressed={zoom === value}
         onClick={() => setZoom(value === 1 ? 1 : 2)}>{value}×</button>)}
     </div>
     <div style={{

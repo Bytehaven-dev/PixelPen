@@ -50,7 +50,9 @@ import { formatColor, packRgba, parseColor, unpackRgba } from "./core/palette/co
 import type { OnionSettings } from "./core/timeline/onion";
 import type { BrushTintMode, Color, FrameId, LayerId, MaterialChannel, PixelDocument, Pixels, Point, Rect, SelectionMask } from "./core/types";
 import type { Viewport } from "./core/workspace";
-import type { ThemeChecker } from "./core/settings";
+import type { RightClickAction, ThemeChecker } from "./core/settings";
+import { snapBoxToGuides } from "./core/guides";
+import type { CanvasGuide, GuidesState } from "./core/guides";
 import type { Tool } from "./shortcuts";
 
 const LEFT = 28, TOP = 24;
@@ -109,6 +111,10 @@ type Props = {
   onBeginFloat: () => FloatingEdit | null; onFloat: (edit: FloatingEdit) => void; onDropFloat: () => void;
   onReferencePreview: (draft: (Point & { id: LayerId }) | null) => void;
   onReferenceMove: (layerId: LayerId, x: number, y: number) => void;
+  guides?: GuidesState;
+  onGuides?: (next: GuidesState) => void;
+  rightClickAction?: RightClickAction;
+  frameDiff?: Pixels | null;
 };
 
 type PaintGesture = {
@@ -122,6 +128,7 @@ type Gesture = { kind: "pan"; origin: Point; pan: Point; zoom: number }
   | { kind: "selection"; origin: Point; points: Point[]; previous: SelectionMask; mode: SelectionMode; lasso: boolean }
   | { kind: "float"; origin: Point; start: FloatingEdit; handle: string }
   | { kind: "axis"; axis: "axisX" | "axisY" | "center"; start: SymmetryOptions }
+  | { kind: "guide"; guide: CanvasGuide; start: GuidesState; isNew: boolean }
   | { kind: "light"; index: number; start: PbrLightingView }
   | { kind: "curve"; index: number; start: Point }
   | TileGesture
@@ -217,7 +224,10 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   useEffect(() => () => cancelAnimationFrame(draftFrame.current), []);
   const [size, setSize] = useState({ w: 620, h: 380 });
   const [hover, setHover] = useState<Point | null>(null);
-  const [handleDrag, setHandleDrag] = useState<"light" | "curve" | "axisX" | "axisY" | "center" | "float" | null>(null);
+  const [handleDrag, setHandleDrag] = useState<"light" | "curve" | "axisX" | "axisY" | "center" | "float" | "guideX" | "guideY" | null>(null);
+  const [activeGuideId, setActiveGuideId] = useState<string | null>(null);
+  const lastStrokeEnd = useRef<Point | null>(null);
+  useEffect(() => { lastStrokeEnd.current = null; }, [props.frame, props.layer, doc.width, doc.height]);
   const [dragging, setDragging] = useState(false);
   const [polyline, setPolyline] = useState<Point[]>([]);
   const polygon = useRef<{ points: Point[]; previous: SelectionMask; mode: SelectionMode } | null>(null);
@@ -553,6 +563,31 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     if (tool === "metadata" && !modifier && (event.target as Element).closest("svg[aria-label]")) return;
     event.preventDefault();
     pane.current!.focus({ preventScroll: true });
+    if (event.button === 0 && props.guides && props.onGuides && !props.guides.locked) {
+      if (modifier?.startsWith("guide:")) {
+        const gid = modifier.slice(6);
+        const found = props.guides.items.find((item) => item.id === gid);
+        if (found) {
+          capture(event, { kind: "guide", guide: found, start: props.guides, isNew: false });
+          setHandleDrag(found.axis === "x" ? "guideX" : "guideY");
+          setActiveGuideId(found.id);
+          setHover(null);
+          return;
+        }
+      }
+      if ((at.y < TOP && at.x >= LEFT) || (at.x < LEFT && at.y >= TOP)) {
+        const axis: "x" | "y" = at.x < LEFT ? "x" : "y";
+        const initialPos = Math.round(clamp(axis === "x" ? source.x : source.y, 0, axis === "x" ? width : height));
+        const created: CanvasGuide = { id: `guide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, axis, pos: initialPos };
+        const nextGuides: GuidesState = { ...props.guides, visible: true, items: [...props.guides.items, created] };
+        props.onGuides(nextGuides);
+        capture(event, { kind: "guide", guide: created, start: props.guides, isNew: true });
+        setHandleDrag(axis === "x" ? "guideX" : "guideY");
+        setActiveGuideId(created.id);
+        setHover(null);
+        return;
+      }
+    }
     if (event.button === 0 && (modifier === "axisX" || modifier === "axisY" || modifier === "center")) {
       capture(event, { kind: "axis", axis: modifier, start: symmetry });
       setHandleDrag(modifier);
@@ -587,8 +622,15 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     if (!inTile) return;
     props.onPause();
     const secondary = event.button === 2;
+    const rightAction = props.rightClickAction ?? "bg";
     const selecting = isSelectionTool(tool);
     const layer = doc.layers[props.layer];
+    if (secondary && rightAction === "picker" && projected && !selecting) {
+      const sourcePixels = materialEditing && props.material ? props.material : props.sample;
+      const index = projected.y * width + projected.x;
+      props.onColor(formatColor(packRgba(...readColor(sourcePixels, index))), false);
+      return;
+    }
     if (!materialEditing && layer?.kind === "tilemap" && !selecting && tool !== "metadata" && projected
       && !(props.tiles.mode === "pixel" && (tool === "picker" || event.altKey))) {
       if (isLayerEffectivelyLocked(doc.layers, props.layer) || !isLayerEffectivelyVisible(doc.layers, props.layer)) return;
@@ -660,11 +702,12 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       if (target && !secondary && inside) props.onText(point);
       return;
     }
-    if (tool === "stamp" && !props.stamp) return;
-    if (!target || tool === "metadata" || (tool === "eraser" && target.alphaLock) || (tool !== "fill" && !hasBrush(tool))) return;
-    const color = tool === "eraser" ? TRANSPARENT
+    const effectiveTool: Tool = secondary && rightAction === "eraser" && hasBrush(tool) ? "eraser" : tool;
+    if (effectiveTool === "stamp" && !props.stamp) return;
+    if (!target || effectiveTool === "metadata" || (effectiveTool === "eraser" && target.alphaLock) || (effectiveTool !== "fill" && !hasBrush(effectiveTool))) return;
+    const color = effectiveTool === "eraser" ? TRANSPARENT
       : props.materialColor ?? unpackRgba(parseColor(secondary ? bg : fg));
-    if (tool === "fill") {
+    if (effectiveTool === "fill") {
       const result = floodFill(target.pixels, width, height, point, color, {
         ...paintOptions, tolerance: brush.tolerance, contiguous: brush.contiguous,
         sampleMerged: !materialEditing && brush.sampleMerged, mergedPixels: props.sample,
@@ -674,19 +717,22 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     }
     const seed = (point.x * 16381 + point.y * 733 + props.frame) >>> 0;
     const pressure = event.pointerType === "pen" ? event.pressure : undefined;
-    const gesture: PaintGesture = { kind: "paint", target, tool, origin: point, last: point, output: target.pixels, color,
+    const chainFrom = (effectiveTool === "pencil" || effectiveTool === "eraser") && event.shiftKey && lastStrokeEnd.current
+      ? lastStrokeEnd.current
+      : point;
+    const gesture: PaintGesture = { kind: "paint", target, tool: effectiveTool, origin: chainFrom, last: chainFrom, output: target.pixels, color,
       secondary, options: paintOptions, stable: target.pixels, seed, random: createSeededRandom(seed), path: [],
-      perfect: (tool === "pencil" || tool === "eraser") && brush.perfect && brush.width === 1 && pressure === undefined
+      perfect: (effectiveTool === "pencil" || effectiveTool === "eraser") && brush.perfect && brush.width === 1 && pressure === undefined && chainFrom === point
         ? startPixelPerfectStroke() : undefined };
     capture(event, gesture);
-    paint(gesture, point, event.shiftKey, pressure);
+    paint(gesture, point, event.shiftKey && chainFrom === point, pressure);
   }
 
   function change(event: PointerEvent<HTMLDivElement>) {
     const { at, source, point, projected } = pointer(event);
     const activeKind = active.current?.gesture.kind;
     const onHandle = Boolean((event.target as Element).closest("[data-canvas-handle]"));
-    const hideBrush = onHandle || activeKind === "light" || activeKind === "axis" || activeKind === "curve" || activeKind === "float" || activeKind === "pan";
+    const hideBrush = onHandle || activeKind === "light" || activeKind === "axis" || activeKind === "guide" || activeKind === "curve" || activeKind === "float" || activeKind === "pan";
     if (hideBrush) {
       setHover((last) => last === null ? last : null);
     } else {
@@ -713,8 +759,16 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       }
       case "float": {
         const { image } = current.start;
-        const dx = Math.round(source.x - current.origin.x), dy = Math.round(source.y - current.origin.y);
-        if (current.handle === "move") props.onFloat({ ...current.start, image: translateFloating(image, dx, dy) });
+        let dx = Math.round(source.x - current.origin.x), dy = Math.round(source.y - current.origin.y);
+        if (current.handle === "move") {
+          if (props.guides?.visible && props.guides.snap && props.guides.items.length > 0 && !event.altKey) {
+            const snappedX = snapBoxToGuides(image.bounds.x + dx, image.bounds.w, props.guides.items, "x", 1);
+            const snappedY = snapBoxToGuides(image.bounds.y + dy, image.bounds.h, props.guides.items, "y", 1);
+            dx = snappedX - image.bounds.x;
+            dy = snappedY - image.bounds.y;
+          }
+          props.onFloat({ ...current.start, image: translateFloating(image, dx, dy) });
+        }
         else if (current.handle === "rotate") {
           const angle = (p: Point) => Math.atan2(p.y - image.pivot.y, p.x - image.pivot.x) * 180 / Math.PI;
           const delta = angle(source) - angle(current.origin);
@@ -732,6 +786,19 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
           props.onFloat({ ...current.start, image: scaleFloating(image, { x: left ? b.x + b.w - w : b.x,
             y: top ? b.y + b.h - h : b.y, w, h }) });
         }
+        break;
+      }
+      case "guide": {
+        if (!props.guides || !props.onGuides) break;
+        const raw = current.guide.axis === "x" ? Math.round(source.x) : Math.round(source.y);
+        const max = current.guide.axis === "x" ? width : height;
+        const insideRange = raw >= 0 && raw <= max;
+        const nextItems = insideRange
+          ? props.guides.items.some((g) => g.id === current.guide.id)
+            ? props.guides.items.map((g) => (g.id === current.guide.id ? { ...g, pos: raw } : g))
+            : [...props.guides.items, { ...current.guide, pos: raw }]
+          : props.guides.items.filter((g) => g.id !== current.guide.id);
+        props.onGuides({ ...props.guides, items: nextItems });
         break;
       }
       case "axis": {
@@ -784,7 +851,11 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     if (pane.current?.hasPointerCapture(pointerId)) pane.current.releasePointerCapture(pointerId);
     setDragging(false);
     setHandleDrag(null);
+    setActiveGuideId(null);
     if (gesture.kind === "paint") {
+      if (!cancel && (gesture.tool === "pencil" || gesture.tool === "eraser")) {
+        lastStrokeEnd.current = gesture.last;
+      }
       if (gesture.tool === "bezier" && !cancel) {
         const points = curveControls(gesture.origin, gesture.last);
         curve.current = { stroke: gesture, points };
@@ -809,6 +880,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     } else if (cancel) {
       if (gesture.kind === "float") props.onFloat(gesture.start);
       if (gesture.kind === "axis") props.onSymmetry(gesture.start);
+      if (gesture.kind === "guide" && props.onGuides) props.onGuides(gesture.start);
       if (gesture.kind === "light") props.onPbr(gesture.start);
       if (gesture.kind === "curve" && curve.current) updateCurve(curve.current,
         curve.current.points.map((point, i) => i === gesture.index ? gesture.start : point));
@@ -826,9 +898,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     ? brushPath(doc, hover, paintOptions, zoom) : "";
   const cursor = dragging || handleDrag === "light" || handleDrag === "curve" || handleDrag === "center"
     ? "grabbing"
-    : handleDrag === "axisX"
+    : handleDrag === "axisX" || handleDrag === "guideX"
       ? "ew-resize"
-      : handleDrag === "axisY"
+      : handleDrag === "axisY" || handleDrag === "guideY"
         ? "ns-resize"
         : handleDrag === "float" || floating
           ? "move"
@@ -877,6 +949,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
           <Artwork pixels={pixels} width={width} height={height} className={artClass} patch={patch}
             label={label("当前帧合成", "Current frame composite")} />
           {onionCanvases("above")}
+          {props.frameDiff && !playing && !materialEditing && !lighting && (
+            <Artwork pixels={props.frameDiff} width={width} height={height} />
+          )}
           {guide && <Artwork pixels={guide.pixels} width={width} height={height} style={{ opacity: 0.66 }} />}
           {props.grid && zoom >= 4 && <div className="pixel-grid" style={{ "--pixel": zoom + "px" } as CSSProperties} />}
           <svg className="board-vectors" width={boardW} height={boardH} aria-hidden>
@@ -901,6 +976,21 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         {(symmetry.mode === "vertical" || symmetry.mode === "both") &&
           <button type="button" className="symmetry-axis axis-y" data-canvas-handle="axisY" title={label("拖动垂直对称轴", "Drag vertical symmetry axis")}
             aria-label={label("垂直对称轴", "Vertical symmetry axis")} tabIndex={-1} style={{ top: (symmetry.axisY ?? height / 2) * zoom }} />}
+        {props.guides?.visible && props.guides.items.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={`canvas-guide ${item.axis === "x" ? "guide-x" : "guide-y"}${props.guides?.locked ? " is-locked" : ""}${activeGuideId === item.id ? " is-dragging" : ""}`}
+            data-canvas-handle={props.guides?.locked ? undefined : `guide:${item.id}`}
+            aria-label={item.axis === "x" ? label(`垂直参考线 X=${item.pos}`, `Vertical guide X=${item.pos}`) : label(`水平参考线 Y=${item.pos}`, `Horizontal guide Y=${item.pos}`)}
+            tabIndex={-1}
+            style={item.axis === "x" ? { left: item.pos * zoom } : { top: item.pos * zoom }}
+          >
+            {activeGuideId === item.id && (
+              <span className="canvas-guide-tag mono">{item.axis.toUpperCase()} {item.pos}</span>
+            )}
+          </button>
+        ))}
         {radial && <button type="button" className="canvas-dot" data-canvas-handle="center" tabIndex={-1}
           aria-label={label("径向对称中心", "Radial symmetry center")} style={{ left: center.x * zoom, top: center.y * zoom }} />}
         {curvePoints.map(({ x, y }, index) => <button key={index} type="button" className="canvas-dot"

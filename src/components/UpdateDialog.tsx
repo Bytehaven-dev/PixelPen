@@ -18,7 +18,7 @@ export type UpdateDialogProps = {
 };
 
 function installKindLabel(kind: InstallInfo["installKind"], english: boolean): string {
-  if (kind === "nsis") return english ? "Installer (NSIS)" : "NSIS 安装版";
+  if (kind === "nsis") return english ? "Installer" : "安装版";
   if (kind === "appBundle") return english ? "macOS App" : "macOS 应用";
   if (kind === "portable") return english ? "Portable" : "便携版";
   return english ? "Dev build" : "开发构建";
@@ -165,14 +165,13 @@ export function UpdateDialog({
         <RefreshCw size={13} aria-hidden="true" /> {state.kind === "error" ? t("update.retry") : t("update.check")}
       </button>}
 
+      <button type="button" className="pp-button" disabled={locked} onClick={onClose}>
+        {state.kind === "available" ? t("update.later") : t("common.close")}
+      </button>
+
       {state.kind === "available" && installInfo?.canSelfUpdate && <button type="button" className="primary" onClick={onInstall}>
         <Download size={13} aria-hidden="true" /> {t("update.installNow")}
       </button>}
-
-      <button type="button" className={state.kind === "available" && !installInfo?.canSelfUpdate ? "pp-button" : "pp-button"}
-        disabled={locked} onClick={onClose}>
-        {state.kind === "available" ? t("update.later") : t("common.close")}
-      </button>
     </div>
   </dialog>;
 }

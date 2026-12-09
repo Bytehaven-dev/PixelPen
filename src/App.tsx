@@ -9,9 +9,9 @@ import type { Update } from "@tauri-apps/plugin-updater";
 import {
   Activity, Blend, Brush, Circle, Clipboard, Clock, Columns2, Contrast, Copy, CornerDownRight, Crop, Crosshair,
   Download, Eraser, Eye, FileImage, FilePlus2, Film, FlipHorizontal2, FlipVertical2, Focus, Folder, FolderOpen,
-  Gamepad2, Grid2X2, Grid3X3, Grip, Hand, Image, Keyboard, Lasso, Layers, Maximize2, Merge, Moon, Move, Music,
-  PaintBucket, Palette, PanelLeftOpen, Pencil, Pipette, Play, Plus, Redo2, RefreshCw, Repeat2, RotateCcw, RotateCw,
-  Save, Scan, Scissors, Settings as SettingsIcon, Slash, SlidersHorizontal, Sparkles, Square, Stamp, Sun, Tag, Trash2, Undo2,
+  Gamepad2, GitCompareArrows, Grid2X2, Grid3X3, Grip, Hand, Image, Keyboard, Lasso, Layers, Maximize2, Merge, Moon, Move, Music,
+  PaintBucket, Palette, PanelLeftOpen, Pencil, PictureInPicture2, Pipette, Play, Plus, Redo2, RefreshCw, Repeat2, RotateCcw, RotateCw,
+  Ruler, Save, Scan, Scissors, Settings as SettingsIcon, Slash, SlidersHorizontal, Sparkles, Square, Stamp, Sun, Tag, Trash2, Undo2,
   Wand2, WandSparkles, X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -23,6 +23,7 @@ import type { OneOffExport, OperationKind, OperationValues, SelectionOperation }
 import { Dialog, IconButton, label, Popup, templateOptions } from "./ui";
 import type { MenuItem, MenuState, OpenMenu, TemplateKind } from "./ui";
 import { TitleBar } from "./components/TitleBar";
+import { StartupSplash } from "./components/StartupSplash";
 import type { UiCommandPaletteItem } from "./components/CommandPalette";
 import { SegmentedControl } from "./components/ui/Controls";
 import { PixelTooltipHost } from "./components/ui/PixelTooltip";
@@ -55,11 +56,12 @@ import { newRasterLayer } from "./core/layers/edit";
 import { PALETTE_PRESETS } from "./core/palette/presets";
 import { formatColor, packRgba, parseColor, unpackRgba } from "./core/palette/color";
 import type { RgbaImage } from "./core/palette/color";
-import { addPaletteColor, liveRecolor, setPaletteColor } from "./core/palette/ops";
+import { addPaletteColor, countPaletteColorPixels, liveRecolor, recolorPixelsPreview, setPaletteColor } from "./core/palette/ops";
 import { pushRecentColor } from "./core/palette/recent";
 import { upsertPaletteVariant } from "./core/palette/swap";
 import { DEFAULT_ONION_SETTINGS } from "./core/timeline/onion";
 import type { OnionSettings } from "./core/timeline/onion";
+import { computeFrameDiff } from "./core/timeline/frameDiff";
 import { createPlaybackPlan, startPlayback } from "./core/timeline/playback";
 import { insertFrame } from "./core/timeline/ops";
 import { setSlice9, transformMetadata } from "./core/metadata";
@@ -74,8 +76,13 @@ import { commitFloating, createFloatingSelection, extractFloating, flipFloating,
 import { autoTrim, cropToSelection, flipCanvas, offsetCanvas, rotateCanvas, scaleCanvas2x, scaleCanvasNearest } from "./core/fx/canvasOps";
 import type { CanvasCrop } from "./core/fx/canvasOps";
 import { adjustBrightnessContrast, adjustHsv, grayscale, invertColors, replaceColor } from "./core/fx/colorAdjust";
+import { applyDropShadow } from "./core/fx/dropShadow";
 import { applyOutline } from "./core/fx/outline";
+import { quantizeToPalette } from "./core/fx/quantize";
+import type { QuantizeDither } from "./core/fx/quantize";
 import { findIsolatedPixels, removeIsolatedPixels } from "./core/fx/cleanup";
+import { createCenterGuides, defaultGuidesState } from "./core/guides";
+import type { GuidesState } from "./core/guides";
 import { batchTransformCels } from "./core/selection/batchTransform";
 import { createAutoTileTemplate } from "./core/tiles/autotile";
 import { addTile, addTilemapLayer, addTilesetAsset, createTilesetAsset } from "./core/tiles/tilesetOps";
@@ -86,12 +93,13 @@ import { getFrameStartTimes } from "./core/motion/audioSync";
 import { getPbrBrushColor, materialChannelEnabled, readMaterialFrame, writeMaterialCel } from "./core/pbr/materialOps";
 import { captureCustomBrush } from "./core/drawing/customBrush";
 import type { CapturedCustomBrush } from "./core/drawing/customBrush";
-import { addRecentFile, defaultSettings, resolveControlBarPosition, resolveThemeMode } from "./core/settings";
-import type { Settings } from "./core/settings";
+import { addRecentFile, defaultSettings, resolveControlBarPosition, resolveRightClickAction, resolveThemeMode } from "./core/settings";
+import type { RightClickAction, Settings } from "./core/settings";
+import { lintDocument } from "./core/lint";
 import { resolveElementCenter, runThemeTransition } from "./core/themeTransition";
 import type { ThemeOrigin } from "./core/themeTransition";
 import { setLocale, t } from "./core/i18n";
-import { checkForUpdate, downloadUpdate, friendlyUpdateError, INITIAL_DOWNLOAD_PROGRESS, installUpdateAndRestart } from "./core/updater";
+import { checkForUpdate, downloadUpdate, friendlyUpdateError, INITIAL_DOWNLOAD_PROGRESS, installUpdateAndRestart, shouldShowUpdateToast } from "./core/updater";
 import type { UpdateDialogState } from "./core/updater";
 import { basename, chooseSave, readPixels, stem, writePixels } from "./native";
 
@@ -101,10 +109,13 @@ const LazySplitViewport = lazy(() => import("./components/SplitViewport").then((
 const LazyProjectHub = lazy(() => import("./components/ProjectHubDrawer"));
 const LazyShortcutEditor = lazy(() => import("./components/ShortcutEditor"));
 const LazyUpdateDialog = lazy(() => import("./components/UpdateDialog"));
+const LazyUpdateToast = lazy(() => import("./components/UpdateToast"));
 const LazyMacro = lazy(() => import("./components/MacroDialog"));
 const LazyMotion = lazy(() => import("./components/MotionPanel"));
 const LazyTiles = lazy(() => import("./components/TileLightPanel").then((module) => ({ default: module.TileWorkshopPanel })));
 const LazyPbr = lazy(() => import("./components/TileLightPanel").then((module) => ({ default: module.PbrLightingPanel })));
+const LazyReferenceBoard = lazy(() => import("./components/ReferenceBoard").then(({ ReferenceBoard }) => ({ default: ReferenceBoard })));
+const LazyOnboardingTour = lazy(() => import("./components/OnboardingTour").then(({ OnboardingTour }) => ({ default: OnboardingTour })));
 const LazyTimeline = lazy(() => import("./components/Timeline").then(({ Timeline }) => ({ default: Timeline })));
 const loadDialogs = () => import("./Dialogs");
 const BatchDialog = lazy(() => loadDialogs().then(({ BatchDialog }) => ({ default: BatchDialog })));
@@ -120,6 +131,7 @@ const PixelateDialog = lazy(() => loadDialogs().then(({ PixelateDialog }) => ({ 
 const PixelTextDialog = lazy(() => loadDialogs().then(({ PixelTextDialog }) => ({ default: PixelTextDialog })));
 const RecoveryDialog = lazy(() => loadDialogs().then(({ RecoveryDialog }) => ({ default: RecoveryDialog })));
 const SelectionDialog = lazy(() => loadDialogs().then(({ SelectionDialog }) => ({ default: SelectionDialog })));
+const SheetSliceDialog = lazy(() => loadDialogs().then(({ SheetSliceDialog }) => ({ default: SheetSliceDialog })));
 const SizeDialog = lazy(() => loadDialogs().then(({ SizeDialog }) => ({ default: SizeDialog })));
 const TextDialog = lazy(() => loadDialogs().then(({ TextDialog }) => ({ default: TextDialog })));
 
@@ -138,7 +150,8 @@ type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" 
   | { kind: "recovery"; snapshots: RecoverySnapshot[] };
 
 type EditorView = {
-  inspector: InspectorTab; tile: TileLightView; symmetry: SymmetryOptions; grid: boolean; dark: boolean | null;
+  inspector: InspectorTab; tile: TileLightView; symmetry: SymmetryOptions; guides: GuidesState; grid: boolean; dark: boolean | null;
+  frameDiff: boolean;
   pbr: PbrLightingView | null; tiles: TilemapPaletteView; motion: MotionTracking;
   variant: string | null; liveRecolor: boolean; solo: LayerSolo | null;
   annotation: AnnotationMode; annotationName: string; hold: boolean; annotationsVisible: boolean;
@@ -204,7 +217,7 @@ function initialView(doc: PixelDocument): EditorView {
     invertY: false, previewLighting: false, light: { lx: doc.width / 2, ly: doc.height / 2,
       lz: Math.max(8, Math.round(Math.max(doc.width, doc.height) / 2)), ambient: 0.25, specular: 0.22, color: [255, 255, 255] } },
     pbr: null, tiles: { tilesetId: tileset?.id ?? null, stamp, mode: "stamp" }, motion: { target: null, radius: 6 },
-    symmetry: { mode: "none" }, grid: false, dark: null,
+    symmetry: { mode: "none" }, guides: defaultGuidesState(), grid: false, dark: null, frameDiff: false,
     variant: null, liveRecolor: false, solo: null, annotation: "pivot", annotationName: "", hold: false, annotationsVisible: false,
     hidden: new Set(), annotationId: null, timelineTag: null, onionEnabled: false, onion: { ...DEFAULT_ONION_SETTINGS } };
 }
@@ -444,6 +457,14 @@ export function App() {
   const [notice, setNotice] = useState<{ text: string; error: boolean }>();
   const [sync, setSync] = useState<Record<string, SyncState>>({});
   const [audioRequested, setAudioRequested] = useState(false);
+  const [refBoardOpen, setRefBoardOpen] = useState(false);
+  const [recolorPreview, setRecolorPreview] = useState<{ sourceHex: string; targetHex: string } | null>(null);
+  const [splashOpen, setSplashOpen] = useState(true);
+  const [splashDone, setSplashDone] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [tourOpen, setTourOpen] = useState(false);
+  const autoTourCheckedRef = useRef(false);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [hubOpen, setHubOpen] = useState(false);
   const [hubMounted, setHubMounted] = useState(false);
   const [hubVisible, setHubVisible] = useState(false);
@@ -1099,6 +1120,7 @@ export function App() {
       const found = await checkForUpdate(silent ? 10_000 : 15_000);
       if (found) {
         replacePendingUpdate(found);
+        if (!silent) setDismissedUpdateVersion(found.version);
         setUpdateState({
           kind: "available",
           version: found.version,
@@ -1106,7 +1128,6 @@ export function App() {
           date: found.date,
           body: found.body,
         });
-        if (silent) tell(t("update.toastAvailable", { version: found.version }));
       } else {
         replacePendingUpdate(null);
         setUpdateState(silent ? { kind: "idle" } : { kind: "upToDate" });
@@ -1124,8 +1145,9 @@ export function App() {
   }
 
   function openUpdateDialog() {
-    const kind = updateStateRef.current.kind;
-    if (kind === "available" || kind === "downloading" || kind === "installing") {
+    const current = updateStateRef.current;
+    if (current.kind === "available") setDismissedUpdateVersion(current.version);
+    if (current.kind === "available" || current.kind === "downloading" || current.kind === "installing") {
       showModal({ kind: "update" });
       return;
     }
@@ -1214,13 +1236,19 @@ export function App() {
               ...defaultSettings(),
               ...prefs,
               controlBarPosition: resolveControlBarPosition(prefs.controlBarPosition),
+              rightClickAction: resolveRightClickAction(prefs.rightClickAction),
+              onboardingCompleted: Boolean(prefs.onboardingCompleted),
             });
           }
         }
       } catch (error) { fail(error); }
+      setSettingsLoaded(true);
       return;
     }
-    settingsReady.current = bridge.loadSettings().then(useStartupSettings).catch((error) => { if (!stopped) fail(error); });
+    settingsReady.current = bridge.loadSettings()
+      .then(useStartupSettings)
+      .catch((error) => { if (!stopped) fail(error); })
+      .finally(() => { if (!stopped) setSettingsLoaded(true); });
     const win = getCurrentWindow();
     const syncWindowState = () => {
       void Promise.all([win.isMaximized(), win.isFullscreen(), win.isFocused()])
@@ -1295,6 +1323,29 @@ export function App() {
   }, [settings.recoveryIntervalSec]);
 
   useLayoutEffect(() => { performance.mark("pixelpen:editor-mounted"); }, []);
+  useEffect(() => {
+    if (!splashDone || !settingsLoaded || autoTourCheckedRef.current) return;
+    autoTourCheckedRef.current = true;
+    if (!settingsRef.current.onboardingCompleted && !modal && !recoverySnapshots.length) {
+      setFocus(false);
+      setTourOpen(true);
+    }
+  }, [splashDone, settingsLoaded, modal, recoverySnapshots.length]);
+
+  function openTour() {
+    setMenu(null);
+    setPaletteOpen(false);
+    setHistoryAnchor(null);
+    setFocus(false);
+    setTourOpen(true);
+  }
+
+  function finishTour() {
+    setTourOpen(false);
+    if (!settingsRef.current.onboardingCompleted) {
+      changeSettings({ ...settingsRef.current, onboardingCompleted: true });
+    }
+  }
   useEffect(() => {
     let second = 0;
     const first = requestAnimationFrame(() => {
@@ -1456,6 +1507,17 @@ export function App() {
     ? getMotionPath(doc, motionTarget, frame, editor?.motion.radius, motionTag) : [],
   [doc, motionTarget, frame, editor?.motion.radius, motionTag]);
   const frameTimes = useMemo(() => getFrameStartTimes(doc?.frames ?? []), [doc?.frames]);
+  const frameDiffData = useMemo(() => {
+    if (!editor?.frameDiff || !rawDoc || rawDoc.frames.length < 2 || playing) return null;
+    const prevIndex = (frame - 1 + rawDoc.frames.length) % rawDoc.frames.length;
+    const prevPixels = compositeFrame(rawDoc, prevIndex, { variantId: variant, forExport: true });
+    return computeFrameDiff(rendered.diffuse, prevPixels, rawDoc.width, rawDoc.height);
+  }, [editor?.frameDiff, rawDoc, frame, variant, playing, rendered.diffuse]);
+  const displayPixels = useMemo(() => {
+    if (rendered.pixels === blank) return null;
+    if (!recolorPreview) return rendered.pixels;
+    return recolorPixelsPreview(rendered.pixels, recolorPreview.sourceHex, recolorPreview.targetHex);
+  }, [rendered.pixels, blank, recolorPreview]);
 
   function clipboardImage(mask: SelectionMask): ClipboardSource | null {
     if (!doc || !target) return null;
@@ -1558,17 +1620,24 @@ export function App() {
     tell(label("当前画布没有这个颜色", "Color not found on current canvas"));
   }
 
-  function paintColor(index: number, color: string) {
+  function paintColor(index: number, color: string, remapOptions?: { remap: boolean; scope: "project" | "frame" }) {
+    if (remapOptions && remapOptions.remap !== editor?.liveRecolor) {
+      patchEditor({ liveRecolor: remapOptions.remap });
+    }
+    const doRemap = remapOptions ? remapOptions.remap : Boolean(editor?.liveRecolor);
+    const scope = remapOptions?.scope === "frame"
+      ? { kind: "frame" as const, frameIndex: frame }
+      : { kind: "project" as const };
     editDocument((doc) => {
       const skin = doc.paletteVariants.find(({ id }) => id === variant);
       if (skin) {
         const colors = doc.palette.map((value, slot) => slot === index ? normalizedColor(color) : skin.colors[slot] ?? value);
         return upsertPaletteVariant(doc, { ...skin, colors });
       }
-      if (!editor.liveRecolor) return setPaletteColor(doc, index, color);
-      const change = liveRecolor(doc, index, color);
+      if (!doRemap) return setPaletteColor(doc, index, color);
+      const change = liveRecolor(doc, index, color, scope);
       return change ? applyCommand(doc, change, "after") : doc;
-    });
+    }, tabId, doRemap ? label("调色板联动改色", "Live palette recolor") : undefined);
   }
 
   function appendLayer(group = false) {
@@ -1675,6 +1744,15 @@ export function App() {
               selection: mask, neighbors: a === 8 ? 8 : 4, placement: mode.endsWith("inner") ? "inner" : "outer",
               ...(mode.startsWith("selective") ? { mode: "selective" } : { mode: "solid", color: unpackRgba(parseColor(color)) }),
             }).pixels;
+          case "dropShadow":
+            return applyDropShadow(pixels, width, height, {
+              offsetX: a, offsetY: b, color: unpackRgba(parseColor(color)), opacity: c, selection: mask,
+            }).pixels;
+          case "quantize": {
+            const paletteColors = doc.palette.map((hex) => unpackRgba(parseColor(hex)));
+            const dither: QuantizeDither = mode === "bayer2" || mode === "bayer4" || mode === "floydSteinberg" ? mode : "none";
+            return quantizeToPalette(pixels, width, height, paletteColors, dither, a, mask).pixels;
+          }
           case "hsv": return adjustHsv(pixels, width, height, { hue: a, saturation: b / 100, value: c / 100 }, mask).pixels;
           case "contrast": return adjustBrightnessContrast(pixels, width, height, { brightness: a, contrast: b }, mask).pixels;
           case "replace": return replaceColor(pixels, width, height, unpackRgba(parseColor(source)), unpackRgba(parseColor(color)), a, mask).pixels;
@@ -1967,7 +2045,7 @@ export function App() {
   }
 
   const keys: ShortcutActions = {
-    blocked: () => Boolean(menu || modal || macro || historyAnchor || paletteOpen || nativeDialogRef.current),
+    blocked: () => Boolean(menu || modal || macro || historyAnchor || paletteOpen || nativeDialogRef.current || splashOpen || tourOpen),
     available: (id) => !id.startsWith("tile") || id === "tileGrid" || doc?.layers[layer].kind === "tilemap",
     floating: () => Boolean(floatRef.current),
     selectTool: (next) => {
@@ -2023,7 +2101,7 @@ export function App() {
     { text: t("document.open"), icon: FolderOpen, action: keys.open, keys: shortcut("open"), disabled: !runtime },
     { text: t("import.aseprite"), icon: FileImage, action: () => requestOpen(["ase", "aseprite"]), disabled: !runtime },
     { text: t("import.gif"), icon: Film, action: () => requestOpen(["gif"]), disabled: !runtime },
-    { text: label("导入 PNG 图集并切分", "Import PNG sheet by grid"), icon: Scissors, action: () => op("slice"), disabled: !runtime },
+    { text: label("精灵表可视化切片导入…", "Visual sprite sheet slicer…"), icon: Scissors, action: () => op("slice") },
     { text: t("import.smartSheet"), icon: Wand2, action: importSmart, disabled: !runtime },
     { text: label("概念图智能像素化…", "Pixelate concept image…"), icon: Sparkles, action: () => showModal({ kind: "pixelate" }) },
   ];
@@ -2086,6 +2164,8 @@ export function App() {
     ]],
     [label("滤镜", "Filters"), [
       { text: label("自动描边…", "Outline…"), icon: Sparkles, action: () => op("outline"), disabled: noDoc },
+      { text: label("像素投影…", "Drop shadow…"), icon: Layers, action: () => op("dropShadow"), disabled: noDoc },
+      { text: label("颜色量化到调色板…", "Quantize to palette…"), icon: Palette, action: () => op("quantize"), disabled: noDoc },
       { text: label("HSV 色彩调整…", "Adjust HSV…"), icon: SlidersHorizontal, action: () => op("hsv"), disabled: noDoc },
       { text: label("亮度与对比度…", "Brightness and contrast…"), icon: Contrast, action: () => op("contrast"), disabled: noDoc },
       { text: label("颜色替换…", "Replace color…"), icon: Palette, action: () => op("replace"), disabled: noDoc }, null,
@@ -2118,6 +2198,12 @@ export function App() {
         icon: resolvedTheme === "dark" ? Sun : Moon, action: () => toggleAppearance() },
       { text: label("显示游戏标注", "Show game annotations"), icon: Eye, action: () => patchEditor({ annotationsVisible: !editor.annotationsVisible }),
         checked: editor?.annotationsVisible ?? false, disabled: noDoc },
+      { text: label("显示参考线", "Show ruler guides"), icon: Ruler, action: () => { if (editor) patchEditor({ guides: { ...editor.guides, visible: !editor.guides.visible } }); },
+        checked: editor?.guides.visible ?? false, disabled: noDoc },
+      { text: label("帧差异高亮检查", "Frame diff highlight"), icon: GitCompareArrows, action: () => { if (editor) patchEditor({ frameDiff: !editor.frameDiff }); },
+        checked: editor?.frameDiff ?? false, disabled: noDoc || (doc?.frames.length ?? 0) < 2 },
+      { text: label("悬浮参考图板", "Floating reference board"), icon: PictureInPicture2, action: () => setRefBoardOpen((open) => !open),
+        checked: refBoardOpen },
       { text: label("专注模式", "Focus mode"), icon: Focus, action: keys.focus, keys: shortcut("focus"), checked: focus },
       { text: t("workspace.title"), icon: PanelLeftOpen, action: keys.projectHub, keys: shortcut("projectHub"), checked: hubOpen },
     ]],
@@ -2129,6 +2215,8 @@ export function App() {
     [label("帮助", "Help"), [
       { text: t("settings.title"), icon: SettingsIcon, action: () => showModal({ kind: "settings" }) },
       { text: t("settings.shortcuts"), icon: Keyboard, action: keys.help, keys: shortcut("help") },
+      null,
+      { text: label("新手引导与功能导览", "Interactive feature tour"), icon: Sparkles, action: openTour },
       null,
       {
         text: updateState.kind === "available"
@@ -2156,6 +2244,25 @@ export function App() {
       disabled: editor.symmetry.mode === "none" },
   ] : [];
 
+  const guidesMenu: MenuItem[] = editor && doc ? [
+    { text: label("显示参考线", "Show guides"), checked: editor.guides.visible,
+      action: () => patchEditor({ guides: { ...editor.guides, visible: !editor.guides.visible } }) },
+    { text: label("移动时吸附到参考线", "Snap to guides"), checked: editor.guides.snap,
+      action: () => patchEditor({ guides: { ...editor.guides, snap: !editor.guides.snap } }) },
+    { text: label("锁定参考线", "Lock guides"), checked: editor.guides.locked,
+      action: () => patchEditor({ guides: { ...editor.guides, locked: !editor.guides.locked } }) },
+    null,
+    { text: label("添加垂直中线", "Add vertical center guide"),
+      action: () => patchEditor({ guides: { ...editor.guides, visible: true, items: [...editor.guides.items, { id: `guide_x_${Date.now()}`, axis: "x", pos: Math.round(doc.width / 2) }] } }) },
+    { text: label("添加水平中线", "Add horizontal center guide"),
+      action: () => patchEditor({ guides: { ...editor.guides, visible: true, items: [...editor.guides.items, { id: `guide_y_${Date.now()}`, axis: "y", pos: Math.round(doc.height / 2) }] } }) },
+    { text: label("添加十字中线", "Add center crosshair guides"),
+      action: () => patchEditor({ guides: { ...editor.guides, visible: true, items: [...editor.guides.items, ...createCenterGuides(doc.width, doc.height)] } }) },
+    null,
+    { text: label("清除全部参考线", "Clear all guides"), disabled: editor.guides.items.length === 0,
+      action: () => patchEditor({ guides: { ...editor.guides, items: [] } }) },
+  ] : [];
+
   const strip = useRef<HTMLDivElement>(null);
   const tabDragRef = useRef<{
     pointerId: number;
@@ -2177,6 +2284,7 @@ export function App() {
   } | null>(null);
   const tabGhostRef = useRef<HTMLDivElement>(null);
   const suppressTabClickRef = useRef(false);
+  const suppressTabClickTimerRef = useRef(0);
   const [tabGhost, setTabGhost] = useState<{
     id: string;
     from: number;
@@ -2197,7 +2305,13 @@ export function App() {
     strip.current?.querySelector(".doc-tab.current")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [tabId]);
 
-  useEffect(() => () => { tabDragRef.current?.cleanup(); }, []);
+  useEffect(() => () => {
+    tabDragRef.current?.cleanup();
+    if (suppressTabClickTimerRef.current) {
+      window.clearTimeout(suppressTabClickTimerRef.current);
+      suppressTabClickTimerRef.current = 0;
+    }
+  }, []);
 
   function computeTabDrop(
     clientX: number,
@@ -2256,6 +2370,11 @@ export function App() {
 
   function startTabDrag(event: ReactPointerEvent<HTMLButtonElement>, item: DocTab, index: number, title: string) {
     if (event.button !== 0 || tabDragRef.current || workspace.current.tabs.length <= 1) return;
+    if (suppressTabClickTimerRef.current) {
+      window.clearTimeout(suppressTabClickTimerRef.current);
+      suppressTabClickTimerRef.current = 0;
+    }
+    suppressTabClickRef.current = false;
     const scroller = strip.current;
     const metrics: DragItemMetric[] = Array.from(scroller?.querySelectorAll<HTMLElement>(".doc-tab") ?? [])
       .map((el) => ({ left: el.offsetLeft, width: el.offsetWidth }));
@@ -2317,7 +2436,11 @@ export function App() {
       setTabGhost(null);
       setTabDrop(null);
       if (drag.moved) {
-        window.setTimeout(() => { suppressTabClickRef.current = false; }, 0);
+        if (suppressTabClickTimerRef.current) window.clearTimeout(suppressTabClickTimerRef.current);
+        suppressTabClickTimerRef.current = window.setTimeout(() => {
+          suppressTabClickRef.current = false;
+          suppressTabClickTimerRef.current = 0;
+        }, 50);
       }
       if (cancelled || !drag.moved || !endEvent) return;
       const bar = strip.current?.closest<HTMLElement>(".docbar") ?? strip.current;
@@ -2328,7 +2451,6 @@ export function App() {
       const currentFrom = workspace.current.tabs.findIndex((tabItem) => tabItem.id === drag.id);
       if (currentFrom < 0 || drop.slot === currentFrom || drop.slot === currentFrom + 1) return;
       updateWorkspace((previous) => reorderTab(previous, currentFrom, drop.slot));
-      switchDocument(drag.id);
     };
 
     const onUp = (upEvent: PointerEvent) => finish(upEvent, false);
@@ -2368,6 +2490,10 @@ export function App() {
   function guardTabClick(event: SyntheticEvent) {
     if (!suppressTabClickRef.current) return;
     suppressTabClickRef.current = false;
+    if (suppressTabClickTimerRef.current) {
+      window.clearTimeout(suppressTabClickTimerRef.current);
+      suppressTabClickTimerRef.current = 0;
+    }
     event.preventDefault();
     event.stopPropagation();
   }
@@ -2499,13 +2625,13 @@ export function App() {
         canSync={Boolean(hasProfiles && !currentSync?.running)}
         noDoc={noDoc}
         resolvedTheme={resolvedTheme}
-        appVersion={installInfo?.currentVersion ?? (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.0.4")}
+        appVersion={installInfo?.currentVersion ?? (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.0.5")}
         hasUpdate={updateState.kind === "available" || updateState.kind === "downloading" || updateState.kind === "installing"}
         updateVersion={updateState.kind === "available" || updateState.kind === "downloading" || updateState.kind === "installing" ? updateState.version : undefined}
         shortcutTitle={shortcutTitle}
         commandShortcut={shortcut("commandPalette")}
         focusShortcut={shortcut("focus")}
-        overlayBlocked={Boolean(menu || modal || macro || historyAnchor || paletteOpen || nativeDialog)}
+        overlayBlocked={Boolean(menu || modal || macro || historyAnchor || paletteOpen || nativeDialog || splashOpen || tourOpen)}
         onUndo={keys.undo}
         onRedo={keys.redo}
         onToggleHistory={(anchor) => {
@@ -2546,6 +2672,26 @@ export function App() {
                 onRefresh={() => { if (hub.root) void scanProject(hub.root); }}
                 onSyncAll={() => { if (hub.root) void syncProject(hub.root); }}
                 onOpenProject={(path) => { void openFile(path).catch(fail); }}
+                onLintCurrent={doc ? (rules) => lintDocument(doc, rules, active?.path ?? doc.name, synced) : undefined}
+                onLintWorkspace={runtime && hub.root ? (rules) => bridge.validateWorkspace(hub.root!, rules) : undefined}
+                onJumpViolation={(targetPath, violation) => {
+                  const jumpInCurrent = () => {
+                    if (violation.frame !== undefined) changeCell(violation.frame, violation.layerId);
+                    if (violation.hitboxId) {
+                      setTool("metadata");
+                      patchEditor({ annotationId: violation.hitboxId, annotationsVisible: true });
+                    }
+                    setHubOpen(false);
+                  };
+                  if (active && (targetPath === active.path || targetPath === doc?.name)) {
+                    jumpInCurrent();
+                  } else if (runtime) {
+                    void openFile(targetPath).then(() => {
+                      if (violation.frame !== undefined) changeCell(violation.frame, violation.layerId);
+                      setHubOpen(false);
+                    }).catch(fail);
+                  }
+                }}
                 onClose={() => setHubOpen(false)} locale={settings.locale} />
             </Suspense>
           </div>
@@ -2611,10 +2757,18 @@ export function App() {
               {doc && <span className="mono doc-dimensions">{doc.width}×{doc.height}</span>}
               <IconButton icon={FlipHorizontal2} title={label("多轴对称", "Symmetry")} active={Boolean(editor && editor.symmetry.mode !== "none")} disabled={noDoc}
                 click={(event) => showMenu(event.currentTarget, symmetryMenu)} />
+              <IconButton icon={Ruler} title={label("标尺参考线（可从标尺边缘直接拖出）", "Ruler guides (drag from rulers)")}
+                active={Boolean(editor?.guides.visible && editor.guides.items.length > 0)} disabled={noDoc}
+                click={(event) => showMenu(event.currentTarget, guidesMenu)} />
               <IconButton icon={Grid3X3} title={shortcutTitle(label("像素网格", "Pixel grid"), "grid")} active={editor?.grid} click={keys.grid} disabled={noDoc} />
               <IconButton icon={Grid2X2} title={shortcutTitle(label("瓦片网格", "Tile grid"), "tileGrid")} active={doc?.tileConfig.showGrid} click={toggleTileGrid} disabled={noDoc} />
               <IconButton icon={Repeat2} title={shortcutTitle(label("3×3 平铺", "3×3 tile wrap"), "wrap")} active={Boolean(doc?.tileConfig.wrapX || doc?.tileConfig.wrapY)}
                 click={toggleWrap} disabled={noDoc} className="narrow-canvas-action" />
+              <IconButton icon={GitCompareArrows} title={label("帧差异高亮检查（对比上一帧）", "Frame diff highlight (vs previous frame)")}
+                active={Boolean(editor?.frameDiff)} disabled={noDoc || (doc?.frames.length ?? 0) < 2}
+                click={() => { if (editor) patchEditor({ frameDiff: !editor.frameDiff }); }} />
+              <IconButton icon={PictureInPicture2} title={label("悬浮参考图板", "Floating reference board")}
+                active={refBoardOpen} click={() => setRefBoardOpen((open) => !open)} />
               <IconButton icon={Contrast} title={shortcutTitle(t("view.valueCheck"), "valueCheck")} active={active?.valueCheck} click={keys.valueCheck} disabled={noDoc} />
               <IconButton icon={Columns2} title={shortcutTitle(t("view.split"), "split")} active={active?.splitView.enabled} click={keys.split} disabled={noDoc} />
               <IconButton icon={Sun} title={label("2D 光照预览", "2D lighting preview")} active={Boolean(editor?.pbr?.previewLighting)}
@@ -2628,12 +2782,15 @@ export function App() {
                 style={{ "--split": (1 - active.splitView.ratio) * 100 + "%" } as CSSProperties}>
               <Drawing key={"drawing-" + tabId} ref={view} doc={doc} frame={frame} layer={layer} target={target}
                 viewport={active.viewport} onViewport={(viewport) => patchTab(tabId, (tab) => ({ ...tab, viewport }))}
-                onZoom={setZoom} pixels={rendered.pixels === blank ? null : rendered.pixels} patch={rendered.patch}
+                onZoom={setZoom} pixels={displayPixels} patch={recolorPreview ? undefined : rendered.patch}
                 sample={rendered.diffuse} variantId={variant}
                 material={material} materialColor={materialColor} lit={lit} pbr={editor.pbr}
                 onPbr={(pbr) => patchEditor({ pbr })} valueCheck={active.valueCheck}
                 tool={tool} fg={fg} bg={bg} brush={brush} grid={editor.grid} checker={canvasChecker} space={space}
                 symmetry={editor.symmetry} onSymmetry={(symmetry) => patchEditor({ symmetry })}
+                guides={editor.guides} onGuides={(guides) => patchEditor({ guides })}
+                rightClickAction={resolveRightClickAction(settings.rightClickAction)}
+                frameDiff={frameDiffData?.overlay ?? null}
                 tile={editor.tile} onion={editor.onionEnabled ? editor.onion : null}
                 playing={playing} selection={selection} floating={floating} onPause={() => setPlaying(false)}
                 onColor={pickColor} onHover={updateHover} onSelect={setSelection} onDraft={setDraft}
@@ -2680,6 +2837,11 @@ export function App() {
                 onName={(annotationName) => patchEditor({ annotationName })} onHold={(hold) => patchEditor({ hold })}
                 zoom={zoom} view={canvasActions} showMenu={showMenu}
                 dock={resolveControlBarPosition(settings.controlBarPosition)} />
+              {refBoardOpen && (
+                <Suspense fallback={null}>
+                  <LazyReferenceBoard open={refBoardOpen} onClose={() => setRefBoardOpen(false)} onPickColor={pickColor} />
+                </Suspense>
+              )}
             </div>
             {!focus && <div className="timeline-host" ref={timelineHost} onPointerDownCapture={settle} onFocusCapture={settle}>
               <Suspense fallback={<div className="timeline-placeholder" style={{ height: timelineHeight }} />}>
@@ -2781,7 +2943,10 @@ export function App() {
           <span className={"status-hint" + (notice?.error ? " field-error" : "")}
             role="status" data-tip={notice?.text}>{notice?.text ?? (floating
               ? [shortcutTitle(label("落位", "Commit"), "enter"), shortcutTitle(t("common.cancel"), "cancel")].join(" · ")
-              : description(tool, editor))}</span>
+              : frameDiffData
+                ? label(`帧差异检查 · 对比上一帧共 ${frameDiffData.changedCount} 像素变动（青=新增/修改，红=移除）`,
+                  `Frame diff · ${frameDiffData.changedCount} pixel(s) changed vs previous (cyan=added/changed, red=removed)`)
+                : description(tool, editor, resolveRightClickAction(settings.rightClickAction)))}</span>
         </div>
         <div className="status-cell status-meta">
           <CursorStatus ref={cursorStatus} width={doc?.width ?? 1} pixels={rendered.diffuse} />
@@ -2794,6 +2959,37 @@ export function App() {
     </div>
     {menu && <Popup menu={menu} close={closeMenu} />}
     <PixelTooltipHost />
+    {splashOpen && (
+      <StartupSplash
+        version={installInfo?.currentVersion ?? (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.0.5")}
+        onFinish={() => {
+          setSplashOpen(false);
+          setSplashDone(true);
+        }}
+      />
+    )}
+    {tourOpen && (
+      <Suspense fallback={null}>
+        <LazyOnboardingTour open={tourOpen} locale={settings.locale} onComplete={finishTour} />
+      </Suspense>
+    )}
+    {updateState.kind === "available" && shouldShowUpdateToast({
+      state: updateState,
+      dismissedVersion: dismissedUpdateVersion,
+      splashOpen,
+      tourOpen,
+      updateModalOpen: modal?.kind === "update",
+    }) && (
+      <Suspense fallback={null}>
+        <LazyUpdateToast
+          version={updateState.version}
+          currentVersion={installInfo?.currentVersion ?? updateState.currentVersion}
+          locale={settings.locale}
+          onView={openUpdateDialog}
+          onDismiss={() => setDismissedUpdateVersion(updateState.version)}
+        />
+      </Suspense>
+    )}
     {paletteOpen && <Suspense fallback={null}>
       <LazyCommandPalette open={paletteOpen} items={paletteItems} locale={settings.locale} onClose={() => setPaletteOpen(false)} />
     </Suspense>}
@@ -2834,7 +3030,16 @@ export function App() {
       }}
     />}
     {modal?.kind === "resize" && doc && <SizeDialog doc={doc} cancel={closeModal} apply={(w, h, _, anchor) => { resize(w, h, anchor); setModal(null); }} />}
-    {modal?.kind === "operation" && <OperationDialog kind={modal.operation} doc={doc ?? undefined} fg={fg} bg={bg} cancel={closeModal}
+    {modal?.kind === "operation" && modal.operation === "slice" && <SheetSliceDialog
+      defaultFps={settings.defaultCanvas.fps}
+      cancel={closeModal}
+      onImport={(sliced) => {
+        setModal(null);
+        addDocument(sliced, null, true);
+        tell(label("已导入 " + sliced.frames.length + " 帧", "Imported " + sliced.frames.length + " frames"));
+      }}
+    />}
+    {modal?.kind === "operation" && modal.operation !== "slice" && <OperationDialog kind={modal.operation} doc={doc ?? undefined} fg={fg} bg={bg} cancel={closeModal}
       apply={(values) => applyOperation(modal.operation, values)} />}
     {modal?.kind === "keys" && <KeysDialog bindings={bindings} cancel={closeModal} />}
     {modal?.kind === "dither" && <DitherDialog cancel={closeModal} initial={brush.pattern.kind === "custom" ? brush.pattern.matrix : undefined}
@@ -2846,9 +3051,21 @@ export function App() {
       const target = modal.target;
       const value = typeof target === "number" ? doc?.paletteVariants.find(({ id }) => id === variant)?.colors[target] ?? doc?.palette[target]
         : target === "fg" ? materialColor ? formatColor(packRgba(...materialColor)) : fg : bg;
+      const allowRemap = typeof target === "number" && !variant && Boolean(doc);
+      const matchCounts = allowRemap && doc ? {
+        project: countPaletteColorPixels(doc, target, { kind: "project" }),
+        frame: countPaletteColorPixels(doc, target, { kind: "frame", frameIndex: frame }),
+      } : undefined;
       return value && <ColorDialog value={value} title={typeof target === "number" ? label("编辑色块", "Edit swatch") : target === "fg" ? label("编辑前景色", "Edit foreground color") : label("编辑背景色", "Edit background color")}
-        submitLabel={label("应用颜色", "Apply color")} cancel={closeModal} apply={(color) => {
-          if (typeof target === "number") paintColor(target, color); else pickColor(color, target === "bg");
+        submitLabel={label("应用颜色", "Apply color")}
+        allowRemap={allowRemap}
+        initialRemap={Boolean(editor?.liveRecolor)}
+        matchCounts={matchCounts}
+        onLivePreview={allowRemap ? (preview) => setRecolorPreview(preview ? { sourceHex: value, targetHex: preview.color } : null) : undefined}
+        cancel={() => { setRecolorPreview(null); closeModal(); }}
+        apply={(color, remapOptions) => {
+          setRecolorPreview(null);
+          if (typeof target === "number") paintColor(target, color, remapOptions); else pickColor(color, target === "bg");
           setModal(null);
         }} />;
     })()}
@@ -2921,11 +3138,19 @@ export function App() {
   </>;
 }
 
-function description(tool: Tool, editor?: EditorView) {
+function description(tool: Tool, editor?: EditorView, rightClickAction: RightClickAction = "bg") {
   const name = toolName(tool);
   if (editor?.pbr && editor.pbr.channel !== "diffuse") return name + " · " + label("编辑材质", "Editing material");
   if (tool === "bezier") return name + " · " + label("拖出曲线，调整控制点后确认", "Drag a curve, adjust its handles, then confirm");
   if (tool === "text") return name + " · " + label("单击画布放置文字", "Click the canvas to place text");
+  if (tool === "pencil") {
+    const rightLabel = rightClickAction === "eraser"
+      ? label("右键擦除", "Right erase")
+      : rightClickAction === "picker"
+        ? label("右键吸管", "Right pick")
+        : label("右键背景色", "Right background");
+    return name + " · " + label(`左键绘制 · ${rightLabel} · Shift 直线 · Alt 取色`, `Left draw · ${rightLabel} · Shift line · Alt pick`);
+  }
   const hint = hints[tool];
   return hint ? name + " · " + label(...hint) : name;
 }

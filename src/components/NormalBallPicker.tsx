@@ -97,7 +97,7 @@ export function NormalBallPicker({ value, onChange, invertY = false }: NormalBal
         }} />
         {value}
       </output>
-      <button type="button" onClick={() => onChange(FLAT_NORMAL_COLOR)} title={label("重置为 #8080FF", "Reset to #8080FF")}>{label("重置平面法线", "Reset flat normal")}</button>
+      <button type="button" className="pp-panel-btn" onClick={() => onChange(FLAT_NORMAL_COLOR)} title={label("重置为 #8080FF", "Reset to #8080FF")}>{label("重置平面法线", "Reset flat normal")}</button>
     </div>
   </div>;
 }

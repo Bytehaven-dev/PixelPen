@@ -822,3 +822,78 @@ input.pp-timeline-number::-webkit-outer-spin-button {
   border-top: 1px solid var(--rule);
   cursor: pointer;
 }
+
+.pp-timeline-batch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px 2px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.pp-timeline-batch-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-text);
+  margin-right: 2px;
+  white-space: nowrap;
+}
+
+.pp-timeline-batch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-control);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.pp-timeline-batch-btn svg {
+  width: 11px;
+  height: 11px;
+}
+
+.pp-timeline-batch-btn:not(:disabled):hover {
+  background: var(--well-hover);
+  border-color: var(--border-strong);
+}
+
+.pp-timeline-batch-btn.is-danger:not(:disabled):hover {
+  color: var(--danger);
+  border-color: rgba(244, 63, 94, 0.45);
+}
+
+.pp-timeline-batch-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 4px;
+  color: var(--accent-text);
+}
+
+.pp-timeline-batch-close svg {
+  width: 11px;
+  height: 11px;
+}
+
+.pp-timeline-batch-close:not(:disabled):hover {
+  background: var(--accent-soft-hover);
+}
+
+.pp-timeline-tween-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}

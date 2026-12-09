@@ -513,6 +513,113 @@
 .pp-sync-dot { inline-size: 7px; block-size: 7px; border-radius: 50%; background: var(--faint); }
 .pp-sync-dot[data-status="synced"] { background: var(--accent); }
 .pp-sync-dot[data-status="stale"] { background: var(--warning); }
+.pp-hub-count.is-warn { color: var(--warning); border-color: rgba(255, 159, 10, 0.35); background: rgba(255, 159, 10, 0.14); }
+.pp-hub-count.is-ok { color: var(--accent-text); border-color: var(--accent-border); background: var(--accent-soft); }
+.pp-lint-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow: hidden;
+}
+.pp-lint-rules {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--fieldset-bg);
+}
+.pp-lint-num-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.pp-lint-num-row .pp-scrub { width: 100%; }
+.pp-lint-num-row .pp-scrub-input { width: 0; min-width: 24px; flex: 1 1 24px; }
+.pp-lint-tags {
+  inline-size: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-control);
+  background: var(--well);
+  color: var(--text);
+  font-size: 11.5px;
+}
+.pp-lint-actions {
+  display: flex;
+  gap: 6px;
+}
+.pp-lint-run {
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  min-height: 28px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.pp-lint-actions .pp-button {
+  height: 28px;
+  min-block-size: 28px;
+  border-radius: 8px;
+  font-size: 11.5px;
+}
+.pp-lint-results {
+  flex: 1 1 auto;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.pp-lint-pass {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: 4px;
+  padding: 18px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.pp-lint-pass strong { font-size: 12.5px; }
+.pp-lint-pass span { font-size: 11px; color: var(--muted); }
+.pp-lint-item {
+  display: grid;
+  gap: 3px;
+  inline-size: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--well);
+  text-align: start;
+}
+.pp-lint-item:not(:disabled):hover {
+  border-color: var(--border-strong);
+  background: var(--well-hover);
+}
+.pp-lint-item-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--warning);
+  font-size: 11px;
+}
+.pp-lint-badge {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(255, 159, 10, 0.14);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pp-lint-file { color: var(--muted); margin-inline-start: auto; font-size: 10.5px; }
+.pp-lint-msg { margin: 0; font-size: 11.5px; color: var(--text); line-height: 1.35; }
+.pp-lint-loc { display: flex; gap: 6px; font-size: 10px; color: var(--faint); }
 
 .dialog.pp-dialog {
   inline-size: min(528px, calc(100dvw - 24px));

@@ -6,7 +6,7 @@ import { Layers, Settings2 } from "lucide-react";
 import { t } from "../../core/i18n";
 import type { AnimationDirection } from "../../core/types";
 import type { OnionSettings } from "../../core/timeline/onion";
-import type { TagDraft } from "../../core/timeline/ops";
+import type { TagDraft, TweenEasing } from "../../core/timeline/ops";
 import { label as uiLabel } from "../../ui";
 import { ColorChipInput, FillSlider, ScrubNumber, SegmentedControl, ToggleSwitch } from "../ui/Controls";
 
@@ -172,6 +172,48 @@ export function DurationForm({ durationMs, count, apply, close }: {
     apply(value);
   }}>
     <ScrubNumber label={uiLabel("时长", "Duration")} ariaLabel={uiLabel("时长（毫秒）", "Duration (ms)")} unit="ms" value={value} min={10} max={10000} step={10} onChange={setValue} />
+  </TimelineDialog>;
+}
+
+export function TweenForm({ fromFrame, toFrame, layerName, apply, close }: {
+  fromFrame: number;
+  toFrame: number;
+  layerName: string;
+  apply(dx: number, dy: number, ease: TweenEasing): void;
+  close(): void;
+}) {
+  const [dx, setDx] = useState(8);
+  const [dy, setDy] = useState(0);
+  const [ease, setEase] = useState<TweenEasing>("linear");
+  const spanCount = toFrame - fromFrame + 1;
+  return <TimelineDialog title={uiLabel("整数像素位移补间", "Integer position tween")} close={close} submit={(event) => {
+    event.preventDefault();
+    apply(dx, dy, ease);
+  }}>
+    <p className="pp-timeline-tween-hint">
+      {uiLabel(
+        `图层「${layerName}」· 第 ${fromFrame + 1}–${toFrame + 1} 帧（共 ${spanCount} 帧）。以第 ${fromFrame + 1} 帧像素为起点逐帧插值平移。`,
+        `Layer "${layerName}" · Frames ${fromFrame + 1}–${toFrame + 1} (${spanCount} frames). Translates frame ${fromFrame + 1} pixels in integer steps.`,
+      )}
+    </p>
+    <div className="pp-timeline-field-row">
+      <ScrubNumber label={uiLabel("总位移 X", "Delta X")} ariaLabel={uiLabel("总位移 X", "Delta X")} unit="px" value={dx} min={-512} max={512} onChange={setDx} />
+      <ScrubNumber label={uiLabel("总位移 Y", "Delta Y")} ariaLabel={uiLabel("总位移 Y", "Delta Y")} unit="px" value={dy} min={-512} max={512} onChange={setDy} />
+    </div>
+    <div style={{ display: "grid", gap: 4 }}>
+      <span className="pp-section-caption">{uiLabel("缓动曲线", "Easing")}</span>
+      <SegmentedControl
+        fullWidth
+        size="sm"
+        ariaLabel={uiLabel("缓动曲线", "Easing")}
+        value={ease}
+        options={[
+          { value: "linear", label: uiLabel("匀速线性", "Linear") },
+          { value: "easeInOut", label: uiLabel("缓入缓出", "Ease In-Out") },
+        ]}
+        onChange={setEase}
+      />
+    </div>
   </TimelineDialog>;
 }
 

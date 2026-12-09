@@ -294,6 +294,9 @@ export async function importSmartSheet(path: string, options: SmartSheetOptions)
 export const scanWorkspace = (rootDir: string): Promise<WorkspaceAsset[]> =>
   invoke<WorkspaceAsset[]>("scan_workspace", { rootDir });
 
+export const validateWorkspace = (path: string, rules: import("./lint").LintRules): Promise<import("./lint").FileLintFindings[]> =>
+  invoke<import("./lint").FileLintFindings[]>("validate_workspace", { path, rules });
+
 export const batchSyncWorkspace = (rootDir: string, changedOnly: boolean): Promise<BatchSyncReport> =>
   invoke<BatchSyncReport>("batch_sync_workspace", { rootDir, changedOnly });
 

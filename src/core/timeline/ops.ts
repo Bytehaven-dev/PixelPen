@@ -266,6 +266,160 @@ export function setFrameDurations(doc: PixelDocument, indices: readonly number[]
   return frames.some((frame, index) => frame !== doc.frames[index]) ? { ...doc, frames } : doc;
 }
 
+export function scaleFrameDurations(doc: PixelDocument, indices: readonly number[], factor: number): PixelDocument {
+  if (!Number.isFinite(factor) || factor <= 0) return doc;
+  const selection = new Set(indices);
+  const frames = doc.frames.map((frame, index) => {
+    if (!selection.has(index)) return frame;
+    const next = normalizeDurationMs(frame.durationMs * factor);
+    return next !== frame.durationMs ? { ...frame, durationMs: next } : frame;
+  });
+  return frames.some((frame, index) => frame !== doc.frames[index]) ? { ...doc, frames } : doc;
+}
+
+export function deleteFrames(doc: PixelDocument, indices: readonly number[]): PixelDocument {
+  const remove = new Set(indices.filter((index) => validFrame(doc, index)));
+  if (!remove.size || doc.frames.length - remove.size < 1) return doc;
+  const origins = doc.frames.map((_, index) => index).filter((index) => !remove.has(index));
+  const frames = origins.map((index) => doc.frames[index]);
+  const removedIds = new Set([...remove].map((index) => doc.frames[index].id));
+  const materials = editMaterialCels(doc, (cels) => {
+    let changed = false;
+    const next = { ...cels };
+    for (const id of removedIds) {
+      if (Object.hasOwn(next, id)) {
+        delete next[id];
+        changed = true;
+      }
+    }
+    return changed ? next : cels;
+  });
+  const active = origins.indexOf(doc.activeFrame);
+  const firstRemoved = Math.min(...remove);
+  return replaceFrameOrder(doc, frames, origins, active < 0 ? Math.min(firstRemoved, frames.length - 1) : active, materials);
+}
+
+export function duplicateFrames(doc: PixelDocument, indices: readonly number[]): PixelDocument {
+  const sorted = [...new Set(indices.filter((index) => validFrame(doc, index)))].sort((a, b) => a - b);
+  if (!sorted.length || doc.frames.length + sorted.length > MAX_FRAMES) return doc;
+  const frameId = idAllocator(doc.frames.map((frame) => frame.id), "frm_timeline");
+  const celId = idAllocator(doc.celStore.keys(), "cel_timeline");
+  const tileIds = idAllocator(doc.tilemapStore?.keys() ?? [], "tilemap_timeline");
+  const additions = new Map<CelId, Pixels>();
+  const tilemaps: TilemapStore = new Map();
+  const tileLayers = new Set(doc.layers.filter(({ kind }) => kind === "tilemap").map(({ id }) => id));
+  const materialCopies = new Map<FrameId, FrameId>();
+  const copies: Frame[] = [];
+
+  for (const idx of sorted) {
+    const source = doc.frames[idx];
+    const id = frameId();
+    materialCopies.set(source.id, id);
+    const clonedIds = new Map<CelId, CelId>();
+    const tileClones = new Map<CelId, CelId>();
+    const copyCel = (sourceId: CelId): CelId => {
+      const existing = clonedIds.get(sourceId);
+      if (existing) return existing;
+      const cloneId = celId();
+      additions.set(cloneId, doc.celStore.get(sourceId)!);
+      clonedIds.set(sourceId, cloneId);
+      return cloneId;
+    };
+    const copyTilemap = (sourceId: CelId): CelId => {
+      const existing = tileClones.get(sourceId);
+      if (existing) return existing;
+      const clone = tileIds();
+      tileClones.set(sourceId, clone);
+      tilemaps.set(clone, doc.tilemapStore!.get(sourceId)!.slice());
+      return clone;
+    };
+    copies.push({
+      ...source,
+      id,
+      cels: Object.fromEntries(Object.entries(source.cels).map(([layer, sourceId]) => [
+        layer, tileLayers.has(layer) ? copyTilemap(sourceId) : copyCel(sourceId),
+      ])),
+      events: source.events.map((event) => ({ ...event })),
+    });
+  }
+
+  const materials = editMaterialCels(doc, (cels) => {
+    let changed = false;
+    const next = { ...cels };
+    for (const [srcFrameId, dstFrameId] of materialCopies) {
+      if (Object.hasOwn(cels, srcFrameId)) {
+        const cloneId = celId();
+        additions.set(cloneId, doc.celStore.get(cels[srcFrameId])!);
+        next[dstFrameId] = cloneId;
+        changed = true;
+      }
+    }
+    return changed ? next : cels;
+  });
+
+  const insertAt = sorted[sorted.length - 1] + 1;
+  const frames = doc.frames.slice();
+  const origins = frames.map((_, index) => index);
+  frames.splice(insertAt, 0, ...copies);
+  origins.splice(insertAt, 0, ...sorted);
+  return replaceFrameOrder(doc, frames, origins, insertAt, materials, additions, tilemaps);
+}
+
+export type TweenEasing = "linear" | "easeInOut";
+
+/**
+ * Generates integer-snapped position tween frames along `[fromFrame, toFrame]` for a raster layer,
+ * starting from the pixel buffer on `fromFrame` and smoothly translating by `(dx, dy)` pixels.
+ */
+export function tweenLayerPosition(
+  doc: PixelDocument,
+  layerId: LayerId,
+  fromFrame: number,
+  toFrame: number,
+  dx: number,
+  dy: number,
+  ease: TweenEasing = "linear",
+): PixelDocument {
+  if (!validFrame(doc, fromFrame) || !validFrame(doc, toFrame) || fromFrame >= toFrame) return doc;
+  const layerIndex = doc.layers.findIndex(({ id }) => id === layerId);
+  if (layerIndex < 0 || doc.layers[layerIndex].kind !== "raster" || isLayerEffectivelyLocked(doc.layers, layerIndex)) {
+    return doc;
+  }
+  const srcCelId = getCelId(doc.frames[fromFrame], layerId);
+  if (!srcCelId) return doc;
+  const srcPixels = doc.celStore.get(srcCelId);
+  if (!srcPixels) return doc;
+
+  const { width, height } = doc;
+  const steps = toFrame - fromFrame;
+  const writes: RasterCelWrite[] = [];
+
+  for (let frameIndex = fromFrame + 1; frameIndex <= toFrame; frameIndex++) {
+    const u = (frameIndex - fromFrame) / steps;
+    const t = ease === "easeInOut" ? u * u * (3 - 2 * u) : u;
+    const ox = Math.round(dx * t);
+    const oy = Math.round(dy * t);
+    const out = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      const sy = y - oy;
+      if (sy < 0 || sy >= height) continue;
+      for (let x = 0; x < width; x++) {
+        const sx = x - ox;
+        if (sx < 0 || sx >= width) continue;
+        const si = (sy * width + sx) * 4;
+        if (srcPixels[si + 3] === 0) continue;
+        const di = (y * width + x) * 4;
+        out[di] = srcPixels[si];
+        out[di + 1] = srcPixels[si + 1];
+        out[di + 2] = srcPixels[si + 2];
+        out[di + 3] = srcPixels[si + 3];
+      }
+    }
+    writes.push({ layerId, frameIndex, pixels: out });
+  }
+  return writeRasterCels(doc, writes);
+}
+
 export function setTimelineFps(doc: PixelDocument, fps: number): PixelDocument {
   return Number.isInteger(fps) && fps >= 1 && fps <= 0xffff_ffff && fps !== doc.fps ? { ...doc, fps } : doc;
 }

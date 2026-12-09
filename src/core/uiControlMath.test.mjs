@@ -91,11 +91,15 @@ test("uniqueDocumentName appends -1, -2... when colliding with existing names", 
   assert.equal(uniqueDocumentName("Hero", ["Hero", "Hero-1", "Hero-2"]), "Hero-3");
 });
 
-test("reorderTab moves tabs across insertion slots cleanly", () => {
+test("reorderTab moves tabs across insertion slots cleanly and preserves activeTabId", () => {
   const make = (id) => ({ id });
   const initial = { tabs: [make("a"), make("b"), make("c")], activeTabId: "a" };
-  assert.deepEqual(reorderTab(initial, 0, 3).tabs.map((t) => t.id), ["b", "c", "a"]);
-  assert.deepEqual(reorderTab(initial, 2, 0).tabs.map((t) => t.id), ["c", "a", "b"]);
+  const movedRight = reorderTab(initial, 0, 3);
+  assert.deepEqual(movedRight.tabs.map((t) => t.id), ["b", "c", "a"]);
+  assert.equal(movedRight.activeTabId, "a");
+  const movedInactive = reorderTab(initial, 2, 0);
+  assert.deepEqual(movedInactive.tabs.map((t) => t.id), ["c", "a", "b"]);
+  assert.equal(movedInactive.activeTabId, "a");
   assert.equal(reorderTab(initial, 1, 1), initial);
   assert.equal(reorderTab(initial, 1, 2), initial);
 });
