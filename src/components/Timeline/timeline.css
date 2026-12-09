@@ -321,14 +321,16 @@
 }
 
 .pp-timeline-frame[data-selected="true"] {
+  color: var(--accent-text);
   background: var(--accent-soft);
   border-color: var(--accent-border);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
 }
 
 .pp-timeline-frame[aria-current="true"] {
   color: var(--accent-text);
   border-color: var(--accent);
-  box-shadow: inset 0 0 0 1px var(--accent);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
 }
 
 .pp-timeline-pick {

@@ -14,7 +14,7 @@ import type { BayerMode, DitherPattern } from "./core/drawing/dither";
 import { floodFill } from "./core/drawing/floodFill";
 import { applyGradient } from "./core/drawing/gradient";
 import { rasterizeBezier } from "./core/drawing/bezier";
-import { isoGridLines, snapIsoLineEndpoint } from "./core/drawing/isoGrid";
+import { isoGridLines, snapIsoLineEndpoint, snapIsoOrAxisEndpoint } from "./core/drawing/isoGrid";
 import { pressureToBrushSize, pressureToDitherDensity } from "./core/drawing/pressure";
 import type { PressureCurve } from "./core/drawing/pressure";
 import { stampCustomBrush } from "./core/drawing/customBrush";
@@ -71,7 +71,7 @@ export type BrushSettings = {
   width: number; shape: BrushShape; perfect: boolean; pattern: DitherPattern; dual: boolean;
   shadeMode: "auto" | "ramp"; shadeStrength: number; ramp: string;
   tolerance: number; contiguous: boolean; sampleMerged: boolean;
-  shapeMode: "stroke" | "fill" | "strokeAndFill"; polygon: boolean; rotation: RotationMethod;
+  shapeMode: "stroke" | "fill" | "strokeAndFill"; polygon: boolean; rotation: RotationMethod; isoLock?: boolean;
   pressure: "off" | "size" | "density"; pressureCurve: PressureCurve;
   gradientKind: "linear" | "radial"; gradientDither: BayerMode | "none"; gradientMidpoint: number;
   curveDegree: 2 | 3;
@@ -440,8 +440,10 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     let result: PixelEdit;
     let replacing = false;
     if (isShape(strokeTool)) {
-      const isoSnap = strokeTool === "line" && shift && tileConfig.gridKind === "isometric";
-      const end = isoSnap ? snapIsoLineEndpoint(gesture.origin, point) : shapeEndpoint(gesture.origin, point, shift);
+      const isoSnap = strokeTool === "line" && (Boolean(brush.isoLock) || (shift && tileConfig.gridKind === "isometric"));
+      const end = isoSnap
+        ? (brush.isoLock && !shift ? snapIsoOrAxisEndpoint(gesture.origin, point) : snapIsoLineEndpoint(gesture.origin, point))
+        : shapeEndpoint(gesture.origin, point, shift);
       const mode = brush.shapeMode === "strokeAndFill" ? { mode: "strokeAndFill", background } as const : { mode: brush.shapeMode };
       result = drawShape(gesture.target.pixels, width, height, strokeTool, gesture.origin, end,
         { ...options, ...mode, foreground: color, snap: shift && !isoSnap });

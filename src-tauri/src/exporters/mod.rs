@@ -1,4 +1,5 @@
 pub mod aseprite;
+pub mod bmfont;
 pub mod godot;
 pub mod ldtk;
 pub mod media;

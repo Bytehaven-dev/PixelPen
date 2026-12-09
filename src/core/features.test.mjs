@@ -5,13 +5,18 @@ import { defaultLintRules, lintDocument } from "./lint.ts";
 import { detectSheetGridRects, detectSmartSheetRects, sliceSheetToDocument } from "./sheetSlicer.ts";
 import { createCenterGuides, snapBoxToGuides, snapValueToGuides } from "./guides.ts";
 import { resolveRightClickAction } from "./settings.ts";
-import { computeSplashDockTransform, computeTourPopoverPosition, ONBOARDING_STEPS } from "./onboarding.ts";
+import { computeSplashDockTransform, computeSpotlightRect, computeTourPopoverPosition, ONBOARDING_STEPS } from "./onboarding.ts";
 import { applyDropShadow } from "./fx/dropShadow.ts";
 import { quantizeToPalette } from "./fx/quantize.ts";
 import { countPaletteColorPixels, liveRecolor, recolorPixelsPreview } from "./palette/ops.ts";
 import { applyCommand } from "./history.ts";
 import { computeFrameDiff } from "./timeline/frameDiff.ts";
-import { deleteFrames, duplicateFrames, scaleFrameDurations, tweenLayerPosition } from "./timeline/ops.ts";
+import { deleteFrames, duplicateFrames, reverseFrameSelection, scaleFrameDurations, tweenLayerPosition, alignFramesToGround } from "./timeline/ops.ts";
+import { isContiguousFrames, selectFrameIndices, sortedSelectedFrames } from "./timeline/selection.ts";
+import { generateHueShiftRamp } from "./palette/hueShift.ts";
+import { shearPixels } from "./selection/shear.ts";
+import { rasterizeIsoCube, snapIsoOrAxisEndpoint } from "./drawing/isoGrid.ts";
+import { buildBmfontAtlas, renderBmfontSample } from "./bmfont.ts";
 import { defaultMetadata, defaultTileConfig, materialMapsFromNormalMap, PROJECT_FORMAT, PROJECT_VERSION } from "./types.ts";
 
 function makeDoc(width = 8, height = 8, frameColors = [[255, 0, 0, 255]]) {
@@ -362,4 +367,183 @@ test("onboarding tour steps and popover positioning clamp cleanly inside viewpor
   assert.equal(dock.dx, 25 - 640);
   assert.equal(dock.dy, 20 - 400);
   assert.ok(Math.abs(dock.scale - 16 / 72) < 0.001);
+
+  // Titlebar icon (28x28 at y=6..34 inside 40px titlebar) stays centered with symmetrical 4px padding
+  const iconSpot = computeSpotlightRect({ left: 1000, top: 6, width: 28, height: 28 }, 1280, 800, 4);
+  assert.deepEqual(iconSpot, { x: 996, y: 2, width: 36, height: 36 });
+
+  // Export pill (70x27 at y=6.5..33.5 inside 40px titlebar) stays centered (y=2..38, center=20)
+  const pillSpot = computeSpotlightRect({ left: 1120, top: 6.5, width: 70, height: 27 }, 1280, 800, 4);
+  assert.deepEqual(pillSpot, { x: 1116, y: 2, width: 78, height: 36 });
+
+  // Full-edge docked left rail (left=0, top=40, bottom=776) with pad=0 stays strictly inside panel without bleeding into titlebar/statusbar
+  const railSpot = computeSpotlightRect({ left: 0, top: 40, width: 76, height: 736 }, 1280, 800, 0);
+  assert.deepEqual(railSpot, { x: 2, y: 40, width: 74, height: 736 });
+});
+
+test("generateHueShiftRamp creates ordered dark-to-light ramps preserving base color at center", () => {
+  const ramp = generateHueShiftRamp("#38B764", {
+    steps: 5,
+    shadowShiftDeg: 32,
+    highlightShiftDeg: 26,
+    contrast: 0.34,
+    saturationBoost: 0.14,
+    autoWarmCool: true,
+  });
+  assert.equal(ramp.length, 5);
+  assert.equal(ramp[2], "#38B764");
+  const lum = (hex) => {
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  assert.ok(lum(ramp[0]) < lum(ramp[1]) && lum(ramp[1]) < lum(ramp[2]));
+  assert.ok(lum(ramp[2]) < lum(ramp[3]) && lum(ramp[3]) < lum(ramp[4]));
+});
+
+test("shearPixels shifts top rows while keeping bottom anchor planted with crisp integer alpha", () => {
+  const w = 16, h = 16;
+  const src = new Uint8ClampedArray(w * h * 4);
+  // Draw a 2px wide vertical column from y=4..11 at x=6..7
+  for (let y = 4; y <= 11; y++) {
+    for (let x = 6; x <= 7; x++) {
+      src.set([255, 100, 40, 255], (y * w + x) * 4);
+    }
+  }
+  const res = shearPixels(src, w, h, { skewX: 4, skewY: 0, anchor: "bottom" });
+  assert.ok(res.changedPixels > 0);
+  // Bottom row y=11 remains planted at x=6..7
+  assert.equal(res.pixels[(11 * w + 6) * 4 + 3], 255);
+  // Top row y=4 leans right by +4 -> x=10..11
+  assert.equal(res.pixels[(4 * w + 10) * 4 + 3], 255);
+  assert.equal(res.pixels[(4 * w + 6) * 4 + 3], 0);
+});
+
+test("snapIsoOrAxisEndpoint and rasterizeIsoCube produce crisp 2:1 isometric geometry", () => {
+  assert.deepEqual(snapIsoOrAxisEndpoint({ x: 10, y: 10 }, { x: 10, y: 24 }), { x: 10, y: 24 });
+  assert.deepEqual(snapIsoOrAxisEndpoint({ x: 10, y: 10 }, { x: 20, y: 15 }), { x: 20, y: 15 });
+  const cube = rasterizeIsoCube(32, 32, 16, 8, {
+    top: [160, 220, 120, 255],
+    left: [90, 150, 90, 255],
+    right: [50, 100, 70, 255],
+    outline: [20, 20, 30, 255],
+  });
+  const opaque = cube.filter((_, idx) => idx % 4 === 3 && cube[idx] === 255).length;
+  assert.ok(opaque > 80);
+  const flat = rasterizeIsoCube(32, 32, 16, 0, {
+    top: [160, 220, 120, 255],
+    left: [90, 150, 90, 255],
+    right: [50, 100, 70, 255],
+    outline: null,
+  });
+  const flatOpaque = flat.filter((_, idx) => idx % 4 === 3 && flat[idx] === 255).length;
+  assert.ok(flatOpaque > 30 && flatOpaque < opaque);
+});
+
+test("alignFramesToGround aligns staggered frames to a unified integer bottom baseline", () => {
+  const doc = makeDoc(16, 16, [null, null]);
+  // Frame 0: pixel at y=6; Frame 1: pixel at y=11
+  const f0 = new Uint8ClampedArray(16 * 16 * 4);
+  f0.set([255, 0, 0, 255], (6 * 16 + 4) * 4);
+  const f1 = new Uint8ClampedArray(16 * 16 * 4);
+  f1.set([0, 255, 0, 255], (11 * 16 + 4) * 4);
+  doc.celStore.set("cel_0", f0);
+  doc.celStore.set("cel_1", f1);
+  doc.frames[0].cels.lyr_0 = "cel_0";
+  doc.frames[1].cels.lyr_0 = "cel_1";
+
+  const aligned = alignFramesToGround(doc, [0, 1], "bottom");
+  const out0 = aligned.celStore.get(aligned.frames[0].cels.lyr_0);
+  const out1 = aligned.celStore.get(aligned.frames[1].cels.lyr_0);
+  assert.equal(out0[(11 * 16 + 4) * 4], 255);
+  assert.equal(out0[(6 * 16 + 4) * 4 + 3], 0);
+  assert.equal(out1[(11 * 16 + 4) * 4 + 1], 255);
+});
+
+test("buildBmfontAtlas and renderBmfontSample serialize valid AngelCode .fnt and render glyphs", () => {
+  const doc = makeDoc(8, 8, [
+    [255, 255, 255, 255],
+    [255, 200, 80, 255],
+  ]);
+  const built = buildBmfontAtlas(doc, {
+    fontName: "DmgFont",
+    charset: "01",
+    autoAdvance: true,
+    letterSpacing: 1,
+    spaceAdvance: 4,
+    padding: 1,
+    pngFileName: "DmgFont.png",
+  });
+  assert.equal(built.glyphs.length, 2);
+  assert.equal(built.glyphs[0].codePoint, 48);
+  assert.equal(built.glyphs[0].width, 2);
+  assert.equal(built.glyphs[0].xadvance, 3);
+  assert.ok(built.fntText.includes('info face="DmgFont"'));
+  assert.ok(built.fntText.includes('page id=0 file="DmgFont.png"'));
+  assert.ok(built.fntText.includes("char id=48 "));
+  const sample = renderBmfontSample(built, "010");
+  assert.equal(sample.width, 9);
+  assert.equal(sample.height, 8);
+  assert.ok(sample.pixels.some((v, idx) => idx % 4 === 3 && v === 255));
+});
+
+test("selectFrameIndices keeps activeFrame anchored during Shift and Ctrl multi-selection", () => {
+  // 1. Shift+Click from activeFrame (3) to 0 selects [0, 1, 2, 3] while STAYING on activeFrame (3)!
+  let st = selectFrameIndices({ activeFrame: 3, anchor: 0, selected: new Set() }, 0, 8, { shift: true });
+  assert.deepEqual(sortedSelectedFrames(st.selected, st.activeFrame, 8), [0, 1, 2, 3]);
+  assert.equal(st.anchor, 3);
+  assert.equal(st.activeFrame, 3);
+  assert.equal(isContiguousFrames([0, 1, 2, 3]), true);
+
+  // 2. Subsequent Shift+Click pivots around anchor (3) -> [3, 4, 5], STILL staying on activeFrame (3)!
+  st = selectFrameIndices(st, 5, 8, { shift: true });
+  assert.deepEqual(sortedSelectedFrames(st.selected, st.activeFrame, 8), [3, 4, 5]);
+  assert.equal(st.anchor, 3);
+  assert.equal(st.activeFrame, 3);
+
+  // 3. Plain click resets selection and moves activeFrame & anchor to 2.
+  st = selectFrameIndices(st, 2, 8, {});
+  assert.equal(st.selected.size, 0);
+  assert.equal(st.activeFrame, 2);
+  assert.equal(st.anchor, 2);
+
+  // 4. Ctrl+Click from activeFrame (2) onto frame 4 selects non-contiguous [2, 4] while STAYING on activeFrame (2)!
+  st = selectFrameIndices(st, 4, 8, { toggle: true });
+  assert.deepEqual(sortedSelectedFrames(st.selected, st.activeFrame, 8), [2, 4]);
+  assert.equal(st.activeFrame, 2);
+  assert.equal(st.anchor, 4);
+  assert.equal(isContiguousFrames([2, 4]), false);
+
+  // 5. Ctrl+Click adds frame 6 -> [2, 4, 6], STILL on activeFrame (2); Ctrl+Shift+Click 5 adds range -> [2, 4, 5, 6], STILL on 2.
+  st = selectFrameIndices(st, 6, 8, { toggle: true });
+  assert.deepEqual(sortedSelectedFrames(st.selected, st.activeFrame, 8), [2, 4, 6]);
+  assert.equal(st.activeFrame, 2);
+  st = selectFrameIndices(st, 5, 8, { toggle: true, shift: true });
+  assert.deepEqual(sortedSelectedFrames(st.selected, st.activeFrame, 8), [2, 4, 5, 6]);
+  assert.equal(st.activeFrame, 2);
+
+  // 6. Ctrl+Click on currently active frame (2) explicitly deselects it and focuses nearest remaining selected frame (4).
+  st = selectFrameIndices(st, 2, 8, { toggle: true });
+  assert.deepEqual(sortedSelectedFrames(st.selected, st.activeFrame, 8), [4, 5, 6]);
+  assert.equal(st.activeFrame, 4);
+
+  // 7. Removing down to 1 frame normalizes back to single-frame mode.
+  st = selectFrameIndices(st, 5, 8, { toggle: true });
+  st = selectFrameIndices(st, 6, 8, { toggle: true });
+  assert.equal(st.selected.size, 0);
+  assert.equal(st.activeFrame, 4);
+});
+
+test("reverseFrameSelection reverses only selected non-contiguous frames in place", () => {
+  const doc = makeDoc(8, 8, [
+    [10, 0, 0, 255],
+    [20, 0, 0, 255],
+    [30, 0, 0, 255],
+    [40, 0, 0, 255],
+    [50, 0, 0, 255],
+  ]);
+  const reversed = reverseFrameSelection(doc, [0, 2, 4]);
+  const reds = reversed.frames.map((f) => reversed.celStore.get(f.cels.lyr_0)[(2 * 8 + 2) * 4]);
+  assert.deepEqual(reds, [50, 20, 30, 40, 10]);
 });

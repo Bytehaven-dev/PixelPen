@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, Check, Sparkles, X } from "lucide-react";
-import { computeTourPopoverPosition, ONBOARDING_STEPS } from "../core/onboarding";
+import { computeSpotlightRect, computeTourPopoverPosition, ONBOARDING_STEPS } from "../core/onboarding";
 import type { TourRect } from "../core/onboarding";
 import type { Locale } from "../core/settings";
 
@@ -10,8 +10,6 @@ export type OnboardingTourProps = {
   locale: Locale;
   onComplete: () => void;
 };
-
-const PAD = 6;
 
 export function OnboardingTour({ open, locale, onComplete }: OnboardingTourProps) {
   const english = locale === "en-US";
@@ -39,12 +37,12 @@ export function OnboardingTour({ open, locale, onComplete }: OnboardingTourProps
       if (el) {
         const r = el.getBoundingClientRect();
         if (r.width > 0 && r.height > 0) {
-          nextRect = {
-            x: Math.max(4, Math.round(r.left - PAD)),
-            y: Math.max(4, Math.round(r.top - PAD)),
-            width: Math.min(window.innerWidth - 8, Math.round(r.width + PAD * 2)),
-            height: Math.min(window.innerHeight - 8, Math.round(r.height + PAD * 2)),
-          };
+          nextRect = computeSpotlightRect(
+            { left: r.left, top: r.top, width: r.width, height: r.height },
+            window.innerWidth,
+            window.innerHeight,
+            step.spotlightPadding ?? 4,
+          );
         }
       }
     }
@@ -113,6 +111,7 @@ export function OnboardingTour({ open, locale, onComplete }: OnboardingTourProps
             top: targetRect.y,
             width: targetRect.width,
             height: targetRect.height,
+            borderRadius: step.spotlightRadius ?? 12,
           }}
         />
       ) : (

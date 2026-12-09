@@ -1,17 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use tauri::Manager;
+
+mod agent_ops;
+mod agent_preview;
 mod atlas;
 mod blend;
 mod cli;
 mod exporters;
 mod importers;
 mod lint;
+mod live_bridge;
 mod live_fx;
 mod macro_runner;
+mod mcp;
 mod project_io;
 mod recovery;
 mod schema;
 mod settings;
+mod style_pipeline;
 mod sync;
 mod updater;
 mod window_frame;
@@ -51,6 +58,10 @@ fn attach_cli_console() {
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == "--mcp") {
+        let status = mcp::run_stdio();
+        std::process::exit(status);
+    }
     if args.iter().any(|arg| arg == "--cli") {
         #[cfg(all(target_os = "windows", not(debug_assertions)))]
         attach_cli_console();
@@ -66,6 +77,7 @@ fn main() {
     tauri::Builder::default()
         .setup(|app| {
             window_frame::setup(app);
+            app.manage(live_bridge::LiveBridge::start(app.handle().clone()));
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
@@ -96,7 +108,16 @@ fn main() {
             sync::sync_all_profiles,
             updater::update_install_info,
             updater::open_releases_page,
-            window_frame::set_snap_overlay_rect
+            window_frame::set_snap_overlay_rect,
+            live_bridge::update_live_session_state,
+            live_bridge::watch_open_paths,
+            live_bridge::mark_self_saved_path,
+            live_bridge::complete_agent_op_request,
+            live_bridge::reject_agent_op_request,
+            live_bridge::agent_connect_info,
+            live_bridge::export_skill_file,
+            exporters::bmfont::export_bmfont_packet,
+            style_pipeline::run_style_pipeline
         ])
         .run(tauri::generate_context!())
         .expect("PixelPen could not start");

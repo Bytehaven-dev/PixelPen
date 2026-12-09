@@ -5,7 +5,7 @@ import {
   Eye, EyeOff, Focus, Folder, FolderOpen, Gamepad2, Grid2X2, Hand, ImagePlus, Layers, Link2, Lock, LockOpen, Minus,
   PaintBucket, Paintbrush, Palette, Pause, PenTool, Pencil, Pipette, Play, Plus, RotateCcw, RotateCw, Scan, Shuffle, Slash,
   Square, Sun, WandSparkles, FlipHorizontal2, FlipVertical2, Grip, Lasso, SlidersHorizontal, Image, Sparkles, Grid3X3,
-  CornerDownRight, Shirt, X,
+  CornerDownRight, Shirt, X, Wind, ListVideo,
 } from "lucide-react";
 import {
   CollapseChevron, CollapsibleSection, FillSlider, ScrubNumber, SegmentedControl, ToggleChip, VisualSelect,
@@ -29,6 +29,7 @@ import { compositeFrame } from "./core/compositor";
 import { createPlaybackPlan, startPlayback } from "./core/timeline/playback";
 import { PALETTE_PRESETS } from "./core/palette/presets";
 import { parseColor, formatColor } from "./core/palette/color";
+import { generateHueShiftRamp, HUE_SHIFT_PRESETS } from "./core/palette/hueShift";
 import { createPaletteStrip, parseGpl, parseHex, parsePaletteStrip, parsePal, serializeGpl, serializeHex, serializePal } from "./core/palette/formats";
 import { addPaletteColor, extractPalette, removePaletteColor, removeUnusedColors, reorderPaletteColor, sortPalette } from "./core/palette/ops";
 import { removePaletteVariant } from "./core/palette/swap";
@@ -196,6 +197,12 @@ export function ToolControls(props: ControlsProps) {
             { value: "circle", icon: <Circle size={12} />, title: label("圆形笔刷", "Circle brush") },
           ]}
           onChange={(shape) => changeBrush({ shape })} />}
+      {tool === "line" && <ToggleChip
+        icon={<Grid2X2 size={12} />}
+        label={label("2:1 等距", "2:1 Iso")}
+        title={label("锁定 2:1 等距斜率与正交轴（像素等距建筑专用）", "Lock to pixel-art 2:1 isometric slopes and orthogonal axes")}
+        checked={Boolean(brush.isoLock)}
+        onChange={(isoLock) => changeBrush({ isoLock })} />}
       {(tool === "pencil" || tool === "eraser") && <ToggleChip
         icon={<Sparkles size={12} />}
         label={label("像素完美", "Pixel perfect")}
@@ -300,7 +307,7 @@ type PanelProps = {
   editVariant: (id?: string) => void; renameLayer: (layer: Layer) => void; importReference: (file: File) => void;
   solo: (id: LayerId) => void; showMenu: OpenMenu;
   locale: Locale; paintReady: boolean; recentColors: readonly string[];
-  addRamp: (colors: string[]) => void; openColor: (secondary: boolean) => void;
+  addRamp: (colors: string[]) => void; setShadingRamp?: (ramp: string) => void; openColor: (secondary: boolean) => void;
   openFx: (id: LayerId) => void; onPaperDoll: (change: PaperDollChange) => void; exportSlots: () => void;
   shortcut: (id: ShortcutId) => string;
   setOpacityDraft: (draft: { id: LayerId; opacity: number } | null) => void;
@@ -315,29 +322,106 @@ function Preview({ doc, frame, pixels, variant, blankPreview, valueCheck, themeC
   const [background, setBackground] = useState<string | null>(null);
   const previewBackground = background ?? "checker-" + themeChecker;
   const [color, setColor] = useState("#376f46");
+  const [backdropUrl, setBackdropUrl] = useState<string | null>(null);
+  const [backdropScale, setBackdropScale] = useState<1 | 2 | 3>(1);
+  const [scrollSpeed, setScrollSpeed] = useState<number>(0);
+  const [scrollOffset, setScrollOffset] = useState(0);
+  const [stageToolsOpen, setStageToolsOpen] = useState(false);
+  const [tagChain, setTagChain] = useState<string[]>([]);
+  const [chainCursor, setChainCursor] = useState(0);
+  const backdropInputRef = useRef<HTMLInputElement>(null);
   const [playing, setPlaying] = useState(false);
   const [tag, setTag] = useState("");
   const [index, setIndex] = useState(frame);
-  const tagData = doc.tags.find(({ id }) => id === tag);
+
+  useEffect(() => () => { if (backdropUrl) URL.revokeObjectURL(backdropUrl); }, [backdropUrl]);
+
+  const validChain = useMemo(
+    () => tagChain.filter((id) => doc.tags.some((t) => t.id === id)),
+    [tagChain, doc.tags],
+  );
+  const activeChainTagId = validChain.length > 0 ? validChain[chainCursor % validChain.length] : null;
+  const tagData = doc.tags.find(({ id }) => id === (activeChainTagId ?? tag));
   const timing = doc.frames.map(({ durationMs }) => durationMs).join(",");
-  const plan = useMemo(() => createPlaybackPlan(timing.split(",").map(Number).map((durationMs) => ({ durationMs })), tagData), [timing, tagData]);
+  const plan = useMemo(() => {
+    const frameDurations = timing.split(",").map(Number).map((durationMs) => ({ durationMs }));
+    if (activeChainTagId && tagData && validChain.length > 1) {
+      return createPlaybackPlan(frameDurations, { ...tagData, loop: false });
+    }
+    return createPlaybackPlan(frameDurations, tagData);
+  }, [timing, tagData, activeChainTagId, validChain.length]);
+
   useEffect(() => {
-    if (playing && !collapsed) return startPlayback(plan, { onFrame: setIndex, onFinish: () => setPlaying(false) });
-  }, [playing, plan, collapsed]);
+    if (!playing || collapsed) return;
+    return startPlayback(plan, {
+      onFrame: setIndex,
+      onFinish: () => {
+        if (validChain.length > 1) {
+          setChainCursor((c) => (c + 1) % validChain.length);
+        } else {
+          setPlaying(false);
+        }
+      },
+    });
+  }, [playing, plan, collapsed, validChain.length]);
+
+  useEffect(() => {
+    if (!playing || collapsed || scrollSpeed === 0) return;
+    let raf = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, (now - last) / 1000);
+      last = now;
+      setScrollOffset((prev) => (prev + scrollSpeed * dt) % 1024);
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, collapsed, scrollSpeed]);
+
   const displayed = playing ? Math.min(index, doc.frames.length - 1) : frame;
   const preview = useMemo(() => displayed === frame ? blankPreview ? null : pixels
     : Object.keys(doc.frames[displayed].cels).length ? compositeFrame(doc, displayed, { forExport: true, variantId: variant }) : null,
     [doc, displayed, frame, pixels, variant, blankPreview]);
+
+  function loadBackdrop(file: File) {
+    if (backdropUrl) URL.revokeObjectURL(backdropUrl);
+    const url = URL.createObjectURL(file);
+    setBackdropUrl(url);
+    setBackground("backdrop");
+  }
+
+  const useBackdrop = background === "backdrop" && Boolean(backdropUrl);
+  const previewStyle: React.CSSProperties = {
+    backgroundColor: background === "custom" ? color : background === "solid-black" ? "#000" : background === "solid-green" ? "#375e39" : undefined,
+    ...(useBackdrop ? {
+      backgroundImage: `url("${backdropUrl}")`,
+      backgroundRepeat: "repeat-x",
+      backgroundSize: `auto ${backdropScale * 100}%`,
+      imageRendering: "pixelated",
+    } : {}),
+    ...(scrollSpeed !== 0 ? {
+      backgroundPositionX: `${Math.round(scrollOffset)}px`,
+    } : {}),
+  };
+
   return <section className={"inspector-card live-card" + (collapsed ? " is-collapsed" : "")} aria-label={label("实时预览", "Live preview")}>
     <header>
       <button type="button" className="section-toggle" aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
         <CollapseChevron open={!collapsed} size={14} />{label("实时预览", "Live preview")}
       </button>
-      <span className="spacer" /><span className="mono preview-index">{displayed + 1} / {doc.frames.length}</span>
+      <span className="spacer" />
+      <IconButton
+        icon={Wind}
+        title={label("防滑步滚轴、实景衬底与 Tag 串联", "Scroll stage, game backdrop & tag queue")}
+        active={stageToolsOpen || scrollSpeed !== 0 || useBackdrop || validChain.length > 0}
+        click={() => setStageToolsOpen((v) => !v)}
+      />
+      <span className="mono preview-index">{displayed + 1} / {doc.frames.length}</span>
     </header>
     <CollapsibleSection open={!collapsed}>
-      <div className={"live-preview checker " + previewBackground + (size === "fit" ? " fit" : "")}
-        style={{ backgroundColor: background === "custom" ? color : background === "solid-black" ? "#000" : background === "solid-green" ? "#375e39" : undefined }}>
+      <div className={"live-preview" + (useBackdrop ? " is-backdrop" : " checker " + previewBackground) + (size === "fit" ? " fit" : "")}
+        style={previewStyle}>
         <div className="preview-art" style={size !== "fit" ? { width: doc.width * size, height: doc.height * size } : undefined}>
           <Artwork width={doc.width} height={doc.height} pixels={preview} className={valueCheck ? "value-check-art" : undefined}
             label={label("播放预览图像", "Playback preview image")} />
@@ -357,9 +441,16 @@ function Preview({ doc, frame, pixels, variant, blankPreview, valueCheck, themeC
             { value: "solid-black", label: label("纯黑", "Black") },
             { value: "solid-green", label: label("纯绿", "Green") },
             { value: "custom", label: label("自定义", "Custom") },
+            { value: "backdrop", label: label("实景图", "Backdrop") },
           ]}
-          onChange={(next) => setBackground(next)} />
+          onChange={(next) => {
+            setBackground(next);
+            if (next === "backdrop" && !backdropUrl) backdropInputRef.current?.click();
+          }} />
         {background === "custom" && <input aria-label={label("自定义预览底色", "Custom preview background")} type="color" value={color} onChange={(e) => setColor(e.currentTarget.value)} />}
+        {background === "backdrop" && (
+          <IconButton icon={ImagePlus} title={label("选择游戏实景背景图", "Choose game backdrop image")} click={() => backdropInputRef.current?.click()} />
+        )}
       </div>
       <div className="preview-tools">
         <VisualSelect size="xs" className="grow" ariaLabel={label("预览动画标签", "Preview animation tag")} value={tagData?.id ?? ""}
@@ -367,9 +458,96 @@ function Preview({ doc, frame, pixels, variant, blankPreview, valueCheck, themeC
             { value: "", label: label("全部帧", "All frames") },
             ...doc.tags.map(({ id, name }) => ({ value: id, label: name })),
           ]}
-          onChange={setTag} />
+          onChange={(next) => { setTag(next); setTagChain([]); setChainCursor(0); }} />
         <IconButton icon={playing ? Pause : Play} title={playing ? label("暂停实时预览", "Pause live preview") : label("播放实时预览", "Play live preview")} active={playing}
-          click={() => setPlaying(!playing)} disabled={doc.frames.length < 2} /></div>
+          click={() => setPlaying(!playing)} disabled={doc.frames.length < 2} />
+      </div>
+      {stageToolsOpen && (
+        <div className="pp-stage-panel">
+          <div className="pp-stage-row">
+            <span className="pp-stage-label">{label("背景滚轴", "Scroll")}</span>
+            <SegmentedControl
+              size="xs"
+              ariaLabel={label("防滑步滚轴速度", "Background scroll speed")}
+              value={String(scrollSpeed)}
+              options={[
+                { value: "-64", label: "«" },
+                { value: "-32", label: "‹" },
+                { value: "0", label: label("停", "Off") },
+                { value: "32", label: "›" },
+                { value: "64", label: "»" },
+              ]}
+              onChange={(val) => setScrollSpeed(Number(val))}
+            />
+          </div>
+          {useBackdrop && (
+            <div className="pp-stage-row">
+              <span className="pp-stage-label">{label("衬底倍率", "Backdrop")}</span>
+              <SegmentedControl
+                size="xs"
+                ariaLabel={label("实景衬底缩放倍率", "Backdrop scale")}
+                value={String(backdropScale)}
+                options={[
+                  { value: "1", label: "1×" },
+                  { value: "2", label: "2×" },
+                  { value: "3", label: "3×" },
+                ]}
+                onChange={(val) => setBackdropScale(Number(val) as 1 | 2 | 3)}
+              />
+            </div>
+          )}
+          {doc.tags.length > 1 && (
+            <div className="pp-stage-chain">
+              <div className="pp-stage-row">
+                <span className="pp-stage-label"><ListVideo size={11} aria-hidden="true" />{label("串联试播", "Tag queue")}</span>
+                {validChain.length > 0 && (
+                  <button type="button" className="pp-chip-btn" onClick={() => { setTagChain([]); setChainCursor(0); }}>
+                    {label("清空", "Clear")}
+                  </button>
+                )}
+              </div>
+              <div className="pp-stage-tags">
+                {doc.tags.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={"pp-chip-btn" + (activeChainTagId === item.id ? " is-active" : "")}
+                    onClick={() => {
+                      setTagChain((prev) => [...prev.slice(-7), item.id]);
+                      if (!playing) setPlaying(true);
+                    }}
+                  >
+                    + {item.name}
+                  </button>
+                ))}
+              </div>
+              {validChain.length > 0 && (
+                <div className="pp-stage-queue mono">
+                  {validChain.map((id, idx) => {
+                    const name = doc.tags.find((t) => t.id === id)?.name ?? id;
+                    return (
+                      <span key={`${id}-${idx}`} className={idx === chainCursor % validChain.length ? "is-now" : undefined}>
+                        {idx > 0 ? " → " : ""}{name}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      <input
+        ref={backdropInputRef}
+        hidden
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        onChange={(e) => {
+          const f = e.currentTarget.files?.[0];
+          if (f) loadBackdrop(f);
+          e.currentTarget.value = "";
+        }}
+      />
     </CollapsibleSection>
   </section>;
 }
@@ -386,6 +564,23 @@ const normalizedSwatch = (color: string) => formatColor(parseColor(color));
 function PaletteCard(props: PanelProps) {
   const { doc, edit, fg, bg, variant, choose, editColor, selectColor, showMenu } = props;
   const source = useRef<HTMLInputElement>(null);
+  const [rampOpen, setRampOpen] = useState(false);
+  const [rampPreset, setRampPreset] = useState("natural");
+  const [rampSteps, setRampSteps] = useState(5);
+  const [rampShift, setRampShift] = useState(32);
+  const [rampContrast, setRampContrast] = useState(34);
+  const activePresetDef = HUE_SHIFT_PRESETS.find((p) => p.id === rampPreset) ?? HUE_SHIFT_PRESETS[0];
+  const hueRamp = useMemo(
+    () => generateHueShiftRamp(fg, {
+      steps: rampSteps,
+      shadowShiftDeg: activePresetDef.options.autoWarmCool ? rampShift : (activePresetDef.options.shadowShiftDeg < 0 ? -rampShift : rampShift),
+      highlightShiftDeg: activePresetDef.options.autoWarmCool ? Math.round(rampShift * 0.82) : (activePresetDef.options.highlightShiftDeg < 0 ? -Math.round(rampShift * 0.82) : Math.round(rampShift * 0.82)),
+      contrast: rampContrast / 100,
+      saturationBoost: activePresetDef.options.saturationBoost,
+      autoWarmCool: activePresetDef.options.autoWarmCool,
+    }),
+    [fg, rampSteps, rampShift, rampContrast, activePresetDef],
+  );
   const swatchSort = usePointerSort("x", (from, to) => edit((doc) => reorderPaletteColor(doc, Number(from), Number(to.key))));
   const activeVariant = doc.paletteVariants.find(({ id }) => id === variant);
   const colors = activeVariant ? doc.palette.map((color, index) => activeVariant.colors[index] ?? color) : doc.palette;
@@ -443,9 +638,84 @@ function PaletteCard(props: PanelProps) {
   }
   return <section className="inspector-card">
     <header><h2><Palette />{label("调色板", "Palette")}</h2><span className="spacer" />
+      <IconButton icon={Sparkles} title={label("色相偏移色阶生成器", "Hue-Shift color ramp generator")} active={rampOpen} click={() => setRampOpen((v) => !v)} />
       <IconButton icon={Link2} title={label("联动改色", "Live recolor")} active={props.liveRecolor} click={() => props.setLiveRecolor(!props.liveRecolor)} />
       <IconButton icon={Plus} title={label("添加前景色到色板", "Add foreground to palette")} click={() => edit((doc) => addPaletteColor(doc, fg))} />
       <IconButton icon={Ellipsis} title={label("调色板菜单", "Palette menu")} click={(event) => showMenu(event.currentTarget, menu())} /></header>
+    {rampOpen && (
+      <div className="pp-hue-ramp">
+        <div className="pp-hue-ramp-presets">
+          {HUE_SHIFT_PRESETS.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={"pp-chip-btn" + (rampPreset === p.id ? " is-active" : "")}
+              onClick={() => {
+                setRampPreset(p.id);
+                setRampShift(Math.abs(p.options.shadowShiftDeg));
+                setRampContrast(Math.round(p.options.contrast * 100));
+              }}
+            >
+              {label(p.labelZh, p.labelEn)}
+            </button>
+          ))}
+        </div>
+        <div className="pp-hue-ramp-strip" role="list" aria-label={label("生成的色相偏移色带", "Generated hue-shifted ramp")}>
+          {hueRamp.map((hex, i) => (
+            <button
+              key={`${hex}-${i}`}
+              type="button"
+              role="listitem"
+              className="pp-hue-ramp-cell"
+              style={{ backgroundColor: hex }}
+              title={hex}
+              aria-label={hex}
+              onClick={() => choose(hex, false)}
+            />
+          ))}
+        </div>
+        <div className="pp-hue-ramp-controls">
+          <SegmentedControl
+            size="xs"
+            ariaLabel={label("色阶数量", "Ramp steps")}
+            value={String(rampSteps)}
+            options={[
+              { value: "3", label: "3" },
+              { value: "5", label: "5" },
+              { value: "7", label: "7" },
+              { value: "9", label: "9" },
+            ]}
+            onChange={(v) => setRampSteps(Number(v))}
+          />
+          <FillSlider
+            label={label("偏移", "Shift")}
+            value={rampShift}
+            min={0}
+            max={65}
+            displayValue={`${rampShift}°`}
+            onChange={setRampShift}
+          />
+          <FillSlider
+            label={label("反差", "Contr.")}
+            value={rampContrast}
+            min={15}
+            max={45}
+            displayValue={`${rampContrast}%`}
+            onChange={setRampContrast}
+          />
+        </div>
+        <div className="pp-hue-ramp-actions">
+          <button type="button" className="pp-panel-btn" onClick={() => props.addRamp(hueRamp)}>
+            {label("加入色板", "Add to palette")}
+          </button>
+          {props.setShadingRamp && (
+            <button type="button" className="pp-panel-btn" onClick={() => props.setShadingRamp!(hueRamp.join(","))}>
+              {label("设为明暗色带", "Use as shade ramp")}
+            </button>
+          )}
+        </div>
+      </div>
+    )}
     <div className="palette-selectors">
       <VisualSelect size="xs" ariaLabel={label("调色板预设", "Palette preset")} value={preset?.id ?? ""}
         options={[

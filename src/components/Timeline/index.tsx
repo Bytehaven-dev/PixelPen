@@ -7,10 +7,12 @@ import { MAX_FRAMES } from "../../core/types";
 import type { AnimationTag, CelId, LayerId, PixelDocument } from "../../core/types";
 import type { OnionSettings } from "../../core/timeline/onion";
 import {
-  clearCels, copyCels, countCelReferences, deleteFrame, deleteFrames, duplicateFrame, duplicateFrames, getCelId, insertFrame, linkSelectedCels,
-  moveCels, moveFrame, pasteCels, removeTag, reverseFrames, saveTag, scaleFrameDurations, setFrameDurations, setTimelineFps, tweenLayerPosition, unlinkSelectedCels,
+  alignFramesToGround, clearCels, copyCels, countCelReferences, deleteFrame, deleteFrames, duplicateFrame, duplicateFrames, getCelId, insertFrame, linkSelectedCels,
+  moveCels, moveFrame, pasteCels, removeTag, reverseFrameSelection, saveTag, scaleFrameDurations, setFrameDurations, setTimelineFps, tweenLayerPosition, unlinkSelectedCels,
 } from "../../core/timeline/ops";
 import type { CelAddress, CelClipboard, TagDraft } from "../../core/timeline/ops";
+import { isContiguousFrames, selectFrameIndices, sortedSelectedFrames } from "../../core/timeline/selection";
+import type { FrameSelectModifiers } from "../../core/timeline/selection";
 import { normalizeDurationMs } from "../../core/timeline/playback";
 import { label as uiLabel } from "../../ui";
 import { AudioTrack } from "./AudioTrack";
@@ -48,6 +50,7 @@ type FrameDrag = DragBase & {
   kind: "frame";
   from: number;
   shift: boolean;
+  toggle: boolean;
   offsetX: number;
   offsetY: number;
   width: number;
@@ -67,6 +70,8 @@ type CellDrag = DragBase & {
   kind: "cell";
   start: CellPoint;
   end: CellPoint;
+  shift: boolean;
+  toggle: boolean;
   base: ReadonlySet<number>;
 };
 type Gesture = FrameDrag | CellDrag;
@@ -122,7 +127,7 @@ export function Timeline(props: TimelineProps) {
   const [audioOpen, setAudioOpen] = useState(false);
   const [localHeight, setLocalHeight] = useState<number>();
   const [viewport, setViewport] = useState({ left: 0, width: 480 });
-  const [frameSpan, setFrameSpan] = useState<[number, number] | null>(null);
+  const [selectedFrameSet, setSelectedFrameSet] = useState<ReadonlySet<number>>(() => new Set());
   const [cellSelection, setCellSelection] = useState<ReadonlySet<number>>(new Set());
   const [tagEditor, setTagEditor] = useState<TagDraft | null>(null);
   const [durationEditor, setDurationEditor] = useState<readonly number[] | null>(null);
@@ -139,6 +144,8 @@ export function Timeline(props: TimelineProps) {
   const ghostRef = useRef<HTMLDivElement>(null);
   const gesture = useRef<Gesture | null>(null);
   const frameAnchor = useRef(frameIndex);
+  const rangeLeadRef = useRef(frameIndex);
+  const expectedFrameRef = useRef<number | null>(null);
   const cellAnchor = useRef<CellPoint | null>(null);
   const resize = useRef<{ pointerId: number; startY: number; height: number } | null>(null);
   const selectedTag = doc.tags.find((tag) => tag.id === selectedTagId);
@@ -163,14 +170,28 @@ export function Timeline(props: TimelineProps) {
   }, [selectedTag, selectedTagId, onSelectedTagChange]);
 
   useEffect(() => {
-    setFrameSpan(null);
+    setSelectedFrameSet(new Set());
     setCellSelection(new Set());
     setMenu(null);
     setTagEditor(null);
     setDurationEditor(null);
     setTweenEditor(null);
+    frameAnchor.current = clamp(latestProps.current.frameIndex, 0, Math.max(0, latestProps.current.doc.frames.length - 1));
+    rangeLeadRef.current = frameAnchor.current;
+    expectedFrameRef.current = null;
     cellAnchor.current = null;
   }, [structure]);
+
+  useEffect(() => {
+    if (expectedFrameRef.current === frameIndex) {
+      expectedFrameRef.current = null;
+      return;
+    }
+    expectedFrameRef.current = null;
+    frameAnchor.current = frameIndex;
+    rangeLeadRef.current = frameIndex;
+    setSelectedFrameSet((prev) => (prev.size ? new Set() : prev));
+  }, [frameIndex]);
 
   useLayoutEffect(() => {
     const scroll = scroller.current!;
@@ -223,17 +244,24 @@ export function Timeline(props: TimelineProps) {
     return true;
   }
 
-  function chooseFrame(index: number, extend = false, layerId?: LayerId) {
+  function chooseFrame(index: number, modifiers: FrameSelectModifiers = {}, layerId?: LayerId) {
     pause();
     setFeedback("");
-    if (extend) {
-      const anchor = clamp(frameAnchor.current, 0, total - 1);
-      setFrameSpan([Math.min(anchor, index), Math.max(anchor, index)]);
-    } else {
-      frameAnchor.current = index;
-      setFrameSpan(null);
+    const next = selectFrameIndices(
+      { activeFrame: frameIndex, anchor: frameAnchor.current, selected: selectedFrameSet },
+      index,
+      total,
+      modifiers,
+    );
+    frameAnchor.current = next.anchor;
+    rangeLeadRef.current = modifiers.shift || modifiers.toggle ? clamp(index, 0, Math.max(0, total - 1)) : next.activeFrame;
+    setSelectedFrameSet(next.selected);
+    if (next.activeFrame !== frameIndex) {
+      expectedFrameRef.current = next.activeFrame;
+      onSelect(next.activeFrame, layerId);
+    } else if (layerId !== undefined) {
+      onSelect(next.activeFrame, layerId);
     }
-    onSelect(index, layerId);
   }
 
   function setHeight(value: number) {
@@ -254,10 +282,7 @@ export function Timeline(props: TimelineProps) {
       const indices = [...new Set([...cellSelection].map((key) => key % MAX_FRAMES))].sort((a, b) => a - b);
       if (indices.includes(fallback)) return indices;
     }
-    if (frameSpan && fallback >= frameSpan[0] && fallback <= frameSpan[1]) {
-      return Array.from({ length: frameSpan[1] - frameSpan[0] + 1 }, (_, index) => frameSpan[0] + index);
-    }
-    return [fallback];
+    return sortedSelectedFrames(selectedFrameSet, fallback, total);
   }
 
   function newTag(indices: readonly number[], immediate: boolean) {
@@ -279,7 +304,8 @@ export function Timeline(props: TimelineProps) {
     const multi = indices.length > 1;
     if (!multi) chooseFrame(index);
     const activeLayer = doc.layers.find(({ id }) => id === activeLayerId);
-    const canTween = activeLayer?.kind === "raster" && !activeLayer.locked && (multi ? from < to : index < total - 1);
+    const contiguous = isContiguousFrames(indices);
+    const canTween = activeLayer?.kind === "raster" && !activeLayer.locked && (multi ? contiguous : index < total - 1);
     const tweenSpan = multi ? { from, to } : { from: index, to: total - 1 };
     openMenu(event, [
       { label: uiLabel("从所选帧新建 Tag", "New tag from selection"), run: () => newTag(indices, true) },
@@ -289,8 +315,10 @@ export function Timeline(props: TimelineProps) {
       { label: uiLabel("全部帧沿用 FPS", "Sync all frames to FPS"), run: () => edit(
         (base) => setFrameDurations(base, base.frames.map((_, i) => i), 1000 / base.fps), uiLabel("按 FPS 同步时长", "Sync durations to FPS"),
       ) },
+      { label: uiLabel("批量脚底贴地对齐（底边）", "Align feet to bottom ground"), run: () => edit((base) => alignFramesToGround(base, indices, "bottom"), uiLabel("批量脚底贴地对齐", "Align frames to ground")) },
+      { label: uiLabel("批量对齐到锚点重心", "Align to pivot ground & center"), run: () => edit((base) => alignFramesToGround(base, indices, "pivotCenter"), uiLabel("对齐到锚点重心", "Align frames to pivot")) },
       { label: uiLabel("位置位移补间…", "Integer position tween…"), disabled: !canTween, run: () => setTweenEditor(tweenSpan) },
-      { label: uiLabel("反转所选帧区间", "Reverse selected frames"), disabled: from === to, run: () => edit((base) => reverseFrames(base, from, to), uiLabel("反转帧序", "Reverse frames")) },
+      { label: uiLabel("反转所选帧顺序", "Reverse selected frames"), disabled: indices.length < 2, run: () => edit((base) => reverseFrameSelection(base, indices), uiLabel("反转帧序", "Reverse frames")) },
       { label: multi ? uiLabel(`批量复制 ${indices.length} 帧`, `Duplicate ${indices.length} frames`) : uiLabel("复制此帧", "Duplicate frame"), disabled: total + indices.length > MAX_FRAMES, run: () => {
         if (multi) {
           if (!edit((base) => duplicateFrames(base, indices), uiLabel("批量复制帧", "Duplicate frames"))) setFeedback(uiLabel("已达到工程容量上限", "Project capacity limit reached"));
@@ -344,7 +372,7 @@ export function Timeline(props: TimelineProps) {
     if (!cellSelection.has(matrixKey(point))) {
       setCellSelection(new Set([matrixKey(point)]));
       cellAnchor.current = point;
-      chooseFrame(point.frame, false, current.layerId);
+      chooseFrame(point.frame, {}, current.layerId);
     }
     const rowCounts = new Map<LayerId, number>();
     const writable = selection.filter(({ layerId }) => !doc.layers.find(({ id }) => id === layerId)?.locked);
@@ -366,8 +394,8 @@ export function Timeline(props: TimelineProps) {
       { label: uiLabel("粘贴到此处", "Paste here"), disabled: !clipboard || doc.layers[point.row].locked, run: () => pasteSelection(current) },
       { label: uiLabel("清空单元格", "Clear cels"), disabled: !writable.length, run: () => edit((base) => clearCels(base, selection), uiLabel("清空单元格", "Clear cels")) },
       { label: uiLabel("从所选帧新建 Tag", "New tag from selection"), run: () => newTag(indices, true) },
-      { label: uiLabel("反转所选帧区间", "Reverse selected frames"), disabled: indices.length < 2, run: () =>
-        edit((base) => reverseFrames(base, indices[0], indices[indices.length - 1]), uiLabel("反转帧序", "Reverse frames")) },
+      { label: uiLabel("反转所选帧顺序", "Reverse selected frames"), disabled: indices.length < 2, run: () =>
+        edit((base) => reverseFrameSelection(base, indices), uiLabel("反转帧序", "Reverse frames")) },
     ]);
   }
 
@@ -400,12 +428,19 @@ export function Timeline(props: TimelineProps) {
 
   function startCell(event: PointerEvent<HTMLButtonElement>, point: CellPoint) {
     const toggle = event.ctrlKey || event.metaKey;
-    const start = event.shiftKey && cellAnchor.current ? cellAnchor.current : point;
-    const base = toggle ? cellSelection : new Set<number>();
-    if (!begin(event, { ...dragBase(event), kind: "cell", start, end: point, base })) return;
+    const activeRow = doc.layers.findIndex(({ id }) => id === activeLayerId);
+    const fallbackAnchor: CellPoint | null = activeRow >= 0 && doc.layers[activeRow]?.kind === "raster"
+      ? { row: activeRow, frame: clamp(frameIndex, 0, Math.max(0, total - 1)) }
+      : null;
+    const start = event.shiftKey ? (cellAnchor.current ?? fallbackAnchor ?? point) : point;
+    const base = toggle
+      ? (cellSelection.size ? cellSelection : (fallbackAnchor ? new Set([matrixKey(fallbackAnchor)]) : new Set<number>()))
+      : new Set<number>();
+    if (!begin(event, { ...dragBase(event), kind: "cell", start, end: point, shift: event.shiftKey, toggle, base })) return;
     if (!event.shiftKey) cellAnchor.current = point;
+    else if (!cellAnchor.current && fallbackAnchor) cellAnchor.current = fallbackAnchor;
     const selection = rectangleSelection(start, point, base);
-    if (toggle && sameCell(start, point) && base.has(matrixKey(point))) selection.delete(matrixKey(point));
+    if (toggle && sameCell(start, point) && base.has(matrixKey(point)) && selection.size > 1) selection.delete(matrixKey(point));
     setCellSelection(selection);
   }
 
@@ -463,6 +498,7 @@ export function Timeline(props: TimelineProps) {
   function move(event: PointerEvent<HTMLDivElement>) {
     const drag = gesture.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.kind === "frame" && (drag.shift || drag.toggle)) return;
     drag.x = event.clientX;
     drag.y = event.clientY;
     drag.moved ||= Math.abs(drag.x - drag.originX) >= 4 || Math.abs(drag.y - drag.originY) >= 4;
@@ -506,11 +542,13 @@ export function Timeline(props: TimelineProps) {
         track(drag);
       }
       const { row, frame } = drag.end;
-      if (doc.layers[row]?.kind === "raster") chooseFrame(frame, false, doc.layers[row].id);
+      if (!drag.shift && !drag.toggle && doc.layers[row]?.kind === "raster") {
+        chooseFrame(frame, {}, doc.layers[row].id);
+      }
       return;
     }
     if (!drag.moved) {
-      chooseFrame(drag.from, drag.shift);
+      chooseFrame(drag.from, { shift: drag.shift, toggle: drag.toggle });
       return;
     }
     const rect = scroller.current!.getBoundingClientRect();
@@ -523,10 +561,19 @@ export function Timeline(props: TimelineProps) {
 
   function keyboard(event: KeyboardEvent<HTMLElement>) {
     if (menu || tagEditor || durationEditor || tweenEditor || (event.target as Element).closest("input, select, textarea, [contenteditable]")) return;
+    if (event.key === "Escape" && (selectedFrameSet.size > 0 || cellSelection.size > 0)) {
+      event.preventDefault();
+      event.stopPropagation();
+      setSelectedFrameSet(new Set());
+      setCellSelection(new Set());
+      frameAnchor.current = frameIndex;
+      return;
+    }
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
       event.stopPropagation();
-      chooseFrame(clamp(frameIndex + (event.key === "ArrowLeft" ? -1 : 1), 0, total - 1), event.shiftKey);
+      const baseCursor = event.shiftKey && selectedFrameSet.size > 0 ? rangeLeadRef.current : frameIndex;
+      chooseFrame(clamp(baseCursor + (event.key === "ArrowLeft" ? -1 : 1), 0, total - 1), { shift: event.shiftKey });
       return;
     }
     if (!matrix) return;
@@ -550,8 +597,9 @@ export function Timeline(props: TimelineProps) {
 
   const tagIndices = selectedFrames(frameIndex);
   const multiSelected = tagIndices.length > 1;
+  const contiguousSelected = isContiguousFrames(tagIndices);
   const activeLayerObj = doc.layers.find(({ id }) => id === activeLayerId);
-  const canBatchTween = multiSelected && activeLayerObj?.kind === "raster" && !activeLayerObj.locked;
+  const canBatchTween = contiguousSelected && activeLayerObj?.kind === "raster" && !activeLayerObj.locked;
 
   return <section className="pp-timeline" data-dragging-frame={dragGhost ? "true" : undefined} aria-label={uiLabel("动画时间轴", "Animation timeline")} style={{ height }} onKeyDown={keyboard}>
     <div className="pp-timeline-resize" data-resizing={resizing || undefined} role="separator" aria-label={uiLabel("调整时间轴高度", "Resize timeline height")} aria-orientation="horizontal"
@@ -608,9 +656,14 @@ export function Timeline(props: TimelineProps) {
           <button type="button" className="pp-timeline-batch-btn mono" data-tip={uiLabel("速度减半（时长 ×2）", "Half speed (×2 ms)")}
             onClick={() => edit((base) => scaleFrameDurations(base, tagIndices, 2), uiLabel("批量减速帧时长", "Slow down frames"))}>×2</button>
           <button type="button" className="pp-timeline-batch-btn" data-tip={uiLabel("反转所选帧顺序", "Reverse selected frames")}
-            onClick={() => edit((base) => reverseFrames(base, tagIndices[0], tagIndices[tagIndices.length - 1]), uiLabel("反转帧序", "Reverse frames"))}>{uiLabel("反转", "Rev")}</button>
+            onClick={() => edit((base) => reverseFrameSelection(base, tagIndices), uiLabel("反转帧序", "Reverse frames"))}>{uiLabel("反转", "Rev")}</button>
+          <button type="button" className="pp-timeline-batch-btn"
+            data-tip={uiLabel("批量脚底贴地对齐（消除走路上下飘动）", "Align selected frames to unified ground baseline")}
+            onClick={() => edit((base) => alignFramesToGround(base, tagIndices, "bottom"), uiLabel("批量脚底贴地对齐", "Align frames to ground"))}>
+            {uiLabel("贴地", "Ground")}
+          </button>
           <button type="button" className="pp-timeline-batch-btn" disabled={!canBatchTween}
-            data-tip={uiLabel("整数像素位置补间", "Integer position tween")}
+            data-tip={contiguousSelected ? uiLabel("整数像素位置补间", "Integer position tween") : uiLabel("位置补间需连续选中帧", "Position tween requires a contiguous frame range")}
             onClick={() => setTweenEditor({ from: tagIndices[0], to: tagIndices[tagIndices.length - 1] })}>
             <MoveRight aria-hidden="true" />{uiLabel("补间", "Tween")}
           </button>
@@ -621,7 +674,7 @@ export function Timeline(props: TimelineProps) {
             data-tip={uiLabel("批量删除所选帧", "Delete selected frames")}
             onClick={() => edit((base) => deleteFrames(base, tagIndices), uiLabel("批量删除帧", "Delete frames"))}>{uiLabel("删除", "Del")}</button>
           <button type="button" className="pp-timeline-batch-close" aria-label={uiLabel("取消多选", "Clear selection")}
-            onClick={() => { setFrameSpan(null); setCellSelection(new Set()); }}><X aria-hidden="true" /></button>
+            onClick={() => { setSelectedFrameSet(new Set()); setCellSelection(new Set()); frameAnchor.current = frameIndex; }}><X aria-hidden="true" /></button>
         </div>
       )}
       <span className="spacer" />
@@ -683,7 +736,7 @@ export function Timeline(props: TimelineProps) {
           {matrix && <span className="pp-timeline-layer" style={{ width: gutter, padding: "6px 5px" }}>{uiLabel("图层", "Layers")}</span>}
           {columns.map((index) => {
             const frame = doc.frames[index];
-            const picked = frameSpan && index >= frameSpan[0] && index <= frameSpan[1];
+            const picked = selectedFrameSet.has(index);
             const isDraggedSource = dragGhost?.from === index;
             const shiftX = dragGhost && !dragGhost.outside && slot !== null
               ? computeReorderShift(frameMetrics, dragGhost.from, slot, index, 0)
@@ -706,13 +759,18 @@ export function Timeline(props: TimelineProps) {
                     kind: "frame",
                     from: index,
                     shift: event.shiftKey,
+                    toggle: event.ctrlKey || event.metaKey,
                     offsetX: card ? event.clientX - card.left : column / 2,
                     offsetY: card ? event.clientY - card.top : 36,
                     width: card ? card.width : column - 4,
                     height: card ? card.height : 75,
                   });
                 }}
-                onClick={(event) => { if (matrix || event.detail === 0) chooseFrame(index, event.shiftKey); }}>
+                onClick={(event) => {
+                  if (matrix || event.detail === 0) {
+                    chooseFrame(index, { shift: event.shiftKey, toggle: event.ctrlKey || event.metaKey });
+                  }
+                }}>
                 {frame.events.length > 0 && <span className="pp-timeline-event" aria-label={uiLabel("有帧事件", "Has frame events")} />}
                 {doc.metadata.framePivots?.[index] && <span className="pp-timeline-pivot-mark" aria-label={uiLabel("逐帧锚点", "Per-frame pivot")} />}
                 {matrix ? frameLabel(index) : <span className="pp-timeline-thumb checker checker-slate">{props.renderThumbnail(index)}</span>}
@@ -734,7 +792,7 @@ export function Timeline(props: TimelineProps) {
           {doc.layers.map((layer, row) => <div key={layer.id} className="pp-timeline-cel-row">
             <button type="button" className="pp-timeline-layer" title={layer.name} style={{ width: gutter }}
               aria-current={layer.id === activeLayerId ? "true" : undefined}
-              onClick={() => chooseFrame(frameIndex, false, layer.id)}>{layer.name}</button>
+              onClick={() => chooseFrame(frameIndex, {}, layer.id)}>{layer.name}</button>
             {gaps?.get(layer.id)?.filter(({ from, to }) => from < lastColumn && to >= firstColumn).map(({ from, to }) =>
               <span key={from + ":" + to} className="pp-timeline-gap" aria-hidden="true"
                 style={{ left: gutter + (from + 0.5) * column, width: (to - from) * column }} />)}
@@ -755,7 +813,7 @@ export function Timeline(props: TimelineProps) {
                   if (event.detail === 0) {
                     setCellSelection(new Set([matrixKey(point)]));
                     cellAnchor.current = point;
-                    chooseFrame(index, false, layer.id);
+                    chooseFrame(index, {}, layer.id);
                   }
                 }}
                 onContextMenu={(event) => openCellMenu(event, point)}>

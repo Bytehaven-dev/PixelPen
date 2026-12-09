@@ -1,4 +1,4 @@
-import type { Point, Rect } from "../types";
+import type { Pixels, Point, Rect } from "../types";
 import { checkPixelPoint } from "./geometry";
 
 export type IsoGridOptions = { tileWidth?: number; origin?: Point };
@@ -78,4 +78,101 @@ export function snapIsoLineEndpoint(start: Point, end: Point): Point {
   const direction = dx * dy < 0 ? -1 : 1;
   const steps = Math.round((2 * dx + direction * dy) / 5);
   return { x: start.x + 2 * steps, y: start.y + direction * steps };
+}
+
+/**
+ * Snaps a line endpoint to the nearest pixel-art 2:1 isometric axis:
+ * vertical (0:1), horizontal (1:0), or 2:1 diagonals (+2:+1 / +2:-1).
+ */
+export function snapIsoOrAxisEndpoint(start: Point, end: Point): Point {
+  checkPixelPoint(start);
+  checkPixelPoint(end);
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  if (dx === 0 && dy === 0) return { ...start };
+  const candidates: Point[] = [
+    { x: start.x, y: end.y },
+    { x: end.x, y: start.y },
+    snapIsoLineEndpoint(start, end),
+  ];
+  let best = candidates[0];
+  let bestDist = Infinity;
+  for (const c of candidates) {
+    const dist = (c.x - end.x) ** 2 + (c.y - end.y) ** 2;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = c;
+    }
+  }
+  return best;
+}
+
+export type IsoCubeColors = {
+  top: readonly [number, number, number, number];
+  left: readonly [number, number, number, number];
+  right: readonly [number, number, number, number];
+  outline?: readonly [number, number, number, number] | null;
+};
+
+/**
+ * Generates crisp pixel-art 2:1 isometric cube or flat diamond pixels onto an RGBA buffer.
+ * Set `extrudeHeight = 0` for a flat 2:1 isometric diamond tile.
+ */
+export function rasterizeIsoCube(
+  width: number,
+  height: number,
+  tileW: number,
+  extrudeHeight: number,
+  colors: IsoCubeColors,
+  basePixels?: Pixels,
+): Pixels {
+  const out: Pixels = basePixels ? basePixels.slice() : new Uint8ClampedArray(width * height * 4);
+  const safeW = Math.max(4, Math.min(width, Math.floor(tileW / 2) * 2));
+  const halfW = safeW / 2;
+  const halfH = Math.max(2, Math.floor(safeW / 4));
+  const h = Math.max(0, Math.min(height - halfH * 2, Math.round(extrudeHeight)));
+  const totalH = halfH * 2 + h;
+  const ox = Math.floor((width - safeW) / 2);
+  const oy = Math.floor((height - totalH) / 2);
+
+  const put = (x: number, y: number, rgba: readonly [number, number, number, number]) => {
+    if (x < 0 || x >= width || y < 0 || y >= height) return;
+    const o = (y * width + x) * 4;
+    out[o] = rgba[0];
+    out[o + 1] = rgba[1];
+    out[o + 2] = rgba[2];
+    out[o + 3] = rgba[3];
+  };
+
+  // Top 2:1 diamond face
+  for (let row = 0; row < halfH * 2; row++) {
+    const dist = row < halfH ? row : (halfH * 2 - 1 - row);
+    const span = (dist + 1) * 2;
+    const xStart = ox + halfW - span;
+    const xEnd = ox + halfW + span - 1;
+    const py = oy + row;
+    for (let px = xStart; px <= xEnd; px++) {
+      const isEdge = row === 0 || row === halfH * 2 - 1 || px === xStart || px === xEnd || px === xStart + 1 || px === xEnd - 1;
+      put(px, py, colors.outline && isEdge ? colors.outline : colors.top);
+    }
+  }
+
+  // Left and right vertical extruded faces
+  if (h > 0) {
+    for (let dx = 0; dx < halfW; dx++) {
+      const stepY = Math.floor(dx / 2);
+      const topLeftY = oy + halfH + stepY;
+      const pxL = ox + dx;
+      const pxR = ox + safeW - 1 - dx;
+      for (let ey = 0; ey < h; ey++) {
+        const py = topLeftY + ey;
+        const isOutlineL = Boolean(colors.outline && (dx === 0 || dx === halfW - 1 || ey === h - 1));
+        const isOutlineR = Boolean(colors.outline && (dx === 0 || dx === halfW - 1 || ey === h - 1));
+        put(pxL, py, isOutlineL ? colors.outline! : colors.left);
+        put(pxR, py, isOutlineR ? colors.outline! : colors.right);
+      }
+    }
+  }
+
+  return out;
 }
