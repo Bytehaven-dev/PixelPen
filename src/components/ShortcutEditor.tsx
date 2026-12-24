@@ -265,6 +265,9 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
             onChange={(value) => onSettingsChange({ ...settings, rightClickAction: value })}
           />
         </div>
+        <ToggleSwitch checked={settings.fastStartup}
+          label={english ? "Quick start · skip the launch animation" : "快速启动 · 跳过启动动画"}
+          onChange={(fastStartup) => onSettingsChange({ ...settings, fastStartup })} />
         <div className="pp-recovery-setting" style={{ marginBlock: 0 }}>
           <IntegerSetting label={english ? "Recovery interval" : "自动恢复间隔"} unit={english ? "s" : "秒"}
             value={settings.recoveryIntervalSec} min={0} max={MAX_U32} onChange={(value) => onSettingsChange({ ...settings, recoveryIntervalSec: value })} />

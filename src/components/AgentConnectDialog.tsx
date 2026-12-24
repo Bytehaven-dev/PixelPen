@@ -35,7 +35,7 @@ export function AgentConnectDialog({ onClose }: AgentConnectDialogProps) {
         liveBridgeActive: false,
         liveBridgePort: null,
         sessionFilePath: "%APPDATA%/com.pixel-pen.studio/live-session.json",
-        version: typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.1.0",
+        version: __APP_VERSION__,
         platform: "windows",
         skillMarkdown: "# PixelPen AI Agent Skill\nRun `PixelPen --mcp` to connect.",
       });

@@ -19,10 +19,16 @@ import { Drawing, usePbrPixels } from "./Drawing";
 import type { BrushSettings, FloatingEdit, PaintTarget, StrokeDraft, ViewActions } from "./Drawing";
 import { Inspector, ToolControls, ToolRail } from "./Panels";
 import type { InspectorTab } from "./Panels";
-import type { OneOffExport, OperationKind, OperationValues, SelectionOperation } from "./Dialogs";
+import type { OneOffExport, SelectionOperation } from "./Dialogs";
+import { applyRasterFilter } from "./core/fx/rasterJob";
+import { runRasterJob } from "./core/fx/rasterRunner";
+import type { FilterKind, OperationKind, OperationValues, RasterJob } from "./core/fx/rasterJob";
 import { Dialog, IconButton, label, Popup, templateOptions } from "./ui";
 import type { MenuItem, MenuState, OpenMenu, TemplateKind } from "./ui";
 import { TitleBar } from "./components/TitleBar";
+import { PanelBoundary } from "./components/PanelBoundary";
+import { readSession, restoreView, SESSION_KEY, sessionTab, sessionTabs } from "./core/session";
+import type { SessionTab } from "./core/session";
 import { StartupSplash } from "./components/StartupSplash";
 import type { UiCommandPaletteItem } from "./components/CommandPalette";
 import { SegmentedControl } from "./components/ui/Controls";
@@ -45,6 +51,7 @@ import { createWorkspace, openTab, closeTab, switchTab, reorderTab, uniqueDocume
 import type { DocTab, SplitView, WorkspaceState } from "./core/workspace";
 import { applyCommand, captureCelPatch } from "./core/history";
 import type { DocPatch, DocPatchCommand, HistorySnapshotSlot } from "./core/history";
+import { createFrameCache } from "./core/frameCache";
 import { compositeFrame, prepareStrokeComposite } from "./core/compositor";
 import type { StrokeComposite, StrokeCompositor } from "./core/compositor";
 import { defaultMetadata, defaultTileConfig, getMaterialMaps, materialMapsFromNormalMap, MAX_CUSTOM_BRUSHES, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, PROJECT_FORMAT, PROJECT_VERSION, referencedCelIds } from "./core/types";
@@ -64,9 +71,6 @@ import type { OnionSettings } from "./core/timeline/onion";
 import { computeFrameDiff } from "./core/timeline/frameDiff";
 import { createPlaybackPlan, startPlayback } from "./core/timeline/playback";
 import { alignFramesToGround, insertFrame } from "./core/timeline/ops";
-import { rasterizeIsoCube } from "./core/drawing/isoGrid";
-import { generateHueShiftRamp } from "./core/palette/hueShift";
-import { shearPixels } from "./core/selection/shear";
 import { setSlice9, transformMetadata } from "./core/metadata";
 import type { MetadataTransform } from "./core/metadata";
 import { changedBounds } from "./core/drawing/pixels";
@@ -76,14 +80,9 @@ import { combineSelections, invertSelection, rectangleSelection } from "./core/s
 import { borderSelection, contractSelection, expandSelection, strokeSelection } from "./core/selection/modify";
 import { wandSelection } from "./core/selection/wand";
 import { commitFloating, createFloatingSelection, extractFloating, flipFloating, rotateFloatingQuarter, translateFloating } from "./core/selection/transform";
-import { autoTrim, cropToSelection, flipCanvas, offsetCanvas, rotateCanvas, scaleCanvas2x, scaleCanvasNearest } from "./core/fx/canvasOps";
+import { autoTrim, cropToSelection, flipCanvas, rotateCanvas, scaleCanvas2x, scaleCanvasNearest } from "./core/fx/canvasOps";
 import type { CanvasCrop } from "./core/fx/canvasOps";
-import { adjustBrightnessContrast, adjustHsv, grayscale, invertColors, replaceColor } from "./core/fx/colorAdjust";
-import { applyDropShadow } from "./core/fx/dropShadow";
-import { applyOutline } from "./core/fx/outline";
-import { quantizeToPalette } from "./core/fx/quantize";
-import type { QuantizeDither } from "./core/fx/quantize";
-import { findIsolatedPixels, removeIsolatedPixels } from "./core/fx/cleanup";
+import { findIsolatedPixels } from "./core/fx/cleanup";
 import { createCenterGuides, defaultGuidesState } from "./core/guides";
 import type { GuidesState } from "./core/guides";
 import { batchTransformCels } from "./core/selection/batchTransform";
@@ -318,16 +317,6 @@ function rasterScope(doc: PixelDocument, scope: string) {
   return ids;
 }
 
-function replaceRasterScope(doc: PixelDocument, scope: string, operation: (pixels: Pixels) => Pixels): PixelDocument {
-  let store: PixelDocument["celStore"] | undefined;
-  for (const id of rasterScope(doc, scope)) {
-    const pixels = doc.celStore.get(id)!;
-    const result = operation(pixels);
-    if (pixels !== result) { store ??= new Map(doc.celStore); store.set(id, result); }
-  }
-  return store ? { ...doc, celStore: store } : doc;
-}
-
 function reframePixels(pixels: Pixels, oldW: number, oldH: number, w: number, h: number, offset: Point) {
   const region = intersectRects({ x: offset.x, y: offset.y, w: oldW, h: oldH }, { x: 0, y: 0, w, h });
   const result = blankPixels(w, h);
@@ -403,7 +392,7 @@ async function imageReference(path: string): Promise<RgbaImage> {
 export function App() {
   const [state, setState] = useState(starterWorkspace);
   const workspace = useRef(state);
-  const starterId = useRef(state.tabs[0].id);
+  const starterId = useRef(state.activeTabId);
   const [settings, setSettings] = useState(defaultSettings);
   const [systemPrefersLight, setSystemPrefersLight] = useState(() =>
     typeof window !== "undefined" && typeof window.matchMedia === "function"
@@ -433,9 +422,9 @@ export function App() {
   bindingsRef.current = bindings;
   const shortcut = (id: ShortcutId) => shortcutLabel(bindings, id);
   const shortcutTitle = (text: string, id: ShortcutId) => [text, shortcut(id)].filter(Boolean).join(" · ");
-  const [views, setViews] = useState<Record<string, EditorView>>(() => ({
-    [starterId.current]: initialView(state.tabs[0].doc),
-  }));
+  const [views, setViews] = useState<Record<string, EditorView>>(() =>
+    Object.fromEntries(state.tabs.map(({ id, doc }) => [id, initialView(doc)])),
+  );
   const [tool, setTool] = useState<Tool>("pencil");
   const [brush, setBrush] = useState(initialBrush);
   const [fg, setFg] = useState("#26232F");
@@ -472,6 +461,7 @@ export function App() {
   const [splashOpen, setSplashOpen] = useState(true);
   const [splashDone, setSplashDone] = useState(false);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [recoveryReady, setRecoveryReady] = useState(!runtime);
   const [tourOpen, setTourOpen] = useState(false);
   const autoTourCheckedRef = useRef(false);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
@@ -498,6 +488,11 @@ export function App() {
   const fileQueues = useRef(new Map<string, Promise<unknown>>());
   const closeState = useRef<CloseState>({ closing: false, quitting: false });
   const recoveryWrites = useRef(new Map<string, number>());
+  const [closedTabs, setClosedTabs] = useState<SessionTab[]>([]);
+  const [lastSession] = useState(() => {
+    try { return runtime ? readSession(localStorage.getItem(SESSION_KEY)) : []; }
+    catch { return []; }
+  });
   const active = state.tabs.find(({ id }) => id === state.activeTabId);
   const tabId = active?.id ?? "";
   const doc = useMemo(() => active ? currentDoc(active) : null, [active?.doc, active?.activeFrame, active?.activeLayer]);
@@ -627,6 +622,8 @@ export function App() {
     const differentDimensions = old.doc.width !== next.width || old.doc.height !== next.height;
     updateWorkspace((state) => markDirty(state, id, { doc: next, history, activeFrame: next.activeFrame, activeLayer: next.activeLayer,
       selection: differentDimensions ? null : old.selection }));
+    const changed = tab(id);
+    if (changed && !isTabDirty(changed) && recoveryWrites.current.has(id)) clearRecovery(id);
     if (differentDimensions) {
       patchTab(id, (item) => ({ ...item, viewport: { zoom: null, pan: { x: 0, y: 0 } } }));
       setViews((previous) => {
@@ -642,20 +639,21 @@ export function App() {
   function editDocument(apply: (doc: PixelDocument) => PixelDocument, id = tabId, title?: string,
     beforeUpdate?: (next: PixelDocument) => void) {
     const item = tab(id);
-    if (!item) return;
+    if (!item) return false;
     try {
       const before = currentDoc(item);
       const after = apply(before);
-      if (after === before) return;
+      if (after === before) return true;
       const rasters = referencedCelIds(after).length;
       if (rasters || after.layers.some(({ kind }) => kind === "raster") || !after.layers.some(({ kind }) => kind === "tilemap")) {
         checkCanvasBudget(after.width, after.height, rasters);
       }
       const command = documentDiff(before, after);
-      if (!command) return;
+      if (!command) return true;
       beforeUpdate?.(after);
       updateDocument(id, after, item.history.record(command, { label: title }));
-    } catch (error) { fail(error); }
+      return true;
+    } catch (error) { fail(error); return false; }
   }
 
   function historyStep(redo: boolean) {
@@ -735,7 +733,7 @@ export function App() {
     view.current?.settle();
     dropFloat();
   }
-  function switchDocument(id: string) {
+  function resetActiveTools() {
     settle();
     setPlaying(false);
     updateHover(null);
@@ -745,18 +743,18 @@ export function App() {
     setReferenceDraft(null);
     setHistoryAnchor(null);
     setComparingSlot(null);
+    setVisualDiff(null);
+    setRecolorPreview(null);
+    setSpace(false);
+    committedStroke.current = null;
+    precedingPreview.current = null;
+  }
+  function switchDocument(id: string) {
+    resetActiveTools();
     updateWorkspace((previous) => switchTab(previous, id));
   }
   function addDocument(doc: PixelDocument, path: string | null, dirty: boolean, id: string = crypto.randomUUID()) {
-    settle();
-    setPlaying(false);
-    updateHover(null);
-    setDraft(null);
-    setTileDraft(null);
-    setOpacityDraft(null);
-    setReferenceDraft(null);
-    setHistoryAnchor(null);
-    setComparingSlot(null);
+    resetActiveTools();
     const existingNames = workspace.current.tabs
       .filter((item) => item.id !== id)
       .map((item) => (item.path ? basename(item.path) : item.doc.name));
@@ -954,6 +952,11 @@ export function App() {
     }).catch(fail);
   }
 
+  function clearRecovery(id: string) {
+    recoveryWrites.current.delete(id);
+    if (runtime) void bridge.clearRecoverySnapshot(id).catch(fail);
+  }
+
   function saveDocument(id: string, as = false): Promise<boolean> {
     if (id === workspace.current.activeTabId) settle();
     return enqueueFile(id, async () => {
@@ -963,6 +966,10 @@ export function App() {
         : await choose(() => chooseSave(original.path ? stem(original.path) : original.doc.name, PROJECT_EXTENSION, label("保存工程", "Save project"), original.path ?? lastPath.current));
       const snapshot = tab(id);
       if (!path || !snapshot) return false;
+      if (workspace.current.tabs.some(other => other.id !== id && other.path && pathKey(other.path) === pathKey(path))) {
+        tell(label("该文件已在另一个标签中打开，请另选文件。", "This file is open in another tab. Choose a different file."), true);
+        return false;
+      }
       const doc = currentDoc(snapshot);
       await bridge.saveProject(path, doc);
       diffBaselineRef.current.set(id, {
@@ -974,11 +981,10 @@ export function App() {
       if (runtime) void bridge.markSelfSavedPath(path).catch(() => {});
       lastPath.current = path;
       rememberPath(path);
-      updateWorkspace((previous) => markSaved(previous, id, { revision: snapshot.revision, path }));
+      updateWorkspace((previous) => markSaved(previous, id, { revision: snapshot.revision, point: snapshot.history.point, path }));
       const latest = tab(id);
-      if (latest && !isTabDirty(latest)) void bridge.clearRecoverySnapshot(id).then(() => {
-        if (recoveryWrites.current.get(id) === snapshot.revision) recoveryWrites.current.delete(id);
-      }).catch(fail);
+      if (latest && !isTabDirty(latest)) clearRecovery(id);
+      setExternalChange((pending) => pending?.tabId === id ? null : pending);
       if (doc.exportProfiles.some(({ autoSyncOnSave }) => autoSyncOnSave)) {
         tell(label("已保存 · 正在同步 ", "Saved · Syncing ") + basename(path));
         await syncDocument(snapshot, path, true);
@@ -1020,7 +1026,11 @@ export function App() {
       kind: "confirm", name: current.path ? stem(current.path) : current.doc.name, resolve,
     }));
     if (answer === "cancel") return false;
-    if (answer === "discard") return true;
+    if (answer === "discard") {
+      if (tab(id)?.revision === current.revision) return true;
+      tell(label("确认期间工程已变化，已保留标签。", "The project changed during confirmation. Keeping this tab open."));
+      return false;
+    }
     if (!await saveDocument(id)) return false;
     if (tab(id) && isTabDirty(tab(id)!)) {
       tell(label("保存期间又收到更改，标签仍保持打开。", "Changes arrived while saving; keeping tab open."));
@@ -1030,9 +1040,19 @@ export function App() {
   }
 
   function removeDocument(id: string) {
-    if (workspace.current.activeTabId === id) {
-      setDraft(null); setFloat(null); setPlaying(false); updateHover(null); setOpacityDraft(null);
+    const item = tab(id);
+    if (!item) return;
+    // Reopen from disk only. Explicitly discarded edits stay discarded.
+    if (item.path) {
+      const saved = sessionTab(item, true);
+      setClosedTabs((items) => [saved, ...items.filter(t => t.path !== saved.path)].slice(0, 10));
     }
+    if (workspace.current.activeTabId === id) {
+      resetActiveTools();
+      setFloat(null);
+    }
+    diffBaselineRef.current.delete(id);
+    setExternalChange((pending) => pending?.tabId === id ? null : pending);
     updateWorkspace((previous) => closeTab(previous, id));
     setViews((previous) => {
       const next = { ...previous }; delete next[id]; return next;
@@ -1040,12 +1060,22 @@ export function App() {
     setSync((previous) => {
       const next = { ...previous }; delete next[id]; return next;
     });
-    recoveryWrites.current.delete(id);
-    if (runtime) void bridge.clearRecoverySnapshot(id).catch(fail);
+    clearRecovery(id);
+  }
+
+  async function reopenClosed() {
+    const saved = closedTabs[0];
+    if (!saved?.path) return;
+    await openFile(saved.path);
+    const opened = tab();
+    if (opened?.path && pathKey(opened.path) === pathKey(saved.path)) {
+      patchTab(opened.id, (item) => restoreView(item, saved));
+      setClosedTabs((items) => items.filter(t => t !== saved));
+    }
   }
 
   function requestClose(id = tabId) {
-    if (!id || closeState.current.closing || closeState.current.quitting) return;
+    if (!id || closeState.current.closing || closeState.current.quitting || nativeDialogRef.current || modal) return;
     closeState.current.closing = true;
     void protect(id).then((yes) => { if (yes) removeDocument(id); }).catch(fail)
       .finally(() => { closeState.current.closing = false; });
@@ -1067,26 +1097,64 @@ export function App() {
         tell(label("关闭期间又收到更改，工程仍保持打开。", "Changes arrived while closing; keeping projects open."));
         return;
       }
-      await Promise.all(tabs.map(({ id }) => bridge.clearRecoverySnapshot(id)));
+      await finishSession(tabs);
       await getCurrentWindow().destroy();
     })().catch(fail).finally(() => { closeState.current.quitting = false; });
   }
 
-  async function recover(ids: string[], discard: boolean) {
+  async function recover(ids: string[], discard: boolean, versions: Record<string, number>) {
+    let activeId: string | undefined;
     for (const id of ids) {
+      const snapshot = recoverySnapshots.find(item => item.docId === id);
+      if (!snapshot) continue;
       try {
-        if (discard) await bridge.clearRecoverySnapshot(id);
-        else {
-          const doc = await bridge.loadRecoverySnapshot(id);
-          addDocument(doc, null, true, id);
-          tell(label("已恢复 · ", "Recovered · ") + doc.name);
+        if (discard) {
+          if (!snapshot.path) await bridge.clearRecoverySnapshot(id);
+        } else {
+          if (snapshot.path) await openFile(snapshot.path);
+          else {
+            const recovered = await bridge.loadRecoverySnapshot(id, versions[id] ?? 0);
+            addDocument(recovered, null, true, id);
+            tell(label("已恢复为未保存副本 · ", "Recovered as an unsaved copy · ") + recovered.name);
+          }
+          const saved = lastSession.find(item => item.id === id);
+          const opened = tab();
+          if (saved && opened) {
+            patchTab(opened.id, item => restoreView(item, saved));
+            if (saved.active) activeId = opened.id;
+          }
         }
         setRecoverySnapshots((previous) => previous.filter(({ docId }) => docId !== id));
       } catch (error) { fail(error); }
     }
+    if (activeId && tab(activeId)) switchDocument(activeId);
+    const starter = tab(starterId.current);
+    if (starter && !starter.revision && !starter.path && workspace.current.tabs.length > 1) removeDocument(starter.id);
+  }
+
+  function rememberSession() {
+    try {
+      const items = sessionTabs(workspace.current);
+      if (items.length && settingsRef.current.recoveryIntervalSec) localStorage.setItem(SESSION_KEY, JSON.stringify(items));
+      else localStorage.removeItem(SESSION_KEY);
+    } catch { /* Snapshot archives remain usable when web storage is unavailable. */ }
+  }
+
+  async function finishSession(tabs: readonly DocTab[]) {
+    const changed = () => tabs.length !== workspace.current.tabs.length || tabs.some(t => tab(t.id)?.revision !== t.revision);
+    const message = label("关闭期间工程已变化，已保留工作区。", "The workspace changed and was kept open.");
+    if (changed()) throw new Error(message);
+    recoveryWrites.current.clear();
+    await Promise.all(tabs.map(({ id }) => bridge.clearRecoverySnapshot(id)));
+    if (changed()) {
+      if (settingsRef.current.recoveryIntervalSec) recoveryTick();
+      throw new Error(message);
+    }
+    try { localStorage.removeItem(SESSION_KEY); } catch { /* optional view state */ }
   }
 
   function recoveryTick() {
+    if (recoveryReady && !recoverySnapshots.length) rememberSession();
     for (const item of workspace.current.tabs) {
       if (!isTabDirty(item) || recoveryWrites.current.get(item.id) === item.revision) continue;
       recoveryWrites.current.set(item.id, item.revision);
@@ -1198,7 +1266,7 @@ export function App() {
       await downloadUpdate(update, (progress) => {
         setUpdateState({ kind: "downloading", version: update.version, progress });
       });
-      await Promise.all(tabs.map(({ id }) => bridge.clearRecoverySnapshot(id)));
+      await finishSession(tabs);
       setUpdateState({ kind: "installing", version: update.version });
       await installUpdateAndRestart(update);
     } catch (error) {
@@ -1223,12 +1291,20 @@ export function App() {
   async function reloadTabFromDisk(targetTabId: string, path: string, silent = false) {
     await enqueueFile(targetTabId, async () => {
       const current = tab(targetTabId);
-      if (!current) return;
+      if (!current?.path || pathKey(current.path) !== pathKey(path)) return;
       const reloaded = await bridge.openProject(path);
-      editDocument(() => reloaded, targetTabId, label("外部热重载", "External hot-reload"));
+      if (targetTabId === workspace.current.activeTabId) settle();
+      const latest = tab(targetTabId);
+      if (!latest) return;
+      if (latest.revision !== current.revision || (silent && isTabDirty(latest))) {
+        setExternalChange({ tabId: targetTabId, path, name: basename(path) });
+        return;
+      }
+      if (!editDocument(() => reloaded, targetTabId, label("外部热重载", "External hot-reload"))) return;
       const after = tab(targetTabId);
       if (after) {
         updateWorkspace((previous) => markSaved(previous, targetTabId, { revision: after.revision, path }));
+        clearRecovery(targetTabId);
       }
       setExternalChange((prev) => (prev && prev.tabId === targetTabId ? null : prev));
       tell(
@@ -1251,6 +1327,10 @@ export function App() {
       : payload.path
         ? workspace.current.tabs.find((item) => item.path && pathKey(item.path) === pathKey(payload.path!))
         : tab();
+    if (closeState.current.closing || closeState.current.quitting) {
+      void bridge.rejectAgentOpRequest(payload.requestId, label("正在关闭工程，请稍后重试。", "Closing project. Retry later.")).catch(() => {});
+      return;
+    }
     if (!target) {
       void bridge.rejectAgentOpRequest(payload.requestId, label("找不到目标打开工程标签页。", "Target open project tab was not found.")).catch(() => {});
       return;
@@ -1274,7 +1354,12 @@ export function App() {
         }
         const nextDoc = await bridge.completeAgentOpRequest(payload.requestId, beforeDoc);
         if (!payload.dryRun) {
-          editDocument(() => nextDoc, snapshot.id, payload.label || label("AI Agent 编辑", "AI Agent edit"));
+          if (snapshot.id === workspace.current.activeTabId) settle();
+          if (tab(snapshot.id)?.revision !== snapshot.revision) {
+            tell(label("处理期间画布已更改，已保留手动编辑。", "The canvas changed during processing. Your edits were preserved."), true);
+            return;
+          }
+          if (!editDocument(() => nextDoc, snapshot.id, payload.label || label("AI Agent 编辑", "AI Agent edit"))) return;
           tell(label("AI Agent 已实时更新画布（可 Ctrl+Z 撤销）", "AI Agent updated canvas live (Ctrl+Z to undo)"));
         }
       });
@@ -1407,17 +1492,28 @@ export function App() {
       await lifecycle.current.openFile(path);
       const first = tab(starterId.current);
       if (first && first.revision === 0 && workspace.current.activeTabId !== first.id) {
-        updateWorkspace((state) => closeTab(state, first.id));
+        removeDocument(first.id);
       }
     }).catch((error) => { if (!stopped) fail(error); });
     let scan = 0;
     const paint = requestAnimationFrame(() => {
       scan = requestAnimationFrame(() => {
         void bridge.listRecoverySnapshots().then((snapshots) => {
-          if (stopped || !snapshots.length) return;
-          setRecoverySnapshots(snapshots);
-          setModal((current) => current ?? { kind: "recovery", snapshots });
-        }).catch((error) => { if (!stopped) fail(error); });
+          if (stopped) return;
+          const pending = new Map(snapshots.map(snapshot => [snapshot.docId, snapshot]));
+          const items: RecoverySnapshot[] = [];
+          for (const saved of lastSession) {
+            const archived = pending.get(saved.id);
+            if (archived) items.push({ ...archived, name: saved.name });
+            else if (saved.path) items.push({ docId: saved.id, modifiedAtMs: 0, path: saved.path, name: basename(saved.path) });
+            pending.delete(saved.id);
+          }
+          items.push(...pending.values());
+          if (!items.length) return;
+          setRecoverySnapshots(items);
+          setModal((current) => current ?? { kind: "recovery", snapshots: items });
+        }).catch((error) => { if (!stopped) fail(error); })
+          .finally(() => { if (!stopped) setRecoveryReady(true); });
       });
     });
     return () => {
@@ -1438,6 +1534,8 @@ export function App() {
     };
   }, []);
 
+  const publishedSession = useRef("");
+  const watchedPaths = useRef("");
   useEffect(() => {
     if (!runtime) return;
     const summaries: bridge.LiveTabSummary[] = state.tabs.map((item) => ({
@@ -1452,10 +1550,26 @@ export function App() {
       activeLayer: item.activeLayer,
       dirty: isTabDirty(item),
     }));
-    void bridge.updateLiveSessionState(state.activeTabId, summaries).catch(() => {});
-    const openPaths = state.tabs.map((item) => item.path).filter((p): p is string => Boolean(p));
-    void bridge.watchOpenPaths(openPaths).catch(() => {});
+    const summaryKey = JSON.stringify([state.activeTabId, summaries]);
+    if (summaryKey !== publishedSession.current) {
+      publishedSession.current = summaryKey;
+      void bridge.updateLiveSessionState(state.activeTabId, summaries).catch(() => { publishedSession.current = ""; });
+    }
+    const openPaths = state.tabs.map((item) => item.path).filter((p): p is string => Boolean(p)).sort();
+    const pathsKey = JSON.stringify(openPaths);
+    if (pathsKey !== watchedPaths.current) {
+      watchedPaths.current = pathsKey;
+      void bridge.watchOpenPaths(openPaths).catch(() => { watchedPaths.current = ""; });
+    }
   }, [state]);
+
+  useEffect(() => {
+    if (!runtime || !settingsLoaded || !recoveryReady || recoverySnapshots.length) return;
+    const timer = window.setTimeout(() => {
+      if (!closeState.current.quitting) rememberSession();
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [state, settingsLoaded, recoveryReady, settings.recoveryIntervalSec, recoverySnapshots.length]);
 
   useEffect(() => {
     if (!runtime || !settings.recoveryIntervalSec) return;
@@ -1466,13 +1580,13 @@ export function App() {
 
   useLayoutEffect(() => { performance.mark("pixelpen:editor-mounted"); }, []);
   useEffect(() => {
-    if (!splashDone || !settingsLoaded || autoTourCheckedRef.current) return;
+    if (!splashDone || !settingsLoaded || !recoveryReady || autoTourCheckedRef.current) return;
     autoTourCheckedRef.current = true;
     if (!settingsRef.current.onboardingCompleted && !modal && !recoverySnapshots.length) {
       setFocus(false);
       setTourOpen(true);
     }
-  }, [splashDone, settingsLoaded, modal, recoverySnapshots.length]);
+  }, [splashDone, settingsLoaded, recoveryReady, modal, recoverySnapshots.length]);
 
   function openTour() {
     setMenu(null);
@@ -1533,18 +1647,22 @@ export function App() {
   const referenced = useMemo(() => [...new Set(doc?.layers.flatMap(({ refImage }) => refImage ? [refImage.path] : []) ?? [])], [doc?.layers]);
   const refKey = useMemo(() => JSON.stringify([active?.path, referenced]), [active?.path, referenced]);
   useEffect(() => {
-    if (!referenced.length) return;
+    if (!referenced.length) {
+      referenceCache.current.clear();
+      setLoadedReferences(undefined);
+      return;
+    }
+    const previous = referenceCache.current;
+    const current = new Map<string, Promise<RgbaImage>>();
+    referenceCache.current = current;
     let disposed = false;
     const read = referenced.map(async (path) => {
       const relative = !/^(?:[a-z]:[\\/]|[\\/]|data:)/i.test(path);
       const resolved = relative && active?.path ? active.path.slice(0, -basename(active.path).length) + path : path;
-      let requested = referenceCache.current.get(resolved);
-      if (!requested) {
-        requested = imageReference(resolved);
-        referenceCache.current.set(resolved, requested);
-      }
+      const requested = previous.get(resolved) ?? imageReference(resolved);
+      current.set(resolved, requested);
       try { return [path, await requested] as const; }
-      catch { referenceCache.current.delete(resolved); return null; }
+      catch { current.delete(resolved); return null; }
     });
     void Promise.all(read).then((entries) => {
       if (disposed) return;
@@ -1574,15 +1692,24 @@ export function App() {
   const hasFrameCels = Boolean(rawDoc && Object.keys(rawDoc.frames[frame].cels).length);
   const shouldPrepareStroke = hasFrameCels || visual !== null;
   const strokeLayer = target?.layerId;
+  const frameCache = useMemo(() => rawDoc && strokeLayer != null && rawDoc.frames.length > 1
+    ? createFrameCache({ doc: rawDoc, layer: strokeLayer, variant }) : null, [rawDoc, strokeLayer, variant]);
+  useEffect(() => () => frameCache?.dispose(), [frameCache]);
+  useEffect(() => {
+    if (!frameCache) return;
+    // Avoid spinning up a worker for each stroke during a burst of editing.
+    const timer = window.setTimeout(() => frameCache.prefetch(frame), playing || frameCache.started ? 0 : 120);
+    return () => clearTimeout(timer);
+  }, [frameCache, frame, playing]);
   const preparedStroke = useMemo<FrameStroke | null>(() => {
     if (!rawDoc || strokeLayer == null || !shouldPrepareStroke) return null;
     const committed = committedStroke.current;
     if (committed?.doc === rawDoc && committed.frame === frame && committed.layerId === strokeLayer
       && committed.variant === variant && committed.refs === refImages) return committed;
     return { doc: rawDoc, frame, layerId: strokeLayer, variant, refs: refImages,
-      diffuse: prepareStrokeComposite(rawDoc, frame, strokeLayer, { variantId: variant, forExport: true }),
+      diffuse: prepareStrokeComposite(rawDoc, frame, strokeLayer, { variantId: variant, forExport: true }, frameCache?.get(frame)),
       visual: refImages?.size ? prepareStrokeComposite(rawDoc, frame, strokeLayer, { variantId: variant, referenceImages: refImages }) : undefined };
-  }, [rawDoc, frame, strokeLayer, variant, refImages, shouldPrepareStroke]);
+  }, [rawDoc, frame, strokeLayer, variant, refImages, shouldPrepareStroke, frameCache]);
   const basePixels = useMemo(() => preparedStroke?.diffuse.base.pixels ?? (rawDoc && hasFrameCels
     ? compositeFrame(rawDoc, frame, { variantId: variant, forExport: true }) : blank),
   [preparedStroke, rawDoc, frame, variant, blank, hasFrameCels]);
@@ -1844,7 +1971,7 @@ export function App() {
   }
 
   function applyOperation(kind: OperationKind, values: OperationValues) {
-    const { a, b, c, mode, scope, source, color } = values;
+    const { a, b, mode } = values;
     setModal(null);
     if (kind === "template") {
       try { addDocument(createAutoTileTemplate(mode === "blob47" ? "blob47" : "blob16", a).doc, null, true); }
@@ -1862,79 +1989,61 @@ export function App() {
         }).catch(fail);
       return;
     }
+    if (kind !== "trim" && kind !== "scale") {
+      runFilter(kind, values);
+      return;
+    }
     editDocument((doc) => {
       const { width, height } = doc;
       if (kind === "trim") {
         const ids = referencedCelIds(doc);
         return cropDocument(doc, ids, autoTrim(ids.map((id) => doc.celStore.get(id)!), width, height, a));
       }
-      if (kind === "scale") {
-        const w = mode === "e2x" ? width * 2 : a, h = mode === "e2x" ? height * 2 : b;
-        if (w === width && h === height) return doc;
-        const ids = referencedCelIds(doc);
-        checkCanvasBudget(w, h, ids.length);
-        return canvasDocument(doc, w, h, { kind: "resize", width, height, newWidth: w, newHeight: h }, ids.map((id) => {
-          const pixels = doc.celStore.get(id)!;
-          return [id, (mode === "e2x" ? scaleCanvas2x(pixels, width, height) : scaleCanvasNearest(pixels, width, height, w, h)).pixels];
-        }));
-      }
-      const mask = scope === "cel" ? selection : null;
-      return replaceRasterScope(doc, scope, (pixels) => {
-        switch (kind) {
-          case "outline":
-            return applyOutline(pixels, width, height, {
-              selection: mask, neighbors: a === 8 ? 8 : 4, placement: mode.endsWith("inner") ? "inner" : "outer",
-              ...(mode.startsWith("selective") ? { mode: "selective" } : { mode: "solid", color: unpackRgba(parseColor(color)) }),
-            }).pixels;
-          case "dropShadow":
-            return applyDropShadow(pixels, width, height, {
-              offsetX: a, offsetY: b, color: unpackRgba(parseColor(color)), opacity: c, selection: mask,
-            }).pixels;
-          case "quantize": {
-            const paletteColors = doc.palette.map((hex) => unpackRgba(parseColor(hex)));
-            const dither: QuantizeDither = mode === "bayer2" || mode === "bayer4" || mode === "floydSteinberg" ? mode : "none";
-            return quantizeToPalette(pixels, width, height, paletteColors, dither, a, mask).pixels;
-          }
-          case "shear":
-            return shearPixels(
-              pixels,
-              width,
-              height,
-              { skewX: a, skewY: b, anchor: mode === "top" || mode === "center" ? mode : "bottom" },
-              mask?.bounds,
-            ).pixels;
-          case "isoCube": {
-            const ramp = generateHueShiftRamp(source, {
-              steps: 5,
-              shadowShiftDeg: 28,
-              highlightShiftDeg: 22,
-              contrast: 0.30,
-              saturationBoost: 0.14,
-              autoWarmCool: true,
-            });
-            const outlineRgba = c !== 0 ? unpackRgba(parseColor(ramp[0])) : null;
-            return rasterizeIsoCube(width, height, a, b, {
-              top: unpackRgba(parseColor(ramp[3])),
-              left: unpackRgba(parseColor(ramp[2])),
-              right: unpackRgba(parseColor(ramp[1])),
-              outline: outlineRgba,
-            }, pixels);
-          }
-          case "hsv": return adjustHsv(pixels, width, height, { hue: a, saturation: b / 100, value: c / 100 }, mask).pixels;
-          case "contrast": return adjustBrightnessContrast(pixels, width, height, { brightness: a, contrast: b }, mask).pixels;
-          case "replace": return replaceColor(pixels, width, height, unpackRgba(parseColor(source)), unpackRgba(parseColor(color)), a, mask).pixels;
-          case "offset": return offsetCanvas(pixels, width, height, a, b).pixels;
-        }
-      });
+      const w = mode === "e2x" ? width * 2 : a, h = mode === "e2x" ? height * 2 : b;
+      if (w === width && h === height) return doc;
+      const ids = referencedCelIds(doc);
+      checkCanvasBudget(w, h, ids.length);
+      return canvasDocument(doc, w, h, { kind: "resize", width, height, newWidth: w, newHeight: h }, ids.map((id) => {
+        const pixels = doc.celStore.get(id)!;
+        return [id, (mode === "e2x" ? scaleCanvas2x(pixels, width, height) : scaleCanvasNearest(pixels, width, height, w, h)).pixels];
+      }));
     });
   }
 
   function op(operation: OperationKind) { showModal({ kind: "operation", operation }); }
 
-  function runFilter(kind: "gray" | "invert" | "stray") {
+  function runFilter(kind: FilterKind, values?: OperationValues) {
     settle();
-    const filter = kind === "gray" ? grayscale : kind === "invert" ? invertColors : removeIsolatedPixels;
-    editDocument((doc) => replaceRasterScope(doc, "cel", (pixels) => filter(pixels, doc.width, doc.height, selection).pixels));
+    const item = tab();
+    if (!item) return;
+    const input = currentDoc(item);
+    const scope = values?.scope ?? "cel";
+    const ids = [...rasterScope(input, scope)];
+    if (!ids.length) return;
+    const job: RasterJob = {
+      kind, values, width: input.width, height: input.height, palette: input.palette,
+      mask: scope === "cel" ? item.selection : null,
+    };
+    const images = ids.map(id => input.celStore.get(id)!);
+    const apply = (output: Pixels[]) => {
+      const celStore = new Map(input.celStore);
+      ids.forEach((id, i) => celStore.set(id, output[i]));
+      return editDocument(doc => ({ ...doc, celStore }), item.id);
+    };
+    if (input.width * input.height * ids.length < 65_536) {
+      try { apply(images.map(pixels => applyRasterFilter(job, pixels))); } catch (error) { fail(error); }
+      return;
+    }
+    tell(label("正在处理滤镜…", "Applying filter…"));
+    void enqueueFile(item.id, async () => {
+      const output = await runRasterJob(job, images);
+      if (workspace.current.activeTabId === item.id) settle();
+      if (tab(item.id)?.revision !== item.revision) {
+        tell(label("滤镜处理期间工程已变化，已保留新编辑。", "Project changed while filtering. Kept the newer edits."));
+        return;
+      }
+      if (apply(output)) tell(label("滤镜处理完成", "Filter applied"));
+    }).catch(fail);
   }
 
   function toggleWrap() {
@@ -2054,7 +2163,7 @@ export function App() {
           await bridge.saveProject(path, next);
           if (runtime) void bridge.markSelfSavedPath(path).catch(() => {});
           if (loaded && tab(loaded.id)?.revision === loaded.revision) {
-            editDocument(() => next, loaded.id, definition.name);
+            if (!editDocument(() => next, loaded.id, definition.name)) throw new Error(label("无法载入宏结果", "Could not load macro result"));
             const tabAfter = tab(loaded.id)!;
             updateWorkspace((state) => markSaved(state, loaded.id, { revision: tabAfter.revision, path }));
           }
@@ -2229,7 +2338,7 @@ export function App() {
     },
     new: () => showModal({ kind: "new" }), open: () => requestOpen(),
     save: () => { if (active) void saveDocument(active.id); }, saveAs: () => { if (active) void saveDocument(active.id, true); },
-    close: () => requestClose(), export: () => { if (doc) showModal({ kind: "export" }); }, sync: requestSync,
+    close: () => requestClose(), reopen: () => { void reopenClosed().catch(fail); }, export: () => { if (doc) showModal({ kind: "export" }); }, sync: requestSync,
     selectAll: () => { if (doc) { dropFloat(); setSelection(rectangleSelection(fullCanvas(doc), doc.width, doc.height)); } },
     deselect: () => { dropFloat(); setSelection(null); },
     invert: () => { if (doc) { dropFloat(); setSelection(invertSelection(tab()?.selection ?? null, doc.width, doc.height)); } },
@@ -2283,6 +2392,7 @@ export function App() {
       { text: label("另存为", "Save as"), icon: Save, action: keys.saveAs, keys: shortcut("saveAs"), disabled: noDoc || !runtime },
       { text: label("导出与引擎预设", "Export and engine profiles"), icon: Download, action: keys.export, keys: shortcut("export"), disabled: noDoc },
       { text: label("导出位图字体…", "Export bitmap font…"), icon: Type, action: () => showModal({ kind: "bmfont" }), disabled: noDoc },
+      { text: label("重新打开关闭的工程", "Reopen closed project"), icon: RotateCcw, action: keys.reopen, keys: shortcut("reopen"), disabled: !closedTabs.length },
       { text: label("关闭标签", "Close tab"), icon: X, action: keys.close, keys: shortcut("close"), disabled: noDoc },
     ]],
     [label("编辑", "Edit"), [
@@ -2827,7 +2937,7 @@ export function App() {
         canSync={Boolean(hasProfiles && !currentSync?.running)}
         noDoc={noDoc}
         resolvedTheme={resolvedTheme}
-        appVersion={installInfo?.currentVersion ?? (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.1.0")}
+        appVersion={installInfo?.currentVersion ?? __APP_VERSION__}
         hasUpdate={updateState.kind === "available" || updateState.kind === "downloading" || updateState.kind === "installing"}
         updateVersion={updateState.kind === "available" || updateState.kind === "downloading" || updateState.kind === "installing" ? updateState.version : undefined}
         shortcutTitle={shortcutTitle}
@@ -2982,6 +3092,7 @@ export function App() {
             <div className="stage-shell">
               <div className={"drawing-layout" + (active.splitView.enabled ? " has-split" : "")}
                 style={{ "--split": (1 - active.splitView.ratio) * 100 + "%" } as CSSProperties}>
+              <PanelBoundary key={"canvas-" + tabId} name={label("画布", "Canvas")} onError={() => setPlaying(false)}>
               <Drawing key={"drawing-" + tabId} ref={view} doc={doc} frame={frame} layer={layer} target={target}
                 viewport={active.viewport} onViewport={(viewport) => patchTab(tabId, (tab) => ({ ...tab, viewport }))}
                 onZoom={setZoom} pixels={displayPixels} patch={recolorPreview ? undefined : rendered.patch}
@@ -3030,6 +3141,7 @@ export function App() {
                     width={doc.width} height={doc.height} pbrPixels={lit} view={active.splitView} onViewChange={changeSplit} locale={settings.locale} />
                 </Suspense>
               </>}
+              </PanelBoundary>
               </div>
               <ToolControls tool={tool} brush={brush} changeBrush={patchBrush} customPattern={() => showModal({ kind: "dither" })}
                 editRamp={() => showModal({ kind: "ramp" })} selection={selection} floating={Boolean(floating)} transform={transform}
@@ -3046,6 +3158,7 @@ export function App() {
               )}
             </div>
             {!focus && <div className="timeline-host" ref={timelineHost} onPointerDownCapture={settle} onFocusCapture={settle}>
+              <PanelBoundary key={"frames-" + tabId} name={label("时间轴", "Timeline")} onError={() => setPlaying(false)}>
               <Suspense fallback={<div className="timeline-placeholder" style={{ height: timelineHeight }} />}>
               {paintReady ? <LazyTimeline key={"timeline-" + tabId} doc={doc} frameIndex={frame} activeLayerId={doc.layers[layer].id}
               playing={playing} selectedTagId={editor.timelineTag} onionEnabled={editor.onionEnabled} onionSettings={editor.onion} projectPath={active.path}
@@ -3056,13 +3169,15 @@ export function App() {
                 source={thumbnailSource} />} height={timelineHeight} onHeightChange={setTimelineHeight} />
                 : <div className="timeline-placeholder" style={{ height: timelineHeight }} />}
               </Suspense>
+              </PanelBoundary>
             </div>}
           </> : <div className="empty-workspace">
             <button className="primary" onClick={keys.new}>{t("document.new")}</button>
             {runtime && <button className="secondary" onClick={keys.open}>{t("document.open")}</button>}
           </div>}
         </main>
-        {!focus && doc && editor && active && <Inspector key={tabId} doc={doc} frame={frame} layer={layer} pixels={rendered.diffuse}
+        {!focus && doc && editor && active && <PanelBoundary key={"inspector-" + tabId} name={label("属性", "Inspector")} onError={() => setPlaying(false)}>
+          <Inspector key={tabId} doc={doc} frame={frame} layer={layer} pixels={rendered.diffuse}
           blankPreview={rendered.diffuse === blank}
           valueCheck={active.valueCheck} themeChecker={settings.themeChecker} shortcut={shortcut}
           locale={settings.locale} paintReady={paintReady} recentColors={recentColors}
@@ -3129,7 +3244,8 @@ export function App() {
               if (pbr.channel !== editor.pbr?.channel) settle();
               patchEditor({ pbr });
             }} onDocumentChange={(next, title) => editDocument(() => next, tabId, title)} />
-            : <p role="status" className="panel-loading">{label("正在加载…", "Loading…")}</p>} />}
+            : <p role="status" className="panel-loading">{label("正在加载…", "Loading…")}</p>} />
+        </PanelBoundary>}
       </div>
       <footer className={"status" + (focus || noDoc ? " focus-mode" : "")}>
         <div className="status-cell status-save">
@@ -3168,8 +3284,10 @@ export function App() {
     <PixelTooltipHost />
     {splashOpen && (
       <StartupSplash
-        version={installInfo?.currentVersion ?? (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.1.0")}
+        ready={settingsLoaded && paintReady && settings.fastStartup}
+        version={installInfo?.currentVersion ?? __APP_VERSION__}
         onFinish={() => {
+          performance.mark("pixelpen:interactive");
           setSplashOpen(false);
           setSplashDone(true);
         }}
@@ -3340,8 +3458,8 @@ export function App() {
     {modal?.kind === "confirm" && <ConfirmDialog title={modal.name} cancel={closeModal} answer={(save) => {
       modal.resolve(save ? "save" : "discard"); setModal(null);
     }} />}
-    {modal?.kind === "recovery" && <RecoveryDialog snapshots={modal.snapshots} cancel={closeModal} resolve={(ids, discard) => {
-      setModal(null); void recover(ids, discard);
+    {modal?.kind === "recovery" && <RecoveryDialog snapshots={modal.snapshots} cancel={closeModal} resolve={(ids, discard, versions) => {
+      setModal(null); void recover(ids, discard, versions);
     }} />}
     {modal?.kind === "export" && active && doc && <ExportDialog doc={doc} path={active.path} frame={frame} slotItems={modal.slotItems} cancel={closeModal}
       saveProfile={(profile) => editDocument((doc) => ({ ...doc, exportProfiles: doc.exportProfiles.some(({ id }) => id === profile.id)

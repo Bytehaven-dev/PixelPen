@@ -18,13 +18,14 @@ export type DocTab = {
   valueCheck: boolean;
   revision: number;
   savedRevision: number | null;
+  savedPoint: symbol | null;
 };
 export type WorkspaceState = { tabs: readonly DocTab[]; activeTabId: DocId | null };
 export type OpenTabOptions = { id: DocId; doc: PixelDocument; path?: string | null; dirty?: boolean };
-export type SavedSnapshot = { path?: string | null; revision: number };
+export type SavedSnapshot = { path?: string | null; revision: number; point?: symbol };
 
 export const createWorkspace = (): WorkspaceState => ({ tabs: [], activeTabId: null });
-export const isTabDirty = (tab: DocTab): boolean => tab.revision !== tab.savedRevision;
+export const isTabDirty = (tab: DocTab): boolean => tab.revision !== tab.savedRevision && tab.history.point !== tab.savedPoint;
 
 /** Return a non-colliding display name (e.g. `XXX` -> `XXX-1`, `XXX-2`, ...). */
 export function uniqueDocumentName(desired: string, existingNames: Iterable<string>): string {
@@ -61,9 +62,10 @@ function updateTab(state: WorkspaceState, id: DocId, update: (tab: DocTab) => Do
 
 export function openTab(state: WorkspaceState, { id, doc, path = null, dirty = false }: OpenTabOptions): WorkspaceState {
   if (state.tabs.some((tab) => tab.id === id)) return switchTab(state, id);
+  const history = new HistoryStack();
   const tab: DocTab = {
     id, doc, path,
-    history: new HistoryStack(),
+    history,
     historySnapshots: createHistorySnapshotSlots(),
     selection: null,
     activeFrame: doc.activeFrame,
@@ -73,6 +75,7 @@ export function openTab(state: WorkspaceState, { id, doc, path = null, dirty = f
     valueCheck: false,
     revision: 0,
     savedRevision: dirty ? null : 0,
+    savedPoint: dirty ? null : history.point,
   };
   return { tabs: [...state.tabs, tab], activeTabId: id };
 }
@@ -109,7 +112,10 @@ export function setTabSnapshot(
 export function markDirty(
   state: WorkspaceState, id: DocId, changes: Partial<Pick<DocTab, "doc" | "history" | "selection" | "activeFrame" | "activeLayer">> = {},
 ): WorkspaceState {
-  return updateTab(state, id, (tab) => ({ ...tab, ...changes, revision: tab.revision + 1 }));
+  return updateTab(state, id, (tab) => ({
+    ...tab, ...changes, revision: tab.revision + 1,
+    savedPoint: changes.history && changes.history.point !== tab.history.point ? tab.savedPoint : null,
+  }));
 }
 
 /** Capture the revision at the start of a save so later edits stay dirty. */
@@ -117,7 +123,8 @@ export function markSaved(state: WorkspaceState, id: DocId, snapshot: SavedSnaps
   return updateTab(state, id, (tab) => {
     if (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0 || snapshot.revision > tab.revision) return tab;
     const path = snapshot.path === undefined ? tab.path : snapshot.path;
-    return { ...tab, path, savedRevision: snapshot.revision };
+    const savedPoint = snapshot.point ?? (snapshot.revision === tab.revision ? tab.history.point : null);
+    return { ...tab, path, savedRevision: snapshot.revision, savedPoint };
   });
 }
 

@@ -321,7 +321,10 @@ export type InstallInfo = {
 export const updateInstallInfo = (): Promise<InstallInfo> => invoke<InstallInfo>("update_install_info");
 export const openReleasesPage = (url?: string): Promise<void> => invoke<void>("open_releases_page", { url });
 
-export type RecoverySnapshot = { docId: DocId; modifiedAtMs: number };
+export type RecoverySnapshot = {
+  docId: DocId; modifiedAtMs: number; previous?: { version: number; modifiedAtMs: number }[];
+  name?: string; path?: string;
+};
 
 const pendingRecoveryWrites = new Map<DocId, Promise<void>>();
 
@@ -341,8 +344,8 @@ export function saveRecoverySnapshot(docId: DocId, doc: PixelDocument): Promise<
 export const listRecoverySnapshots = (): Promise<RecoverySnapshot[]> =>
   invoke<RecoverySnapshot[]>("list_recovery_snapshots");
 
-export async function loadRecoverySnapshot(docId: DocId): Promise<DecodedPixelDocument> {
-  return decodeProjectPacket(await invoke<ArrayBuffer>("load_recovery_snapshot", { docId })).doc;
+export async function loadRecoverySnapshot(docId: DocId, version = 0): Promise<DecodedPixelDocument> {
+  return decodeProjectPacket(await invoke<ArrayBuffer>("load_recovery_snapshot", { docId, version })).doc;
 }
 
 export function clearRecoverySnapshot(docId: DocId): Promise<void> {

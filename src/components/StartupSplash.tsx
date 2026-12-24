@@ -6,6 +6,7 @@ import { label } from "../ui";
 
 export type StartupSplashProps = {
   version: string;
+  ready: boolean;
   onFinish: () => void;
 };
 
@@ -23,7 +24,7 @@ function measureTitlebarLogo(): SplashDockTransform {
   return computeSplashDockTransform(window.innerWidth, window.innerHeight, target, LOGO_BASE_SIZE);
 }
 
-export function StartupSplash({ version, onFinish }: StartupSplashProps) {
+export function StartupSplash({ version, ready, onFinish }: StartupSplashProps) {
   const [phase, setPhase] = useState<SplashPhase>("boot");
   const [dock, setDock] = useState<SplashDockTransform>({ dx: 0, dy: 0, scale: 0.5 });
   const finishedRef = useRef(false);
@@ -49,6 +50,14 @@ export function StartupSplash({ version, onFinish }: StartupSplashProps) {
   };
 
   useEffect(() => {
+    if (ready) completeNow();
+  }, [ready]);
+
+  useEffect(() => {
+    const skip = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !document.querySelector("dialog[open]")) completeNow();
+    };
+    window.addEventListener("keydown", skip);
     const reduced = typeof window !== "undefined"
       && typeof window.matchMedia === "function"
       && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -103,6 +112,7 @@ export function StartupSplash({ version, onFinish }: StartupSplashProps) {
     }
 
     return () => {
+      window.removeEventListener("keydown", skip);
       clearTimers();
       cleanupDocClass();
     };
@@ -118,6 +128,7 @@ export function StartupSplash({ version, onFinish }: StartupSplashProps) {
     <div
       className={`pp-splash is-${phase}`}
       role="status"
+      onClick={completeNow}
       aria-label={label("正在启动 PixelPen", "Launching PixelPen")}
     >
       <div className="pp-splash-backdrop" aria-hidden="true">
