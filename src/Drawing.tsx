@@ -54,6 +54,8 @@ import type { RightClickAction, ThemeChecker } from "./core/settings";
 import { snapBoxToGuides } from "./core/guides";
 import type { CanvasGuide, GuidesState } from "./core/guides";
 import type { Tool } from "./shortcuts";
+import { moveDelta, moveGeometry, movePixels } from "./core/layers/move";
+import type { MoveGeometry, MoveOptions } from "./core/layers/move";
 
 const LEFT = 28, TOP = 24;
 const LazyMetadataOverlay = lazy(() => import("./components/MetadataOverlay").then(({ MetadataOverlay }) => ({ default: MetadataOverlay })));
@@ -104,7 +106,10 @@ type Props = {
     | "onMetadataChange" | "onSelectAnnotation" | "projectPath" | "motionPath" | "playheadMs">;
   stamp: CapturedCustomBrush | null;
   tiles: TilemapPaletteView; onTiles: (view: TilemapPaletteView) => void;
-  onTileDraft: (doc: PixelDocument | null) => void; onTilePaint: (doc: PixelDocument) => void;
+  move: MoveOptions;
+  onBeginMove: (point: Point, menu: Point | null, toggle: boolean) => LayerId[] | undefined;
+  onMove: (ids: LayerId[], delta: Point) => void; onMoveError: (error: unknown) => void;
+  onDocumentDraft: (doc: PixelDocument | null) => void; onTilePaint: (doc: PixelDocument) => void;
   onText: (point: Point) => void; onError: (error: unknown) => void;
   onPause: () => void; onHover: (p: Point | null) => void; onColor: (color: string, secondary: boolean) => void;
   onSelect: (selection: SelectionMask) => void; onDraft: (draft: StrokeDraft | null) => void;
@@ -125,7 +130,9 @@ type PaintGesture = {
 };
 type CurveEdit = { stroke: PaintGesture; points: Point[] };
 type TileGesture = { kind: "tile"; doc: PixelDocument; last: Point; color: Color; erase: boolean };
-type Gesture = { kind: "pan"; origin: Point; pan: Point; zoom: number }
+type LayerDrag = { kind: "layers"; origin: Point; ids: LayerId[]; geometry: MoveGeometry;
+  delta: ReturnType<typeof moveDelta>; tick: number };
+type Gesture = LayerDrag | { kind: "pan"; origin: Point; pan: Point; zoom: number }
   | { kind: "selection"; origin: Point; points: Point[]; previous: SelectionMask; mode: SelectionMode; lasso: boolean }
   | { kind: "float"; origin: Point; start: FloatingEdit; handle: string }
   | { kind: "axis"; axis: "axisX" | "axisY" | "center"; start: SymmetryOptions }
@@ -220,6 +227,11 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   const pendingDraft = useRef<StrokeDraft | null>(null);
   const lastPreview = useRef<Pixels | undefined>(undefined);
   const curve = useRef<CurveEdit | null>(null);
+  const [layerDrag, setLayerDrag] = useState<Pick<LayerDrag, "delta" | "geometry"> | null>(null);
+  useEffect(() => () => {
+    const current = active.current?.gesture;
+    if (current?.kind === "layers") cancelAnimationFrame(current.tick);
+  }, []);
   const [curvePoints, setCurvePoints] = useState<Point[]>([]);
   const draftFrame = useRef(0);
   useEffect(() => () => cancelAnimationFrame(draftFrame.current), []);
@@ -544,7 +556,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       gesture.last = point;
       if (next !== gesture.doc) {
         gesture.doc = next;
-        props.onTileDraft(next);
+        props.onDocumentDraft(next);
       }
     } catch (error) {
       props.onError(error);
@@ -624,6 +636,19 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     }
     if (!inTile) return;
     props.onPause();
+    if (tool === "move" && projected) {
+      const ids = props.onBeginMove(projected, event.button === 2 ? { x: event.clientX, y: event.clientY } : null, event.ctrlKey || event.metaKey);
+      if (!ids) return;
+      const geometry = moveGeometry(doc, ids, props.move.snap, props.guides);
+      if (!geometry) {
+        props.onMoveError(new Error(label("没有可移动的可见像素，请检查图层锁定和可见性。", "No movable ink. Check locks and visibility.")));
+        return;
+      }
+      const delta = moveDelta(geometry, { x: 0, y: 0 }, 0, false);
+      capture(event, { kind: "layers", origin: point, geometry, ids, delta, tick: 0 });
+      setLayerDrag({ geometry, delta });
+      return;
+    }
     const secondary = event.button === 2;
     const rightAction = props.rightClickAction ?? "bg";
     const selecting = isSelectionTool(tool);
@@ -745,6 +770,33 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     if (active.current?.pointerId !== event.pointerId) return;
     const current = active.current.gesture;
     switch (current.kind) {
+      case "layers": {
+        const delta = moveDelta(current.geometry, { x: point.x - current.origin.x, y: point.y - current.origin.y },
+          props.move.snap && !event.altKey ? Math.min(4, 5 / zoom) : 0, event.shiftKey);
+        if (delta.x === current.delta.x && delta.y === current.delta.y && delta.guideX === current.delta.guideX
+          && delta.guideY === current.delta.guideY) break;
+        current.delta = delta;
+        if (!current.tick) current.tick = requestAnimationFrame(() => {
+          current.tick = 0;
+          setLayerDrag({ geometry: current.geometry, delta: current.delta });
+          try {
+            // Preview just the displayed frame, even when moving the entire animation.
+            const frame = doc.frames[props.frame];
+            const base = { ...doc, activeFrame: 0, frames: [frame] };
+            const preview = movePixels(base, current.ids, [frame.id], current.delta);
+            if (preview === base) props.onDocumentDraft(null);
+            else {
+              const frames = doc.frames.slice();
+              frames[props.frame] = preview.frames[0];
+              props.onDocumentDraft({ ...preview, frames, activeFrame: props.frame });
+            }
+          } catch (error) {
+            endGesture(true);
+            props.onMoveError(error);
+          }
+        });
+        break;
+      }
       case "pan":
         props.onViewport({ zoom: current.zoom, pan: { x: current.pan.x + at.x - current.origin.x, y: current.pan.y + at.y - current.origin.y } });
         break;
@@ -869,8 +921,13 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         if (!cancel && gesture.dirty) props.onPaint(gesture.target, gesture.output, gesture.dirty,
           gesture.color[3] && gesture.tool !== "jumble" && gesture.tool !== "shade" ? formatColor(packRgba(...gesture.color)) : undefined);
       }
+    } else if (gesture.kind === "layers") {
+      cancelAnimationFrame(gesture.tick);
+      setLayerDrag(null);
+      props.onDocumentDraft(null);
+      if (!cancel) props.onMove(gesture.ids, gesture.delta);
     } else if (gesture.kind === "tile") {
-      props.onTileDraft(null);
+      props.onDocumentDraft(null);
       if (!cancel && gesture.doc !== doc) props.onTilePaint(gesture.doc);
     } else if (gesture.kind === "selection") {
       setPolyline([]);
@@ -896,6 +953,11 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     endGesture(cancel);
   }
 
+  const clippingMove = layerDrag && (
+    (!tileConfig.wrapX && (layerDrag.geometry.bounds.x + layerDrag.delta.x < 0 ||
+      layerDrag.geometry.bounds.x + layerDrag.geometry.bounds.w + layerDrag.delta.x > width)) ||
+    (!tileConfig.wrapY && (layerDrag.geometry.bounds.y + layerDrag.delta.y < 0 ||
+      layerDrag.geometry.bounds.y + layerDrag.geometry.bounds.h + layerDrag.delta.y > height)));
   const checker = "checker-" + props.checker;
   const paintOutline = hover && props.target && hasBrush(tool) && !floating && !space && !playing && !dragging && !handleDrag
     ? brushPath(doc, hover, paintOptions, zoom) : "";
@@ -905,7 +967,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       ? "ew-resize"
       : handleDrag === "axisY" || handleDrag === "guideY"
         ? "ns-resize"
-        : handleDrag === "float" || floating
+        : handleDrag === "float" || floating || tool === "move" && !space
           ? "move"
           : space || tool === "hand" ? "grab" : "crosshair";
   const floatBox = floating?.image.bounds;
@@ -937,6 +999,8 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     onPointerUp={(event) => finish(event, false)} onPointerCancel={(event) => finish(event, true)}
     onLostPointerCapture={(event) => finish(event, true)}
     onDoubleClick={() => closePolygon()} onPointerLeave={() => { setHover(null); props.onHover(null); }}>
+    {layerDrag && <output className="layer-move-delta mono">ΔX {layerDrag.delta.x} · ΔY {layerDrag.delta.y} px
+      {clippingMove && <strong> · {label("超出画布将裁切", "Outside pixels will be cropped")}</strong>}</output>}
     <div className="canvas-workarea">
       {tiles.map(({ x, y, opacity }) => <div key={x + ":" + y} className={"wrap-copy checker " + checker}
         style={{ left: boardX - LEFT + x * zoom, top: boardY - TOP + y * zoom, width: boardW, height: boardH, opacity }}>
@@ -958,6 +1022,13 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
           {guide && <Artwork pixels={guide.pixels} width={width} height={height} style={{ opacity: 0.66 }} />}
           {props.grid && zoom >= 4 && <div className="pixel-grid" style={{ "--pixel": zoom + "px" } as CSSProperties} />}
           <svg className="board-vectors" width={boardW} height={boardH} aria-hidden>
+            {layerDrag && <g className="layer-move-outline">
+              <rect x={(layerDrag.geometry.bounds.x + layerDrag.delta.x) * zoom}
+                y={(layerDrag.geometry.bounds.y + layerDrag.delta.y) * zoom}
+                width={layerDrag.geometry.bounds.w * zoom} height={layerDrag.geometry.bounds.h * zoom} />
+              {layerDrag.delta.guideX != null && <line x1={layerDrag.delta.guideX * zoom} x2={layerDrag.delta.guideX * zoom} y1="0" y2={boardH} />}
+              {layerDrag.delta.guideY != null && <line x1="0" x2={boardW} y1={layerDrag.delta.guideY * zoom} y2={layerDrag.delta.guideY * zoom} />}
+            </g>}
             <path className="tile-lines" d={iso ? iso.map(({ start, end }) =>
               "M" + start.x * zoom + " " + start.y * zoom + "L" + end.x * zoom + " " + end.y * zoom).join("")
               : grid.x.map((x) => "M" + x * zoom + " 0v" + boardH).join("")

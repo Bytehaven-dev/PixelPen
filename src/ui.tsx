@@ -66,15 +66,14 @@ function MenuPane({
   focusFirst: boolean;
   onCloseAll: () => void;
   onCloseSelf: () => void;
-  onRegisterBox: (el: HTMLDivElement | null) => void;
+  onRegisterBox: (el: HTMLDivElement) => () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [submenu, setSubmenu] = useState<SubmenuState | null>(null);
-  const subBox = useRef<HTMLDivElement | null>(null);
 
   useLayoutEffect(() => {
     const element = box.current!;
-    onRegisterBox(element);
+    const unregister = onRegisterBox(element);
     const fitsRight = x + element.offsetWidth + 6 <= innerWidth;
     const rawX = align === "right" && anchorRect ? anchorRect.right - element.offsetWidth : x;
     const left = Math.round(anchorLeft !== undefined && !fitsRight
@@ -89,7 +88,7 @@ function MenuPane({
     if (focusFirst) {
       element.focus({ preventScroll: true });
     }
-    return () => onRegisterBox(null);
+    return unregister;
   }, [items, x, y, anchorLeft, anchorRect, align, focusFirst, onRegisterBox]);
 
   useEffect(() => {
@@ -211,7 +210,7 @@ function MenuPane({
           setSubmenu(null);
           trigger?.focus({ preventScroll: true });
         }}
-        onRegisterBox={(el) => { subBox.current = el; }}
+        onRegisterBox={onRegisterBox}
       />
     )}
   </>;
@@ -243,13 +242,9 @@ export function Popup({ menu, close }: { menu: MenuState; close: () => void }) {
     return () => document.removeEventListener("pointerdown", dismiss);
   }, [close]);
 
-  const registerBox = useRef((el: HTMLDivElement | null) => {
-    if (el) boxes.current.add(el);
-    else {
-      for (const existing of [...boxes.current]) {
-        if (!document.contains(existing)) boxes.current.delete(existing);
-      }
-    }
+  const registerBox = useRef((el: HTMLDivElement) => {
+    boxes.current.add(el);
+    return () => { boxes.current.delete(el); };
   });
 
   return (
@@ -290,7 +285,7 @@ type SortTarget = { key: string; fraction: number };
 type DragSession = { pointer: number; key: string; x: number; y: number; list: HTMLElement; moving: boolean };
 
 export function usePointerSort(axis: "x" | "y", onDrop: (source: string, target: SortTarget) => void) {
-  const [active, setActive] = useState<{ key: string; target?: string }>();
+  const [active, setActive] = useState<{ key: string; target?: string; fraction?: number }>();
   const session = useRef<DragSession | null>(null);
   const suppressClick = useRef(false);
   const latest = useRef(onDrop);
@@ -322,8 +317,11 @@ export function usePointerSort(axis: "x" | "y", onDrop: (source: string, target:
         if (event.clientY > bounds.bottom - 14) drag.list.scrollTop += 14;
         if (event.clientY < bounds.top + 14) drag.list.scrollTop -= 14;
       }
-      const target = targetAt(event, drag.list)?.key;
-      setActive((current) => current?.key === drag.key && current.target === target ? current : { key: drag.key, target });
+      const hit = targetAt(event, drag.list);
+      const target = hit?.key;
+      const fraction = axis === "y" && hit ? hit.fraction : undefined;
+      setActive((current) => current?.key === drag.key && current.target === target && current.fraction === fraction
+        ? current : { key: drag.key, target, fraction });
     }
     function finish(event: PointerEvent) {
       const drag = session.current;

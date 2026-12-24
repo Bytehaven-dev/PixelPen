@@ -8,7 +8,7 @@ export const TOOLS = {
   line: ["直线", "L", "Line"], rect: ["矩形", "U", "Rectangle"],
   ellipse: ["椭圆", "O", "Ellipse"], select: ["矩形选区", "M", "Marquee"],
   lasso: ["套索", "Q", "Lasso"], wand: ["魔棒", "W", "Magic wand"],
-  hand: ["平移", "H", "Pan"], metadata: ["游戏标注", "J", "Game annotations"],
+  move: ["移动图层", "N", "Move layers"], hand: ["平移", "H", "Pan"], metadata: ["游戏标注", "J", "Game annotations"],
 } as const;
 
 const subtools = {
@@ -59,6 +59,8 @@ const commands = {
   cut: ["剪切", "Cut", "Ctrl+X"], copy: ["复制", "Copy", "Ctrl+C"], paste: ["粘贴", "Paste", "Ctrl+V"],
   undo: ["撤销", "Undo", "Ctrl+Z"], redo: ["重做", "Redo", "Ctrl+Y", "Ctrl+Shift+Z"],
   layer: ["新建图层", "New layer", "Ctrl+Shift+N"], renameLayer: ["重命名图层", "Rename layer", "F2"],
+  groupLayers: ["编组", "Group layers", "Ctrl+G"], ungroupLayers: ["解组", "Ungroup layers", "Ctrl+Shift+G"],
+  duplicateLayers: ["复制图层", "Duplicate layers", "Ctrl+J"],
   merge: ["向下合并", "Merge down", "Ctrl+M"],
   clipping: ["剪贴蒙版", "Clipping mask", "Ctrl+Alt+G"],
   frame: ["新建空白帧", "New frame", "Alt+N"], actual: ["实际像素", "Actual pixels", "Ctrl+1"],
@@ -99,7 +101,7 @@ const groups = [
   [["文件", "File"], ["new", "open", "save", "saveAs", "close", "reopen", "export", "sync", "projectHub"]],
   [["编辑", "Edit"], ["undo", "redo", "cut", "copy", "paste", "clear", "selectAll", "deselect", "invert", "transform", "cancel"]],
   [["绘制", "Drawing"], ["swap", "smallerBrush", "largerBrush", "captureBrush"]],
-  [["图层", "Layers"], ["layer", "renameLayer", "merge", "clipping"]],
+  [["图层", "Layers"], ["layer", "renameLayer", "groupLayers", "ungroupLayers", "duplicateLayers", "merge", "clipping"]],
   [["动画", "Animation"], ["enter", "frame", "previousFrame", "nextFrame", "motionPath"]],
   [["视图", "View"], ["actual", "fit", "grid", "tileGrid", "wrap", "valueCheck", "split", "focus", "commandPalette", "help"]],
   [["瓦片", "Tiles"], ["tileRotate", "tileFlipH", "tileFlipV"]],
@@ -191,7 +193,7 @@ export const KEY_HELP = [
 export type ShortcutActions = Record<ShortcutCommand, () => void> & {
   blocked: () => boolean;
   available?: (id: ShortcutId) => boolean;
-  floating: () => boolean;
+  floating: () => boolean; moving?: () => boolean;
   selectTool: (tool: Tool) => void;
   pan: (held: boolean) => void;
   holdOnion: (held: boolean) => void;
@@ -235,7 +237,7 @@ export function installShortcuts(
       return;
     }
     if (Object.hasOwn(offsets, id)) {
-      if (!actions.floating()) return;
+      if (!actions.floating() && !actions.moving?.()) return;
       event.preventDefault();
       const [x, y] = offsets[id as keyof typeof offsets];
       actions.nudge(x, y);

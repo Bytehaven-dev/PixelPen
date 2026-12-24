@@ -204,6 +204,8 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 | | 剪切 / 复制 / 粘贴 / 全选 / 取消选区 / 反选 | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` / `Ctrl+D` / `Ctrl+Shift+I` |
 | | 撤销 / 重做 / 方向键微移 1px（`+Shift` 8px） | `Ctrl+Z` / `Ctrl+Y` 或 `Ctrl+Shift+Z` / `方向键` |
 | **图层与动画** | 新建图层 / 重命名图层 / 向下合并 / 剪贴蒙版 | `Ctrl+Shift+N` / `F2` / `Ctrl+M` / `Ctrl+Alt+G` |
+| | 多选 / 连选 / 编组 / 解组 / 复制图层 | `Ctrl+单击` / `Shift+单击` / `Ctrl+G` / `Ctrl+Shift+G` / `Ctrl+J` |
+| | 移动图层 / 锁定移动轴 / 选重叠图层 / 微调 | `N` / `Shift+拖动` / 右键 / 方向键（按住 Shift 移动 8px） |
 | | 新建空白帧 / 上一帧 / 下一帧 / 运动轨迹 | `Alt+N` / `,` / `.` / `A` |
 | | 临时切换洋葱皮 | 按住 `Shift+O`，松开恢复 |
 | | 拖动播放头 / 临时循环区间 / 编辑帧标记 | 拖动时间轴刻度 / `Shift+拖动` 刻度 / 双击刻度 |

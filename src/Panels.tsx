@@ -5,7 +5,7 @@ import {
   Eye, EyeOff, Focus, Folder, FolderOpen, Gamepad2, Grid2X2, Hand, ImagePlus, Layers, Link2, Lock, LockOpen, Minus,
   PaintBucket, Paintbrush, Palette, Pause, PenTool, Pencil, Pipette, Play, Plus, RotateCcw, RotateCw, Scan, Shuffle, Slash,
   Square, Sun, WandSparkles, FlipHorizontal2, FlipVertical2, Grip, Lasso, SlidersHorizontal, Image, Sparkles, Grid3X3,
-  CornerDownRight, Shirt, X, Wind, ListVideo,
+  CornerDownRight, Shirt, X, Wind, ListVideo, Move, Group, Ungroup, Copy, Trash2, Search, Maximize2, Minimize2, Pin,
 } from "lucide-react";
 import {
   CollapseChevron, CollapsibleSection, FillSlider, ScrubNumber, SegmentedControl, ToggleChip, VisualSelect,
@@ -34,17 +34,21 @@ import { createPaletteStrip, parseGpl, parseHex, parsePaletteStrip, parsePal, se
 import { addPaletteColor, extractPalette, removePaletteColor, removeUnusedColors, reorderPaletteColor, sortPalette } from "./core/palette/ops";
 import { removePaletteVariant } from "./core/palette/swap";
 import {
-  addGroup, addLayer, duplicateLayer, flattenAll, groupLayersByParent, isLayerEffectivelyVisible, mergeDown, mergeVisible,
-  placeReferenceLayer, removeLayer, reorderLayer, setGroupMode, toggleClippingMask, updateLayer, updateReferenceLayer,
+  addGroup, addLayer, flattenAll, groupLayersByParent, isLayerEffectivelyVisible, mergeDown, mergeVisible,
+  placeReferenceLayer, reorderLayer, setGroupMode, toggleClippingMask, updateLayer, updateReferenceLayer,
 } from "./core/layers";
-import type { LayerPlacement } from "./core/layers";
+import { dropLayers, layerOrder, layerRoots } from "./core/layers/multi";
+import type { LayerAction } from "./core/layers/multi";
+import type { MoveOptions } from "./core/layers/move";
+import { LayoutHandle } from "./components/WorkspaceLayout";
+import type { LayoutControls } from "./components/WorkspaceLayout";
 import { layerAncestors } from "./core/layers/tree";
 import type { BlendMode, Layer, LayerId, PixelDocument, Pixels, SelectionMask } from "./core/types";
 import { MAX_LAYERS } from "./core/types";
 
 const icons = {
   pencil: Pencil, eraser: Eraser, dither: Grip, shade: Blend, fill: PaintBucket, picker: Pipette,
-  line: Slash, rect: Square, ellipse: Circle, select: Scan, lasso: Lasso, wand: WandSparkles, hand: Hand, metadata: Crosshair,
+  line: Slash, rect: Square, ellipse: Circle, select: Scan, lasso: Lasso, wand: WandSparkles, move: Move, hand: Hand, metadata: Crosshair,
 };
 const LazyEngine = lazy(() => import("./components/EnginePanel").then(({ EnginePanel }) => ({ default: EnginePanel })));
 const LazyPaperDoll = lazy(() => import("./components/PaperDollPanel"));
@@ -79,6 +83,7 @@ export function ToolRail({ tool, fg, bg, select, color, swap, disabled, shortcut
 }
 
 type ControlsProps = {
+  move: MoveOptions; setMove: (next: MoveOptions) => void; moveCount: number; frameCount: number;
   tool: Tool; brush: BrushSettings; changeBrush: (patch: Partial<BrushSettings>) => void;
   customPattern: () => void; editRamp: () => void; selection: SelectionMask; floating: boolean;
   transform: (op: "start" | "cw" | "ccw" | "x" | "y" | "apply" | "cancel") => void;
@@ -145,6 +150,20 @@ export function ToolControls(props: ControlsProps) {
         : vertical && <span className="controls-tool-title">{toolName(tool)}</span>}
     </div>
     <div className="control-fields">
+      {tool === "move" && <>
+        <span className="move-count">{props.moveCount} {label("层", "layers")}</span>
+        <ToggleChip label={label("自动选层", "Auto pick")} checked={props.move.auto}
+          onChange={(auto) => props.setMove({ ...props.move, auto })} />
+        <ToggleChip label={label("吸附", "Snap")} checked={props.move.snap}
+          onChange={(snap) => props.setMove({ ...props.move, snap })} />
+        <VisualSelect size="sm" align={selectAlign} ariaLabel={label("移动范围", "Move range")}
+          value={props.frameCount || props.move.scope !== "selected" ? props.move.scope : "current"}
+          options={[
+            { value: "current", label: label("当前帧", "This frame") },
+            { value: "selected", label: label(`选中 ${props.frameCount} 帧`, `${props.frameCount} selected`), disabled: !props.frameCount },
+            { value: "all", label: label("全部帧", "All frames") },
+          ]} onChange={(scope) => props.setMove({ ...props.move, scope })} />
+      </>}
       {brushWidth && <ToolNumber label={label("笔宽", "Size")} unit="px"
         prefix={<BrushDotGlyph shape={brush.shape} size={brush.width} />}
         value={brush.width} min={1} max={32} change={(width) => changeBrush({ width })} />}
@@ -298,13 +317,15 @@ export function ToolControls(props: ControlsProps) {
 
 type EditDoc = (apply: (doc: PixelDocument) => PixelDocument, label?: string) => void;
 export type InspectorTab = "paint" | "engine" | "tile" | "light";
-type PanelProps = {
+type PanelProps = LayoutControls & {
+  selectedIds: LayerId[]; layerAction: (action: LayerAction, ids?: LayerId[]) => void;
+  moveTool: () => void;
   frameCache?: import("./core/frameCache").FrameCache | null;
   doc: PixelDocument; frame: number; layer: number; pixels: Pixels; blankPreview: boolean;
   valueCheck: boolean; themeChecker: "light" | "dark" | "slate";
   fg: string; bg: string; variant: string | null; liveRecolor: boolean; tab: InspectorTab;
   selectTab: (tab: InspectorTab) => void; edit: EditDoc; error: (error: unknown) => void;
-  selectLayer: (id: LayerId) => void; setVariant: (id: string | null) => void; setLiveRecolor: (value: boolean) => void;
+  selectLayer: (id: LayerId, toggle?: boolean, range?: boolean, order?: LayerId[]) => void; setVariant: (id: string | null) => void; setLiveRecolor: (value: boolean) => void;
   choose: (color: string, secondary: boolean) => void; editColor: (index: number) => void; selectColor: (color: string) => void;
   editVariant: (id?: string) => void; renamingLayer?: LayerId | null; renameLayer: (id: LayerId | null) => void; importReference: (file: File) => void;
   solo: (id: LayerId) => void; showMenu: OpenMenu;
@@ -317,9 +338,9 @@ type PanelProps = {
   tile: ReactNode; lighting: ReactNode;
 };
 
-function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueCheck, themeChecker }: Pick<PanelProps,
+function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueCheck, themeChecker, layout, adjust }: LayoutControls & Pick<PanelProps,
   "doc" | "frame" | "pixels" | "variant" | "frameCache" | "blankPreview" | "valueCheck" | "themeChecker">) {
-  const [collapsed, setCollapsed] = useState(false);
+  const collapsed = layout.hidePreview;
   const [size, setSize] = useState<number | "fit">("fit");
   const [background, setBackground] = useState<string | null>(null);
   const previewBackground = background ?? "checker-" + themeChecker;
@@ -409,7 +430,7 @@ function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueC
 
   return <section className={"inspector-card live-card" + (collapsed ? " is-collapsed" : "")} aria-label={label("实时预览", "Live preview")}>
     <header>
-      <button type="button" className="section-toggle" aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
+      <button type="button" className="section-toggle" aria-expanded={!collapsed} onClick={() => adjust({ hidePreview: !collapsed })}>
         <CollapseChevron open={!collapsed} size={14} />{label("实时预览", "Live preview")}
       </button>
       <span className="spacer" />
@@ -429,6 +450,7 @@ function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueC
             label={label("播放预览图像", "Playback preview image")} />
         </div>
       </div>
+      <LayoutHandle size="preview" title={label("调整预览高度", "Resize preview")} layout={layout} adjust={adjust} />
       <div className="preview-tools">
         <SegmentedControl size="xs" ariaLabel={label("预览倍率", "Preview scale")} value={String(size)}
           options={[
@@ -638,12 +660,15 @@ function PaletteCard(props: PanelProps) {
       { text: label("删除色块", "Delete swatch"), action: () => edit((doc) => removePaletteColor(doc, index)) },
     ];
   }
-  return <section className="inspector-card">
-    <header><h2><Palette />{label("调色板", "Palette")}</h2><span className="spacer" />
+  return <section className={"inspector-card palette-card" + (props.layout.hidePalette ? " is-collapsed" : "")}>
+    <header><button type="button" className="section-toggle" aria-expanded={!props.layout.hidePalette}
+      onClick={() => props.adjust({ hidePalette: !props.layout.hidePalette })}>
+      <CollapseChevron open={!props.layout.hidePalette} size={14} />{label("调色板", "Palette")}</button><span className="spacer" />
       <IconButton icon={Sparkles} title={label("色相偏移色阶生成器", "Hue-Shift color ramp generator")} active={rampOpen} click={() => setRampOpen((v) => !v)} />
       <IconButton icon={Link2} title={label("联动改色", "Live recolor")} active={props.liveRecolor} click={() => props.setLiveRecolor(!props.liveRecolor)} />
       <IconButton icon={Plus} title={label("添加前景色到色板", "Add foreground to palette")} click={() => edit((doc) => addPaletteColor(doc, fg))} />
       <IconButton icon={Ellipsis} title={label("调色板菜单", "Palette menu")} click={(event) => showMenu(event.currentTarget, menu())} /></header>
+    <div hidden={props.layout.hidePalette}>
     {rampOpen && (
       <div className="pp-hue-ramp">
         <div className="pp-hue-ramp-presets">
@@ -745,6 +770,7 @@ function PaletteCard(props: PanelProps) {
         <span style={{ backgroundColor: color }} />{base === normalizedSwatch(bg) && <i aria-hidden />}
       </button>;
     })}</div>
+    </div>
     <input ref={source} type="file" hidden accept=".gpl,.hex,.pal,.png" onChange={(event) => {
       const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) void importPalette(file);
     }} />
@@ -777,7 +803,7 @@ function Opacity({ layer, edit, preview }: { layer: Layer; edit: EditDoc; previe
     }} onCommit={commit} />;
 }
 
-function LayerNameInput({ layer, edit, renameLayer }: Pick<PanelProps, "edit" | "renameLayer"> & { layer: Layer }) {
+function LayerNameInput({ layer, edit, renameLayer, order }: Pick<PanelProps, "edit" | "renameLayer"> & { layer: Layer; order: LayerId[] }) {
   return <input type="text" className="layer-name-input" aria-label={label("图层名称", "Layer name")}
     defaultValue={layer.name} maxLength={128} autoFocus spellCheck={false}
     onFocus={(event) => {
@@ -787,6 +813,15 @@ function LayerNameInput({ layer, edit, renameLayer }: Pick<PanelProps, "edit" | 
     onContextMenu={(event) => event.stopPropagation()}
     onKeyDown={(event) => {
       if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      if (event.key === "Tab") {
+        const next = order[order.indexOf(layer.id) + (event.shiftKey ? -1 : 1)];
+        if (next) {
+          event.preventDefault();
+          event.currentTarget.blur();
+          renameLayer(next);
+        }
+        return;
+      }
       if (event.key !== "Enter" && event.key !== "Escape") return;
       event.preventDefault();
       if (event.key === "Escape") event.currentTarget.value = layer.name;
@@ -807,6 +842,26 @@ function LayersCard(props: PanelProps) {
   const source = useRef<HTMLInputElement>(null);
 
   const selected = doc.layers[selectedIndex];
+  const { selectedIds, layerAction, layout, adjust } = props;
+  const multi = selectedIds.length > 1;
+  const [search, setSearch] = useState<string | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const filter = search?.trim().toLowerCase() ?? "";
+  const matches = useMemo(() => {
+    if (!filter) return null;
+    const ids = new Set<LayerId>();
+    doc.layers.forEach((node, i) => {
+      if (node.name.toLowerCase().includes(filter) || props.renamingLayer === node.id)
+        layerAncestors(doc.layers, i).forEach((parent) => ids.add(parent.id));
+    });
+    return ids;
+  }, [filter, doc.layers, props.renamingLayer]);
+  const order = layerOrder(doc.layers, !!matches).filter((node) => !matches || matches.has(node.id)).map((node) => node.id);
+  useEffect(() => {
+    list.current?.querySelector(".layer-row.current")?.scrollIntoView({ block: "nearest" });
+  }, [selected.id, props.renamingLayer]);
+  const roots = layerRoots(doc.layers, selectedIds);
+  const groupsOnly = roots.every((node) => node.kind === "group");
   const children = useMemo(() => groupLayersByParent(doc.layers), [doc.layers]);
   // F2 can target a child of a collapsed group. Reveal it only while editing its name.
   const reveal = props.renamingLayer === selected.id ? layerAncestors(doc.layers, selectedIndex).slice(1) : [];
@@ -818,9 +873,16 @@ function LayersCard(props: PanelProps) {
     edit((doc) => reorderLayer(doc, selected.id, { parentId: selected.parentId, index: selectionAt + direction }));
   }
   function layerMenu(layer: Layer): MenuItem[] {
+    const ids = selectedIds.includes(layer.id) ? selectedIds : [layer.id];
+    const many = ids.length > 1;
+    const action = (name: LayerAction) => () => layerAction(name, ids);
     return [
+      { text: label("编组", "Group layers"), icon: Group, keys: props.shortcut("groupLayers"), action: action("group"), disabled: overLimit },
+      { text: label("解组", "Ungroup layers"), icon: Ungroup, keys: props.shortcut("ungroupLayers"), action: action("ungroup"),
+        disabled: many ? !groupsOnly : layer.kind !== "group" },
+      { text: label("移动图层", "Move layers"), icon: Move, keys: props.shortcut("tool.move"), action: props.moveTool }, null,
       { text: label("重命名", "Rename"), action: () => props.renameLayer(layer.id), keys: props.shortcut("renameLayer") },
-      { text: label("复制图层", "Duplicate layer"), action: () => edit((doc) => duplicateLayer(doc, layer.id)), disabled: overLimit },
+      { text: label("复制图层", "Duplicate layer"), action: action("duplicate"), keys: props.shortcut("duplicateLayers"), disabled: overLimit },
       { text: label("向下合并", "Merge down"), action: () => edit((doc) => mergeDown(doc, layer.id)), keys: props.shortcut("merge") },
       ...(layer.kind === "raster" ? [{ text: label("剪贴蒙版", "Clipping mask"), keys: props.shortcut("clipping"),
         checked: Boolean(layer.clippingMask), action: () => edit((doc) => toggleClippingMask(doc, layer.id), label("剪贴蒙版", "Clipping mask")) }] : []),
@@ -828,29 +890,30 @@ function LayersCard(props: PanelProps) {
         checked: layer.groupMode === "slot", action: () => edit((doc) => setGroupMode(doc, layer.id, layer.groupMode === "slot" ? "normal" : "slot"),
           label("切换装备槽", "Toggle equipment slot")) }] : []),
       ...(layer.kind !== "reference" ? [{ text: label("实时图层特效", "Live layer effects"), action: () => props.openFx(layer.id) }] : []),
-      { text: label("删除图层", "Delete layer"), action: () => edit((doc) => removeLayer(doc, layer.id)), disabled: doc.layers.length === 1 },
+      { text: label("删除图层", "Delete layer"), action: action("delete"), disabled: doc.layers.length === 1 },
       ...(layer.parentId ? [{ text: label("移到顶层", "Move to root"), action: () => edit((doc) => reorderLayer(doc, layer.id, { parentId: null })) }] : []),
     ];
   }
   const layerSort = usePointerSort("y", (from, { key, fraction }) => {
-    const layer = doc.layers.find(({ id }) => id === key);
-    if (!layer) return;
-    const sameLevel = (children.get(layer.parentId) ?? []).filter(({ id }) => id !== from);
-    const placement: LayerPlacement = layer.kind === "group" && fraction > 0.25 && fraction < 0.75
-      ? { parentId: layer.id } : { parentId: layer.parentId, index: sameLevel.indexOf(layer) + Number(fraction < 0.5) };
-    edit((doc) => reorderLayer(doc, from, placement));
+    const moving = selectedIds.includes(from) ? selectedIds : [from];
+    if (!selectedIds.includes(from)) selectLayer(from);
+    edit((doc) => dropLayers(doc, moving, key, fraction), label("移动图层顺序", "Reorder layers"));
   });
   function rows(parent: LayerId | null, depth: number): ReactNode[] {
     return [...(children.get(parent) ?? [])].reverse().flatMap((layer) => {
+      if (matches && !matches.has(layer.id)) return [];
       const index = doc.layers.indexOf(layer);
       const celId = doc.frames[frame].cels[layer.id];
       const pixels = celId ? doc.celStore.get(celId) : undefined;
       const visible = isLayerEffectivelyVisible(doc.layers, index);
       const renaming = props.renamingLayer === layer.id;
-      const row = <div key={layer.id} className={"layer-row" + (layer.id === selected.id ? " selected" : "")
-        + (visible ? "" : " hidden-layer") + (layerSort.active?.target === layer.id ? " layer-drop" : "")}
-        data-sort-key={layer.id} style={{ paddingInlineStart: 3 + depth * 10 }} onContextMenu={(event) => {
-          event.preventDefault(); selectLayer(layer.id); showMenu({ x: event.clientX, y: event.clientY }, layerMenu(layer));
+      const position = layerSort.active?.target === layer.id ? layerSort.active.fraction : undefined;
+      const drop = position == null ? "" : layer.kind === "group" && position > .25 && position < .75
+        ? " layer-drop" : position < .5 ? " layer-before" : " layer-after";
+      const row = <div key={layer.id} className={"layer-row" + (selectedIds.includes(layer.id) ? " selected" : "") + (layer.id === selected.id ? " current" : "")
+        + (visible ? "" : " hidden-layer") + drop}
+        data-sort-key={layer.id} data-selected={selectedIds.includes(layer.id)} style={{ paddingInlineStart: 3 + depth * 10 }} onContextMenu={(event) => {
+          event.preventDefault(); if (!selectedIds.includes(layer.id)) selectLayer(layer.id); showMenu({ x: event.clientX, y: event.clientY }, layerMenu(layer));
         }}>
         <IconButton icon={layer.visible ? Eye : EyeOff} title={(layer.visible ? label("隐藏 ", "Hide ") : label("显示 ", "Show ")) + layer.name}
           click={(event) => event.altKey ? solo(layer.id) : edit((doc) => updateLayer(doc, layer.id, { visible: !layer.visible }))} />
@@ -858,7 +921,8 @@ function LayersCard(props: PanelProps) {
           title={(layer.collapsed ? label("展开 ", "Expand ") : label("收起 ", "Collapse ")) + layer.name}
           click={() => edit((doc) => updateLayer(doc, layer.id, { collapsed: !layer.collapsed }))} />}
         <button type="button" className={renaming ? "layer-select renaming" : "layer-select"} aria-current={layer.id === selected.id} title={layer.name}
-          onPointerDown={(event) => layerSort.start(event, layer.id)} onClick={() => selectLayer(layer.id)} onDoubleClick={() => props.renameLayer(layer.id)}>
+          onPointerDown={(event) => { if (!filter) layerSort.start(event, layer.id); }}
+          onClick={(event) => selectLayer(layer.id, event.ctrlKey || event.metaKey, event.shiftKey, order)} onDoubleClick={() => props.renameLayer(layer.id)}>
           <span className="layer-thumb checker checker-slate">
             {layer.kind === "group" ? layer.groupMode === "slot" ? <Shirt size={14} /> : layer.collapsed ? <Folder size={14} /> : <FolderOpen size={14} />
               : layer.kind === "reference" ? <Image size={14} />
@@ -866,7 +930,7 @@ function LayersCard(props: PanelProps) {
                 : <Artwork width={doc.width} height={doc.height} pixels={pixels ?? null} maxSide={26} />}</span>
           {layer.clippingMask && <CornerDownRight className="layer-mark" size={12} aria-label={label("剪贴蒙版", "Clipping mask")} />}
           {!renaming && <span className="layer-name">{layer.name}</span>}</button>
-        {renaming && <LayerNameInput layer={layer} edit={edit} renameLayer={props.renameLayer} />}
+        {renaming && <LayerNameInput layer={layer} order={order} edit={edit} renameLayer={props.renameLayer} />}
         {Boolean(layer.liveFx?.length) && <IconButton icon={Sparkles} className="layer-mark"
           title={label("实时图层特效 · ", "Live effects · ") + layer.name} active={layer.liveFx!.some(({ enabled }) => enabled)}
           click={() => props.openFx(layer.id)} />}
@@ -875,23 +939,53 @@ function LayersCard(props: PanelProps) {
         <IconButton icon={layer.locked ? Lock : LockOpen} title={(layer.locked ? label("解锁 ", "Unlock ") : label("锁定 ", "Lock ")) + layer.name} active={layer.locked}
           click={() => edit((doc) => updateLayer(doc, layer.id, { locked: !layer.locked }))} />
       </div>;
-      return layer.kind === "group" && (!layer.collapsed || reveal.includes(layer)) ? [row, ...rows(layer.id, depth + 1)] : [row];
+      return layer.kind === "group" && (!layer.collapsed || matches || reveal.includes(layer)) ? [row, ...rows(layer.id, depth + 1)] : [row];
     });
   }
   const ref = selected.refImage;
-  return <section className="inspector-card">
+  return <section className="inspector-card layers-card">
     <header><h2><Layers />{label("图层", "Layers")}</h2><span className="spacer" />
+      <IconButton icon={Search} title={label("搜索图层", "Search layers")} active={search !== null}
+        click={() => setSearch(search === null ? "" : null)} />
+      <IconButton icon={Pin} className="layer-pin" title={label("固定图层面板", "Pin layers")} active={layout.pinned}
+        click={() => adjust({ pinned: !layout.pinned })} />
+      <IconButton icon={layout.maximize ? Minimize2 : Maximize2} title={layout.maximize ? label("还原图层面板", "Restore layers") : label("最大化图层面板", "Maximize layers")}
+        click={() => adjust({ maximize: !layout.maximize })} />
       <IconButton icon={Plus} title={[label("新建图层", "New layer"), props.shortcut("layer")].filter(Boolean).join(" · ")}
         disabled={overLimit} click={() => edit((doc) => addLayer(doc, label("新建图层", "New layer"), placement))} />
       <IconButton icon={Folder} title={label("新建图层组", "New layer group")} disabled={overLimit} click={() => edit((doc) => addGroup(doc, label("新建图层组", "New group"), placement))} />
       <IconButton icon={ImagePlus} title={label("导入参考图层", "Import reference layer")} disabled={overLimit} click={() => source.current?.click()} />
       <IconButton icon={Ellipsis} title={label("图层菜单", "Layer menu")} click={(event) => showMenu(event.currentTarget, [
         ...layerMenu(selected), null,
+        { text: label("固定图层面板", "Pin layers"), checked: layout.pinned, action: () => adjust({ pinned: !layout.pinned }) },
         { text: label("合并可见图层", "Merge visible layers"), action: () => edit((doc) => mergeVisible(doc, label("合并可见图层", "Merged layers"))) },
         { text: label("拼合图像", "Flatten image"), action: () => edit((doc) => flattenAll(doc, label("拼合图像", "Flattened image"))) },
       ])} /></header>
-    <div className="layer-list" data-sort-list onClickCapture={layerSort.guardClick}>{rows(null, 0)}</div>
-    <div className="layer-controls">
+    {search !== null && <div className="layer-search">
+      <input type="text" autoFocus aria-label={label("按名称搜索图层", "Find layer by name")} placeholder={label("搜索图层…", "Find layer…")}
+        value={search} onChange={(e) => setSearch(e.currentTarget.value)} onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Escape") setSearch(null);
+          const match = order.find((id) => doc.layers.some((node) => node.id === id && node.name.toLowerCase().includes(filter)));
+          if (e.key === "Enter" && match) { selectLayer(match); setSearch(null); }
+        }} />
+      <IconButton icon={X} title={label("清除搜索", "Clear search")} click={() => setSearch(null)} />
+    </div>}
+    {multi && <div className="layer-batch">
+      <span>{selectedIds.length} {label("层", "layers")}</span>
+      <IconButton icon={groupsOnly ? Ungroup : Group} title={groupsOnly ? label("解组", "Ungroup layers") : label("编组", "Group layers")}
+        click={() => layerAction(groupsOnly ? "ungroup" : "group")} />
+      <IconButton icon={Move} title={label("移动所选图层", "Move selected")} click={props.moveTool} />
+      <IconButton icon={Copy} title={label("复制所选图层", "Duplicate selected")} click={() => layerAction("duplicate")} />
+      <IconButton icon={roots.every((node) => node.visible) ? EyeOff : Eye} title={label("显示或隐藏所选图层", "Toggle selected visibility")} click={() => layerAction("visible")} />
+      <IconButton icon={roots.every((node) => node.locked) ? LockOpen : Lock} title={label("锁定或解锁所选图层", "Toggle selected locks")} click={() => layerAction("locked")} />
+      <IconButton icon={Trash2} title={label("删除所选图层", "Delete selected")} click={() => layerAction("delete")} />
+    </div>}
+    <div className="layer-list" ref={list} data-sort-list onClickCapture={layerSort.guardClick}>
+      {rows(null, 0)}
+      {matches?.size === 0 && <span className="empty-layers">{label("没有匹配的图层", "No matching layers")}</span>}
+    </div>
+    {!multi && <div className="layer-controls">
       <div className="layer-order"><span>{label("混合", "Blend")}</span>
         <VisualSelect size="xs" ariaLabel={label("图层混合模式", "Layer blend mode")} value={selected.blendMode}
           options={[
@@ -927,7 +1021,7 @@ function LayersCard(props: PanelProps) {
           <button type="button" className="pp-panel-btn" style={{ flex: 1 }} onClick={() => edit((doc) => placeReferenceLayer(doc, selected.id, "bottom"))}>{label("置底", "Send to bottom")}</button>
         </div>
       </details>}
-    </div>
+    </div>}
     <input type="file" ref={source} accept="image/png,image/jpeg" hidden onChange={(event) => {
       const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) props.importReference(file);
     }} />
@@ -936,7 +1030,9 @@ function LayersCard(props: PanelProps) {
 
 export function Inspector(props: PanelProps) {
   const { doc, frame, pixels, variant, blankPreview, valueCheck, themeChecker, tab, selectTab, locale } = props;
-  const [pickerCollapsed, setPickerCollapsed] = useState(false);
+  const { layout, adjust } = props;
+  const maximized = tab === "paint" && layout.maximize;
+  const pinned = layout.pinned || maximized;
   const [pickerTarget, setPickerTarget] = useState<ColorPickerTarget>("foreground");
   const [dollCollapsed, setDollCollapsed] = useState(false);
   const tabs = [
@@ -945,17 +1041,22 @@ export function Inspector(props: PanelProps) {
     { value: "tile" as const, label: t("inspector.tiles"), icon: <Grid2X2 size={12} /> },
     { value: "light" as const, label: t("inspector.lighting"), icon: <Sun size={12} /> },
   ];
-  return <aside className="inspector" aria-label={label("检查器", "Inspector")}>
-    <Preview frameCache={props.frameCache} doc={doc} frame={frame} pixels={pixels} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
+  return <aside className={"inspector" + (maximized ? " layers-maximized" : "")} aria-label={label("检查器", "Inspector")}>
+    <LayoutHandle size="width" title={label("调整侧栏宽度", "Resize sidebar")} layout={layout} adjust={adjust} />
+    <Preview layout={layout} adjust={adjust} frameCache={props.frameCache} doc={doc} frame={frame} pixels={pixels} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
     <SegmentedControl fullWidth size="sm" ariaLabel={label("检查器分页", "Inspector tabs")} value={tab} options={tabs} onChange={selectTab} />
-    <div className="inspector-content" role="tabpanel" id="inspector-panel">
+    <div className={"inspector-content" + (tab === "paint" && pinned ? " layers-pinned" : "")} role="tabpanel" id="inspector-panel">
       <div key={tab} className="inspector-pane">
       {tab === "paint" && <>
+        <div className="inspector-colors">
         {props.paintReady && <Suspense fallback={null}><LazyInlineColorPicker foreground={props.fg} background={props.bg} target={pickerTarget}
-          collapsed={pickerCollapsed} recentColors={props.recentColors} onCollapsedChange={setPickerCollapsed} onTargetChange={setPickerTarget}
+          collapsed={layout.hidePicker} recentColors={props.recentColors} onCollapsedChange={(hidePicker) => adjust({ hidePicker })} onTargetChange={setPickerTarget}
           onColorChange={(target, hex) => props.choose(hex, target === "background")} onAddRamp={props.addRamp}
           onOpenFullPicker={(target) => props.openColor(target === "background")} locale={locale} /></Suspense>}
-        <PaletteCard {...props} /><LayersCard {...props} />
+        <PaletteCard {...props} />
+        </div>
+        {pinned && !maximized && <LayoutHandle size="layers" layout={layout} adjust={adjust} title={label("调整图层面板高度", "Resize layers")} />}
+        <LayersCard {...props} />
       </>}
       <Suspense fallback={<p className="panel-loading" role="status">{label("正在加载…", "Loading…")}</p>}>
         {tab === "engine" && <>
