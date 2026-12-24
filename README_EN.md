@@ -204,6 +204,8 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 | | Cut / Copy / Paste / Select all / Deselect / Invert | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` / `Ctrl+D` / `Ctrl+Shift+I` |
 | | Undo / Redo / Nudge 1px (`+Shift` 8px) | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` / `Arrows` |
 | **Layers & Timeline** | New layer / Rename layer / Merge down / Clipping mask | `Ctrl+Shift+N` / `F2` / `Ctrl+M` / `Ctrl+Alt+G` |
+| | Toggle / Extend layer selection / Group / Ungroup / Duplicate | `Ctrl+Click` / `Shift+Click` / `Ctrl+G` / `Ctrl+Shift+G` / `Ctrl+J` |
+| | Move layers / Lock axis / Pick overlapping layer / Nudge | `N` / `Shift+Drag` / Right-click / Arrows (Shift for 8px) |
 | | New frame / Previous / Next frame / Motion path | `Alt+N` / `,` / `.` / `A` |
 | | Temporarily toggle onion skin | Hold `Shift+O` |
 | | Scrub / Loop a range / Edit a frame marker | Drag the timeline ruler / Shift-drag / Double-click |

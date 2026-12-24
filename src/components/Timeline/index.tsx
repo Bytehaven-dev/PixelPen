@@ -44,6 +44,7 @@ export type TimelineProps = {
   onionHoldKey: string;
   height?: number;
   onHeightChange?(height: number): void;
+  onFrameRange?(ids: string[]): void;
   /** Does not create a history command. A cell pick may update both indices at once. */
   onSelect(frameIndex: number, layerId?: LayerId): void;
   onPlayingChange(playing: boolean): void;
@@ -629,6 +630,10 @@ export function Timeline(props: TimelineProps) {
 
   const tagIndices = selectedFrames(frameIndex);
   const multiSelected = tagIndices.length > 1;
+  const rangeIds = useMemo(() => multiSelected ? tagIndices.flatMap((i) => doc.frames[i] ? [doc.frames[i].id] : []) : [],
+    [structure, matrix, selectedFrameSet, cellSelection, multiSelected]);
+  useLayoutEffect(() => { props.onFrameRange?.(rangeIds); }, [rangeIds, props.onFrameRange]);
+  useLayoutEffect(() => () => props.onFrameRange?.([]), [props.onFrameRange]);
   const contiguousSelected = isContiguousFrames(tagIndices);
   const activeLayerObj = doc.layers.find(({ id }) => id === activeLayerId);
   const canBatchTween = contiguousSelected && activeLayerObj?.kind === "raster" && !activeLayerObj.locked;

@@ -180,11 +180,13 @@ export function duplicateLayer(doc: PixelDocument, layerId: LayerId): PixelDocum
   if (doc.layers.length + originals.length > MAX_LAYERS) throw new RangeError("工程图层数已达上限。");
 
   const referenced = referencedCelIds(doc);
-  const sourceIds = new Set(originals.filter((node) => node.kind === "raster").map((node) => node.id));
+  const sourceIds = new Set(originals.filter((node) => node.kind === "raster" || node.kind === "tilemap").map((node) => node.id));
+  const tileIds = new Set(originals.filter((node) => node.kind === "tilemap").map((node) => node.id));
+  const maps = new Set<string>();
   const celIds = new Set<string>();
   for (const frame of doc.frames) {
     for (const id of sourceIds) {
-      if (Object.hasOwn(frame.cels, id)) celIds.add(frame.cels[id]);
+      if (Object.hasOwn(frame.cels, id)) (tileIds.has(id) ? maps : celIds).add(frame.cels[id]);
     }
   }
   if (referenced.length + celIds.size > MAX_UNIQUE_CEL_PIXELS / (doc.width * doc.height)) {
@@ -192,9 +194,16 @@ export function duplicateLayer(doc: PixelDocument, layerId: LayerId): PixelDocum
   }
 
   const nextLayerId = idAllocator("lyr", doc.layers.map((node) => node.id));
-  const nextCelId = idAllocator("cel", [...doc.celStore.keys(), ...referenced]);
+  const nextCelId = idAllocator("cel", [...doc.celStore.keys(), ...referenced, ...(doc.tilemapStore?.keys() ?? [])]);
   const remapLayers = new Map(originals.map(({ id }) => [id, nextLayerId()]));
   const remapCels = new Map([...celIds].map((id) => [id, nextCelId()]));
+  const remapMaps = new Map([...maps].map((id) => [id, nextCelId()]));
+  const tilemapStore = new Map(doc.tilemapStore);
+  for (const [original, copy] of remapMaps) {
+    const grid = tilemapStore.get(original);
+    if (!grid) throw new RangeError("瓦片图层数据缺失。");
+    tilemapStore.set(copy, grid.slice());
+  }
   const copies = originals.map((original): Layer => ({
     ...original,
     id: remapLayers.get(original.id)!,
@@ -214,11 +223,12 @@ export function duplicateLayer(doc: PixelDocument, layerId: LayerId): PixelDocum
   const frames = doc.frames.map((frame) => {
     const cels = { ...frame.cels };
     for (const id of sourceIds) {
-      if (Object.hasOwn(frame.cels, id)) cels[remapLayers.get(id)!] = remapCels.get(frame.cels[id])!;
+      if (Object.hasOwn(frame.cels, id)) cels[remapLayers.get(id)!] = (tileIds.has(id) ? remapMaps : remapCels).get(frame.cels[id])!;
     }
     return { ...frame, cels };
   });
-  return { ...doc, layers: selectVisibleSlotChild(layers, copies[0]), activeLayer: layers.indexOf(copies[0]), frames, celStore };
+  return { ...doc, layers: selectVisibleSlotChild(layers, copies[0]), activeLayer: layers.indexOf(copies[0]), frames, celStore,
+    ...(maps.size ? { tilemapStore } : {}) };
 }
 
 export function removeFrameCels(

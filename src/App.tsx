@@ -17,7 +17,12 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { Drawing, usePbrPixels } from "./Drawing";
 import type { BrushSettings, FloatingEdit, PaintTarget, StrokeDraft, ViewActions } from "./Drawing";
+import { applyLayerAction, layerOrder, pickLayers } from "./core/layers/multi";
+import type { LayerAction, LayerSelection } from "./core/layers/multi";
+import { defaultMove, hitLayers, movableLayers, movePixels } from "./core/layers/move";
+import type { MoveOptions } from "./core/layers/move";
 import { Inspector, ToolControls, ToolRail } from "./Panels";
+import { layoutMenu, useWorkspaceLayout } from "./components/WorkspaceLayout";
 import type { InspectorTab } from "./Panels";
 import type { OneOffExport, SelectionOperation } from "./Dialogs";
 import { applyRasterFilter } from "./core/fx/rasterJob";
@@ -56,7 +61,7 @@ import { compositeFrame, prepareStrokeComposite } from "./core/compositor";
 import type { StrokeComposite, StrokeCompositor } from "./core/compositor";
 import { defaultMetadata, defaultTileConfig, getMaterialMaps, materialMapsFromNormalMap, MAX_CUSTOM_BRUSHES, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, PROJECT_FORMAT, PROJECT_VERSION, referencedCelIds } from "./core/types";
 import type { ExportProfile, GameMetadata, LayerId, MaterialChannel, PixelDocument, Pixels, Point, ProjectManifest, Rect, SelectionMask } from "./core/types";
-import { addLayer, addGroup, duplicateLayer, mergeDown, mergeVisible, flattenAll, removeLayer, updateLayer, updateReferenceLayer, addReferenceLayer,
+import { addLayer, addGroup, mergeDown, mergeVisible, flattenAll, updateLayer, updateReferenceLayer, addReferenceLayer,
   isLayerEffectivelyLocked, isLayerEffectivelyVisible, toggleClippingMask, toggleSolo } from "./core/layers";
 import type { LayerSolo } from "./core/layers";
 import { newRasterLayer } from "./core/layers/edit";
@@ -157,6 +162,7 @@ type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" 
 
 type EditorView = {
   renamingLayer?: LayerId | null;
+  layerSelection?: LayerSelection;
   inspector: InspectorTab; tile: TileLightView; symmetry: SymmetryOptions; guides: GuidesState; grid: boolean; dark: boolean | null;
   frameDiff: boolean;
   pbr: PbrLightingView | null; tiles: TilemapPaletteView; motion: MotionTracking;
@@ -184,6 +190,7 @@ const hints: Partial<Record<Tool, readonly [string, string]>> = {
   lasso: ["Shift 添加 · Alt 减去 · Shift+Alt 交集", "Shift add · Alt subtract · Shift+Alt intersect"],
   shade: ["左键提亮 · 右键压暗", "Left lighten · Right darken"],
   metadata: ["拖动标注 · 引擎检查器可精确编辑", "Drag annotations · Edit precisely in Engine inspector"],
+  move: ["拖动移动图层 · Shift 锁轴 · 右键选层 · 方向键微调", "Drag to move · Shift locks axis · Right-click to pick · Arrows nudge"],
   hand: ["拖动平移 · 0 适应窗口", "Drag to pan · 0 to fit view"],
   select: ["拖动选区像素 · Ctrl+T 自由变换", "Drag selection · Ctrl+T free transform"],
 };
@@ -428,6 +435,12 @@ export function App() {
     Object.fromEntries(state.tabs.map(({ id, doc }) => [id, initialView(doc)])),
   );
   const [tool, setTool] = useState<Tool>("pencil");
+  const [move, setMove] = useState<MoveOptions>(defaultMove);
+  const [frameRange, setFrameRange] = useState<string[]>([]);
+  const updateFrameRange = useCallback((ids: string[]) => {
+    setFrameRange(ids);
+    if (ids.length < 2) setMove((old) => old.scope === "selected" ? { ...old, scope: "current" } : old);
+  }, []);
   const [brush, setBrush] = useState(initialBrush);
   const [fg, setFg] = useState("#26232F");
   const [bg, setBg] = useState("#F4E5C7");
@@ -441,7 +454,9 @@ export function App() {
   const [windowFocused, setWindowFocused] = useState(true);
   const [windowMaximized, setWindowMaximized] = useState(false);
   const [windowFullscreen, setWindowFullscreen] = useState(false);
-  const [timelineHeight, setTimelineHeight] = useState(window.innerHeight < 690 ? 143 : 171);
+  const layoutControls = useWorkspaceLayout();
+  const { layout, adjust } = layoutControls;
+  const timelineHeight = layout.timeline;
   const cursorStatus = useRef<(point: Point | null) => void>(null);
   const updateHover = useCallback((point: Point | null) => {
     cursorStatus.current?.(point);
@@ -449,7 +464,7 @@ export function App() {
   const [draft, setDraft] = useState<StrokeDraft | null>(null);
   const committedStroke = useRef<FrameStroke | null>(null);
   const precedingPreview = useRef<StrokePreview | null>(null);
-  const [tileDraft, setTileDraft] = useState<PixelDocument | null>(null);
+  const [documentDraft, setDocumentDraft] = useState<PixelDocument | null>(null);
   const [floating, setFloating] = useState<FloatingEdit | null>(null);
   const floatRef = useRef<FloatingEdit | null>(null);
   const [opacityDraft, setOpacityDraft] = useState<{ id: LayerId; opacity: number } | null>(null);
@@ -504,6 +519,8 @@ export function App() {
   const canvasChecker = editor?.dark == null ? settings.themeChecker : editor.dark ? "dark" : "light";
   const compared = comparingSlot !== null ? active?.historySnapshots[comparingSlot] : null;
   const selection = active?.selection ?? null;
+  const primaryId = doc?.layers[layer]?.id ?? "";
+  const picked = editor?.layerSelection?.ids.includes(primaryId) ? editor.layerSelection : { ids: [primaryId], anchor: primaryId };
   const variant = doc?.paletteVariants.some(({ id }) => id === editor?.variant) ? editor.variant : null;
   const title = active?.path ? stem(active.path) : doc?.name ?? "PixelPen";
   const currentSync = sync[tabId];
@@ -623,6 +640,10 @@ export function App() {
     const old = tab(id);
     if (!old) return;
     const differentDimensions = old.doc.width !== next.width || old.doc.height !== next.height;
+    if (old.doc.layers !== next.layers && (old.doc.layers.length !== next.layers.length ||
+      old.doc.layers.some((node) => !next.layers.some((other) => node.id === other.id)))) {
+      patchEditor({ layerSelection: undefined }, id);
+    }
     updateWorkspace((state) => markDirty(state, id, { doc: next, history, activeFrame: next.activeFrame, activeLayer: next.activeLayer,
       selection: differentDimensions ? null : old.selection }));
     const changed = tab(id);
@@ -693,12 +714,77 @@ export function App() {
       settle();
       setPlaying(false);
     }
+    if (layerId !== undefined) patchEditor({ layerSelection: undefined }, id);
     patchTab(id, (item) => {
       const activeFrame = clamp(index, 0, item.doc.frames.length - 1);
       const target = layerId ? item.doc.layers.findIndex(({ id }) => id === layerId) : -1;
       const activeLayer = target >= 0 ? target : item.activeLayer;
       return activeFrame === item.activeFrame && activeLayer === item.activeLayer ? item : { ...item, activeFrame, activeLayer };
     });
+  }
+
+  function selectLayer(id: LayerId, toggle = false, range = false, order?: LayerId[]) {
+    if (!doc) return;
+    const next = pickLayers(order ?? layerOrder(doc.layers).map((node) => node.id), picked, id, toggle, range);
+    changeCell(frame, next.ids.includes(id) ? id : next.ids.at(-1)!);
+    patchEditor({ layerSelection: next });
+  }
+
+  function layerAction(action: LayerAction, ids = picked.ids) {
+    if (!doc) return;
+    settle();
+    setPlaying(false);
+    const titles = {
+      group: label("编组", "Group layers"), ungroup: label("解组", "Ungroup layers"),
+      duplicate: label("复制图层", "Duplicate layers"), delete: label("删除图层", "Delete layers"),
+      locked: label("切换图层锁定", "Toggle layer locks"), visible: label("切换图层可见性", "Toggle visibility"),
+    };
+    let changed: LayerSelection | undefined;
+    const ok = editDocument((base) => {
+      const result = applyLayerAction(base, ids, action, label("图层组", "Group"));
+      changed = { ids: result.ids, anchor: result.doc.layers[result.doc.activeLayer].id };
+      return result.doc;
+    }, tabId, titles[action]);
+    if (ok && changed) patchEditor({ layerSelection: changed });
+  }
+
+  function beginLayerMove(point: Point, menu: Point | null, toggle: boolean) {
+    if (!doc) return;
+    if (editor?.pbr && editor.pbr.channel !== "diffuse") {
+      tell(label("请先切换到基础色通道。", "Switch to the diffuse channel first.")); return;
+    }
+    const hits = hitLayers(doc, point);
+    if (menu) {
+      if (hits.length) showMenu(menu, hits.map((node) => ({
+        text: node.name, checked: picked.ids.includes(node.id), action: () => selectLayer(node.id, toggle),
+      })));
+      else tell(label("此处没有可移动的图层", "No movable layer here"));
+      return;
+    }
+    if (toggle) {
+      if (hits.length) selectLayer(hits[0].id, true);
+      return;
+    }
+    let ids = picked.ids;
+    if (move.auto) {
+      if (!hits.length) return;
+      if (!movableLayers(doc, ids).includes(hits[0].id)) {
+        ids = [hits[0].id];
+        selectLayer(ids[0]);
+      }
+    }
+    return ids;
+  }
+
+  function commitLayerMove(ids: LayerId[], delta: Point) {
+    if (!doc || (!delta.x && !delta.y)) return;
+    const moveFrames = move.scope === "all" ? doc.frames.map((frame) => frame.id)
+      : move.scope === "selected" && frameRange.length ? frameRange : [doc.frames[frame].id];
+    if (editor?.pbr && editor.pbr.channel !== "diffuse" || !movableLayers(doc, ids).length) {
+      tell(label("请选择可移动的栅格图层。", "Select a movable raster layer.")); return;
+    }
+    setPlaying(false);
+    editDocument((base) => movePixels(base, ids, moveFrames, delta), tabId, label("移动图层", "Move layers"));
   }
 
   function renameLayer(id: LayerId | null) {
@@ -752,7 +838,9 @@ export function App() {
     setPlaying(false);
     updateHover(null);
     setDraft(null);
-    setTileDraft(null);
+    setDocumentDraft(null);
+    setFrameRange([]);
+    setMove((old) => old.scope === "current" ? old : { ...old, scope: "current" });
     setOpacityDraft(null);
     setReferenceDraft(null);
     setHistoryAnchor(null);
@@ -825,7 +913,7 @@ export function App() {
     function rememberComposite(next: PixelDocument) {
       const cache = preparedStroke;
       if (!cache || cache.doc !== before || cache.layerId !== layerId || cache.doc.frames[cache.frame].id !== frameId
-        || tileDraft || opacityDraft || referenceDraft) return;
+        || documentDraft || opacityDraft || referenceDraft) return;
       const previous = precedingPreview.current?.cache === cache && precedingPreview.current.target === target
         ? precedingPreview.current : null;
       // A shape can shrink after the last preview, so a final patch relative to the base
@@ -1758,7 +1846,7 @@ export function App() {
     if (!rawDoc) return { pixels: blank, diffuse: blank };
     const frameId = rawDoc.frames[frame].id;
     const overlay = visual && visual.target.layerId !== null && visual.target.frameId === frameId ? visual : null;
-    if (!tileDraft && !opacityDraft && !referenceDraft) {
+    if (!documentDraft && !opacityDraft && !referenceDraft) {
       if (!overlay) return { pixels: baseVisual, diffuse: basePixels, patch: preparedStroke?.patch };
       if (preparedStroke && overlay.target.layerId === preparedStroke.layerId) {
         const previous = precedingPreview.current?.cache === preparedStroke && precedingPreview.current.target === overlay.target
@@ -1772,7 +1860,7 @@ export function App() {
           patch: { previous: (previous?.visual ?? previous?.diffuse)?.pixels ?? baseVisual, regions: (withRefs ?? diffuse).regions } };
       }
     }
-    let renderingDoc = tileDraft ?? rawDoc;
+    let renderingDoc = documentDraft ?? rawDoc;
     if (opacityDraft) renderingDoc = { ...renderingDoc, layers: rawDoc.layers.map((layer) => layer.id === opacityDraft.id
       ? { ...layer, opacity: opacityDraft.opacity } : layer) };
     if (overlay?.target.celId) {
@@ -1782,12 +1870,12 @@ export function App() {
     }
     const staged = overlay && !overlay.target.celId ? { layerId: overlay.target.layerId!, pixels: overlay.pixels, frameIndex: frame } : undefined;
     const options = { variantId: variant, draft: staged };
-    const diffuse = overlay || tileDraft || opacityDraft ? compositeFrame(renderingDoc, frame, { ...options, forExport: true }) : basePixels;
+    const diffuse = overlay || documentDraft || opacityDraft ? compositeFrame(renderingDoc, frame, { ...options, forExport: true }) : basePixels;
     const withReferenceDraft = referenceDraft && refImages?.size
       ? updateReferenceLayer(renderingDoc, referenceDraft.id, { x: referenceDraft.x, y: referenceDraft.y }) : renderingDoc;
     const pixels = refImages?.size ? compositeFrame(withReferenceDraft, frame, { ...options, referenceImages: refImages }) : diffuse;
     return { pixels, diffuse };
-  }, [rawDoc, frame, variant, blank, visual?.target, visual?.pixels, visual?.dirty, visual?.previous, tileDraft, opacityDraft,
+  }, [rawDoc, frame, variant, blank, visual?.target, visual?.pixels, visual?.dirty, visual?.previous, documentDraft, opacityDraft,
     referenceDraft, refImages, basePixels, baseVisual, preparedStroke]);
   useLayoutEffect(() => {
     precedingPreview.current = rendered.preview ?? null;
@@ -2351,6 +2439,7 @@ export function App() {
   function cancelInteraction() {
     if (view.current?.cancel()) return;
     if (floatRef.current) setFloat(null);
+    else if (picked.ids.length > 1) patchEditor({ layerSelection: undefined });
     else if (selection) setSelection(null);
     else if (tool === "stamp") pickTool("pencil");
     else setPlaying(false);
@@ -2359,7 +2448,7 @@ export function App() {
   const keys: ShortcutActions = {
     blocked: () => Boolean(menu || modal || macro || historyAnchor || paletteOpen || nativeDialogRef.current || splashOpen || tourOpen),
     available: (id) => !id.startsWith("tile") || id === "tileGrid" || doc?.layers[layer].kind === "tilemap",
-    floating: () => Boolean(floatRef.current),
+    floating: () => Boolean(floatRef.current), moving: () => tool === "move" && !!doc,
     selectTool: (next) => {
       if (next === toolFamily(next) && next === toolFamily(tool)) {
         const modes = familyModes(next).filter((id) => id !== "stamp" || stamp);
@@ -2370,6 +2459,7 @@ export function App() {
     nudge: (x, y) => {
       const edit = floatRef.current;
       if (edit) setFloat({ ...edit, image: translateFloating(edit.image, x, y) });
+      else if (tool === "move") commitLayerMove(picked.ids, { x, y });
     },
     new: () => showModal({ kind: "new" }), open: () => requestOpen(),
     save: () => { if (active) void saveDocument(active.id); }, saveAs: () => { if (active) void saveDocument(active.id, true); },
@@ -2379,6 +2469,8 @@ export function App() {
     invert: () => { if (doc) { dropFloat(); setSelection(invertSelection(tab()?.selection ?? null, doc.width, doc.height)); } },
     transform: () => transform("start"), cut: () => copy(true), copy: () => copy(false), paste, clear: () => clearPixels(),
     undo: () => historyStep(false), redo: () => historyStep(true), layer: () => appendLayer(),
+    groupLayers: () => layerAction("group"), ungroupLayers: () => layerAction("ungroup"),
+    duplicateLayers: () => layerAction("duplicate"),
     renameLayer: () => { if (doc) renameLayer(doc.layers[layer].id); },
     merge: () => { settle(); editDocument(mergeDown); }, frame: newFrame,
     actual: () => view.current?.scale(1), fit: () => view.current?.fit(),
@@ -2468,8 +2560,10 @@ export function App() {
       { text: label("新建图层", "New layer"), icon: Plus, action: keys.layer, keys: shortcut("layer"), disabled: noDoc },
       { text: label("新建图层组", "New group"), icon: Folder, action: () => appendLayer(true), disabled: noDoc },
       { text: label("重命名图层", "Rename layer"), icon: Tag, action: keys.renameLayer, keys: shortcut("renameLayer"), disabled: noDoc },
-      { text: label("复制图层", "Duplicate layer"), icon: Copy, action: () => { if (selectedLayer) editDocument((doc) => duplicateLayer(doc, selectedLayer.id)); }, disabled: noDoc },
-      { text: label("删除图层", "Delete layer"), icon: Trash2, action: () => { if (selectedLayer) editDocument((doc) => removeLayer(doc, selectedLayer.id)); },
+      { text: label("编组", "Group layers"), icon: Folder, action: keys.groupLayers, keys: shortcut("groupLayers"), disabled: noDoc },
+      { text: label("解组", "Ungroup layers"), icon: FolderOpen, action: keys.ungroupLayers, keys: shortcut("ungroupLayers"), disabled: selectedLayer?.kind !== "group" },
+      { text: label("复制图层", "Duplicate layer"), icon: Copy, action: keys.duplicateLayers, keys: shortcut("duplicateLayers"), disabled: noDoc },
+      { text: label("删除图层", "Delete layer"), icon: Trash2, action: () => layerAction("delete"),
         disabled: (doc?.layers.length ?? 0) < 2 }, null,
       { text: label("剪贴蒙版", "Clipping mask"), icon: CornerDownRight, action: keys.clipping, keys: shortcut("clipping"),
         checked: Boolean(selectedLayer?.clippingMask), disabled: selectedLayer?.kind !== "raster" },
@@ -2504,6 +2598,8 @@ export function App() {
       { text: label("音频轨", "Audio track"), icon: Music, action: showAudioTrack, disabled: noDoc },
     ]],
     [label("视图", "View"), [
+      { text: label("工作区布局", "Workspace layout"), icon: Columns2,
+        children: layoutMenu(layoutControls, (inspector) => { setFocus(false); if (doc) patchEditor({ inspector }); }) }, null,
       { text: label("适应窗口", "Fit view"), icon: Focus, action: keys.fit, keys: shortcut("fit"), disabled: noDoc },
       { text: label("实际像素 100%", "Actual pixels 100%"), icon: Maximize2, action: keys.actual, keys: shortcut("actual"), disabled: noDoc },
       { text: label("像素网格", "Pixel grid"), icon: Grid3X3, action: keys.grid, keys: shortcut("grid"), checked: editor?.grid ?? false, disabled: noDoc },
@@ -2885,7 +2981,7 @@ export function App() {
 
   const toolPaletteIcons: Record<string, LucideIcon> = {
     pencil: Pencil, eraser: Eraser, dither: Grip, shade: Blend, fill: PaintBucket, picker: Pipette,
-    line: Slash, rect: Square, ellipse: Circle, select: Scan, lasso: Lasso, wand: WandSparkles, hand: Hand, metadata: Crosshair,
+    line: Slash, rect: Square, ellipse: Circle, select: Scan, lasso: Lasso, wand: WandSparkles, move: Move, hand: Hand, metadata: Crosshair,
   };
   const paletteItems: UiCommandPaletteItem[] = useMemo(() => {
     if (!paletteOpen) return [];
@@ -2944,7 +3040,7 @@ export function App() {
     + (runtime && platform === "macos" ? " is-macos" : "");
 
   return <>
-    <div className={shellClassName} inert={nativeDialog} aria-busy={nativeDialog} data-checker={settings.themeChecker}>
+    <div className={shellClassName} style={layoutControls.style} inert={nativeDialog} aria-busy={nativeDialog} data-checker={settings.themeChecker}>
       <TitleBar
         runtime={runtime}
         platform={platform}
@@ -3142,9 +3238,10 @@ export function App() {
                 frameDiff={frameDiffData?.overlay ?? null}
                 tile={editor.tile} frameCache={frameCache} onion={editor.onionEnabled !== onionHeld ? editor.onion : null}
                 playing={playing} selection={selection} floating={floating} onPause={() => setPlaying(false)}
+                move={move} onBeginMove={beginLayerMove} onMove={commitLayerMove} onMoveError={fail}
                 onColor={pickColor} onHover={updateHover} onSelect={setSelection} onDraft={setDraft}
                 onPaint={(target, pixels, dirty, color) => commitPaint(target, pixels, tabId, dirty, color)}
-                stamp={stamp} tiles={editor.tiles} onTiles={(tiles) => patchEditor({ tiles })} onTileDraft={setTileDraft}
+                stamp={stamp} tiles={editor.tiles} onTiles={(tiles) => patchEditor({ tiles })} onDocumentDraft={setDocumentDraft}
                 onTilePaint={(next) => editDocument(() => next, tabId, label("绘制瓦片", "Paint tiles"))} onText={placeText} onError={fail}
                 onBeginFloat={beginFloat} onFloat={setFloat} onDropFloat={dropFloat}
                 onReferencePreview={setReferenceDraft} onReferenceMove={(id, x, y) => editDocument((doc) => updateReferenceLayer(doc, id, { x, y }))}
@@ -3179,7 +3276,7 @@ export function App() {
               </>}
               </PanelBoundary>
               </div>
-              <ToolControls tool={tool} brush={brush} changeBrush={patchBrush} customPattern={() => showModal({ kind: "dither" })}
+              <ToolControls tool={tool} move={move} setMove={setMove} moveCount={picked.ids.length} frameCount={frameRange.length} brush={brush} changeBrush={patchBrush} customPattern={() => showModal({ kind: "dither" })}
                 editRamp={() => showModal({ kind: "ramp" })} selection={selection} floating={Boolean(floating)} transform={transform}
                 onTool={pickTool} onManageBrushes={() => showModal({ kind: "brushes" })} onCaptureBrush={captureStamp}
                 onText={() => showModal({ kind: "pixelText" })} hasStamp={Boolean(stamp)} shortcut={shortcut}
@@ -3198,7 +3295,7 @@ export function App() {
               <Suspense fallback={<div className="timeline-placeholder" style={{ height: timelineHeight }} />}>
               {paintReady ? <LazyTimeline key={"timeline-" + tabId} doc={doc} frameIndex={frame} activeLayerId={doc.layers[layer].id}
               playing={playing} selectedTagId={editor.timelineTag} onionEnabled={editor.onionEnabled !== onionHeld} onionSettings={editor.onion} onionHoldKey={shortcut("holdOnion")} projectPath={active.path}
-              onSelect={changeCell} onDocumentChange={(next, title) => { settle(); setPlaying(false); editDocument(() => next, tabId, title); }}
+              onFrameRange={updateFrameRange} onSelect={changeCell} onDocumentChange={(next, title) => { settle(); setPlaying(false); editDocument(() => next, tabId, title); }}
               onPlayingChange={(value) => { settle(); setPlaying(value); }}
               onSelectedTagChange={(timelineTag) => patchEditor({ timelineTag, previewLoop: undefined })}
               loop={previewLoop} onLoopChange={previewLoop => patchEditor({ previewLoop })}
@@ -3207,7 +3304,7 @@ export function App() {
               dropped={droppedFrames}
               onOnionChange={(onionEnabled, onion) => patchEditor({ onionEnabled: onionEnabled !== onionHeld, onion })}
               renderThumbnail={(index) => <FrameThumbnail doc={rawDoc!} index={index} variantId={variant}
-                source={thumbnailSource} />} height={timelineHeight} onHeightChange={setTimelineHeight} />
+                source={thumbnailSource} />} height={timelineHeight} onHeightChange={(timeline) => adjust({ timeline })} />
                 : <div className="timeline-placeholder" style={{ height: timelineHeight }} />}
               </Suspense>
               </PanelBoundary>
@@ -3218,7 +3315,7 @@ export function App() {
           </div>}
         </main>
         {!focus && doc && editor && active && <PanelBoundary key={"inspector-" + tabId} name={label("属性", "Inspector")} onError={() => setPlaying(false)}>
-          <Inspector key={tabId} doc={doc} frame={frame} layer={layer} pixels={rendered.diffuse}
+          <Inspector key={tabId} layout={layout} adjust={adjust} moveTool={() => pickTool("move")} doc={doc} frame={frame} layer={layer} pixels={rendered.diffuse}
           blankPreview={rendered.diffuse === blank} frameCache={frameCache}
           valueCheck={active.valueCheck} themeChecker={settings.themeChecker} shortcut={shortcut}
           locale={settings.locale} paintReady={paintReady} recentColors={recentColors}
@@ -3240,7 +3337,8 @@ export function App() {
           selectTab={(inspector) => {
             patchEditor({ inspector });
             if (inspector === "light" && !editor.pbr) void openLighting().catch(fail);
-          }} edit={(apply, title) => editDocument(apply, tabId, title)} error={fail} selectLayer={(id) => changeCell(frame, id)}
+          }} edit={(apply, title) => editDocument(apply, tabId, title)} error={fail} selectLayer={selectLayer}
+          selectedIds={picked.ids} layerAction={layerAction}
           setVariant={(variant) => patchEditor({ variant })} setLiveRecolor={(liveRecolor) => patchEditor({ liveRecolor })}
           choose={pickColor} editColor={(index) => showModal({ kind: "color", target: index })} selectColor={selectColor}
           editVariant={(id) => showModal({ kind: "variant", id })} renamingLayer={editor.renamingLayer} renameLayer={renameLayer}
