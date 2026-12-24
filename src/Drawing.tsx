@@ -98,6 +98,7 @@ type Props = {
   tool: Tool; fg: string; bg: string; brush: BrushSettings; grid: boolean; checker: ThemeChecker; space: boolean;
   symmetry: SymmetryOptions; onSymmetry: (next: SymmetryOptions) => void;
   tile: TileLightView;
+  frameCache?: import("./core/frameCache").FrameCache | null;
   onion: OnionSettings | null; playing: boolean; selection: SelectionMask; floating: FloatingEdit | null;
   overlay: Pick<MetadataOverlayProps, "visible" | "mode" | "name" | "hold" | "hiddenIds" | "selectedId"
     | "onMetadataChange" | "onSelectAnnotation" | "projectPath" | "motionPath" | "playheadMs">;
@@ -260,8 +261,8 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     return layout ? createAutoTileGuide(layout, tileConfig.gridW, tileConfig.gridH) : null;
   }, [width, height, tileConfig, tile.showGuide]);
   const onion = useMemo(() => props.onion && !playing && !materialEditing && !lighting
-    ? onionArt(doc, props.frame, props.onion, { variantId: props.variantId }) : [],
-  [doc, props.frame, props.onion, props.variantId, playing, materialEditing, lighting]);
+    ? onionArt(doc, props.frame, props.onion, { variantId: props.variantId }, props.frameCache) : [],
+  [doc, props.frame, props.onion, props.variantId, props.frameCache, playing, materialEditing, lighting]);
 
   useLayoutEffect(() => {
     const element = pane.current!;
@@ -912,7 +913,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     width: floatBox.w * zoom, height: floatBox.h * zoom } : undefined;
   const clippedFloat = floatBox && outsideArtwork(floatBox, width, height, zoom);
   const onionCanvases = (layer: "below" | "above") => onion.filter((frame) => frame.placement === layer).map((frame) =>
-    <Artwork key={frame.frameIndex} pixels={frame.pixels} width={width} height={height}
+    <Artwork key={frame.side + frame.distance} pixels={frame.pixels} width={width} height={height}
       tint={frame.tint} style={{ opacity: frame.opacity }} />);
   const center = { x: (symmetry.center?.x ?? (width - 1) / 2) + 0.5, y: (symmetry.center?.y ?? (height - 1) / 2) + 0.5 };
   const radial = symmetry.mode === "radial" ? Array.from({ length: symmetry.segments ?? 4 }, (_, i) => {

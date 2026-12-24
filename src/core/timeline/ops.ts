@@ -268,6 +268,16 @@ export function reverseFrameSelection(doc: PixelDocument, indices: readonly numb
   return reorderFrames(doc, order);
 }
 
+export function setFrameMarker(doc: PixelDocument, index: number, value?: string): PixelDocument {
+  const marker = value?.trim();
+  const target = doc.frames[index];
+  if (!target || marker === target.marker || (marker && marker.length > 160)) return doc;
+  const frames = doc.frames.slice();
+  const { marker: _previous, ...frame } = target;
+  frames[index] = marker === undefined ? frame : { ...frame, marker };
+  return { ...doc, frames };
+}
+
 export function setFrameDurations(doc: PixelDocument, indices: readonly number[], durationMs: number): PixelDocument {
   if (!Number.isFinite(durationMs)) return doc;
   const value = normalizeDurationMs(durationMs);

@@ -51,7 +51,7 @@ import { createWorkspace, openTab, closeTab, switchTab, reorderTab, uniqueDocume
 import type { DocTab, SplitView, WorkspaceState } from "./core/workspace";
 import { applyCommand, captureCelPatch } from "./core/history";
 import type { DocPatch, DocPatchCommand, HistorySnapshotSlot } from "./core/history";
-import { createFrameCache } from "./core/frameCache";
+import { createFrameCache, createFramePool } from "./core/frameCache";
 import { compositeFrame, prepareStrokeComposite } from "./core/compositor";
 import type { StrokeComposite, StrokeCompositor } from "./core/compositor";
 import { defaultMetadata, defaultTileConfig, getMaterialMaps, materialMapsFromNormalMap, MAX_CUSTOM_BRUSHES, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, PROJECT_FORMAT, PROJECT_VERSION, referencedCelIds } from "./core/types";
@@ -69,7 +69,8 @@ import { upsertPaletteVariant } from "./core/palette/swap";
 import { DEFAULT_ONION_SETTINGS } from "./core/timeline/onion";
 import type { OnionSettings } from "./core/timeline/onion";
 import { computeFrameDiff } from "./core/timeline/frameDiff";
-import { createPlaybackPlan, startPlayback } from "./core/timeline/playback";
+import type { PreviewLoop } from "./core/timeline/playback";
+import { createPlaybackPlan, nextPlaybackFrames, resolvePreviewLoop, startPlayback } from "./core/timeline/playback";
 import { alignFramesToGround, insertFrame } from "./core/timeline/ops";
 import { setSlice9, transformMetadata } from "./core/metadata";
 import type { MetadataTransform } from "./core/metadata";
@@ -150,17 +151,18 @@ type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" 
   | { kind: "motionPreview"; preview: MotionPreview }
   | { kind: "color"; target: "fg" | "bg" | number }
   | { kind: "operation"; operation: OperationKind }
-  | { kind: "rename"; layerId: LayerId }
   | { kind: "variant"; id?: string }
   | { kind: "confirm"; name: string; resolve: (answer: Answer) => void }
   | { kind: "recovery"; snapshots: RecoverySnapshot[] };
 
 type EditorView = {
+  renamingLayer?: LayerId | null;
   inspector: InspectorTab; tile: TileLightView; symmetry: SymmetryOptions; guides: GuidesState; grid: boolean; dark: boolean | null;
   frameDiff: boolean;
   pbr: PbrLightingView | null; tiles: TilemapPaletteView; motion: MotionTracking;
   variant: string | null; liveRecolor: boolean; solo: LayerSolo | null;
   annotation: AnnotationMode; annotationName: string; hold: boolean; annotationsVisible: boolean;
+  previewLoop?: PreviewLoop; previewRate?: number; timelineZoom?: number;
   hidden: ReadonlySet<string>; annotationId: string | null; timelineTag: string | null; onionEnabled: boolean; onion: OnionSettings;
 };
 type SyncResult = { profileId: string; profileName: string; success: boolean; elapsedMs: number; files: string[]; error: string | null };
@@ -433,6 +435,7 @@ export function App() {
   const [space, setSpace] = useState(false);
   const [focus, setFocus] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [onionHeld, setOnionHeld] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const platform = useMemo(() => detectDesktopPlatform(), []);
   const [windowFocused, setWindowFocused] = useState(true);
@@ -696,6 +699,17 @@ export function App() {
       const activeLayer = target >= 0 ? target : item.activeLayer;
       return activeFrame === item.activeFrame && activeLayer === item.activeLayer ? item : { ...item, activeFrame, activeLayer };
     });
+  }
+
+  function renameLayer(id: LayerId | null) {
+    if (id === null) {
+      patchEditor({ renamingLayer: null });
+      return;
+    }
+    changeCell(frame, id);
+    setSpace(false);
+    setFocus(false);
+    patchEditor({ inspector: "paint", renamingLayer: id });
   }
 
   const closeMenu = useCallback(() => setMenu(null), []);
@@ -1634,13 +1648,27 @@ export function App() {
     if (runtime) void getCurrentWindow().setTitle(windowTitle).catch(fail);
   }, [windowTitle]);
 
-  useEffect(() => {
-    if (!playing || !doc) return;
+  const [droppedFrames, setDroppedFrames] = useState(0);
+  const playStep = useRef(0);
+  const previewRate = useRef(1);
+  useLayoutEffect(() => { previewRate.current = editor?.previewRate ?? 1; }, [editor?.previewRate]);
+  const previewLoop = useMemo(() => resolvePreviewLoop(doc?.frames ?? [], editor?.previewLoop),
+    [doc?.frames, editor?.previewLoop]);
+  const playPlan = useMemo(() => {
+    if (!doc || !playing) return;
     const selected = doc.tags.find(({ id }) => id === editor?.timelineTag);
-    return startPlayback(createPlaybackPlan(doc.frames, selected), {
-      onFrame: (frame) => changeCell(frame, undefined, tabId, false), onFinish: () => setPlaying(false),
+    return createPlaybackPlan(doc.frames, previewLoop ?? selected);
+  }, [playing, doc?.frames, doc?.tags, editor?.timelineTag, previewLoop]);
+  useEffect(() => {
+    setDroppedFrames(0);
+    if (!playPlan) return;
+    return startPlayback(playPlan, {
+      rate: () => previewRate.current,
+      onDrop: count => setDroppedFrames(total => total + count),
+      onFrame: (index, step) => { playStep.current = step; changeCell(index, undefined, tabId, false); },
+      onFinish: () => setPlaying(false),
     });
-  }, [playing, tabId, doc?.frames, doc?.tags, editor?.timelineTag]);
+  }, [playPlan, tabId]);
 
   const referenceCache = useRef(new Map<string, Promise<RgbaImage>>());
   const [loadedReferences, setLoadedReferences] = useState<{ paths: string; images: ReadonlyMap<string, RgbaImage> }>();
@@ -1692,15 +1720,22 @@ export function App() {
   const hasFrameCels = Boolean(rawDoc && Object.keys(rawDoc.frames[frame].cels).length);
   const shouldPrepareStroke = hasFrameCels || visual !== null;
   const strokeLayer = target?.layerId;
-  const frameCache = useMemo(() => rawDoc && strokeLayer != null && rawDoc.frames.length > 1
-    ? createFrameCache({ doc: rawDoc, layer: strokeLayer, variant }) : null, [rawDoc, strokeLayer, variant]);
+  const framePool = useMemo(() => createFramePool(), [tabId]);
+  const cacheLayer = strokeLayer ?? rawDoc?.layers.find(l => l.kind === "raster")?.id;
+  const frameCache = useMemo(() => rawDoc && cacheLayer != null && rawDoc.frames.length > 1
+    ? createFrameCache({ doc: rawDoc, layer: cacheLayer, variant }, framePool) : null,
+  [rawDoc, cacheLayer, variant, framePool]);
   useEffect(() => () => frameCache?.dispose(), [frameCache]);
   useEffect(() => {
     if (!frameCache) return;
     // Avoid spinning up a worker for each stroke during a burst of editing.
-    const timer = window.setTimeout(() => frameCache.prefetch(frame), playing || frameCache.started ? 0 : 120);
+    const timer = window.setTimeout(() => {
+      const ahead = playPlan && playPlan.steps[playStep.current]?.frameIndex === frame
+        ? nextPlaybackFrames(playPlan, playStep.current) : undefined;
+      frameCache.prefetch(frame, ahead);
+    }, playing || frameCache.started ? 0 : 120);
     return () => clearTimeout(timer);
-  }, [frameCache, frame, playing]);
+  }, [frameCache, frame, playing, playPlan]);
   const preparedStroke = useMemo<FrameStroke | null>(() => {
     if (!rawDoc || strokeLayer == null || !shouldPrepareStroke) return null;
     const committed = committedStroke.current;
@@ -1711,8 +1746,8 @@ export function App() {
       visual: refImages?.size ? prepareStrokeComposite(rawDoc, frame, strokeLayer, { variantId: variant, referenceImages: refImages }) : undefined };
   }, [rawDoc, frame, strokeLayer, variant, refImages, shouldPrepareStroke, frameCache]);
   const basePixels = useMemo(() => preparedStroke?.diffuse.base.pixels ?? (rawDoc && hasFrameCels
-    ? compositeFrame(rawDoc, frame, { variantId: variant, forExport: true }) : blank),
-  [preparedStroke, rawDoc, frame, variant, blank, hasFrameCels]);
+    ? frameCache?.pixels(frame) ?? compositeFrame(rawDoc, frame, { variantId: variant, forExport: true }) : blank),
+  [preparedStroke, rawDoc, frame, variant, blank, hasFrameCels, frameCache]);
   const baseVisual = useMemo(() => preparedStroke?.visual?.base.pixels ?? (rawDoc && refImages?.size
     ? compositeFrame(rawDoc, frame, { variantId: variant, referenceImages: refImages }) : basePixels),
   [preparedStroke, rawDoc, frame, variant, refImages, basePixels]);
@@ -1779,9 +1814,9 @@ export function App() {
   const frameDiffData = useMemo(() => {
     if (!editor?.frameDiff || !rawDoc || rawDoc.frames.length < 2 || playing) return null;
     const prevIndex = (frame - 1 + rawDoc.frames.length) % rawDoc.frames.length;
-    const prevPixels = compositeFrame(rawDoc, prevIndex, { variantId: variant, forExport: true });
+    const prevPixels = frameCache?.pixels(prevIndex) ?? compositeFrame(rawDoc, prevIndex, { variantId: variant, forExport: true });
     return computeFrameDiff(rendered.diffuse, prevPixels, rawDoc.width, rawDoc.height);
-  }, [editor?.frameDiff, rawDoc, frame, variant, playing, rendered.diffuse]);
+  }, [editor?.frameDiff, rawDoc, frame, variant, playing, rendered.diffuse, frameCache]);
   const displayPixels = useMemo(() => {
     if (rendered.pixels === blank) return null;
     if (!recolorPreview) return rendered.pixels;
@@ -2331,7 +2366,7 @@ export function App() {
         pickTool(modes[(modes.indexOf(tool) + 1) % modes.length]);
       } else pickTool(next);
     },
-    pan: setSpace,
+    pan: setSpace, holdOnion: setOnionHeld,
     nudge: (x, y) => {
       const edit = floatRef.current;
       if (edit) setFloat({ ...edit, image: translateFloating(edit.image, x, y) });
@@ -2344,6 +2379,7 @@ export function App() {
     invert: () => { if (doc) { dropFloat(); setSelection(invertSelection(tab()?.selection ?? null, doc.width, doc.height)); } },
     transform: () => transform("start"), cut: () => copy(true), copy: () => copy(false), paste, clear: () => clearPixels(),
     undo: () => historyStep(false), redo: () => historyStep(true), layer: () => appendLayer(),
+    renameLayer: () => { if (doc) renameLayer(doc.layers[layer].id); },
     merge: () => { settle(); editDocument(mergeDown); }, frame: newFrame,
     actual: () => view.current?.scale(1), fit: () => view.current?.fit(),
     grid: () => { if (editor) patchEditor({ grid: !editor.grid }); },
@@ -2431,7 +2467,7 @@ export function App() {
     [label("图层", "Layer"), [
       { text: label("新建图层", "New layer"), icon: Plus, action: keys.layer, keys: shortcut("layer"), disabled: noDoc },
       { text: label("新建图层组", "New group"), icon: Folder, action: () => appendLayer(true), disabled: noDoc },
-      { text: label("重命名图层", "Rename layer"), icon: Tag, action: () => { if (selectedLayer) showModal({ kind: "rename", layerId: selectedLayer.id }); }, disabled: noDoc },
+      { text: label("重命名图层", "Rename layer"), icon: Tag, action: keys.renameLayer, keys: shortcut("renameLayer"), disabled: noDoc },
       { text: label("复制图层", "Duplicate layer"), icon: Copy, action: () => { if (selectedLayer) editDocument((doc) => duplicateLayer(doc, selectedLayer.id)); }, disabled: noDoc },
       { text: label("删除图层", "Delete layer"), icon: Trash2, action: () => { if (selectedLayer) editDocument((doc) => removeLayer(doc, selectedLayer.id)); },
         disabled: (doc?.layers.length ?? 0) < 2 }, null,
@@ -3104,7 +3140,7 @@ export function App() {
                 guides={editor.guides} onGuides={(guides) => patchEditor({ guides })}
                 rightClickAction={resolveRightClickAction(settings.rightClickAction)}
                 frameDiff={frameDiffData?.overlay ?? null}
-                tile={editor.tile} onion={editor.onionEnabled ? editor.onion : null}
+                tile={editor.tile} frameCache={frameCache} onion={editor.onionEnabled !== onionHeld ? editor.onion : null}
                 playing={playing} selection={selection} floating={floating} onPause={() => setPlaying(false)}
                 onColor={pickColor} onHover={updateHover} onSelect={setSelection} onDraft={setDraft}
                 onPaint={(target, pixels, dirty, color) => commitPaint(target, pixels, tabId, dirty, color)}
@@ -3161,10 +3197,15 @@ export function App() {
               <PanelBoundary key={"frames-" + tabId} name={label("时间轴", "Timeline")} onError={() => setPlaying(false)}>
               <Suspense fallback={<div className="timeline-placeholder" style={{ height: timelineHeight }} />}>
               {paintReady ? <LazyTimeline key={"timeline-" + tabId} doc={doc} frameIndex={frame} activeLayerId={doc.layers[layer].id}
-              playing={playing} selectedTagId={editor.timelineTag} onionEnabled={editor.onionEnabled} onionSettings={editor.onion} projectPath={active.path}
+              playing={playing} selectedTagId={editor.timelineTag} onionEnabled={editor.onionEnabled !== onionHeld} onionSettings={editor.onion} onionHoldKey={shortcut("holdOnion")} projectPath={active.path}
               onSelect={changeCell} onDocumentChange={(next, title) => { settle(); setPlaying(false); editDocument(() => next, tabId, title); }}
-              onPlayingChange={(value) => { settle(); setPlaying(value); }} onSelectedTagChange={(timelineTag) => patchEditor({ timelineTag })}
-              onOnionChange={(onionEnabled, onion) => patchEditor({ onionEnabled, onion })}
+              onPlayingChange={(value) => { settle(); setPlaying(value); }}
+              onSelectedTagChange={(timelineTag) => patchEditor({ timelineTag, previewLoop: undefined })}
+              loop={previewLoop} onLoopChange={previewLoop => patchEditor({ previewLoop })}
+              speed={editor.previewRate ?? 1} onSpeedChange={previewRate => patchEditor({ previewRate })}
+              zoom={editor.timelineZoom ?? 1} onZoomChange={timelineZoom => patchEditor({ timelineZoom })}
+              dropped={droppedFrames}
+              onOnionChange={(onionEnabled, onion) => patchEditor({ onionEnabled: onionEnabled !== onionHeld, onion })}
               renderThumbnail={(index) => <FrameThumbnail doc={rawDoc!} index={index} variantId={variant}
                 source={thumbnailSource} />} height={timelineHeight} onHeightChange={setTimelineHeight} />
                 : <div className="timeline-placeholder" style={{ height: timelineHeight }} />}
@@ -3178,7 +3219,7 @@ export function App() {
         </main>
         {!focus && doc && editor && active && <PanelBoundary key={"inspector-" + tabId} name={label("属性", "Inspector")} onError={() => setPlaying(false)}>
           <Inspector key={tabId} doc={doc} frame={frame} layer={layer} pixels={rendered.diffuse}
-          blankPreview={rendered.diffuse === blank}
+          blankPreview={rendered.diffuse === blank} frameCache={frameCache}
           valueCheck={active.valueCheck} themeChecker={settings.themeChecker} shortcut={shortcut}
           locale={settings.locale} paintReady={paintReady} recentColors={recentColors}
           addRamp={(colors) => editDocument((doc) => colors.reduce((next, color) =>
@@ -3202,7 +3243,7 @@ export function App() {
           }} edit={(apply, title) => editDocument(apply, tabId, title)} error={fail} selectLayer={(id) => changeCell(frame, id)}
           setVariant={(variant) => patchEditor({ variant })} setLiveRecolor={(liveRecolor) => patchEditor({ liveRecolor })}
           choose={pickColor} editColor={(index) => showModal({ kind: "color", target: index })} selectColor={selectColor}
-          editVariant={(id) => showModal({ kind: "variant", id })} renameLayer={(layer) => showModal({ kind: "rename", layerId: layer.id })}
+          editVariant={(id) => showModal({ kind: "variant", id })} renamingLayer={editor.renamingLayer} renameLayer={renameLayer}
           importReference={importReference} solo={soloLayer} showMenu={showMenu} setOpacityDraft={setOpacityDraft}
           engine={{
             hiddenIds: editor.hidden, onSetAnnotationHidden: (id, hidden) => {
@@ -3446,8 +3487,6 @@ export function App() {
           setModal(null);
         }} />;
     })()}
-    {modal?.kind === "rename" && doc && <TextDialog title={label("重命名图层", "Rename layer")} label={label("图层名称", "Layer name")} value={doc.layers.find(({ id }) => id === modal.layerId)?.name ?? ""}
-      cancel={closeModal} apply={(name) => { editDocument((doc) => updateLayer(doc, modal.layerId, { name })); setModal(null); }} />}
     {modal?.kind === "variant" && doc && <TextDialog title={modal.id ? label("重命名皮肤", "Rename skin") : label("新建皮肤变体", "New palette skin")} label={label("皮肤名称", "Skin name")}
       value={doc.paletteVariants.find(({ id }) => id === modal.id)?.name ?? label("新皮肤", "New skin")} cancel={closeModal} apply={(name) => {
         const id = modal.id ?? crypto.randomUUID();

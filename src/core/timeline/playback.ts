@@ -10,9 +10,35 @@ export type PlaybackClock = {
   request(callback: (timestampMs: number) => void): number;
   cancel(id: number): void;
 };
-export type PlaybackCallbacks = { onFrame(frameIndex: number): void; onFinish?(): void };
+export type PlaybackCallbacks = {
+  onFrame(frameIndex: number, step: number): void;
+  onFinish?(): void;
+  rate?(): number;
+  onDrop?(count: number): void;
+};
+export type PreviewLoop = readonly [string, string];
+
+/** Anchor preview-only ranges to frame IDs so insertions and moves cannot
+ * silently redirect an endpoint. A deleted endpoint invalidates the loop. */
+export function resolvePreviewLoop(frames: readonly Pick<Frame, "id">[], loop?: PreviewLoop): PlaybackTag | undefined {
+  if (!loop) return;
+  const a = frames.findIndex(f => f.id === loop[0]), b = frames.findIndex(f => f.id === loop[1]);
+  if (a < 0 || b < 0) return;
+  return { from: Math.min(a, b), to: Math.max(a, b), loop: true, direction: "forward" };
+}
+
+export function nextPlaybackFrames(plan: PlaybackPlan, step: number): number[] {
+  const ahead = new Set<number>();
+  const count = plan.steps.length;
+  for (let i = 1; i < count && ahead.size < 6; i++) {
+    if (!plan.loop && step + i >= count) break;
+    const frame = plan.steps[(step + i) % count].frameIndex;
+    if (frame !== plan.steps[step]?.frameIndex) ahead.add(frame);
+  }
+  return [...ahead];
+}
 type TimedFrames = readonly Pick<Frame, "durationMs">[];
-export type PlaybackSession = { plan: PlaybackPlan; elapsedMs(): number };
+export type PlaybackSession = { plan: PlaybackPlan; rate?: number; elapsedMs(): number };
 type PlaybackListener = (session: PlaybackSession | null) => void;
 type PlaybackSource = { current: PlaybackSession | null; listeners: Set<PlaybackListener> };
 const planSources = new WeakMap<PlaybackPlan, TimedFrames>();
@@ -64,20 +90,21 @@ export function createPlaybackPlan(
   return plan;
 }
 
-export function getPlaybackPosition(plan: PlaybackPlan, elapsedMs: number): PlaybackPosition | null {
-  const { steps, totalMs, loop } = plan;
-  if (!steps.length) return null;
-  const elapsed = Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) : 0;
-  if (!loop && elapsed >= totalMs) return { frameIndex: steps[steps.length - 1].frameIndex, finished: true };
+function stepAtTime({ steps, totalMs, loop }: PlaybackPlan, elapsed: number) {
   const time = loop ? elapsed % totalMs : elapsed;
-  let low = 0;
-  let high = steps.length - 1;
+  let low = 0, high = steps.length - 1;
   while (low < high) {
     const middle = (low + high) >>> 1;
     if (time < steps[middle].endMs) high = middle;
     else low = middle + 1;
   }
-  return { frameIndex: steps[low].frameIndex, finished: false };
+  return low;
+}
+
+export function getPlaybackPosition(plan: PlaybackPlan, elapsedMs: number): PlaybackPosition | null {
+  if (!plan.steps.length) return null;
+  const elapsed = Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) : 0;
+  return { frameIndex: plan.steps[stepAtTime(plan, elapsed)].frameIndex, finished: !plan.loop && elapsed >= plan.totalMs };
 }
 
 const animationClock: PlaybackClock = {
@@ -97,8 +124,15 @@ export function startPlayback(
   let frame = plan.steps[0]?.frameIndex;
   const frames = planSources.get(plan);
   const source = frames && playbackSource(frames);
+  let ordinal = 0;
+  function speed() {
+    const value = callbacks.rate?.() ?? 1;
+    return [0.25, 0.5, 1, 2].includes(value) ? value : 1;
+  }
+  let rate = speed();
   const session: PlaybackSession = {
-    plan, elapsedMs: () => elapsed + Math.max(0, clock.now() - lastTimestamp),
+    plan, get rate() { return rate; },
+    elapsedMs: () => elapsed + Math.max(0, clock.now() - lastTimestamp) * rate,
   };
 
   function stop() {
@@ -114,17 +148,23 @@ export function startPlayback(
   function tick(timestamp: number) {
     requestId = undefined;
     if (stopped) return;
-    elapsed += Math.max(0, timestamp - lastTimestamp);
+    elapsed += Math.max(0, timestamp - lastTimestamp) * rate;
     lastTimestamp = Math.max(lastTimestamp, timestamp);
-
-    const position = getPlaybackPosition(plan, elapsed);
-    if (!position) return;
-    if (position.frameIndex !== frame) {
-      frame = position.frameIndex;
-      callbacks.onFrame(frame);
+    const nextRate = speed();
+    if (rate !== nextRate) {
+      rate = nextRate;
+      if (source?.current === session) for (const listener of source.listeners) listener(session);
+    }
+    const step = stepAtTime(plan, elapsed);
+    const next = step + (plan.loop ? Math.floor(elapsed / plan.totalMs) * plan.steps.length : 0);
+    if (plan.steps.length > 1 && next > ordinal + 1) callbacks.onDrop?.(next - ordinal - 1);
+    ordinal = next;
+    if (plan.steps[step].frameIndex !== frame) {
+      frame = plan.steps[step].frameIndex;
+      callbacks.onFrame(frame, step);
     }
     if (stopped) return;
-    if (position.finished) {
+    if (!plan.loop && elapsed >= plan.totalMs) {
       stop();
       callbacks.onFinish?.();
       return;
@@ -137,7 +177,7 @@ export function startPlayback(
       source.current = session;
       for (const listener of source.listeners) listener(session);
     }
-    callbacks.onFrame(frame);
+    callbacks.onFrame(frame, 0);
     requestId = clock.request(tick);
   }
   return stop;

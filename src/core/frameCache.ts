@@ -1,6 +1,6 @@
-import { prepareStrokeComposite, prepareStrokeData } from "./compositor";
+import { compositeFrame, prepareStrokeComposite, prepareStrokeData } from "./compositor";
 import type { StrokePreparation } from "./compositor";
-import type { LayerId, PixelDocument } from "./types";
+import type { LayerId, PixelDocument, Pixels } from "./types";
 
 export const FRAME_CACHE_BYTES = 32 * 1024 * 1024;
 const WORKER_INPUT_LIMIT = 48 * 1024 * 1024;
@@ -32,27 +32,60 @@ function canPrefetch(doc: PixelDocument) {
   return true;
 }
 
-/** One immutable document revision, target layer and palette variant per cache.
- * Never key by frame number across edits. Material and reference overlays stay outside. */
-export function createFrameCache(source: FrameSource, budget = FRAME_CACHE_BYTES) {
+type Entry = { pixels: Pixels; data?: StrokePreparation; bytes: number; frame: number; background?: string };
+
+/** The pool lives only for the active tab. Identities of immutable pixel buffers
+ * survive unrelated edits. The keys themselves never retain old documents. */
+export function createFramePool(budget = FRAME_CACHE_BYTES) {
+  const ids = new WeakMap<object, number>();
+  const entries = new Map<string, Entry>();
+  let bytes = 0, sequence = 0;
+  function identity(item?: object) {
+    if (!item) return 0;
+    let id = ids.get(item);
+    if (!id) ids.set(item, id = ++sequence);
+    return id;
+  }
+  function lookup(key: string) {
+    const hit = entries.get(key);
+    if (hit) { entries.delete(key); entries.set(key, hit); }
+    return hit;
+  }
+  function store(key: string, value: Entry) {
+    if (entries.has(key) || value.bytes > budget) return;
+    while (bytes + value.bytes > budget || entries.size >= 24) {
+      const oldest = entries.keys().next().value!;
+      bytes -= entries.get(oldest)!.bytes;
+      entries.delete(oldest);
+    }
+    entries.set(key, value);
+    bytes += value.bytes;
+  }
+  return { identity, entries, lookup, store, budget, get bytes() { return bytes; } };
+}
+
+export type FrameCache = ReturnType<typeof createFrameCache>;
+export function createFrameCache(source: FrameSource, storage: number | ReturnType<typeof createFramePool> = FRAME_CACHE_BYTES) {
+  const pool = typeof storage === "number" ? createFramePool(storage) : storage;
+  const { entries, identity, budget } = pool;
   const { doc, layer, variant } = source;
   const options = { variantId: variant, forExport: true };
   const keys = new Map<number, { exact: string; background?: string }>();
-  const entries = new Map<string, { data: StrokePreparation; frame: number; bytes: number }>();
-  let bytes = 0;
-
+  const target = doc.layers.findIndex(l => l.id === layer);
+  const context = [doc.width, doc.height, layer, variant, identity(doc.layers), identity(doc.palette),
+    identity(doc.paletteVariants), identity(doc.tilesets), identity(doc.tilePixelStore)];
   function key(frame: number) {
     let value = keys.get(frame);
     if (value) return value;
     const cels = doc.frames[frame].cels;
     const ids = doc.layers.map(l => Object.hasOwn(cels, l.id) ? cels[l.id] : null);
-    const exact = JSON.stringify(ids);
-    const target = doc.layers.findIndex(l => l.id === layer);
+    const sources = ids.map((id, i) => id === null ? null : [id,
+      identity(doc.layers[i].kind === "tilemap" ? doc.tilemapStore?.get(id) : doc.celStore.get(id))]);
+    const exact = JSON.stringify([context, sources]);
     const id = ids[target];
-    // If a Cel is shared across layers, replacing it also changes the clip / backdrop.
     const linked = id != null && ids.some((other, i) => i !== target && other === id);
-    ids[target] = null;
-    value = { exact, background: linked ? undefined : JSON.stringify(ids) };
+    sources[target] = null;
+    value = { exact, background: linked ? undefined : JSON.stringify([context, sources]) };
     keys.set(frame, value);
     return value;
   }
@@ -60,35 +93,25 @@ export function createFrameCache(source: FrameSource, budget = FRAME_CACHE_BYTES
   function background(frame: number) {
     const wanted = key(frame).background;
     if (wanted === undefined) return;
-    for (const entry of entries.values()) {
-      if (key(entry.frame).background === wanted) return entry;
+    for (const [exact, entry] of entries) {
+      // The stroke compositor binds to the current document. Never compare its
+      // source against pixels from a different revision or a reordered frame.
+      if (entry.background === wanted && doc.frames[entry.frame] && key(entry.frame).exact === exact) return entry;
     }
   }
 
   function put(frame: number, data: StrokePreparation) {
-    const { exact } = key(frame);
-    const cost = sizeOf(data);
-    if (entries.has(exact) || cost > budget) return;
-    while (bytes + cost > budget || entries.size >= 24) {
-      const oldest = entries.keys().next().value!;
-      bytes -= entries.get(oldest)!.bytes;
-      entries.delete(oldest);
-    }
-    entries.set(exact, { data, frame, bytes: cost });
-    bytes += cost;
+    const { exact, background } = key(frame);
+    pool.store(exact, { data, pixels: data.pixels, frame, bytes: sizeOf(data), background });
   }
 
   function get(frame: number) {
     const { exact } = key(frame);
-    const entry = entries.get(exact);
-    if (entry) {
-      entries.delete(exact);
-      entries.set(exact, entry);
-      return entry.data;
-    }
+    const entry = pool.lookup(exact);
+    if (entry?.data) return entry.data;
     const prior = background(frame);
     let data: StrokePreparation;
-    if (prior) {
+    if (prior?.data) {
       const cels = doc.frames[frame].cels;
       const pixels = Object.hasOwn(cels, layer) ? doc.celStore.get(cels[layer]) : null;
       if (pixels === undefined) throw new RangeError("图层 Cel 像素缺失。");
@@ -99,6 +122,22 @@ export function createFrameCache(source: FrameSource, budget = FRAME_CACHE_BYTES
     }
     put(frame, data);
     return data;
+  }
+
+  function pixels(frame: number, onlyLayers?: readonly LayerId[]) {
+    if (!onlyLayers) return get(frame).pixels;
+    const allowed = new Set(onlyLayers);
+    const filtered = doc.layers.map(l => (l.kind === "raster" || l.kind === "tilemap") && l.visible && !allowed.has(l.id)
+      ? { ...l, visible: false } : l);
+    if (filtered.every((l, i) => l === doc.layers[i])) return get(frame).pixels;
+    const cells = doc.frames[frame].cels;
+    const maskKey = JSON.stringify(["onion", context, onlyLayers.map(id =>
+      [id, Object.hasOwn(cells, id) ? identity(doc.celStore.get(cells[id])) : 0])]);
+    const hit = pool.lookup(maskKey);
+    if (hit) return hit.pixels;
+    const result = compositeFrame({ ...doc, layers: filtered }, frame, options);
+    pool.store(maskKey, { frame, pixels: result, bytes: result.byteLength });
+    return result;
   }
 
   let worker: Worker | undefined;
@@ -139,16 +178,16 @@ export function createFrameCache(source: FrameSource, budget = FRAME_CACHE_BYTES
     } catch { failed(); } // Always retain the synchronous compositor as a fallback.
   }
 
-  function prefetch(current: number) {
+  function prefetch(current: number, upcoming?: readonly number[]) {
     const count = doc.frames.length;
     if (count < 2 || !entries.size) return;
     const currentSize = entries.get(key(current).exact)?.bytes ?? doc.width * doc.height * 4;
     const capacity = Math.max(0, Math.floor(budget / currentSize) - 1);
-    wanted = [1, 2, -1, 3, 4, 5].slice(0, capacity)
-      .map(d => (current + d + count) % count)
+    wanted = (upcoming ?? [1, 2, -1, 3, 4, 5].map(d => (current + d + count) % count))
+      .slice(0, capacity)
       .filter(i => i !== current && Object.keys(doc.frames[i].cels).length > 0);
     dispatch();
   }
 
-  return { get, prefetch, dispose: stop, get bytes() { return bytes; }, get started() { return !!worker; } };
+  return { get, pixels, prefetch, dispose: stop, get bytes() { return pool.bytes; }, get started() { return !!worker; } };
 }

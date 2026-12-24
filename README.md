@@ -203,8 +203,10 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 | **选区与编辑** | 自由变换 / 落位或播放 / 取消当前交互 | `Ctrl+T` / `Enter` / `Esc` |
 | | 剪切 / 复制 / 粘贴 / 全选 / 取消选区 / 反选 | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` / `Ctrl+D` / `Ctrl+Shift+I` |
 | | 撤销 / 重做 / 方向键微移 1px（`+Shift` 8px） | `Ctrl+Z` / `Ctrl+Y` 或 `Ctrl+Shift+Z` / `方向键` |
-| **图层与动画** | 新建图层 / 向下合并 / 剪贴蒙版 | `Ctrl+Shift+N` / `Ctrl+M` / `Ctrl+Alt+G` |
+| **图层与动画** | 新建图层 / 重命名图层 / 向下合并 / 剪贴蒙版 | `Ctrl+Shift+N` / `F2` / `Ctrl+M` / `Ctrl+Alt+G` |
 | | 新建空白帧 / 上一帧 / 下一帧 / 运动轨迹 | `Alt+N` / `,` / `.` / `A` |
+| | 临时切换洋葱皮 | 按住 `Shift+O`，松开恢复 |
+| | 拖动播放头 / 临时循环区间 / 编辑帧标记 | 拖动时间轴刻度 / `Shift+拖动` 刻度 / 双击刻度 |
 | **视图与瓦片** | 缩放 / 适应窗口 / 实际像素 / 临时平移 | `滚轮` / `0` / `Ctrl+1` / `Space+拖动` 或 `中键拖动` |
 | | 像素网格 / 瓦片网格 / 平铺预览 | `K` / `Shift+K` / `T` |
 | | 灰度明度检视 / 双视口 / 专注模式 | `V` / `Shift+V` / `F4` |

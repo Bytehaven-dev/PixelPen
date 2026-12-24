@@ -119,10 +119,12 @@ export function playSyncedAudio(
     const output = audioOutput(context, audio, settings.volume);
     const now = context.currentTime;
     const elapsed = session.elapsedMs();
-    const origin = now - elapsed / 1000;
+    const rate = session.rate ?? 1;
+    const origin = now - elapsed / (1000 * rate);
     const first = spans[0];
     if (plan.loop && spans.length === 1 && first.startMs === 0 && first.lengthMs === plan.totalMs) {
       const source = output.makeSource();
+      if (rate !== 1) source.playbackRate.value = rate;
       source.loop = true;
       source.loopStart = first.sourceMs / 1000;
       source.loopEnd = (first.sourceMs + first.lengthMs) / 1000;
@@ -130,7 +132,7 @@ export function playSyncedAudio(
       return output.stop;
     }
 
-    const period = plan.totalMs / 1000;
+    const period = plan.totalMs / (1000 * rate);
     let cycle = plan.loop ? Math.max(0, Math.floor(elapsed / plan.totalMs)) : 0;
     let index = 0;
     function schedule() {
@@ -142,11 +144,15 @@ export function playSyncedAudio(
       }
       while (plan.loop || cycle === 0) {
         const span = spans[index];
-        const at = origin + cycle * period + span.startMs / 1000;
+        const at = origin + cycle * period + span.startMs / (1000 * rate);
         if (at > horizon) break;
-        const skipped = Math.max(0, head - at);
+        const skipped = Math.max(0, head - at) * rate;
         const duration = span.lengthMs / 1000 - skipped;
-        if (duration > 0) output.makeSource().start(Math.max(head, at), span.sourceMs / 1000 + skipped, duration);
+        if (duration > 0) {
+          const source = output.makeSource();
+          if (rate !== 1) source.playbackRate.value = rate;
+          source.start(Math.max(head, at), span.sourceMs / 1000 + skipped, duration);
+        }
         index++;
         if (index === spans.length) { cycle++; index = 0; }
       }

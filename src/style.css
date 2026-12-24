@@ -1311,7 +1311,9 @@ button.titlebar-version-pill.has-update:not(:disabled):hover {
 .layer-row .icon-button { width: 22px; height: 22px; }
 .layer-row .icon-button svg { width: 14px; height: 14px; }
 .layer-select { display: flex; gap: 6px; align-items: center; flex: 1 1 0; min-width: 0; padding: 0; text-align: left; }
-.layer-select > span:last-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; }
+.layer-select.renaming { flex: none; }
+.layer-row input.layer-name-input { flex: 1 1 0; height: 24px; padding: 1px 4px; border-radius: 4px; font-size: 12px; }
+.layer-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; }
 .hidden-layer .layer-select { color: var(--faint); }
 .hidden-layer canvas { opacity: .45; }
 .layer-thumb { width: 25px; height: 24px; flex: 0 0 25px; border-radius: 5px; display: grid; place-items: center; overflow: hidden; border: 1px solid var(--border-subtle); }

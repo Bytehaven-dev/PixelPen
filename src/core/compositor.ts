@@ -163,12 +163,61 @@ type PixelView = {
   swap?: ReadonlyMap<PackedRGBA32, PackedRGBA32>;
 };
 
+const lowByteFirst = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+/** Process R/B in parallel using two 16-bit lanes. Each sum is at most 255².
+ * (x+128 + ((x+128) >> 8)) >> 8 exactly rounds x/255 in that range. */
+function normalWords(dst: Pixels, src: Pixels, start: number, stride: number, rowBytes: number) {
+  const dest = pixelWords(dst), source = pixelWords(src);
+  const width = rowBytes >>> 2, step = stride >>> 2;
+  let previous = -1, background = -1, result = 0;
+  for (let row = 0, offset = start >>> 2; row < dest.length; row += width, offset += step) {
+    for (let j = row, k = offset; j < row + width; j++, k++) {
+      const s = source[k], a = s >>> 24;
+      if (!a) continue;
+      if (a === 255) { dest[j] = s; continue; }
+      const d = dest[j];
+      if (s === previous && d === background) {
+        // Long flat runs occur in sprites and silhouettes. Only batch writes
+        // after comparing both inputs, and never read across a cropped row.
+        let end = j + 1;
+        while (end < row + width && source[k + end - j] === s && dest[end] === d) end++;
+        if (end - j >= 16) dest.fill(result, j, end);
+        else for (let n = j; n < end; n++) dest[n] = result;
+        k += end - j - 1;
+        j = end - 1;
+        continue;
+      }
+      const da = d >>> 24;
+      if (da === 255) {
+        const inv = 255 - a;
+        const rb = (s & 0xff00ff) * a + (d & 0xff00ff) * inv + 0x800080;
+        const g = ((s >>> 8) & 255) * a + ((d >>> 8) & 255) * inv + 128;
+        result = 0xff000000 | (((rb + ((rb >>> 8) & 0xff00ff)) >>> 8) & 0xff00ff)
+          | ((g + (g >>> 8)) & 0xff00);
+        dest[j] = result;
+      } else if (da === 0) {
+        dest[j] = result = s;
+      } else {
+        blendAt(dst, j * 4, s & 255, (s >>> 8) & 255, (s >>> 16) & 255, a, 100, "normal");
+        result = dest[j];
+      }
+      previous = s; background = d;
+    }
+  }
+}
+
 function blendView(
   dst: Pixels, { pixels, start, stride, swap }: PixelView, rowBytes: number,
   opacity: number, mode: BlendMode, mask?: Uint8Array,
 ): void {
   if (opacity === 0 || rowBytes === 0) return;
   if (opacity === 100 && mode === "normal" && !swap && !mask) {
+    if (lowByteFirst && pixels instanceof Uint8ClampedArray && rowBytes >= 128 &&
+        ((dst.byteOffset | pixels.byteOffset | start | stride | rowBytes) & 3) === 0) {
+      normalWords(dst, pixels as Pixels, start, stride, rowBytes);
+      return;
+    }
     // Normal over an opaque backdrop is a byte interpolation with denominator 255.
     for (let row = 0; row < dst.length; row += rowBytes, start += stride) {
       for (let to = row, from = start; to < row + rowBytes; to += 4, from += 4) {

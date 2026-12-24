@@ -249,6 +249,8 @@ pub struct Frame {
     pub duration_ms: u32,
     pub cels: BTreeMap<LayerId, CelId>,
     pub events: Vec<FrameEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1098,6 +1100,9 @@ impl ProjectManifest {
         let mut frames = BTreeSet::new();
         let canvas = BufferSize(self.width, self.height);
         for frame in &self.frames {
+            if frame.marker.as_ref().is_some_and(|note| note.encode_utf16().count() > 160) {
+                return Err("帧标记备注最多为 160 个字符。");
+            }
             if frame.id.is_empty()
                 || !frames.insert(frame.id.as_str())
                 || !(10..=10000).contains(&frame.duration_ms)

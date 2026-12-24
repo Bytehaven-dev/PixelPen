@@ -38,6 +38,7 @@ import {
   placeReferenceLayer, removeLayer, reorderLayer, setGroupMode, toggleClippingMask, updateLayer, updateReferenceLayer,
 } from "./core/layers";
 import type { LayerPlacement } from "./core/layers";
+import { layerAncestors } from "./core/layers/tree";
 import type { BlendMode, Layer, LayerId, PixelDocument, Pixels, SelectionMask } from "./core/types";
 import { MAX_LAYERS } from "./core/types";
 
@@ -298,13 +299,14 @@ export function ToolControls(props: ControlsProps) {
 type EditDoc = (apply: (doc: PixelDocument) => PixelDocument, label?: string) => void;
 export type InspectorTab = "paint" | "engine" | "tile" | "light";
 type PanelProps = {
+  frameCache?: import("./core/frameCache").FrameCache | null;
   doc: PixelDocument; frame: number; layer: number; pixels: Pixels; blankPreview: boolean;
   valueCheck: boolean; themeChecker: "light" | "dark" | "slate";
   fg: string; bg: string; variant: string | null; liveRecolor: boolean; tab: InspectorTab;
   selectTab: (tab: InspectorTab) => void; edit: EditDoc; error: (error: unknown) => void;
   selectLayer: (id: LayerId) => void; setVariant: (id: string | null) => void; setLiveRecolor: (value: boolean) => void;
   choose: (color: string, secondary: boolean) => void; editColor: (index: number) => void; selectColor: (color: string) => void;
-  editVariant: (id?: string) => void; renameLayer: (layer: Layer) => void; importReference: (file: File) => void;
+  editVariant: (id?: string) => void; renamingLayer?: LayerId | null; renameLayer: (id: LayerId | null) => void; importReference: (file: File) => void;
   solo: (id: LayerId) => void; showMenu: OpenMenu;
   locale: Locale; paintReady: boolean; recentColors: readonly string[];
   addRamp: (colors: string[]) => void; setShadingRamp?: (ramp: string) => void; openColor: (secondary: boolean) => void;
@@ -315,8 +317,8 @@ type PanelProps = {
   tile: ReactNode; lighting: ReactNode;
 };
 
-function Preview({ doc, frame, pixels, variant, blankPreview, valueCheck, themeChecker }: Pick<PanelProps,
-  "doc" | "frame" | "pixels" | "variant" | "blankPreview" | "valueCheck" | "themeChecker">) {
+function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueCheck, themeChecker }: Pick<PanelProps,
+  "doc" | "frame" | "pixels" | "variant" | "frameCache" | "blankPreview" | "valueCheck" | "themeChecker">) {
   const [collapsed, setCollapsed] = useState(false);
   const [size, setSize] = useState<number | "fit">("fit");
   const [background, setBackground] = useState<string | null>(null);
@@ -381,8 +383,8 @@ function Preview({ doc, frame, pixels, variant, blankPreview, valueCheck, themeC
 
   const displayed = playing ? Math.min(index, doc.frames.length - 1) : frame;
   const preview = useMemo(() => displayed === frame ? blankPreview ? null : pixels
-    : Object.keys(doc.frames[displayed].cels).length ? compositeFrame(doc, displayed, { forExport: true, variantId: variant }) : null,
-    [doc, displayed, frame, pixels, variant, blankPreview]);
+    : Object.keys(doc.frames[displayed].cels).length ? frameCache?.pixels(displayed) ?? compositeFrame(doc, displayed, { forExport: true, variantId: variant }) : null,
+    [doc, displayed, frame, pixels, variant, frameCache, blankPreview]);
 
   function loadBackdrop(file: File) {
     if (backdropUrl) URL.revokeObjectURL(backdropUrl);
@@ -775,12 +777,39 @@ function Opacity({ layer, edit, preview }: { layer: Layer; edit: EditDoc; previe
     }} onCommit={commit} />;
 }
 
+function LayerNameInput({ layer, edit, renameLayer }: Pick<PanelProps, "edit" | "renameLayer"> & { layer: Layer }) {
+  return <input type="text" className="layer-name-input" aria-label={label("图层名称", "Layer name")}
+    defaultValue={layer.name} maxLength={128} autoFocus spellCheck={false}
+    onFocus={(event) => {
+      event.currentTarget.select();
+      event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }}
+    onContextMenu={(event) => event.stopPropagation()}
+    onKeyDown={(event) => {
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      if (event.key !== "Enter" && event.key !== "Escape") return;
+      event.preventDefault();
+      if (event.key === "Escape") event.currentTarget.value = layer.name;
+      event.currentTarget.blur();
+    }}
+    onBlur={(event) => {
+      const value = event.currentTarget.value;
+      const name = value.trim();
+      renameLayer(null);
+      if (name && name !== layer.name && value !== layer.name) {
+        edit((doc) => updateLayer(doc, layer.id, { name }), label("重命名图层", "Rename layer"));
+      }
+    }} />;
+}
+
 function LayersCard(props: PanelProps) {
   const { doc, layer: selectedIndex, selectLayer, edit, showMenu, frame, solo, setOpacityDraft } = props;
   const source = useRef<HTMLInputElement>(null);
 
   const selected = doc.layers[selectedIndex];
   const children = useMemo(() => groupLayersByParent(doc.layers), [doc.layers]);
+  // F2 can target a child of a collapsed group. Reveal it only while editing its name.
+  const reveal = props.renamingLayer === selected.id ? layerAncestors(doc.layers, selectedIndex).slice(1) : [];
   const placement = { parentId: selected.kind === "group" ? selected.id : selected.parentId };
   const siblings = children.get(selected.parentId) ?? [];
   const selectionAt = siblings.indexOf(selected);
@@ -790,7 +819,7 @@ function LayersCard(props: PanelProps) {
   }
   function layerMenu(layer: Layer): MenuItem[] {
     return [
-      { text: label("重命名", "Rename"), action: () => props.renameLayer(layer) },
+      { text: label("重命名", "Rename"), action: () => props.renameLayer(layer.id), keys: props.shortcut("renameLayer") },
       { text: label("复制图层", "Duplicate layer"), action: () => edit((doc) => duplicateLayer(doc, layer.id)), disabled: overLimit },
       { text: label("向下合并", "Merge down"), action: () => edit((doc) => mergeDown(doc, layer.id)), keys: props.shortcut("merge") },
       ...(layer.kind === "raster" ? [{ text: label("剪贴蒙版", "Clipping mask"), keys: props.shortcut("clipping"),
@@ -817,6 +846,7 @@ function LayersCard(props: PanelProps) {
       const celId = doc.frames[frame].cels[layer.id];
       const pixels = celId ? doc.celStore.get(celId) : undefined;
       const visible = isLayerEffectivelyVisible(doc.layers, index);
+      const renaming = props.renamingLayer === layer.id;
       const row = <div key={layer.id} className={"layer-row" + (layer.id === selected.id ? " selected" : "")
         + (visible ? "" : " hidden-layer") + (layerSort.active?.target === layer.id ? " layer-drop" : "")}
         data-sort-key={layer.id} style={{ paddingInlineStart: 3 + depth * 10 }} onContextMenu={(event) => {
@@ -827,15 +857,16 @@ function LayersCard(props: PanelProps) {
         {layer.kind === "group" && <IconButton icon={layer.collapsed ? ChevronRight : ChevronDown}
           title={(layer.collapsed ? label("展开 ", "Expand ") : label("收起 ", "Collapse ")) + layer.name}
           click={() => edit((doc) => updateLayer(doc, layer.id, { collapsed: !layer.collapsed }))} />}
-        <button type="button" className="layer-select" aria-current={layer.id === selected.id} title={layer.name}
-          onPointerDown={(event) => layerSort.start(event, layer.id)} onClick={() => selectLayer(layer.id)} onDoubleClick={() => props.renameLayer(layer)}>
+        <button type="button" className={renaming ? "layer-select renaming" : "layer-select"} aria-current={layer.id === selected.id} title={layer.name}
+          onPointerDown={(event) => layerSort.start(event, layer.id)} onClick={() => selectLayer(layer.id)} onDoubleClick={() => props.renameLayer(layer.id)}>
           <span className="layer-thumb checker checker-slate">
             {layer.kind === "group" ? layer.groupMode === "slot" ? <Shirt size={14} /> : layer.collapsed ? <Folder size={14} /> : <FolderOpen size={14} />
               : layer.kind === "reference" ? <Image size={14} />
                 : layer.kind === "tilemap" ? <Grid3X3 size={14} />
                 : <Artwork width={doc.width} height={doc.height} pixels={pixels ?? null} maxSide={26} />}</span>
           {layer.clippingMask && <CornerDownRight className="layer-mark" size={12} aria-label={label("剪贴蒙版", "Clipping mask")} />}
-          <span>{layer.name}</span></button>
+          {!renaming && <span className="layer-name">{layer.name}</span>}</button>
+        {renaming && <LayerNameInput layer={layer} edit={edit} renameLayer={props.renameLayer} />}
         {Boolean(layer.liveFx?.length) && <IconButton icon={Sparkles} className="layer-mark"
           title={label("实时图层特效 · ", "Live effects · ") + layer.name} active={layer.liveFx!.some(({ enabled }) => enabled)}
           click={() => props.openFx(layer.id)} />}
@@ -844,7 +875,7 @@ function LayersCard(props: PanelProps) {
         <IconButton icon={layer.locked ? Lock : LockOpen} title={(layer.locked ? label("解锁 ", "Unlock ") : label("锁定 ", "Lock ")) + layer.name} active={layer.locked}
           click={() => edit((doc) => updateLayer(doc, layer.id, { locked: !layer.locked }))} />
       </div>;
-      return layer.kind === "group" && !layer.collapsed ? [row, ...rows(layer.id, depth + 1)] : [row];
+      return layer.kind === "group" && (!layer.collapsed || reveal.includes(layer)) ? [row, ...rows(layer.id, depth + 1)] : [row];
     });
   }
   const ref = selected.refImage;
@@ -915,7 +946,7 @@ export function Inspector(props: PanelProps) {
     { value: "light" as const, label: t("inspector.lighting"), icon: <Sun size={12} /> },
   ];
   return <aside className="inspector" aria-label={label("检查器", "Inspector")}>
-    <Preview doc={doc} frame={frame} pixels={pixels} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
+    <Preview frameCache={props.frameCache} doc={doc} frame={frame} pixels={pixels} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
     <SegmentedControl fullWidth size="sm" ariaLabel={label("检查器分页", "Inspector tabs")} value={tab} options={tabs} onChange={selectTab} />
     <div className="inspector-content" role="tabpanel" id="inspector-panel">
       <div key={tab} className="inspector-pane">
