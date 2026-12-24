@@ -3,6 +3,7 @@ import type { CSSProperties } from "react";
 import { compositeFrame, compositeFrameViewport } from "./core/compositor";
 import type { CompositeFrameOptions } from "./core/compositor";
 import { pixelWords } from "./core/drawing/pixels";
+import type { FrameCache } from "./core/frameCache";
 import { getOnionFrames } from "./core/timeline/onion";
 import type { OnionSettings } from "./core/timeline/onion";
 import type { PixelDocument, Pixels, Rect } from "./core/types";
@@ -232,10 +233,12 @@ export const FrameThumbnail = memo(function FrameThumbnail({ doc, index, variant
   </span>;
 });
 
-export function onionArt(doc: PixelDocument, index: number, settings: OnionSettings, options: CompositeFrameOptions) {
+export function onionArt(doc: PixelDocument, index: number, settings: OnionSettings, options: CompositeFrameOptions, cache?: FrameCache | null) {
   return getOnionFrames(doc, index, settings).map((frame) => {
+    const filter = settings.layers !== "visible";
+    if (cache) return { ...frame, pixels: cache.pixels(frame.frameIndex, filter ? frame.layerIds : undefined) };
     const allowed = new Set(frame.layerIds);
-    const layers = doc.layers.map((layer) => layer.kind === "raster" && !allowed.has(layer.id)
+    const layers = doc.layers.map((layer) => filter && (layer.kind === "raster" || layer.kind === "tilemap") && !allowed.has(layer.id)
       ? { ...layer, visible: false } : layer);
     return { ...frame, pixels: compositeFrame({ ...doc, layers }, frame.frameIndex, { ...options, forExport: true }) };
   });

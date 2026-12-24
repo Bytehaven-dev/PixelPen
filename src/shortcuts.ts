@@ -58,7 +58,8 @@ const commands = {
   invert: ["反选", "Invert selection", "Ctrl+Shift+I"], transform: ["自由变换", "Free transform", "Ctrl+T"],
   cut: ["剪切", "Cut", "Ctrl+X"], copy: ["复制", "Copy", "Ctrl+C"], paste: ["粘贴", "Paste", "Ctrl+V"],
   undo: ["撤销", "Undo", "Ctrl+Z"], redo: ["重做", "Redo", "Ctrl+Y", "Ctrl+Shift+Z"],
-  layer: ["新建图层", "New layer", "Ctrl+Shift+N"], merge: ["向下合并", "Merge down", "Ctrl+M"],
+  layer: ["新建图层", "New layer", "Ctrl+Shift+N"], renameLayer: ["重命名图层", "Rename layer", "F2"],
+  merge: ["向下合并", "Merge down", "Ctrl+M"],
   clipping: ["剪贴蒙版", "Clipping mask", "Ctrl+Alt+G"],
   frame: ["新建空白帧", "New frame", "Alt+N"], actual: ["实际像素", "Actual pixels", "Ctrl+1"],
   fit: ["适应窗口", "Fit view", "0"], grid: ["像素网格", "Pixel grid", "K"],
@@ -78,6 +79,7 @@ const commands = {
 } as const satisfies Record<string, Binding>;
 
 const movement = {
+  holdOnion: ["临时切换洋葱皮（按住）", "Toggle onion skin (hold)", "Shift+O"],
   pan: ["临时平移（按住）", "Temporary pan (hold)", "Space"],
   left: ["左移 1px", "Nudge left 1px", "ArrowLeft"],
   right: ["右移 1px", "Nudge right 1px", "ArrowRight"],
@@ -97,7 +99,7 @@ const groups = [
   [["文件", "File"], ["new", "open", "save", "saveAs", "close", "reopen", "export", "sync", "projectHub"]],
   [["编辑", "Edit"], ["undo", "redo", "cut", "copy", "paste", "clear", "selectAll", "deselect", "invert", "transform", "cancel"]],
   [["绘制", "Drawing"], ["swap", "smallerBrush", "largerBrush", "captureBrush"]],
-  [["图层", "Layers"], ["layer", "merge", "clipping"]],
+  [["图层", "Layers"], ["layer", "renameLayer", "merge", "clipping"]],
   [["动画", "Animation"], ["enter", "frame", "previousFrame", "nextFrame", "motionPath"]],
   [["视图", "View"], ["actual", "fit", "grid", "tileGrid", "wrap", "valueCheck", "split", "focus", "commandPalette", "help"]],
   [["瓦片", "Tiles"], ["tileRotate", "tileFlipH", "tileFlipV"]],
@@ -114,7 +116,9 @@ const definitions: Definition[] = [
       group: ["工具", "Tools"] as const, defaults: key ? [key] : [] })),
   ...(Object.keys(movement) as MovementCommand[]).map((id) => {
     const [zh, en, ...defaults] = movement[id];
-    return { id, zh, en, group: ["视口与浮动选区", "Viewport and floating selection"] as const, defaults };
+    const group = id === "holdOnion" ? ["动画", "Animation"] as const
+      : ["视口与浮动选区", "Viewport and floating selection"] as const;
+    return { id, zh, en, group, defaults };
   }),
 ];
 
@@ -190,6 +194,7 @@ export type ShortcutActions = Record<ShortcutCommand, () => void> & {
   floating: () => boolean;
   selectTool: (tool: Tool) => void;
   pan: (held: boolean) => void;
+  holdOnion: (held: boolean) => void;
   nudge: (dx: number, dy: number) => void;
 };
 
@@ -204,6 +209,7 @@ export function installShortcuts(
   getBindings: () => ReadonlyMap<string, ShortcutId> = () => defaultBindings,
 ): () => void {
   let panCode: string | undefined;
+  let onionCode: string | undefined;
   const down = (event: KeyboardEvent) => {
     const actions = current();
     const element = event.target instanceof Element ? event.target : null;
@@ -217,6 +223,11 @@ export function installShortcuts(
     const id = key ? getBindings().get(key) : undefined;
     if (!id || actions.available?.(id) === false) return;
     const interactive = element?.closest("button, a[href], summary, [role=button]");
+    if (id === "holdOnion") {
+      event.preventDefault();
+      if (!event.repeat) { onionCode = event.code || event.key; actions.holdOnion(true); }
+      return;
+    }
     if (id === "pan") {
       if (interactive && event.key === " ") return;
       event.preventDefault();
@@ -241,13 +252,22 @@ export function installShortcuts(
     panCode = undefined;
     current().pan(false);
   };
-  const release = (event: KeyboardEvent) => { if ((event.code || event.key) === panCode) releasePan(); };
+  function releaseOnion() {
+    if (onionCode === undefined) return;
+    onionCode = undefined;
+    current().holdOnion(false);
+  }
+  const blur = () => { releasePan(); releaseOnion(); };
+  const release = (event: KeyboardEvent) => {
+    if ((event.code || event.key) === panCode) releasePan();
+    if ((event.code || event.key) === onionCode) releaseOnion();
+  };
   target.addEventListener("keydown", down);
   target.addEventListener("keyup", release);
-  target.addEventListener("blur", releasePan);
+  target.addEventListener("blur", blur);
   return () => {
     target.removeEventListener("keydown", down);
     target.removeEventListener("keyup", release);
-    target.removeEventListener("blur", releasePan);
+    target.removeEventListener("blur", blur);
   };
 }

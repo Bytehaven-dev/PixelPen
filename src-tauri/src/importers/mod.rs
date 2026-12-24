@@ -98,6 +98,7 @@ fn next_frame(index: usize, duration_ms: u32) -> Frame {
         duration_ms,
         cels: BTreeMap::new(),
         events: Vec::new(),
+        marker: None,
     }
 }
 

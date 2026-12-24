@@ -266,6 +266,7 @@ pub fn import_png(path: &Path, cell_size: Option<(u32, u32)>) -> FileResult<Proj
             duration_ms: 125,
             cels,
             events: Vec::new(),
+            marker: None,
         });
     }
     let manifest = ProjectManifest {
@@ -669,6 +670,21 @@ mod tests {
     }
 
     #[test]
+    fn frame_markers_survive_archives_without_creating_game_events() {
+        let mut project = read_project(Cursor::new(FOX)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("markers.pxp");
+        assert!(project.manifest.frames[0].marker.is_none());
+        project.manifest.frames[0].marker = Some("落地".into());
+        project.manifest.frames[1].marker = Some(String::new());
+        write_project(&path, &project).unwrap();
+        let loaded = read_project(BufReader::new(File::open(&path).unwrap())).unwrap();
+        assert_eq!(loaded.manifest.frames, project.manifest.frames);
+        project.manifest.frames[0].marker = Some("笔".repeat(161));
+        assert!(write_project(&path, &project).is_err());
+    }
+
+    #[test]
     fn bundled_fox_pxp_round_trips_all_cels_and_metadata() {
         let project = read_project(Cursor::new(FOX)).unwrap();
         let manifest = &project.manifest;
@@ -1058,6 +1074,7 @@ mod tests {
                 duration_ms: 125,
                 cels: BTreeMap::from([("g".into(), "Cel_linked".into())]),
                 events: Vec::new(),
+                marker: None,
             })
             .collect();
         assert_eq!(manifest.validated_buffers().unwrap().cels.len(), 1);

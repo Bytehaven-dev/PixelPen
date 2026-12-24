@@ -66,6 +66,8 @@ export type Frame = {
   /** An absent key is an empty cell. Layer kind selects the buffer store. */
   cels: Record<LayerId, CelId>;
   events: FrameEvent[];
+  /** Optional editor bookmark. An empty string means a flag without a note. */
+  marker?: string;
 };
 export type AnimationDirection = "forward" | "reverse" | "pingpong";
 export type AnimationTag = {

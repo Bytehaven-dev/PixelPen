@@ -4,7 +4,8 @@ import type { FormEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Layers, Settings2 } from "lucide-react";
 import { t } from "../../core/i18n";
-import type { AnimationDirection } from "../../core/types";
+import type { AnimationDirection, Layer } from "../../core/types";
+import { ONION_PRESETS } from "../../core/timeline/onion";
 import type { OnionSettings } from "../../core/timeline/onion";
 import type { TagDraft, TweenEasing } from "../../core/timeline/ops";
 import { label as uiLabel } from "../../ui";
@@ -105,6 +106,21 @@ function TimelineDialog({ title, submit, close, children }: {
       </div>
     </form>
   </dialog>, document.body);
+}
+
+export function MarkerForm({ index, initial, apply, close }: {
+  index: number; initial?: string; apply(note?: string): void; close(): void;
+}) {
+  const [note, setNote] = useState(initial ?? "");
+  return <TimelineDialog title={uiLabel(`第 ${index + 1} 帧标记`, `Marker on frame ${index + 1}`)}
+    close={close} submit={event => { event.preventDefault(); apply(note); }}>
+    <label>{uiLabel("备注", "Note")}
+      <input autoFocus maxLength={160} placeholder={uiLabel("留空仅添加标记", "Leave blank for a flag only")}
+        value={note} onChange={event => setNote(event.target.value)} />
+    </label>
+    {initial !== undefined && <button type="button" className="secondary" onClick={() => apply(undefined)}>
+      {uiLabel("移除标记", "Remove marker")}</button>}
+  </TimelineDialog>;
 }
 
 export const TAG_COLOR = "#30d158";
@@ -217,7 +233,8 @@ export function TweenForm({ fromFrame, toFrame, layerName, apply, close }: {
   </TimelineDialog>;
 }
 
-export function OnionControls({ enabled, settings, change }: {
+export function OnionControls({ enabled, settings, change, layers, activeLayerId, holdKey }: {
+  layers: readonly Layer[]; activeLayerId: string; holdKey: string;
   enabled: boolean; settings: OnionSettings; change(enabled: boolean, settings: OnionSettings): void;
 }) {
   const details = useRef<HTMLDetailsElement>(null);
@@ -226,10 +243,32 @@ export function OnionControls({ enabled, settings, change }: {
       const element = details.current;
       if (element?.open && !element.contains(event.target as Node)) element.open = false;
     }
+    const anchor = details.current!;
+    const fit = () => {
+      if (!anchor.open) return;
+      const rect = anchor.getBoundingClientRect();
+      const above = rect.top - 16, below = window.innerHeight - rect.bottom - 16;
+      anchor.dataset.below = String(below > above);
+      anchor.style.setProperty("--ghost-room", Math.max(100, above, below) + "px");
+      const left = Math.min(window.innerWidth - 332, rect.left);
+      anchor.style.setProperty("--ghost-left", (Math.max(8, left) - rect.left) + "px");
+    };
+    const observer = new ResizeObserver(fit);
+    observer.observe(anchor.closest(".pp-timeline")!);
+    observer.observe(anchor.closest(".pp-timeline-head")!);
+    anchor.addEventListener("toggle", fit);
+    window.addEventListener("resize", fit);
     document.addEventListener("pointerdown", outside, true);
-    return () => document.removeEventListener("pointerdown", outside, true);
+    return () => {
+      observer.disconnect();
+      anchor.removeEventListener("toggle", fit);
+      window.removeEventListener("resize", fit);
+      document.removeEventListener("pointerdown", outside, true);
+    };
   }, []);
-  const update = (patch: Partial<OnionSettings>) => change(enabled, { ...settings, ...patch });
+  const update = (patch: Partial<OnionSettings>) => change(true, { ...settings, ...patch });
+  const choices = layers.filter(layer => layer.kind === "raster");
+  const checked = settings.layerIds ?? [];
   return <div className="pp-timeline-onion">
     <TimelineIcon title={uiLabel("洋葱皮", "Onion skin")} pressed={enabled} action={() => change(!enabled, settings)}><Layers /></TimelineIcon>
     <details ref={details} onKeyDown={(event) => {
@@ -240,6 +279,18 @@ export function OnionControls({ enabled, settings, change }: {
     }}>
       <summary className="icon-button" data-tip={uiLabel("洋葱皮设置", "Onion skin settings")} aria-label={uiLabel("洋葱皮设置", "Onion skin settings")}><Settings2 /></summary>
       <div className="pp-timeline-onion-settings">
+        <div className="pp-ghost-title">
+          <b>{uiLabel("洋葱皮", "Onion skin")}</b>
+          {holdKey && <span>{uiLabel("按住切换", "Hold to toggle")} <kbd>{holdKey}</kbd></span>}
+        </div>
+        <div className="pp-ghost-presets">
+          {(["previous", "motion", "trail"] as const).map((preset, i) =>
+            <button type="button" className="secondary" key={preset} onClick={() => change(true, { ...ONION_PRESETS[preset] })}>
+              {[uiLabel("默认", "Default"), uiLabel("前后对照", "Both"), uiLabel("动作拖影", "Trail")][i]}
+            </button>)}
+        </div>
+        <ToggleSwitch label={uiLabel("跳过重复画面和空帧", "Skip holds and empty frames")}
+          checked={!!settings.skipLinked} onChange={skipLinked => update({ skipLinked })} />
         <div className="pp-timeline-field-row">
           {(["before", "after"] as const).map((side) => <div key={side} style={{ display: "grid", gap: 3 }}>
             <span className="pp-section-caption">{side === "before" ? uiLabel("前帧", "Before") : uiLabel("后帧", "After")}</span>
@@ -294,8 +345,10 @@ export function OnionControls({ enabled, settings, change }: {
               options={[
                 { value: "visible", label: uiLabel("可见", "Visible") },
                 { value: "active", label: uiLabel("当前", "Active") },
+                { value: "custom", label: uiLabel("指定", "Pick") },
               ]}
-              onChange={(layers) => update({ layers })}
+              onChange={(layers) => update({ layers, layerIds: layers === "custom" && !settings.layerIds
+                ? [choices.find(l => l.id === activeLayerId)?.id ?? choices[0]?.id].filter(Boolean) : settings.layerIds })}
             />
           </div>
           <div style={{ display: "grid", gap: 3 }}>
@@ -313,6 +366,15 @@ export function OnionControls({ enabled, settings, change }: {
             />
           </div>
         </div>
+        {settings.layers === "custom" && <div className="pp-ghost-layers">
+          {choices.map(l => <label key={l.id}>
+            <input type="checkbox" checked={checked.includes(l.id)} onChange={event => update({
+              layerIds: event.target.checked ? [...checked, l.id] : checked.filter(id => id !== l.id),
+            })} />
+            <span>{l.name}</span>
+          </label>)}
+          {!choices.length && <span>{uiLabel("没有栅格图层", "No raster layers")}</span>}
+        </div>}
       </div>
     </details>
   </div>;

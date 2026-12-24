@@ -651,6 +651,7 @@ pub fn create_project(spec: CreateProjectSpec) -> FileResult<Project> {
             duration_ms,
             cels,
             events: Vec::new(),
+            marker: None,
         });
     }
 
@@ -1030,6 +1031,7 @@ fn apply_one(
                     duration_ms: dur.max(1),
                     cels,
                     events: Vec::new(),
+                    marker: None,
                 },
             );
             // Shift tags & boxes whose bounds lie at or after insert_at

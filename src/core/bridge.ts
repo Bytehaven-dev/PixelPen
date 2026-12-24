@@ -88,6 +88,9 @@ function packetLayout(manifest: WireManifest, maps: MaterialMapsData) {
 
   const canvas = { w: width, h: height };
   for (const frame of frames) {
+    if (frame.marker !== undefined && (typeof frame.marker !== "string" || frame.marker.length > 160)) {
+      throw new Error("帧标记备注最多为 160 个字符。");
+    }
     for (const [layer, id] of Object.entries(frame.cels)) {
       const grid = tileGrids.get(layer);
       if (grid) {

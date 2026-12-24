@@ -203,8 +203,10 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 | **Selection & Edit** | Free transform / Commit or play / Cancel | `Ctrl+T` / `Enter` / `Esc` |
 | | Cut / Copy / Paste / Select all / Deselect / Invert | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` / `Ctrl+D` / `Ctrl+Shift+I` |
 | | Undo / Redo / Nudge 1px (`+Shift` 8px) | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` / `Arrows` |
-| **Layers & Timeline** | New layer / Merge down / Clipping mask | `Ctrl+Shift+N` / `Ctrl+M` / `Ctrl+Alt+G` |
+| **Layers & Timeline** | New layer / Rename layer / Merge down / Clipping mask | `Ctrl+Shift+N` / `F2` / `Ctrl+M` / `Ctrl+Alt+G` |
 | | New frame / Previous / Next frame / Motion path | `Alt+N` / `,` / `.` / `A` |
+| | Temporarily toggle onion skin | Hold `Shift+O` |
+| | Scrub / Loop a range / Edit a frame marker | Drag the timeline ruler / Shift-drag / Double-click |
 | **Viewport & Tiles** | Zoom / Fit view / Actual pixels / Temp pan | `Wheel` / `0` / `Ctrl+1` / `Space+Drag` or `Middle Drag` |
 | | Pixel grid / Tile grid / Tiled wrap preview | `K` / `Shift+K` / `T` |
 | | Grayscale value check / Split view / Focus mode | `V` / `Shift+V` / `F4` |
