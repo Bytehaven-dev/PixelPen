@@ -1,0 +1,19 @@
+.canvas-viewport .pp-loupe {
+  position: absolute; z-index: 12; pointer-events: none; display: flex; align-items: center;
+  width: 190px; gap: 10px; padding: 7px; border: 1px solid var(--border-control);
+  background: var(--dialog-bg); border-radius: 11px; box-shadow: var(--shadow-float);
+}
+.pp-loupe-grid, .pp-loupe-chip {
+  position: relative; overflow: hidden; --tile: 6px; border-radius: 5px;
+  box-shadow: 0 0 0 1px var(--border-control);
+}
+.pp-loupe-grid { width: 77px; height: 77px; flex: none; }
+.pp-loupe-grid canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+.pp-loupe-grid::after {
+  content: ""; position: absolute; inset: 33px; box-shadow: 0 0 0 1px #fff, 0 0 0 2px #101013;
+}
+.pp-loupe-info { display: grid; gap: 2px; flex: 1; min-width: 0; color: var(--text); }
+.pp-loupe-info strong { font-size: 12px; }
+.pp-loupe-info small { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+.pp-loupe-chip { height: 19px; margin: 1px 0; }
+.pp-loupe-chip span { display: block; height: 100%; }

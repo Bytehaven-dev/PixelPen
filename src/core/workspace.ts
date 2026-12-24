@@ -17,12 +17,15 @@ export type DocTab = {
   splitView: SplitView;
   valueCheck: boolean;
   revision: number;
+  /** Version of the PXP from which this tab was loaded or last saved. */
+  diskVersion?: string;
+  diskConflict?: boolean;
   savedRevision: number | null;
   savedPoint: symbol | null;
 };
 export type WorkspaceState = { tabs: readonly DocTab[]; activeTabId: DocId | null };
-export type OpenTabOptions = { id: DocId; doc: PixelDocument; path?: string | null; dirty?: boolean };
-export type SavedSnapshot = { path?: string | null; revision: number; point?: symbol };
+export type OpenTabOptions = { id: DocId; doc: PixelDocument; path?: string | null; diskVersion?: string; dirty?: boolean };
+export type SavedSnapshot = { path?: string | null; revision: number; point?: symbol; diskVersion?: string };
 
 export const createWorkspace = (): WorkspaceState => ({ tabs: [], activeTabId: null });
 export const isTabDirty = (tab: DocTab): boolean => tab.revision !== tab.savedRevision && tab.history.point !== tab.savedPoint;
@@ -60,11 +63,11 @@ function updateTab(state: WorkspaceState, id: DocId, update: (tab: DocTab) => Do
   return { ...state, tabs };
 }
 
-export function openTab(state: WorkspaceState, { id, doc, path = null, dirty = false }: OpenTabOptions): WorkspaceState {
+export function openTab(state: WorkspaceState, { id, doc, path = null, diskVersion, dirty = false }: OpenTabOptions): WorkspaceState {
   if (state.tabs.some((tab) => tab.id === id)) return switchTab(state, id);
   const history = new HistoryStack();
   const tab: DocTab = {
-    id, doc, path,
+    id, doc, path, diskVersion,
     history,
     historySnapshots: createHistorySnapshotSlots(),
     selection: null,
@@ -124,8 +127,25 @@ export function markSaved(state: WorkspaceState, id: DocId, snapshot: SavedSnaps
     if (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0 || snapshot.revision > tab.revision) return tab;
     const path = snapshot.path === undefined ? tab.path : snapshot.path;
     const savedPoint = snapshot.point ?? (snapshot.revision === tab.revision ? tab.history.point : null);
-    return { ...tab, path, savedRevision: snapshot.revision, savedPoint };
+    const diskVersion = snapshot.diskVersion ?? (path === tab.path ? tab.diskVersion : undefined);
+    return { ...tab, path, diskVersion, diskConflict: false, savedRevision: snapshot.revision, savedPoint };
   });
 }
+
+export function adjacentTab(tabs: readonly DocTab[], current: DocId | null, step: -1 | 1) {
+  const index = tabs.findIndex((item) => item.id === current);
+  if (index < 0 || tabs.length < 2) return;
+  return tabs[(index + tabs.length + step) % tabs.length].id;
+}
+
+/** Bulk closing only handles saved projects with no outstanding work. */
+export function cleanNeighbors(tabs: readonly DocTab[], current: DocId, rightOnly: boolean, pending: ReadonlyMap<DocId, unknown>) {
+  const index = tabs.findIndex((item) => item.id === current);
+  if (index < 0) return [];
+  return tabs.filter((item, position) => (rightOnly ? position > index : position !== index)
+    && item.path && !isTabDirty(item) && !item.diskConflict && !pending.has(item.id));
+}
+
+export const canBatchSave = (item: DocTab) => isTabDirty(item) && !item.diskConflict;
 
 export const WorkspaceManager = { createWorkspace, openTab, closeTab, switchTab, reorderTab, uniqueDocumentName, setTabView, setTabSnapshot, markDirty, markSaved, isTabDirty };

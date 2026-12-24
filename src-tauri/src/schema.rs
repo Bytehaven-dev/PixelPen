@@ -727,8 +727,23 @@ pub enum WorkspaceSyncStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceProfile {
+    pub id: String,
+    pub name: String,
+    pub target: ExportTarget,
+    pub auto_sync_on_save: bool,
+    pub fresh: bool,
+    pub output_dir: String,
+    pub file_count: usize,
+    pub first_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkspaceAsset {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<WorkspaceProfile>,
     pub relative_path: String,
     pub name: String,
     pub kind: WorkspaceAssetKind,

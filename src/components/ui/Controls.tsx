@@ -473,6 +473,7 @@ export function ScrubNumber({
   max,
   step = 1,
   onChange,
+  resetValue,
   disabled = false,
   compact = false,
   className = "",
@@ -486,6 +487,7 @@ export function ScrubNumber({
   max: number;
   step?: number;
   onChange: (value: number) => void;
+  resetValue?: number;
   disabled?: boolean;
   compact?: boolean;
   className?: string;
@@ -545,6 +547,7 @@ export function ScrubNumber({
       {(prefix || label) && (
         <span
           className="pp-scrub-handle"
+          onDoubleClick={() => { if (!disabled && resetValue !== undefined) onChange(resetValue); }}
           onPointerDown={handleHandleDown}
           onPointerMove={handleHandleMove}
           onPointerUp={handleHandleUp}
@@ -567,10 +570,11 @@ export function ScrubNumber({
         onBlur={(event) => commitText(event.currentTarget.value)}
         onKeyDown={(event) => {
           if (event.key === "Enter") {
-            commitText(event.currentTarget.value);
+            event.preventDefault();
             event.currentTarget.blur();
           } else if (event.key === "Escape") {
-            setDraft(null);
+            event.preventDefault();
+            event.currentTarget.value = String(value);
             event.currentTarget.blur();
           }
         }}

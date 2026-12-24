@@ -230,6 +230,18 @@ export function Timeline(props: TimelineProps) {
     }
   }, [column, frameIndex, gutter]);
 
+  useLayoutEffect(() => {
+    if (!matrix) return;
+    const row = doc.layers.findIndex((layer) => layer.id === activeLayerId);
+    if (row < 0) return;
+    const scroll = scroller.current!;
+    const top = rowOffset + row * ROW_HEIGHT;
+    if (top < scroll.scrollTop) scroll.scrollTop = top;
+    else if (top + ROW_HEIGHT > scroll.scrollTop + scroll.clientHeight) {
+      scroll.scrollTop = top + ROW_HEIGHT - scroll.clientHeight;
+    }
+  }, [matrix, activeLayerId, rowOffset]);
+
   useEffect(() => {
     if (matrix) return;
     const scroll = scroller.current!;
@@ -618,7 +630,7 @@ export function Timeline(props: TimelineProps) {
       edit((base) => clearCels(base, selected), uiLabel("清空单元格", "Clear cels"));
       return;
     }
-    if (!event.ctrlKey && !event.metaKey) return;
+    if ((!event.ctrlKey && !event.metaKey) || event.shiftKey || event.altKey) return;
     const key = event.key.toLowerCase();
     if (key === "c" || key === "x" || key === "v") {
       event.preventDefault();

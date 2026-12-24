@@ -67,12 +67,18 @@ export function createDitherPattern(pattern: DitherPattern): readonly (readonly 
 export function stampDither(
   pixels: Pixels, width: number, height: number, points: Iterable<Point>, options: DitherOptions,
 ): PixelEdit {
-  const matrix = createDitherPattern(options.pattern);
   const edit = new PixelEditor(pixels, width, height);
+  paintDither(edit, width, height, points, options);
+  return edit.finish();
+}
+
+export function paintDither(
+  edit: PixelEditor, width: number, height: number, points: Iterable<Point>, options: DitherOptions,
+) {
+  const matrix = createDitherPattern(options.pattern);
   visitBrushPixels(width, height, points, options, (index, x, y) => {
     const on = matrix[mod(y, matrix.length)][mod(x, matrix[0].length)];
     const color = on ? options.foreground : options.mode === "dual" ? options.background : undefined;
     if (color) edit.write(index, color, options.alphaLock);
   });
-  return edit.finish();
 }

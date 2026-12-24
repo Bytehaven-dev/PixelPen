@@ -1,8 +1,8 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { compositeFrame, compositeFrameViewport } from "./core/compositor";
+import { compositeFrame } from "./core/compositor";
 import type { CompositeFrameOptions } from "./core/compositor";
-import { pixelWords } from "./core/drawing/pixels";
+import { nearestThumbnail, thumbnailSlices } from "./core/frameThumbnail";
 import type { FrameCache } from "./core/frameCache";
 import { getOnionFrames } from "./core/timeline/onion";
 import type { OnionSettings } from "./core/timeline/onion";
@@ -42,13 +42,7 @@ function scaledPixels(pixels: Pixels, width: number, height: number, w: number, 
   const key = `${width},${height},${w},${h}`;
   const cached = scaledArt.get(pixels);
   if (cached?.key === key) return cached.pixels;
-  const output = new Uint8ClampedArray(w * h * 4);
-  const source = pixelWords(pixels);
-  const target = new Uint32Array(output.buffer);
-  for (let y = 0; y < h; y++) {
-    const row = Math.floor((y + .5) * height / h) * width;
-    for (let x = 0; x < w; x++) target[y * w + x] = source[row + Math.floor((x + .5) * width / w)];
-  }
+  const output = nearestThumbnail(pixels, width, height, w, h);
   scaledArt.set(pixels, { key, pixels: output });
   return output;
 }
@@ -109,7 +103,7 @@ export const Artwork = memo(function Artwork({ width, height, pixels, maxSide, c
     aria-label={label} aria-hidden={label ? undefined : true} />;
 });
 
-type FrameArtProps = { doc: PixelDocument; index: number; variantId?: string | null; maxSide?: number; source?: FrameThumbnailSource };
+type FrameArtProps = { doc: PixelDocument; index: number; variantId?: string | null; maxSide?: number; source?: FrameThumbnailSource; cache?: FrameCache | null };
 type FrameThumbnailSource = { key: string; pixels: Pixels };
 
 let thumbnailObserver: IntersectionObserver | undefined;
@@ -141,45 +135,52 @@ export function frameThumbnailSource(doc: PixelDocument, index: number, variantI
   return { key: frameKey(doc, index, variantId), pixels };
 }
 
-function scheduleThumbnail(doc: PixelDocument, index: number, variantId: string | null | undefined,
-  w: number, h: number, done: (pixels: Pixels) => void) {
-  const { width, height } = doc;
-  const edge = 32;
-  const output = new Uint8ClampedArray(w * h * 4);
-  const words = new Uint32Array(output.buffer);
-  let x = 0, y = 0;
-  let token = 0;
-  function chunk(timeRemaining: () => number) {
-    while (y < height && timeRemaining() > 3) {
-      const right = Math.min(x + edge, width), bottom = Math.min(y + edge, height);
-      const startX = Math.max(0, Math.ceil(x * w / width - .5)), endX = Math.ceil(right * w / width - .5);
-      const startY = Math.max(0, Math.ceil(y * h / height - .5)), endY = Math.ceil(bottom * h / height - .5);
-      if (startX < endX && startY < endY) {
-        const tile = compositeFrameViewport(doc, index, { variantId, forExport: true }, { x, y, w: right - x, h: bottom - y });
-        const input = pixelWords(tile);
-        for (let ty = startY; ty < endY; ty++) {
-          const row = (Math.floor((ty + .5) * height / h) - y) * (right - x);
-          for (let tx = startX; tx < endX; tx++) words[ty * w + tx] = input[row + Math.floor((tx + .5) * width / w) - x];
-        }
-      }
-      if (right === width) { x = 0; y = bottom; }
-      else x = right;
-    }
-    if (y === height) done(output);
-    else schedule();
-  }
-  function schedule() {
-    if (typeof requestIdleCallback === "function") token = requestIdleCallback((deadline) => chunk(() => deadline.timeRemaining()));
-    else token = window.setTimeout(() => {
-      const start = performance.now();
-      chunk(() => 5 - (performance.now() - start));
-    }, 40);
-  }
-  schedule();
-  return () => typeof cancelIdleCallback === "function" ? cancelIdleCallback(token) : clearTimeout(token);
+// All previews share a time slice. A timed-out callback still advances one tile during continuous input.
+const pendingSlices = new Set<() => boolean>();
+let scheduled = false;
+function requestSlice() {
+  if (scheduled || !pendingSlices.size) return;
+  scheduled = true;
+  if (typeof requestIdleCallback === "function") requestIdleCallback(drainSlices, { timeout: 120 });
+  else window.setTimeout(() => drainSlices(), 16);
 }
 
-export const FrameThumbnail = memo(function FrameThumbnail({ doc, index, variantId, maxSide = 56, source }: FrameArtProps) {
+function drainSlices(deadline?: IdleDeadline) {
+  const end = performance.now() + 4;
+  try {
+    while (pendingSlices.size) {
+      const step = pendingSlices.values().next().value!;
+      pendingSlices.delete(step);
+      if (!step()) pendingSlices.add(step);
+      if (performance.now() >= end || (deadline && deadline.timeRemaining() < 1)) break;
+    }
+  } finally {
+    scheduled = false;
+    requestSlice();
+  }
+}
+
+function scheduleThumbnail(doc: PixelDocument, index: number, variantId: string | null | undefined,
+  w: number, h: number, cache: FrameCache | null | undefined, done: (pixels: Pixels) => void) {
+  const task = thumbnailSlices(doc, index, variantId, w, h);
+  let started = false;
+  const step = () => {
+    const ready = !started && cache?.peek(index);
+    if (ready) {
+      done(nearestThumbnail(ready, doc.width, doc.height, w, h));
+      return true;
+    }
+    started = true;
+    const result = task.next();
+    if (result.done) done(result.value);
+    return !!result.done;
+  };
+  pendingSlices.add(step);
+  requestSlice();
+  return () => { pendingSlices.delete(step); };
+}
+
+export const FrameThumbnail = memo(function FrameThumbnail({ doc, index, variantId, maxSide = 56, source, cache }: FrameArtProps) {
   const ref = useRef<HTMLSpanElement>(null);
   const [visible, setVisible] = useState(false);
   const [deferred, setDeferred] = useState<{ key: string; pixels: Pixels }>();
@@ -201,12 +202,18 @@ export const FrameThumbnail = memo(function FrameThumbnail({ doc, index, variant
     };
   }, []);
   useEffect(() => {
-    if (!cacheKey || shared || frameCache.has(cacheKey)) return;
+    if (!cacheKey || shared) return;
+    const cached = frameCache.get(cacheKey);
+    if (cached) {
+      frameCache.delete(cacheKey);
+      frameCache.set(cacheKey, cached);
+      return;
+    }
     // The key identifies the composition inputs, so unrelated document edits preserve in-flight thumbnails.
     let job = thumbnailJobs.get(cacheKey);
     if (!job) {
       const listeners = new Set<(pixels: Pixels) => void>();
-      const cancel = scheduleThumbnail(doc, index, variantId, w, h, (pixels) => {
+      const cancel = scheduleThumbnail(doc, index, variantId, w, h, cache, (pixels) => {
         thumbnailJobs.delete(cacheKey);
         if (frameCache.size >= 48) frameCache.delete(frameCache.keys().next().value!);
         frameCache.set(cacheKey, pixels);

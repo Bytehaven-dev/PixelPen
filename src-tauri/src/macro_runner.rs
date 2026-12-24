@@ -11,8 +11,8 @@ use crate::{
     exporters::ExportOptions,
     live_fx::apply_layer_live_fx,
     project_io::{
-        copy_request_body, decode_macro_packet, project_response, run_file, write_project,
-        FileResult,
+        atomic_write, copy_request_body, decode_macro_packet, project_response, run_file,
+        write_project, FileResult,
     },
     schema::{
         LayerKind, LiveLayerFx, MacroDef, MacroStep, Project, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS,
@@ -21,12 +21,7 @@ use crate::{
     sync::{run_profiles, ExportResult},
 };
 
-pub fn execute(
-    project: &mut Project,
-    definition: &MacroDef,
-    source_path: Option<&Path>,
-    save_project: bool,
-) -> FileResult<Vec<ExportResult>> {
+fn validate_steps(definition: &MacroDef) -> FileResult<()> {
     for step in &definition.steps {
         match step {
             MacroStep::Outline {
@@ -46,6 +41,35 @@ pub fn execute(
             _ => {}
         }
     }
+    Ok(())
+}
+
+fn write_macro(path: &Path, definition: &MacroDef) -> FileResult<()> {
+    if !path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".pxmacro.json"))
+    {
+        return Err("请保存为 .pxmacro.json 文件。".into());
+    }
+    validate_steps(definition)?;
+    atomic_write(path, |out| {
+        Ok(serde_json::to_writer_pretty(out, definition)?)
+    })
+}
+
+#[tauri::command]
+pub async fn save_macro_file(path: String, definition: MacroDef) -> Result<(), String> {
+    run_file(move || write_macro(Path::new(&path), &definition)).await
+}
+
+pub fn execute(
+    project: &mut Project,
+    definition: &MacroDef,
+    source_path: Option<&Path>,
+    save_project: bool,
+) -> FileResult<Vec<ExportResult>> {
+    validate_steps(definition)?;
     let saved_path = if save_project {
         Some(source_path.ok_or("保存宏结果需要工程路径。")?)
     } else {
@@ -609,6 +633,29 @@ pub async fn run_macro(request: Request<'_>) -> Result<Response, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_macros_preserves_step_order_and_rejects_invalid_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("描边.pxmacro.json");
+        let mut action = MacroDef {
+            name: "描边".into(),
+            steps: vec![
+                MacroStep::Cleanup { max_island_size: 2 },
+                MacroStep::AutoTrim { margin: 3 },
+            ],
+        };
+        assert!(write_macro(&dir.path().join("other.json"), &action).is_err());
+        write_macro(&path, &action).unwrap();
+        let contents = std::fs::read(&path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<MacroDef>(&contents).unwrap(),
+            action
+        );
+        action.steps.push(MacroStep::GenerateNormals { bevel: 17 });
+        assert!(write_macro(&path, &action).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), contents);
+    }
 
     #[test]
     fn auto_trim_crops_shared_raster_and_materials_with_a_margin_and_moves_pivots() {

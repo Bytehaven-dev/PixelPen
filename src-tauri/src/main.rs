@@ -16,6 +16,7 @@ mod macro_runner;
 mod mcp;
 mod project_io;
 mod recovery;
+mod restore_points;
 mod schema;
 mod settings;
 mod style_pipeline;
@@ -94,6 +95,11 @@ fn main() {
             recovery::list_recovery_snapshots,
             recovery::load_recovery_snapshot,
             recovery::clear_recovery_snapshot,
+            restore_points::create_restore_point,
+            restore_points::list_restore_points,
+            restore_points::load_restore_point,
+            restore_points::rename_restore_point,
+            restore_points::delete_restore_point,
             settings::load_settings,
             settings::save_settings,
             importers::import_aseprite,
@@ -104,6 +110,7 @@ fn main() {
             lint::validate_workspace,
             sync::batch_sync_workspace,
             macro_runner::run_macro,
+            macro_runner::save_macro_file,
             sync::run_export_profile,
             sync::sync_all_profiles,
             updater::update_install_info,

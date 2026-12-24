@@ -6,7 +6,7 @@ export const TOOLS = {
   dither: ["抖动", "D", "Dither"], shade: ["明暗", "S", "Shade"],
   fill: ["油漆桶", "G", "Fill"], picker: ["吸管", "I", "Eyedropper"],
   line: ["直线", "L", "Line"], rect: ["矩形", "U", "Rectangle"],
-  ellipse: ["椭圆", "O", "Ellipse"], select: ["矩形选区", "M", "Marquee"],
+  ellipse: ["椭圆", "O", "Ellipse"], select: ["选框", "M", "Marquee"],
   lasso: ["套索", "Q", "Lasso"], wand: ["魔棒", "W", "Magic wand"],
   move: ["移动图层", "N", "Move layers"], hand: ["平移", "H", "Pan"], metadata: ["游戏标注", "J", "Game annotations"],
 } as const;
@@ -23,6 +23,8 @@ const subtools = {
 export type ToolFamily = keyof typeof TOOLS;
 export type Tool = ToolFamily | keyof typeof subtools;
 type ToolShortcut = `tool.${Tool}`;
+
+export const isSelectionTool = (tool: Tool) => tool === "select" || tool === "lasso" || tool === "wand";
 
 export function toolFamily(tool: Tool): ToolFamily {
   return tool in subtools ? subtools[tool as keyof typeof subtools][3] : tool as ToolFamily;
@@ -51,12 +53,17 @@ type Binding = readonly [zh: string, en: string, ...defaults: string[]];
 const commands = {
   new: ["新建工程", "New project", "Ctrl+N"], open: ["打开", "Open", "Ctrl+O"],
   save: ["保存", "Save", "Ctrl+S"], saveAs: ["另存为", "Save as", "Ctrl+Shift+S"],
+  saveAll: ["批量保存", "Save multiple projects", "Ctrl+Alt+S"],
+  restorePoints: ["工程还原点", "Restore points", "Ctrl+Alt+R"],
+  nextTab: ["下一个工程", "Next project", "Ctrl+Tab"],
+  previousTab: ["上一个工程", "Previous project", "Ctrl+Shift+Tab"],
   reopen: ["重新打开关闭的标签", "Reopen closed tab", "Ctrl+Shift+T"],
   close: ["关闭标签", "Close tab", "Ctrl+W"], export: ["导出", "Export", "Ctrl+E"],
   sync: ["同步预设", "Sync profiles", "Ctrl+Shift+E"], projectHub: ["项目抽屉", "Project assets", "Ctrl+Shift+B"],
   selectAll: ["全选", "Select all", "Ctrl+A"], deselect: ["取消选区", "Deselect", "Ctrl+D"],
   invert: ["反选", "Invert selection", "Ctrl+Shift+I"], transform: ["自由变换", "Free transform", "Ctrl+T"],
   cut: ["剪切", "Cut", "Ctrl+X"], copy: ["复制", "Copy", "Ctrl+C"], paste: ["粘贴", "Paste", "Ctrl+V"],
+  captureSprite: ["收藏为素材", "Capture sprite", "Ctrl+Shift+C"], spriteLibrary: ["多帧素材库", "Sprite library", "Ctrl+Shift+V"],
   undo: ["撤销", "Undo", "Ctrl+Z"], redo: ["重做", "Redo", "Ctrl+Y", "Ctrl+Shift+Z"],
   layer: ["新建图层", "New layer", "Ctrl+Shift+N"], renameLayer: ["重命名图层", "Rename layer", "F2"],
   groupLayers: ["编组", "Group layers", "Ctrl+G"], ungroupLayers: ["解组", "Ungroup layers", "Ctrl+Shift+G"],
@@ -68,7 +75,9 @@ const commands = {
   tileGrid: ["瓦片网格", "Tile grid", "Shift+K"], wrap: ["平铺预览", "Tiled preview", "T"],
   valueCheck: ["灰度明度检视", "Grayscale value check", "V"], split: ["双视口", "Split view", "Shift+V"],
   swap: ["交换前背景色", "Swap colors", "X"], help: ["快捷键帮助", "Shortcut help", "F1"],
+  macroLibrary: ["动作扩展库", "Action library", "Ctrl+Shift+M"],
   commandPalette: ["命令面板", "Command palette", "Ctrl+K"],
+  quickNavigate: ["快速定位", "Quick navigation", "Ctrl+P"],
   focus: ["专注模式", "Focus mode", "F4"], clear: ["清除像素", "Clear pixels", "Delete"],
   cancel: ["取消当前交互", "Cancel interaction", "Escape"], enter: ["落位或播放", "Commit or play", "Enter"],
   previousFrame: ["上一帧", "Previous frame", ","], nextFrame: ["下一帧", "Next frame", "."],
@@ -98,12 +107,12 @@ type MovementCommand = keyof typeof movement;
 export type ShortcutId = ShortcutCommand | MovementCommand | ToolShortcut;
 
 const groups = [
-  [["文件", "File"], ["new", "open", "save", "saveAs", "close", "reopen", "export", "sync", "projectHub"]],
-  [["编辑", "Edit"], ["undo", "redo", "cut", "copy", "paste", "clear", "selectAll", "deselect", "invert", "transform", "cancel"]],
-  [["绘制", "Drawing"], ["swap", "smallerBrush", "largerBrush", "captureBrush"]],
+  [["文件", "File"], ["new", "open", "save", "saveAs", "saveAll", "restorePoints", "close", "reopen", "previousTab", "nextTab", "export", "sync", "projectHub"]],
+  [["编辑", "Edit"], ["undo", "redo", "cut", "copy", "paste", "captureSprite", "spriteLibrary", "clear", "selectAll", "deselect", "invert", "transform", "cancel"]],
+  [["绘制", "Drawing"], ["swap", "smallerBrush", "largerBrush", "captureBrush", "macroLibrary"]],
   [["图层", "Layers"], ["layer", "renameLayer", "groupLayers", "ungroupLayers", "duplicateLayers", "merge", "clipping"]],
   [["动画", "Animation"], ["enter", "frame", "previousFrame", "nextFrame", "motionPath"]],
-  [["视图", "View"], ["actual", "fit", "grid", "tileGrid", "wrap", "valueCheck", "split", "focus", "commandPalette", "help"]],
+  [["视图", "View"], ["actual", "fit", "grid", "tileGrid", "wrap", "valueCheck", "split", "focus", "commandPalette", "quickNavigate", "help"]],
   [["瓦片", "Tiles"], ["tileRotate", "tileFlipH", "tileFlipV"]],
 ] as const satisfies readonly (readonly [readonly [string, string], readonly ShortcutCommand[]])[];
 
@@ -151,7 +160,7 @@ function normalizeChord(chord: string): string | null {
   return [...["ctrl", "alt", "shift"].filter((name) => modifiers.has(name)), key].join("+");
 }
 
-function eventChord(event: KeyboardEvent): string | null {
+export function eventChord(event: KeyboardEvent): string | null {
   if (event.isComposing || event.getModifierState("AltGraph")) return null;
   return normalizeChord((event.ctrlKey || event.metaKey ? "ctrl+" : "") + (event.altKey ? "alt+" : "")
     + (event.shiftKey ? "shift+" : "") + (event.key === " " ? "space" : event.key));
@@ -194,7 +203,8 @@ export type ShortcutActions = Record<ShortcutCommand, () => void> & {
   blocked: () => boolean;
   available?: (id: ShortcutId) => boolean;
   floating: () => boolean; moving?: () => boolean;
-  selectTool: (tool: Tool) => void;
+  tool: Tool; selectTool: (tool: Tool) => void;
+  restoreAfterErase: (tool: Tool) => void;
   pan: (held: boolean) => void;
   holdOnion: (held: boolean) => void;
   nudge: (dx: number, dy: number) => void;
@@ -212,6 +222,7 @@ export function installShortcuts(
 ): () => void {
   let panCode: string | undefined;
   let onionCode: string | undefined;
+  let eraser: { code: string; start: number; previous: Tool } | undefined;
   const down = (event: KeyboardEvent) => {
     const actions = current();
     const element = event.target instanceof Element ? event.target : null;
@@ -246,6 +257,9 @@ export function installShortcuts(
     if (interactive && event.key === "Enter" && !actions.floating()) return;
     event.preventDefault();
     if (event.repeat && !repeated.has(id)) return;
+    if (id === "tool.eraser" && actions.tool !== "eraser") {
+      eraser = { code: event.code || event.key, start: event.timeStamp, previous: actions.tool };
+    }
     if (id.startsWith("tool.")) actions.selectTool(id.slice(5) as Tool);
     else actions[id as ShortcutCommand]();
   };
@@ -259,10 +273,16 @@ export function installShortcuts(
     onionCode = undefined;
     current().holdOnion(false);
   }
-  const blur = () => { releasePan(); releaseOnion(); };
+  function releaseEraser(event?: KeyboardEvent) {
+    if (!eraser || event && (event.code || event.key) !== eraser.code) return;
+    if (!event || event.timeStamp - eraser.start >= 250) current().restoreAfterErase(eraser.previous);
+    eraser = undefined;
+  }
+  const blur = () => { releasePan(); releaseOnion(); releaseEraser(); };
   const release = (event: KeyboardEvent) => {
     if ((event.code || event.key) === panCode) releasePan();
     if ((event.code || event.key) === onionCode) releaseOnion();
+    releaseEraser(event);
   };
   target.addEventListener("keydown", down);
   target.addEventListener("keyup", release);

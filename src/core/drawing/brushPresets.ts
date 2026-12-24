@@ -1,0 +1,137 @@
+import type { Tool } from "../../shortcuts";
+import type { BrushTintMode } from "../types";
+import type { RotationMethod } from "../selection/transform";
+import type { BrushShape } from "./brushes";
+import type { BayerMode, DitherPattern } from "./dither";
+import type { PressureCurve } from "./pressure";
+
+export type Stabilizer = "off" | "low" | "medium" | "high";
+export type BrushSettings = {
+  width: number; shape: BrushShape; perfect: boolean; cleanup: boolean; stabilizer: Stabilizer;
+  pattern: DitherPattern; dual: boolean; shadeMode: "auto" | "ramp"; shadeStrength: number;
+  shadeDirection: "lighten" | "darken"; ramp: string;
+  tolerance: number; contiguous: boolean; sampleMerged: boolean; diagonal: boolean; closeGap: number; regionOffset: number;
+  shapeMode: "stroke" | "fill" | "strokeAndFill"; polygon: boolean; rotation: RotationMethod; isoLock: boolean;
+  pressure: "off" | "size" | "density"; pressureCurve: PressureCurve;
+  gradientKind: "linear" | "radial"; gradientDither: BayerMode | "none"; gradientMidpoint: number;
+  curveDegree: 2 | 3; sprayRadius: number; sprayDensity: number;
+  stampTint: BrushTintMode; stampSpacing: number; stampRandom: boolean;
+};
+
+export const initialBrush: BrushSettings = {
+  width: 1, shape: "square", perfect: false, cleanup: false, stabilizer: "off",
+  pattern: { kind: "bayer4" }, dual: false, shadeMode: "auto", shadeDirection: "lighten",
+  shadeStrength: 12, ramp: "", tolerance: 0, contiguous: true, sampleMerged: false,
+  diagonal: false, closeGap: 0, regionOffset: 0,
+  shapeMode: "stroke", polygon: false, rotation: "rotsprite", isoLock: false,
+  pressure: "off", pressureCurve: "linear", gradientKind: "linear", gradientDither: "bayer4", gradientMidpoint: 50,
+  curveDegree: 2, sprayRadius: 4, sprayDensity: 35, stampTint: "original", stampSpacing: 1, stampRandom: false,
+};
+
+const freehand = ["pencil", "eraser", "dither", "shade", "spray", "jumble"] as const;
+export type FreehandTool = typeof freehand[number];
+export function isFreehand(tool: Tool): tool is FreehandTool {
+  return freehand.some((name) => tool === name);
+}
+const remembered = [...freehand, "stamp", "line", "bezier", "rect", "ellipse", "gradient", "fill", "wand", "lasso", "select"] as const;
+export type BrushPreset = { id: string; name: string; english?: string; tool: FreehandTool; brush: BrushSettings };
+export type BrushLibrary = {
+  tools: Partial<Record<Tool, BrushSettings>>;
+  saved: BrushPreset[]; recent: string[]; favorites: string[];
+};
+function builtin(id: string, name: string, english: string, tool: FreehandTool, options: Partial<BrushSettings>): BrushPreset {
+  return { id, name, english, tool, brush: { ...initialBrush, ...options } };
+}
+export const builtins = [
+  builtin("fine", "精细勾线笔", "Fine liner", "pencil", { perfect: true }),
+  builtin("outline", "轮廓笔", "Outline", "pencil", { width: 2, stabilizer: "low" }),
+  builtin("block", "铺色笔", "Block in", "pencil", { width: 4 }),
+  builtin("shadow", "像素阴影笔", "Shadow", "shade", { width: 3, shadeDirection: "darken", shadeStrength: 18 }),
+  builtin("dither", "50% 抖动笔", "50% dither", "dither", { width: 5, pattern: { kind: "bayer4" } }),
+  builtin("light", "像素高光笔", "Highlight", "shade", { shadeStrength: 22 }),
+  builtin("texture", "纹理喷枪", "Texture spray", "spray", { sprayRadius: 4, sprayDensity: 16 }),
+];
+
+export function changeToolBrush(library: BrushLibrary, tool: Tool, patch: Partial<BrushSettings>): BrushLibrary {
+  const brush = { ...(library.tools[tool] ?? initialBrush), ...patch };
+  return { ...library, tools: { ...library.tools, [tool]: brush } };
+}
+export function applyBrushPreset(library: BrushLibrary, preset: BrushPreset): BrushLibrary {
+  return { ...changeToolBrush(library, preset.tool, preset.brush),
+    recent: [preset.id, ...library.recent.filter((id) => id !== preset.id)].slice(0, 8) };
+}
+export function removePreset(library: BrushLibrary, id: string): BrushLibrary {
+  return { ...library, saved: library.saved.filter((item) => item.id !== id),
+    favorites: library.favorites.filter((key) => key !== id), recent: library.recent.filter((key) => key !== id) };
+}
+
+const integer = (min: number, max: number) => (n: unknown) =>
+  typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;
+const choice = (...values: string[]) => (v: unknown) => typeof v === "string" && values.includes(v);
+const bool = (v: unknown) => typeof v === "boolean";
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function validPattern(value: unknown) {
+  if (!record(value)) return false;
+  if (value.kind === "custom") {
+    const rows = value.matrix;
+    return Array.isArray(rows) && [4, 8].includes(rows.length)
+      && rows.every((row) => Array.isArray(row) && row.length === rows.length && row.every(bool));
+  }
+  if (choice("bayer2", "bayer4", "bayer8")(value.kind)) {
+    return value.coverage === undefined || typeof value.coverage === "number" && value.coverage >= 0 && value.coverage <= 1;
+  }
+  return choice("checker", "diagonal", "vertical")(value.kind);
+}
+const validators: Record<keyof BrushSettings, (v: unknown) => boolean> = {
+  width: integer(1, 32), shape: choice("square", "circle"), perfect: bool, cleanup: bool,
+  stabilizer: choice("off", "low", "medium", "high"), pattern: validPattern, dual: bool,
+  shadeMode: choice("auto", "ramp"), shadeDirection: choice("lighten", "darken"),
+  shadeStrength: integer(1, 100), ramp: (v) => typeof v === "string" && v.length <= 8192,
+  diagonal: bool, closeGap: integer(0, 3), regionOffset: integer(-4, 4),
+  tolerance: integer(0, 255), contiguous: bool, sampleMerged: bool, shapeMode: choice("stroke", "fill", "strokeAndFill"),
+  polygon: bool, rotation: choice("nearest", "rotsprite"), isoLock: bool,
+  pressure: choice("off", "size", "density"), pressureCurve: choice("soft", "linear", "firm"),
+  gradientKind: choice("linear", "radial"), gradientDither: choice("none", "bayer2", "bayer4", "bayer8"),
+  gradientMidpoint: integer(1, 99), curveDegree: integer(2, 3), sprayRadius: integer(2, 32),
+  sprayDensity: integer(5, 100), stampTint: choice("original", "fgTint"), stampSpacing: integer(1, 64), stampRandom: bool,
+};
+
+function readBrush(data: Record<string, unknown>): BrushSettings {
+  const brush = { ...initialBrush };
+  for (const [key, valid] of Object.entries(validators)) {
+    if (valid(data[key])) Object.assign(brush, { [key]: data[key] });
+  }
+  return brush;
+}
+
+/** Only preferences are local. Document pixels and captured stamps stay in the project. */
+export function readBrushLibrary(raw: string | null): BrushLibrary {
+  const library: BrushLibrary = { tools: {}, saved: [], recent: [], favorites: [] };
+  if (!raw) return library;
+  let data: unknown;
+  try { data = JSON.parse(raw); } catch { return library; }
+  if (!record(data)) return library;
+  if (record(data.tools)) {
+    for (const tool of remembered) {
+      const entry = data.tools[tool];
+      if (record(entry)) library.tools[tool] = readBrush(entry);
+    }
+  }
+  const ids = new Set(builtins.map((preset) => preset.id));
+  if (Array.isArray(data.saved)) {
+    for (const item of data.saved) {
+      if (!record(item) || typeof item.id !== "string" || !item.id || ids.has(item.id) || !record(item.brush)
+        || typeof item.name !== "string" || !item.name.trim()) continue;
+      const tool = freehand.find((name) => name === item.tool);
+      if (!tool) continue;
+      ids.add(item.id);
+      library.saved.push({ id: item.id, name: item.name.trim().slice(0, 40), tool, brush: readBrush(item.brush) });
+    }
+  }
+  const known = (list: unknown): string[] => Array.isArray(list) ? [...new Set(list.filter((id) => ids.has(id)))] : [];
+  library.recent = known(data.recent).slice(0, 8);
+  library.favorites = known(data.favorites);
+  return library;
+}

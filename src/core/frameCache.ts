@@ -189,5 +189,7 @@ export function createFrameCache(source: FrameSource, storage: number | ReturnTy
     dispatch();
   }
 
-  return { get, pixels, prefetch, dispose: stop, get bytes() { return pool.bytes; }, get started() { return !!worker; } };
+  // A thumbnail may reuse a completed frame without forcing a render or displacing the playback window.
+  const peek = (frame: number) => entries.get(key(frame).exact)?.pixels;
+  return { get, pixels, peek, prefetch, dispose: stop, get bytes() { return pool.bytes; }, get started() { return !!worker; } };
 }

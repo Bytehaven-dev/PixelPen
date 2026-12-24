@@ -1,7 +1,8 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
-import { Plus } from "lucide-react";
-import { CollapseChevron, CollapsibleSection } from "./ui/Controls";
+import { Pin, Plus, SlidersHorizontal, Sparkles, Star } from "lucide-react";
+import type { RampAnchor } from "./useRampAnchor";
+import { CollapseChevron, CollapsibleSection, ScrubNumber, SegmentedControl } from "./ui/Controls";
 import { clampUnit, hsvToRgb, rgbToHsv } from "../core/drawing/color";
 import type { HSV } from "../core/drawing/color";
 import { formatColor, packRgba, parseColor, unpackRgba } from "../core/palette/color";
@@ -15,10 +16,14 @@ export type InlineColorPickerProps = {
   background: string;
   target: ColorPickerTarget;
   recentColors: readonly string[];
+  favorites: readonly string[];
+  favorite: (hex: string) => void;
+  anchor: RampAnchor;
+  openRamp: (button: HTMLButtonElement) => void;
   collapsed: boolean;
   onCollapsedChange: (collapsed: boolean) => void;
   onTargetChange: (target: ColorPickerTarget) => void;
-  onColorChange: (target: ColorPickerTarget, hex: string) => void;
+  onColorChange: (target: ColorPickerTarget, hex: string, remember?: boolean) => void;
   onAddRamp: (colors: string[]) => void;
   onOpenFullPicker?: (target: ColorPickerTarget) => void;
   locale?: Locale;
@@ -40,7 +45,7 @@ function validColor(text: string): string | null {
 }
 
 export function InlineColorPicker({
-  foreground, background, target, recentColors, collapsed, onCollapsedChange,
+  foreground, background, target, recentColors, favorites, favorite, anchor, openRamp, collapsed, onCollapsedChange,
   onTargetChange, onColorChange, onAddRamp, onOpenFullPicker, locale = "zh-CN",
 }: InlineColorPickerProps) {
   const english = locale === "en-US";
@@ -48,7 +53,9 @@ export function InlineColorPicker({
   const heading = useRef<HTMLButtonElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const [retained, setRetained] = useState<Partial<Record<ColorPickerTarget, RetainedPicker>>>({});
-  const [input, setInput] = useState<{ target: ColorPickerTarget; text: string } | null>(null);
+  const [input, setInput] = useState<{ target: ColorPickerTarget; text: string; original: string } | null>(null);
+  const [view, setView] = useState<"recent" | "favorites">("recent");
+  const [channels, setChannels] = useState<"rgb" | "hsv" | null>(null);
   const colors = { foreground, background };
   const color = validColor(colors[target]) ?? "#000000";
   const [r, g, b, alpha] = unpackRgba(parseColor(color));
@@ -57,10 +64,16 @@ export function InlineColorPicker({
   // Keep the chosen hue and SV position through rounding and at black or gray.
   const { h, s, v } = remembered?.hex === color ? remembered.value : hsv;
   const text = input?.target === target ? input.text : color;
-  const ramp = useMemo(() => generateHueShiftedRamp(color), [color]);
+  const ramp = useMemo(() => generateHueShiftedRamp(anchor.base), [anchor.base]);
+  const starred = favorites.includes(color);
+  const starLabel = starred ? (english ? "Remove favorite" : "取消收藏当前颜色") : (english ? "Favorite current color" : "收藏当前颜色");
+  const channelLabel = english ? "Edit RGB or HSV channels" : "编辑 RGB 或 HSV 通道";
+  const pinLabel = anchor.pinned ? (english ? "Unpin ramp base" : "解锁色阶基色") : (english ? "Pin ramp base" : "锁定色阶基色");
   const title = english ? "Color picker" : "拾色";
   const rampLabel = english ? "Automatic shade ramp" : "自动冷暖色阶";
-  const recentLabel = english ? "Recent colors" : "最近使用颜色";
+  const libraryLabel = view === "recent" ? (english ? "Recent colors" : "最近使用颜色") : (english ? "Favorite colors" : "收藏的颜色");
+  const library = view === "recent" ? recentColors : favorites;
+  const moreLabel = english ? "More ramp options" : "更多色阶选项";
   const addLabel = english ? "Add ramp to palette" : "添加整条色阶到调色板";
 
   useLayoutEffect(() => {
@@ -85,7 +98,7 @@ export function InlineColorPicker({
     const hex = formatColor(packRgba(...hsvToRgb(value), value.alpha));
     setRetained((current) => ({ ...current, [target]: { hex, value } }));
     setInput(null);
-    if (hex !== color) onColorChange(target, hex);
+    if (hex !== color) onColorChange(target, hex, false);
   }
 
   function pickPosition(event: PointerEvent<HTMLDivElement>) {
@@ -96,9 +109,23 @@ export function InlineColorPicker({
     });
   }
 
-  function choose(hex: string) {
+  function choose(hex: string, secondary = false) {
     setInput(null);
-    onColorChange(target, hex);
+    onColorChange(secondary ? "background" : target, hex);
+  }
+
+  function changeRGB(index: number, next: number) {
+    const values: [number, number, number] = [r, g, b];
+    values[index] = next;
+    const hsv = rgbToHsv(values);
+    update({ ...hsv, h: hsv.s ? hsv.h : h });
+  }
+
+  function commitHex() {
+    if (input?.target !== target) return;
+    const hex = validColor(input.text);
+    onColorChange(target, hex ?? input.original, !!hex);
+    setInput(null);
   }
 
   return <section className="pp-picker" aria-label={title} onKeyDown={(event) => {
@@ -109,10 +136,21 @@ export function InlineColorPicker({
     heading.current?.focus();
     onCollapsedChange(true);
   }}>
+    <div className="pp-picker-head">
     <button ref={heading} type="button" className="pp-picker-heading" aria-expanded={!collapsed} aria-controls={pickerId}
       onClick={() => onCollapsedChange(!collapsed)}>
       <CollapseChevron open={!collapsed} size={14} />{title}
     </button>
+    {!collapsed && <>
+      <SegmentedControl size="xs" ariaLabel={english ? "Color history" : "颜色列表"} value={view}
+        options={[{ value: "recent", label: english ? "Recent" : "最近" }, { value: "favorites", label: english ? "Stars" : "收藏" }]}
+        onChange={(value) => setView(value)} />
+      <button type="button" className="pp-icon pp-star" aria-pressed={starred} aria-label={starLabel} data-tip={starLabel}
+        onClick={() => { favorite(color); if (!starred) setView("favorites"); }}><Star /></button>
+      <button type="button" className="pp-icon" aria-pressed={!!channels} aria-label={channelLabel} data-tip={channelLabel}
+        onClick={() => setChannels(channels ? null : "rgb")}><SlidersHorizontal /></button>
+    </>}
+    </div>
     <CollapsibleSection id={pickerId} open={!collapsed}>
       <div className="pp-picker-body">
         <div className="pp-picker-controls">
@@ -169,34 +207,70 @@ export function InlineColorPicker({
               })}
               <input type="text" className="pp-hex" aria-label={english ? "Hex color" : "十六进制颜色"} value={text}
                 maxLength={9} spellCheck={false} autoComplete="off" aria-invalid={validColor(text) === null}
-                onBlur={() => setInput(null)}
+                onBlur={commitHex}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (input) onColorChange(target, input.original, false);
+                    setInput(null);
+                  }
+                }}
                 onChange={(event) => {
                   const value = event.currentTarget.value;
-                  setInput({ target, text: value });
+                  setInput({ target, text: value, original: input?.original ?? color });
                   const next = validColor(value);
-                  if (next && next !== color) onColorChange(target, next);
+                  if (next && next !== color) onColorChange(target, next, false);
                 }} />
             </div>
           </div>
         </div>
+        {channels && <div className="pp-channels" data-shortcuts-local>
+          <button type="button" className="pp-channel-mode" aria-label={english ? "Switch RGB / HSV" : "切换 RGB / HSV"}
+            data-tip={english ? "Switch RGB / HSV" : "切换 RGB / HSV"}
+            onClick={() => setChannels(channels === "rgb" ? "hsv" : "rgb")}>{channels.toUpperCase()}</button>
+          {(channels === "rgb" ? [r, g, b] : [Math.round(h), Math.round(s * 100), Math.round(v * 100)]).map((value, index) => {
+            const channel = channels.toUpperCase()[index];
+            return <ScrubNumber key={channel} compact label={channel} ariaLabel={channel} value={value} min={0}
+              max={channels === "rgb" ? 255 : index === 0 ? 360 : 100}
+              onChange={(next) => {
+                if (channels === "rgb") changeRGB(index, next);
+                else update(index === 0 ? { h: next } : index === 1 ? { s: next / 100 } : { v: next / 100 });
+              }} />;
+          })}
+          <ScrubNumber compact label="A" ariaLabel="Alpha" min={0} max={255} value={alpha} onChange={(next) => update({ alpha: next })} />
+        </div>}
         <div className="pp-ramp" role="group" aria-label={rampLabel}>
           {ramp.map((hex, index) => <button type="button" key={index} className="pp-color-chip checker checker-slate"
             title={hex} aria-label={`${rampLabel} ${index + 1} · ${hex}`}
-            aria-pressed={index === 3} onClick={() => choose(hex)}>
+            aria-pressed={hex === color} onClick={() => { anchor.select(hex); choose(hex); }}>
             <span aria-hidden="true" style={{ backgroundColor: hex }} />
           </button>)}
+          <button type="button" className="pp-icon" aria-haspopup="dialog" aria-label={moreLabel} data-tip={moreLabel}
+            onClick={(event) => openRamp(event.currentTarget)}><Sparkles /></button>
+          <button type="button" className="pp-icon" aria-pressed={anchor.pinned} aria-label={pinLabel} data-tip={pinLabel}
+            onClick={anchor.toggle}><Pin /></button>
           <button type="button" className="pp-icon" aria-label={addLabel} title={addLabel} onClick={() => onAddRamp([...ramp])}>
             <Plus aria-hidden="true" />
           </button>
         </div>
-        <div className="pp-recent" role="group" aria-label={recentLabel}>
-          {Array.from({ length: 12 }, (_, index) => {
-            const hex = recentColors[index];
-            return hex ? <button type="button" key={index} className="pp-color-chip checker checker-slate"
-              title={hex} aria-label={`${recentLabel} ${index + 1} · ${hex}`} onClick={() => choose(hex)}>
-              <span aria-hidden="true" style={{ backgroundColor: hex }} />
-            </button> : <span key={index} className="pp-color-empty" aria-hidden="true" />;
-          })}
+        <div className="pp-recent" role="group" key={view} aria-label={libraryLabel}>
+          {view === "favorites" && !favorites.length
+            ? <small>{english ? "Star a color to save it here" : "点击星标收藏当前颜色"}</small>
+            : Array.from({ length: Math.max(12, library.length) }, (_, index) => {
+              const hex = library[index];
+              const tip = hex && hex + (favorites.includes(hex)
+                ? (english ? " · Right-click to unstar" : " · 右键取消收藏")
+                : (english ? " · Right-click to favorite" : " · 右键收藏"));
+              return hex ? <button type="button" key={hex} className="pp-color-chip checker checker-slate"
+                data-tip={tip} aria-label={`${libraryLabel} ${index + 1} · ${hex}`} aria-pressed={hex === color}
+                onClick={(e) => choose(hex, e.shiftKey)}
+                onContextMenu={(e) => { e.preventDefault(); favorite(hex); }}>
+                <span aria-hidden="true" style={{ backgroundColor: hex }} />
+              </button> : <span key={index} className="pp-color-empty" aria-hidden="true" />;
+            })}
         </div>
       </div>
     </CollapsibleSection>

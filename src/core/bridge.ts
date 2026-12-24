@@ -6,7 +6,7 @@ import {
   TILE_FLIP_H, TILE_FLIP_V, TILE_INDEX_MASK, TILE_ROT_90,
 } from "./types";
 import type {
-  CelId, DocId, LayerId, MaterialMapsData, OutlineMode, PixelDocument, ProjectManifest,
+  CelId, DocId, ExportTarget, LayerId, MaterialMapsData, OutlineMode, PixelDocument, ProjectManifest,
   TilemapStore, TilePixelStore, DecodedPixelDocument,
 } from "./types";
 import type { Settings } from "./settings";
@@ -19,7 +19,9 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 type WireManifest = Omit<ProjectManifest, "normalMap">;
-type PacketHeader = { manifest: WireManifest; destination?: string; macroDef?: MacroDef };
+type PacketHeader = { manifest: WireManifest; destination?: string; macroDef?: MacroDef; diskVersion?: string };
+export const FILE_CHANGED = "PIXELPEN_FILE_CHANGED";
+export const FILE_MISSING = "PIXELPEN_FILE_MISSING";
 type Size = { w: number; h: number };
 type TilemapBuffer = { size: Size; tileIndices: Set<Set<number>> };
 type BufferEntry = [id: CelId, size: Size];
@@ -142,12 +144,12 @@ function validateTilemap(id: CelId, cells: Uint32Array, { size, tileIndices }: T
 }
 
 /** PXP1 writes referenced RGBA Cels, LE u32 tilemaps, then tile RGBA, each in ASCII ID order. */
-export function encodeProjectPacket(doc: PixelDocument, destination?: string, macroDef?: MacroDef): ArrayBuffer {
+export function encodeProjectPacket(doc: PixelDocument, destination?: string, macroDef?: MacroDef, diskVersion?: string): ArrayBuffer {
   const { celStore, tilemapStore, tilePixelStore, normalMap: _normalView, ...fields } = doc;
   const materialMaps = getMaterialMaps(doc);
   const manifest = { ...fields, materialMaps };
   const layout = packetLayout(manifest, materialMaps);
-  const header = encoder.encode(JSON.stringify({ manifest, destination, macroDef } satisfies PacketHeader));
+  const header = encoder.encode(JSON.stringify({ manifest, destination, macroDef, diskVersion } satisfies PacketHeader));
   if (header.length > MAX_MANIFEST_BYTES) throw new Error("IPC 工程描述过大。");
 
   const start = pixelOffset(header.length);
@@ -183,7 +185,7 @@ export function encodeProjectPacket(doc: PixelDocument, destination?: string, ma
 }
 
 /** Decode PXP1. RGBA and little-endian tilemap buffers are packet views. */
-export function decodeProjectPacket(buffer: ArrayBuffer): { doc: DecodedPixelDocument; destination?: string; macroDef?: MacroDef } {
+export function decodeProjectPacket(buffer: ArrayBuffer): { doc: DecodedPixelDocument; destination?: string; macroDef?: MacroDef; diskVersion?: string } {
   const bytes = new Uint8Array(buffer);
   if (bytes.length < PACKET_PREFIX || !PACKET_MAGIC.every((byte, index) => bytes[index] === byte)) {
     throw new Error("IPC 工程数据标识无效。");
@@ -236,7 +238,7 @@ export function decodeProjectPacket(buffer: ArrayBuffer): { doc: DecodedPixelDoc
   }
   const tilePixelStore = readPixels(layout.tiles);
   const doc = withMaterialMaps({ ...fields, celStore, tilemapStore, tilePixelStore }, maps);
-  return { doc, destination, macroDef };
+  return { doc, destination, macroDef, diskVersion: header.diskVersion };
 }
 
 export const launchPath = (): Promise<string | null> => invoke<string | null>("launch_path");
@@ -245,12 +247,16 @@ export async function exampleProject(): Promise<DecodedPixelDocument> {
   return decodeProjectPacket(await invoke<ArrayBuffer>("example_project")).doc;
 }
 
-export async function openProject(path: string): Promise<DecodedPixelDocument> {
-  return decodeProjectPacket(await invoke<ArrayBuffer>("open_project_file", { path })).doc;
+export async function openProjectFile(path: string) {
+  return decodeProjectPacket(await invoke<ArrayBuffer>("open_project_file", { path }));
 }
 
-export function saveProject(path: string, doc: PixelDocument): Promise<void> {
-  return invoke<void>("save_project_file", encodeProjectPacket(doc, path));
+export async function openProject(path: string): Promise<DecodedPixelDocument> {
+  return (await openProjectFile(path)).doc;
+}
+
+export function saveProject(path: string, doc: PixelDocument, diskVersion?: string): Promise<string> {
+  return invoke<string>("save_project_file", encodeProjectPacket(doc, path, undefined, diskVersion));
 }
 
 export async function importSpriteSheet(path: string, cellW: number, cellH: number): Promise<DecodedPixelDocument> {
@@ -258,7 +264,13 @@ export async function importSpriteSheet(path: string, cellW: number, cellH: numb
 }
 
 export type SmartSheetOptions = { mode: "grid"; cellW: number; cellH: number } | { mode: "autoDetect" };
+export type WorkspaceProfile = {
+  id: string; name: string; target: ExportTarget; autoSyncOnSave: boolean; fresh: boolean;
+  outputDir: string; fileCount: number; firstFile: string | null;
+};
+export type SyncChoice = { path: string; modifiedAtMs: number; profileIds: string[] };
 export type WorkspaceAsset = {
+  profiles?: WorkspaceProfile[];
   path: string;
   relativePath: string;
   name: string;
@@ -300,8 +312,8 @@ export const scanWorkspace = (rootDir: string): Promise<WorkspaceAsset[]> =>
 export const validateWorkspace = (path: string, rules: import("./lint").LintRules): Promise<import("./lint").FileLintFindings[]> =>
   invoke<import("./lint").FileLintFindings[]>("validate_workspace", { path, rules });
 
-export const batchSyncWorkspace = (rootDir: string, changedOnly: boolean): Promise<BatchSyncReport> =>
-  invoke<BatchSyncReport>("batch_sync_workspace", { rootDir, changedOnly });
+export const batchSyncWorkspace = (rootDir: string, changedOnly: boolean, choices: SyncChoice[]): Promise<BatchSyncReport> =>
+  invoke<BatchSyncReport>("batch_sync_workspace", { rootDir, changedOnly, choices });
 
 /** A source project path can resolve relative export directories for sync steps. */
 export async function runMacro(doc: PixelDocument, macroDef: MacroDef, projectPath?: string): Promise<DecodedPixelDocument> {
@@ -325,9 +337,25 @@ export const updateInstallInfo = (): Promise<InstallInfo> => invoke<InstallInfo>
 export const openReleasesPage = (url?: string): Promise<void> => invoke<void>("open_releases_page", { url });
 
 export type RecoverySnapshot = {
-  docId: DocId; modifiedAtMs: number; previous?: { version: number; modifiedAtMs: number }[];
-  name?: string; path?: string;
+  docId: DocId; version?: number; modifiedAtMs: number; previous?: { version: number; modifiedAtMs: number }[];
+  name?: string; path?: string; sourcePath?: string;
 };
+
+export type RestorePoint = {
+  id: string; label: string; projectName: string; sourcePath: string | null; tabId: DocId;
+  createdAtMs: number; bytes: number;
+};
+
+export const createRestorePoint = (doc: PixelDocument, label: string, tabId: DocId, sourcePath: string | null) =>
+  invoke<RestorePoint>("create_restore_point", encodeProjectPacket(doc, JSON.stringify({ label, tabId, sourcePath })));
+
+export const listRestorePoints = () => invoke<RestorePoint[]>("list_restore_points");
+export const renameRestorePoint = (id: string, label: string) => invoke<void>("rename_restore_point", { id, label });
+export const deleteRestorePoint = (id: string) => invoke<void>("delete_restore_point", { id });
+
+export async function loadRestorePoint(id: string): Promise<DecodedPixelDocument> {
+  return decodeProjectPacket(await invoke<ArrayBuffer>("load_restore_point", { id })).doc;
+}
 
 const pendingRecoveryWrites = new Map<DocId, Promise<void>>();
 

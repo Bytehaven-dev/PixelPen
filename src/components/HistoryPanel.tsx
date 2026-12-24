@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
-import { Camera, Plus, X } from "lucide-react";
+import { Bookmark, Camera, Plus, X } from "lucide-react";
 import type { HistorySnapshot, HistorySnapshotSlot, HistorySnapshotSlots, HistoryStack } from "../core/history";
 import type { Locale } from "../core/settings";
 import "./panels.css";
@@ -10,6 +10,7 @@ export type HistoryPanelProps = {
   comparingSlot: HistorySnapshotSlot | null;
   anchor?: HTMLElement | null;
   onJump: (index: number) => void;
+  onRestorePoints?: () => void;
   onSaveSnapshot: (slot: HistorySnapshotSlot) => void;
   onCompareSnapshot: (slot: HistorySnapshotSlot | null) => void;
   onClose: () => void;
@@ -46,7 +47,7 @@ function SnapshotThumbnail({ snapshot }: { snapshot: HistorySnapshot }) {
 }
 
 export function HistoryPanel({
-  history, snapshots, comparingSlot, anchor, onJump, onSaveSnapshot, onCompareSnapshot, onClose, locale = "zh-CN",
+  history, snapshots, comparingSlot, anchor, onJump, onRestorePoints, onSaveSnapshot, onCompareSnapshot, onClose, locale = "zh-CN",
 }: HistoryPanelProps) {
   const english = locale === "en-US";
   const panel = useRef<HTMLElement>(null);
@@ -129,6 +130,9 @@ export function HistoryPanel({
   }}>
     <header className="pp-panel-head">
       <h2>{title}</h2>
+      {onRestorePoints && <button type="button" className="pp-button" style={{ marginLeft: "auto" }} onClick={onRestorePoints}>
+        <Bookmark />{english ? "Restore points" : "工程还原点"}
+      </button>}
       <button className="pp-icon" type="button" onClick={dismiss} aria-label={closeLabel} title={closeLabel}>
         <X aria-hidden="true" />
       </button>

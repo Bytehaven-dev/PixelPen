@@ -1,0 +1,107 @@
+.dialog.restore-center[open] {
+  display: flex;
+  flex-direction: column;
+  inline-size: min(820px, calc(100dvw - 24px));
+  block-size: min(560px, calc(100dvh - 24px));
+  font-size: 12px;
+}
+.dialog.restore-session[open] { block-size: min(538px, calc(100dvh - 24px)); }
+.restore-center :is(.primary,.pp-button,.danger) { font-size: 12px; white-space: nowrap; }
+.restore-center :is(input[type=checkbox],input[type=range]) { accent-color: var(--accent); margin: 0; }
+.restore-center input[type=checkbox] { flex: none; width: 15px; height: 15px; }
+.restore-center input:not([type=checkbox],[type=range]) {
+  padding: 5px 9px; border: 1px solid var(--border-control); border-radius: 7px; height: 29px;
+  color: var(--text); background: var(--well); min-width: 0; flex: 1;
+}
+.restore-center input:focus-visible { outline: 2px solid var(--accent-border); outline-offset: 1px; }
+.point-create, .restore-heading, .restore-actions, .restore-frames, .restore-choices, .restore-pair {
+  display: flex; align-items: center; gap: 8px;
+}
+.point-create { padding-bottom: 13px; }
+.point-create b { max-width: 33%; font-weight: 560; }
+.restore-layout {
+  display: grid; grid-template-columns: minmax(235px, 37%) minmax(0, 1fr);
+  flex: 1; min-height: 0; border-block: 1px solid var(--rule);
+}
+.restore-list, .restore-detail {
+  display: flex; min-width: 0; min-height: 0; flex-direction: column; padding-block: 13px; gap: 9px;
+}
+.restore-list { border-inline-end: 1px solid var(--rule); padding-inline-end: 13px; }
+.restore-detail { padding-inline-start: 16px; overflow-y: auto; }
+.restore-heading { min-height: 24px; }
+.restore-heading b { font-size: 13px; font-weight: 600; }
+.restore-heading label { color: var(--muted); margin-left: auto; display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.restore-heading small, .restore-heading .pp-button { margin-left: auto; flex: none; }
+.restore-detail .restore-heading b { font-size: 14px; }
+.restore-heading small, .restore-path, .restore-total, .restore-frames span { font: 11.5px var(--mono); color: var(--muted); }
+.restore-total { padding-inline-start: 3px; }
+.point-search { position: relative; color: var(--muted); }
+.point-search svg { position: absolute; left: 9px; top: 7px; pointer-events: none; }
+.restore-center .point-search input[type=search] { width: 100%; padding-inline-start: 29px; }
+.restore-center b, .restore-path, .restore-rows span, .restore-rows small {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.restore-path { display: block; flex: none; direction: rtl; text-align: left; unicode-bidi: plaintext; }
+.restore-rows { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.point-item, .recovery-project {
+  display: flex; align-items: flex-start; width: 100%; padding: 9px 10px; gap: 9px;
+  text-align: start; border: 1px solid transparent; border-radius: 9px; margin-bottom: 4px;
+}
+.point-item > svg { margin-block-start: 2px; flex: none; color: var(--muted); }
+.point-item > span, .recovery-project button {
+  display: grid; gap: 4px; flex: 1; text-align: start; min-width: 0; font-size: 11.5px; color: var(--muted);
+}
+.restore-rows b { font-size: 13px; color: var(--text); font-weight: 600; }
+.restore-rows small, .restore-choices small { font: 10.5px var(--mono); color: var(--muted); }
+.point-item[aria-pressed=true], .recovery-project[data-active=true], .restore-choices button[aria-pressed=true] {
+  background: var(--accent-soft); border-color: var(--accent-border);
+}
+.point-item[aria-pressed=true] :is(svg,b), .recovery-project[data-active=true] b, .restore-choices button[aria-pressed=true] b {
+  color: var(--accent-text);
+}
+.point-item[aria-pressed=true]:hover, .recovery-project[data-active=true]:hover { background: var(--accent-soft-hover); }
+.recovery-project button { border: none; padding: 0; background: none; }
+.recovery-project button:not(:disabled):hover { background: none; }
+.recovery-project:hover { background: var(--hover-fill); }
+.recovery-project input[type=checkbox] { margin-top: 2px; }
+.restore-choices { align-items: stretch; gap: 6px; flex-wrap: wrap; }
+.restore-choices button {
+  flex: 1; text-align: left; display: grid; gap: 3px; padding: 5px 8px;
+  min-width: 132px; background: var(--well); border: 1px solid var(--rule);
+}
+.restore-choices b { font-size: 12px; font-weight: 550; }
+.restore-preview, .restore-empty { flex: 1 0 auto; display: flex; flex-direction: column; gap: 9px; justify-content: center; }
+.restore-pair { gap: 12px; }
+.restore-pair figure { flex: 1; min-width: 0; margin: 0; text-align: center; }
+.restore-art {
+  height: clamp(104px, 26dvh, 212px); display: flex; align-items: center; justify-content: center;
+  overflow: hidden; border-radius: 9px; border: 1px solid var(--rule);
+}
+.restore-session .restore-art { height: clamp(94px, 24dvh, 182px); }
+.restore-art .frame-thumbnail { display: block; }
+.restore-art canvas { width: 100%; height: 100%; object-fit: contain; }
+.restore-pair figcaption { margin: 6px 0 3px; font-weight: 560; }
+.restore-pair small { font: 11px var(--mono); color: var(--muted); }
+.restore-frames { justify-content: center; gap: 6px; }
+.restore-frames input { width: 52%; min-width: 48px; }
+.restore-frames span { text-align: right; }
+.restore-hint, .restore-empty, .restore-error { font-size: 11.5px; line-height: 1.55; color: var(--muted); overflow-wrap: anywhere; }
+.restore-empty { align-items: center; margin-block: 8px; background: var(--well); border-radius: 9px; padding: 16px; }
+.restore-empty small { font-size: 11px; max-height: 90px; overflow-y: auto; }
+.restore-error { flex: none; color: var(--warning); margin-top: 5px; max-height: 62px; overflow-y: auto; }
+.restore-actions { padding-top: 12px; flex-wrap: wrap; }
+.restore-actions > span, .restore-actions > strong { margin-right: auto; color: var(--muted); font-size: 12px; }
+.restore-actions > .restore-error { flex: 1; color: var(--warning); margin-top: 0; }
+@media (max-height: 480px) {
+  .restore-layout { min-height: 270px; }
+}
+@media (max-width: 610px) {
+  .restore-layout { grid-template-columns: 40% 60%; }
+  .restore-heading { flex-wrap: wrap; height: auto; }
+  .restore-list .restore-heading { min-height: fit-content; }
+  .point-create { flex-wrap: wrap; }
+  .point-create b { flex: 1 0 100%; max-width: none; }
+  .point-item > svg { display: none; }
+  .restore-pair { flex-direction: column; }
+  .restore-pair figure { width: 100%; }
+}

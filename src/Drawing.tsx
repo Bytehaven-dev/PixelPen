@@ -8,21 +8,26 @@ import type { PbrLightingView, TileLightView } from "./components/TileLightPanel
 import type { TilemapPaletteView } from "./components/TilemapPalette";
 import { label } from "./ui";
 import { createBrushMask, stampBrush, visitBrushPixels } from "./core/drawing/brushes";
-import type { BrushOptions, BrushShape } from "./core/drawing/brushes";
-import { stampDither } from "./core/drawing/dither";
-import type { BayerMode, DitherPattern } from "./core/drawing/dither";
+import type { BrushOptions } from "./core/drawing/brushes";
+import { isFreehand } from "./core/drawing/brushPresets";
+import type { BrushSettings } from "./core/drawing/brushPresets";
+import { paintFreehand } from "./core/drawing/freehand";
 import { floodFill } from "./core/drawing/floodFill";
+import type { FloodFillOptions } from "./core/drawing/floodFill";
+import { dragTolerance } from "./core/drawing/regionEdges";
 import { applyGradient } from "./core/drawing/gradient";
 import { rasterizeBezier } from "./core/drawing/bezier";
 import { isoGridLines, snapIsoLineEndpoint, snapIsoOrAxisEndpoint } from "./core/drawing/isoGrid";
-import { pressureToBrushSize, pressureToDitherDensity } from "./core/drawing/pressure";
-import type { PressureCurve } from "./core/drawing/pressure";
+import { StrokeInput, effectiveSize, strokeBatches } from "./core/drawing/strokeInput";
+import type { StrokeSample } from "./core/drawing/strokeInput";
 import { stampCustomBrush } from "./core/drawing/customBrush";
 import type { CapturedCustomBrush } from "./core/drawing/customBrush";
-import { stampJumble, stampSpray } from "./core/drawing/spray";
+import { sprayMask } from "./core/drawing/spray";
 import { createSeededRandom } from "./core/drawing/random";
 import { intersectRects, rasterLine, rectBetween } from "./core/drawing/geometry";
-import { readColor } from "./core/drawing/pixels";
+import { sampleHex, sampleSource } from "./core/palette/eyedropper";
+import type { PickerOptions } from "./core/palette/eyedropper";
+import { ColorLoupe } from "./components/ColorLoupe";
 import { extendPixelPerfectStroke, startPixelPerfectStroke } from "./core/drawing/pixelPerfect";
 import type { PixelPerfectStroke } from "./core/drawing/pixelPerfect";
 import type { PixelEdit } from "./core/drawing/pixels";
@@ -33,11 +38,11 @@ import { resolveAxis } from "./core/drawing/symmetry";
 import type { SymmetryOptions } from "./core/drawing/symmetry";
 import { marchingAnts } from "./core/selection/marchingAnts";
 import { lassoSelection } from "./core/selection/lasso";
-import { combineSelections, isSelected, polygonSelection, rectangleSelection } from "./core/selection/mask";
+import { combineSelections, isSelected, polygonSelection } from "./core/selection/mask";
 import type { SelectionMode } from "./core/selection/mask";
-import { wandSelection } from "./core/selection/wand";
+import { selectionTint, wandSelection } from "./core/selection/wand";
 import { rotateFloating, scaleFloating, skewFloating, translateFloating } from "./core/selection/transform";
-import type { FloatingSelection, RotationMethod } from "./core/selection/transform";
+import type { FloatingSelection } from "./core/selection/transform";
 import { getTileGridLines, getTileWrapCopies } from "./core/tiles/wrap";
 import { createAutoTileGuide, resolveAutoTileLayout } from "./core/tiles/autotile";
 import { editTilePixelInPlace, floodFillTiles, getTilemapContext, paintTileStamp, pickTileAt, updateTilemapCel } from "./core/tiles/tilemap";
@@ -48,10 +53,12 @@ import type { PbrScene } from "./core/pbr/multiLight";
 import type { PbrPreview } from "./core/pbr/pbrPreview";
 import { formatColor, packRgba, parseColor, unpackRgba } from "./core/palette/color";
 import type { OnionSettings } from "./core/timeline/onion";
-import type { BrushTintMode, Color, FrameId, LayerId, MaterialChannel, PixelDocument, Pixels, Point, Rect, SelectionMask } from "./core/types";
+import type { Color, FrameId, LayerId, MaterialChannel, PixelDocument, Pixels, Point, Rect, SelectionMask } from "./core/types";
 import type { Viewport } from "./core/workspace";
 import type { RightClickAction, ThemeChecker } from "./core/settings";
-import { snapBoxToGuides } from "./core/guides";
+import { marquee, moveOutline, resizeBounds, selectionDelta, selectionMode } from "./core/selection/workflow";
+import type { SelectionOptions } from "./core/selection/workflow";
+import { isSelectionTool } from "./shortcuts";
 import type { CanvasGuide, GuidesState } from "./core/guides";
 import type { Tool } from "./shortcuts";
 import { moveDelta, moveGeometry, movePixels } from "./core/layers/move";
@@ -64,28 +71,15 @@ const ORIGIN = { x: 0, y: 0 };
 const TRANSPARENT = [0, 0, 0, 0] as const;
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 const isShape = (tool: Tool): tool is ShapeKind => tool === "line" || tool === "rect" || tool === "ellipse";
-const isSelectionTool = (tool: Tool) => tool === "select" || tool === "lasso" || tool === "wand";
 const hasBrush = (tool: Tool) => ["pencil", "eraser", "dither", "shade", "line", "rect", "ellipse",
   "gradient", "bezier", "stamp", "spray", "jumble"].includes(tool);
 const inRect = (p: Point, box: Rect) => p.x >= box.x && p.y >= box.y && p.x < box.x + box.w && p.y < box.y + box.h;
-
-export type BrushSettings = {
-  width: number; shape: BrushShape; perfect: boolean; pattern: DitherPattern; dual: boolean;
-  shadeMode: "auto" | "ramp"; shadeStrength: number; ramp: string;
-  tolerance: number; contiguous: boolean; sampleMerged: boolean;
-  shapeMode: "stroke" | "fill" | "strokeAndFill"; polygon: boolean; rotation: RotationMethod; isoLock?: boolean;
-  pressure: "off" | "size" | "density"; pressureCurve: PressureCurve;
-  gradientKind: "linear" | "radial"; gradientDither: BayerMode | "none"; gradientMidpoint: number;
-  curveDegree: 2 | 3;
-  sprayRadius: number; sprayDensity: number;
-  stampTint: BrushTintMode; stampSpacing: number; stampRandom: boolean;
-};
 
 export type PaintTarget = {
   frameId: FrameId; layerId: LayerId | null; celId?: string; pixels: Pixels; alphaLock: boolean; channel?: MaterialChannel;
 };
 export type StrokeDraft = { target: PaintTarget; pixels: Pixels; previous?: Pixels; dirty?: Rect };
-export type FloatingEdit = { target: PaintTarget; image: FloatingSelection; cut: SelectionMask };
+export type FloatingEdit = { target: PaintTarget; image: FloatingSelection; cut: SelectionMask; aspect?: number };
 export type ViewActions = {
   fit: () => void; scale: (ratio: number) => void; step: (direction: number) => void;
   focus: () => void; settle: () => void; cancel: () => boolean; confirm?: () => boolean;
@@ -97,7 +91,7 @@ type Props = {
   pixels: Pixels | null; patch?: ArtworkPatch; sample: Pixels; variantId: string | null;
   material: Pixels | null; materialColor: Color | null; lit: Pixels | null; pbr: PbrLightingView | null;
   onPbr: (view: PbrLightingView) => void; valueCheck: boolean;
-  tool: Tool; fg: string; bg: string; brush: BrushSettings; grid: boolean; checker: ThemeChecker; space: boolean;
+  tool: Tool; fg: string; bg: string; brush: BrushSettings; eraserBrush: BrushSettings; grid: boolean; checker: ThemeChecker; space: boolean;
   symmetry: SymmetryOptions; onSymmetry: (next: SymmetryOptions) => void;
   tile: TileLightView;
   frameCache?: import("./core/frameCache").FrameCache | null;
@@ -111,20 +105,24 @@ type Props = {
   onMove: (ids: LayerId[], delta: Point) => void; onMoveError: (error: unknown) => void;
   onDocumentDraft: (doc: PixelDocument | null) => void; onTilePaint: (doc: PixelDocument) => void;
   onText: (point: Point) => void; onError: (error: unknown) => void;
-  onPause: () => void; onHover: (p: Point | null) => void; onColor: (color: string, secondary: boolean) => void;
+  onBrushSize: (size: number, tool: Tool) => void;
+  onTolerance: (value: number, source: "fill" | "wand") => void;
+  onPause: () => void; onHover: (p: Point | null, sample?: string) => void; onColor: (color: string, secondary: boolean) => void;
   onSelect: (selection: SelectionMask) => void; onDraft: (draft: StrokeDraft | null) => void;
   onPaint: (target: PaintTarget, pixels: Pixels, dirty?: Rect, color?: string) => void;
-  onBeginFloat: () => FloatingEdit | null; onFloat: (edit: FloatingEdit) => void; onDropFloat: () => void;
+  selectionOptions: SelectionOptions;
+  onBeginFloat: (copy: boolean) => FloatingEdit | null; onFloat: (edit: FloatingEdit | null) => void; onDropFloat: () => void;
   onReferencePreview: (draft: (Point & { id: LayerId }) | null) => void;
   onReferenceMove: (layerId: LayerId, x: number, y: number) => void;
   guides?: GuidesState;
   onGuides?: (next: GuidesState) => void;
-  rightClickAction?: RightClickAction;
+  rightClickAction?: RightClickAction; picker: PickerOptions;
   frameDiff?: Pixels | null;
 };
 
 type PaintGesture = {
   kind: "paint"; target: PaintTarget; tool: Tool; origin: Point; last: Point; output: Pixels; color: Color; secondary: boolean;
+  brush: BrushSettings; input?: StrokeInput;
   options: BrushOptions; perfect?: PixelPerfectStroke; stable: Pixels; visited?: Uint8Array;
   dirty?: Rect; shapeDirty?: Rect; random: () => number; seed: number; path: Point[]; pressure?: number;
 };
@@ -132,9 +130,20 @@ type CurveEdit = { stroke: PaintGesture; points: Point[] };
 type TileGesture = { kind: "tile"; doc: PixelDocument; last: Point; color: Color; erase: boolean };
 type LayerDrag = { kind: "layers"; origin: Point; ids: LayerId[]; geometry: MoveGeometry;
   delta: ReturnType<typeof moveDelta>; tick: number };
-type Gesture = LayerDrag | { kind: "pan"; origin: Point; pan: Point; zoom: number }
-  | { kind: "selection"; origin: Point; points: Point[]; previous: SelectionMask; mode: SelectionMode; lasso: boolean }
-  | { kind: "float"; origin: Point; start: FloatingEdit; handle: string }
+type RegionGesture = {
+  kind: "region"; originX: number; seed: Point; initial: number; tolerance: number; applied?: number; tick: number;
+  options: FloodFillOptions;
+} & (
+  | { tool: "fill"; target: PaintTarget; color: Color; result?: ReturnType<typeof floodFill> }
+  | { tool: "wand"; pixels: Pixels; previous: SelectionMask; mode: SelectionMode; result?: SelectionMask }
+);
+type RegionPreview = { tolerance: number; count: number; selection?: SelectionMask; tint?: Pixels | null };
+type Gesture = LayerDrag | RegionGesture | { kind: "pan"; origin: Point; pan: Point; zoom: number }
+  | { kind: "sample"; secondary: boolean; confirmed?: Point }
+  | { kind: "size"; origin: number; initial: number; size: number; tool: Tool; moved: boolean; sample: string; secondary: boolean }
+  | { kind: "selection"; origin: Point; points: Point[]; previous: SelectionMask; mode: SelectionMode; lasso: boolean; last?: Point }
+  | { kind: "outline"; origin: Point; previous: NonNullable<SelectionMask> }
+  | { kind: "float"; origin: Point; start: FloatingEdit; handle: string; fresh?: boolean }
   | { kind: "axis"; axis: "axisX" | "axisY" | "center"; start: SymmetryOptions }
   | { kind: "guide"; guide: CanvasGuide; start: GuidesState; isNew: boolean }
   | { kind: "light"; index: number; start: PbrLightingView }
@@ -143,11 +152,6 @@ type Gesture = LayerDrag | { kind: "pan"; origin: Point; pan: Point; zoom: numbe
   | { kind: "reference"; layerId: LayerId; start: Point; origin: Point; current: Point }
   | PaintGesture;
 type ActiveGesture = { pointerId: number; gesture: Gesture };
-
-function selectionMode(event: { altKey: boolean; shiftKey: boolean }): SelectionMode {
-  if (event.altKey) return event.shiftKey ? "intersect" : "subtract";
-  return event.shiftKey ? "add" : "replace";
-}
 
 export function usePbrPixels(frame: PbrFrame | null, width: number, height: number, scene: PbrScene | undefined) {
   const enabled = Boolean(frame && scene);
@@ -206,15 +210,18 @@ function antPath(segments: ReturnType<typeof marchingAnts>, zoom: number) {
     + "L" + to.x * zoom + " " + to.y * zoom).join("");
 }
 
-function brushPath(doc: PixelDocument, point: Point, brush: BrushOptions, zoom: number) {
-  const cells = new Map<string, Point>();
-  visitBrushPixels(doc.width, doc.height, [point], brush, (_, x, y) => cells.set(x + "," + y, { x, y }));
+function brushPath(width: number, height: number, point: Point, brush: BrushOptions, zoom: number) {
+  // Leave one empty column so neighboring rows never share a horizontal edge.
+  const stride = width + 1;
+  const cells = new Set<number>();
+  visitBrushPixels(width, height, [point], brush, (_, x, y) => cells.add(y * stride + x));
   const outline: string[] = [];
-  for (const { x, y } of cells.values()) {
-    if (!cells.has(x + "," + (y - 1))) outline.push("M" + x * zoom + " " + y * zoom + "h" + zoom);
-    if (!cells.has(x + "," + (y + 1))) outline.push("M" + x * zoom + " " + (y + 1) * zoom + "h" + zoom);
-    if (!cells.has((x - 1) + "," + y)) outline.push("M" + x * zoom + " " + y * zoom + "v" + zoom);
-    if (!cells.has((x + 1) + "," + y)) outline.push("M" + (x + 1) * zoom + " " + y * zoom + "v" + zoom);
+  for (const cell of cells) {
+    const x = cell % stride, y = Math.floor(cell / stride);
+    if (!cells.has(cell - stride)) outline.push("M" + x * zoom + " " + y * zoom + "h" + zoom);
+    if (!cells.has(cell + stride)) outline.push("M" + x * zoom + " " + (y + 1) * zoom + "h" + zoom);
+    if (!cells.has(cell - 1)) outline.push("M" + x * zoom + " " + y * zoom + "v" + zoom);
+    if (!cells.has(cell + 1)) outline.push("M" + (x + 1) * zoom + " " + y * zoom + "v" + zoom);
   }
   return outline.join("");
 }
@@ -227,16 +234,34 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   const pendingDraft = useRef<StrokeDraft | null>(null);
   const lastPreview = useRef<Pixels | undefined>(undefined);
   const curve = useRef<CurveEdit | null>(null);
+  const [regionPreview, setRegionPreview] = useState<RegionPreview | null>(null);
+  const [selectionDrag, setSelectionDrag] = useState<ReturnType<typeof selectionDelta> | null>(null);
   const [layerDrag, setLayerDrag] = useState<Pick<LayerDrag, "delta" | "geometry"> | null>(null);
   useEffect(() => () => {
     const current = active.current?.gesture;
-    if (current?.kind === "layers") cancelAnimationFrame(current.tick);
+    if (current?.kind === "layers" || current?.kind === "region") cancelAnimationFrame(current.tick);
   }, []);
   const [curvePoints, setCurvePoints] = useState<Point[]>([]);
   const draftFrame = useRef(0);
   useEffect(() => () => cancelAnimationFrame(draftFrame.current), []);
   const [size, setSize] = useState({ w: 620, h: 380 });
   const [hover, setHover] = useState<Point | null>(null);
+  const [tipSize, setTipSize] = useState<number | null>(null);
+  const [altHeld, setAltHeld] = useState(false);
+  const [sampling, setSampling] = useState<"fg" | "bg" | null>(null);
+  const pointerAt = useRef(ORIGIN);
+  useEffect(() => {
+    const update = (e: KeyboardEvent) => { if (e.key === "Alt") setAltHeld(e.type === "keydown"); };
+    const clear = () => setAltHeld(false);
+    window.addEventListener("keydown", update);
+    window.addEventListener("keyup", update);
+    window.addEventListener("blur", clear);
+    return () => {
+      window.removeEventListener("keydown", update);
+      window.removeEventListener("keyup", update);
+      window.removeEventListener("blur", clear);
+    };
+  }, []);
   const [handleDrag, setHandleDrag] = useState<"light" | "curve" | "axisX" | "axisY" | "center" | "float" | "guideX" | "guideY" | null>(null);
   const [activeGuideId, setActiveGuideId] = useState<string | null>(null);
   const lastStrokeEnd = useRef<Point | null>(null);
@@ -257,7 +282,17 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   const brushMask = useMemo(() => createBrushMask(brush.width, brush.shape), [brush.width, brush.shape]);
   const paintOptions: BrushOptions = { brush: brushMask, selection, symmetry,
     wrapX: tileConfig.wrapX, wrapY: tileConfig.wrapY, alphaLock: props.target?.alphaLock };
-  const ants = useMemo(() => marchingAnts(floating ? null : selection), [floating, selection]);
+  // Tracing is local to the mask. Dragging its origin only shifts the SVG group.
+  const plane = floating ? null : selection;
+  const outlinePath = useMemo(() => plane ? antPath(marchingAnts({
+    bounds: { x: 0, y: 0, w: plane.bounds.w, h: plane.bounds.h }, mask: plane.mask,
+  }, 8192), zoom) : "", [plane?.mask, plane?.bounds.w, plane?.bounds.h, zoom]);
+  // Fragmented selections can otherwise generate a multi-megabyte SVG path.
+  const complexTint = useMemo(() => !outlinePath && plane?.mask.length ? selectionTint(plane).pixels : null,
+    [outlinePath, plane?.mask]);
+  const wandPreview = regionPreview?.selection !== undefined;
+  const tinted = wandPreview ? regionPreview.selection : plane;
+  const tint = wandPreview ? regionPreview.tint : complexTint;
   const tiles = useMemo(() => getTileWrapCopies(width, height, tileConfig, tile.wrapOpacity),
     [width, height, tileConfig, tile.wrapOpacity]);
   const grid = useMemo(() => getTileGridLines(width, height, tileConfig, tile.gridPlacement),
@@ -323,7 +358,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   useImperativeHandle(handle, () => ({
     fit: () => props.onViewport({ zoom: null, pan: ORIGIN }), scale: setZoom, step,
     focus: () => pane.current?.focus({ preventScroll: true }),
-    settle: () => { endGesture(false); closePolygon(); finishCurve(); },
+    settle: () => { endGesture(active.current?.gesture.kind === "region"); closePolygon(); finishCurve(); },
     cancel: () => closePolygon(true) || (active.current ? (endGesture(true), true) : finishCurve(true)),
     confirm: () => closePolygon() || finishCurve(),
   }));
@@ -368,7 +403,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     const unwrapped = (value: number, extent: number, wrap: boolean) => value >= (wrap ? -extent : 0)
       && value < extent * (wrap ? 2 : 1);
     const inTile = inWork && unwrapped(point.x, width, tileConfig.wrapX) && unwrapped(point.y, height, tileConfig.wrapY);
-    return { at, source, point, inside, inTile, projected: inTile ? { x, y } : null };
+    return { at, source, point, inside, inTile, viewport, projected: inTile ? { x, y } : null };
   }
 
   function capture(event: PointerEvent<HTMLDivElement>, gesture: Gesture) {
@@ -437,19 +472,15 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     return true;
   }
 
-  function rampColors(fallback: Color[]): Color[] {
+  function rampColors(brush: BrushSettings, fallback: Color[]): Color[] {
     const colors = brush.ramp.split(/[\s,]+/).filter((value) => /^#?[a-f\d]{6}([a-f\d]{2})?$/i.test(value));
     return colors.length > 1 ? colors.map((value) => unpackRgba(parseColor(value))) : fallback;
   }
 
-  function paint(gesture: PaintGesture, point: Point, shift: boolean, pressure?: number) {
-    gesture.pressure = pressure;
-    const { color, tool: strokeTool } = gesture;
-    const options = pressure !== undefined && brush.pressure === "size"
-      ? { ...gesture.options, brush: createBrushMask(pressureToBrushSize(pressure, brush.width, brush.pressureCurve), brush.shape) }
-      : gesture.options;
+  function paint(gesture: PaintGesture, point: Point, shift: boolean, samples: StrokeSample[] = [{ point }]) {
+    const { color, tool: strokeTool, brush, options } = gesture;
+    const from = { point: gesture.last, pressure: gesture.pressure };
     const background = unpackRgba(parseColor(gesture.secondary ? fg : bg));
-    const points = () => rasterLine(gesture.last, point);
     let result: PixelEdit;
     let replacing = false;
     if (isShape(strokeTool)) {
@@ -469,7 +500,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     } else if (strokeTool === "gradient") {
       result = applyGradient(gesture.target.pixels, width, height, { ...options, start: gesture.origin, end: point,
         kind: brush.gradientKind, midpoint: brush.gradientMidpoint / 100, dither: brush.gradientDither,
-        colors: rampColors([color, background]) });
+        colors: rampColors(brush, [color, background]) });
       replacing = true;
     } else if (strokeTool === "stamp" && props.stamp) {
       if (gesture.path.at(-1) !== point) gesture.path.push(point);
@@ -478,22 +509,6 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         randomFlipX: brush.stampRandom, randomFlipY: brush.stampRandom, randomRotate: brush.stampRandom,
       });
       replacing = true;
-    } else if (strokeTool === "spray" || strokeTool === "jumble") {
-      const density = pressure !== undefined && brush.pressure === "density"
-        ? pressureToDitherDensity(pressure, brush.sprayDensity / 100, brush.pressureCurve) : brush.sprayDensity / 100;
-      const radius = pressure !== undefined && brush.pressure === "size"
-        ? Math.max(2, pressureToBrushSize(pressure, brush.sprayRadius, brush.pressureCurve)) : brush.sprayRadius;
-      const scatter = { ...options, random: gesture.random, radius, density };
-      result = strokeTool === "spray"
-        ? stampSpray(gesture.output, width, height, points(), { ...scatter, foreground: color,
-            density: Math.max(0.05, density), ramp: rampColors([]) })
-        : stampJumble(gesture.output, width, height, points(), scatter);
-    } else if (strokeTool === "dither") {
-      const mode = brush.dual ? { mode: "dual", background } as const : { mode: "single" } as const;
-      const pattern = pressure !== undefined && brush.pressure === "density" && "kind" in brush.pattern
-        && (brush.pattern.kind === "bayer2" || brush.pattern.kind === "bayer4" || brush.pattern.kind === "bayer8")
-        ? { kind: brush.pattern.kind, coverage: pressureToDitherDensity(pressure, 1, brush.pressureCurve) } : brush.pattern;
-      result = stampDither(gesture.output, width, height, points(), { ...options, ...mode, pattern, foreground: color });
     } else if (strokeTool === "shade") {
       const chosen = brush.ramp.split(/[\s,]+/).filter((entry) => /^#?[a-f\d]{6}([a-f\d]{2})?$/i.test(entry));
       const ramp = chosen.length >= 2 ? chosen : doc.palette.slice().sort((a, b) => {
@@ -502,15 +517,17 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       });
       const mode = brush.shadeMode === "ramp" ? { mode: "ramp", ramp } as const
         : { mode: "auto", valueStep: brush.shadeStrength / 100, hueStep: brush.shadeStrength } as const;
-      const shaded = stampShading(gesture.output, width, height, points(), {
-        ...options, ...mode, direction: gesture.secondary ? "darken" : "lighten", visited: gesture.visited,
+      const points = Array.from(strokeBatches(from, samples, brush, false)).flatMap((batch) => batch.points);
+      const shaded = stampShading(gesture.output, width, height, points, {
+        ...options, ...mode, direction: gesture.secondary !== (brush.shadeDirection === "darken") ? "darken" : "lighten",
+        visited: gesture.visited,
       });
       gesture.visited = shaded.visited;
       result = shaded;
     } else if (gesture.perfect) {
       const fixed: Point[] = [];
-      for (const p of points()) {
-        const step = extendPixelPerfectStroke(gesture.perfect, p);
+      for (const sample of samples) {
+        const step = extendPixelPerfectStroke(gesture.perfect, sample.point, brush);
         gesture.perfect = step.stroke;
         fixed.push(...step.fixed);
       }
@@ -520,10 +537,16 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       const preview = pending ? stampBrush(gesture.stable, width, height, [pending], color, options) : stable;
       result = { pixels: preview.pixels, dirty: unionBounds(stable.dirty ?? undefined, preview.dirty) ?? null };
       replacing = true;
-    } else {
-      result = stampBrush(gesture.output, width, height, points(), color, options);
-    }
+    } else if (isFreehand(strokeTool)) {
+      result = paintFreehand(gesture.output, width, height, strokeTool, from, samples, {
+        brush, options, color, background, ramp: strokeTool === "spray" ? rampColors(brush, []) : [], random: gesture.random,
+      });
+    } else return;
     gesture.last = point;
+    if (gesture.input) {
+      gesture.pressure = samples[samples.length - 1].pressure;
+      setTipSize(effectiveSize(brush, strokeTool === "spray" || strokeTool === "jumble", gesture.pressure));
+    }
     queuePaint(gesture, result, replacing);
   }
 
@@ -562,6 +585,85 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       props.onError(error);
       endGesture(true);
     }
+  }
+
+  const sourceForPicker = sampleSource(doc, props.frame, props.layer, props.picker, props.pixels ?? props.sample, props.material);
+  function sampledColor(point: Point, secondary: boolean) {
+    return sampleHex(sourceForPicker, width, point, props.picker.keepAlpha ? secondary ? bg : fg : undefined);
+  }
+
+  function startSample(event: PointerEvent<HTMLDivElement>, point: Point, at: Point, secondary: boolean) {
+    pointerAt.current = at;
+    setHover(point);
+    setSampling(secondary ? "bg" : "fg");
+    capture(event, { kind: "sample", secondary });
+  }
+
+  function evaluateRegion(gesture: RegionGesture, show: boolean) {
+    const { tolerance, seed } = gesture;
+    if (gesture.applied === tolerance) return;
+    const options = { ...gesture.options, tolerance };
+    if (gesture.tool === "fill") {
+      const { target, color, result: previous } = gesture;
+      const result = floodFill(target.pixels, width, height, seed, color, options);
+      gesture.result = result;
+      if (show) {
+        props.onDraft(result.dirty ? { target, pixels: result.pixels, previous: previous?.pixels ?? target.pixels,
+          dirty: unionBounds(previous?.dirty ?? undefined, result.dirty) } : null);
+        setRegionPreview({ tolerance, count: result.changed });
+      }
+    } else {
+      const incoming = wandSelection(gesture.pixels, width, height, seed, options);
+      const result = combineSelections(gesture.previous, incoming, gesture.mode);
+      gesture.result = result;
+      if (show) {
+        const { pixels: tint, count } = selectionTint(result);
+        setRegionPreview({ tolerance, count, selection: result, tint });
+      }
+    }
+    gesture.applied = tolerance;
+  }
+
+  function scheduleRegion(gesture: RegionGesture) {
+    if (gesture.tick || gesture.tolerance === gesture.applied) return;
+    gesture.tick = requestAnimationFrame(() => {
+      gesture.tick = 0;
+      if (active.current?.gesture !== gesture) return;
+      try { evaluateRegion(gesture, true); }
+      catch (error) { endGesture(true); props.onError(error); }
+    });
+  }
+
+  function beginRegion(event: PointerEvent<HTMLDivElement>, seed: Point, originX: number,
+    action: { tool: "fill"; target: PaintTarget; color: Color } | { tool: "wand"; mode: SelectionMode }) {
+    // Keep the starting sample and selection fixed. A later preview must never sample its own paint.
+    const options = {
+      contiguous: brush.contiguous, diagonal: brush.diagonal, closeGap: brush.closeGap, regionOffset: brush.regionOffset,
+      sampleMerged: brush.sampleMerged && !materialEditing, mergedPixels: props.sample,
+      wrapX: tileConfig.wrapX, wrapY: tileConfig.wrapY,
+    };
+    const base = { kind: "region" as const, seed, originX, initial: brush.tolerance, tolerance: brush.tolerance, tick: 0 };
+    const gesture: RegionGesture = action.tool === "fill"
+      ? { ...base, ...action, options: { ...options, selection, symmetry, alphaLock: action.target.alphaLock } }
+      : { ...base, ...action, options, pixels: props.target?.pixels ?? props.sample, previous: selection };
+    capture(event, gesture);
+    scheduleRegion(gesture);
+  }
+
+  function finishRegion(gesture: RegionGesture, cancel: boolean) {
+    cancelAnimationFrame(gesture.tick);
+    setRegionPreview(null);
+    if (gesture.tool === "fill") clearDraft();
+    if (cancel) return;
+    try {
+      // A quick click can finish before the first preview frame.
+      evaluateRegion(gesture, false);
+      if (gesture.tool === "fill") {
+        const result = gesture.result;
+        if (result?.dirty) props.onPaint(gesture.target, result.pixels, result.dirty, formatColor(packRgba(...gesture.color)));
+      } else props.onSelect(gesture.result ?? null);
+      if (gesture.tolerance !== gesture.initial) props.onTolerance(gesture.tolerance, gesture.tool);
+    } catch (error) { props.onError(error); }
   }
 
   function begin(event: PointerEvent<HTMLDivElement>) {
@@ -624,9 +726,11 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       } else finishCurve(event.button === 2);
       return;
     }
-    if (floating && event.button === 0) {
+    if (floating) {
+      if (event.button !== 0) return;
       if (modifier || inRect(source, floating.image.bounds)) {
-        capture(event, { kind: "float", origin: source, start: floating, handle: modifier ?? "move" });
+        const handle = modifier?.startsWith("shear-") && !event.ctrlKey && !event.metaKey ? modifier.slice(6) : modifier ?? "move";
+        capture(event, { kind: "float", origin: source, start: floating, handle });
         setHandleDrag("float");
         setHover(null);
       } else {
@@ -653,10 +757,14 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     const rightAction = props.rightClickAction ?? "bg";
     const selecting = isSelectionTool(tool);
     const layer = doc.layers[props.layer];
-    if (secondary && rightAction === "picker" && projected && !selecting) {
-      const sourcePixels = materialEditing && props.material ? props.material : props.sample;
-      const index = projected.y * width + projected.x;
-      props.onColor(formatColor(packRgba(...readColor(sourcePixels, index))), false);
+    if (event.altKey && secondary && projected && isFreehand(tool) && layer?.kind !== "tilemap" && !floating) {
+      const sample = sampledColor(projected, rightAction !== "picker");
+      const initial = effectiveSize(brush, tool === "spray" || tool === "jumble");
+      capture(event, { kind: "size", origin: at.x, initial, size: initial, tool, moved: false, sample, secondary: rightAction !== "picker" });
+      return;
+    }
+    if (secondary && rightAction === "picker" && projected && !selecting && tool !== "picker") {
+      startSample(event, projected, at, false);
       return;
     }
     if (!materialEditing && layer?.kind === "tilemap" && !selecting && tool !== "metadata" && projected
@@ -677,9 +785,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       return;
     }
     if ((tool === "picker" || (event.altKey && !selecting)) && projected) {
-      const sourcePixels = materialEditing && props.material ? props.material : props.sample;
-      const index = projected.y * width + projected.x;
-      props.onColor(formatColor(packRgba(...readColor(sourcePixels, index))), secondary);
+      startSample(event, projected, at, secondary);
       return;
     }
     if (selecting) {
@@ -687,19 +793,19 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         if (tool === "lasso" && brush.polygon) closePolygon(secondary);
         return;
       }
-      const mode = selectionMode(event);
+      const mode = selectionMode(props.selectionOptions.mode, event);
       if (mode === "replace" && !polygon.current && selection && isSelected(selection, point.x, point.y)) {
-        const edit = props.onBeginFloat();
-        if (edit) {
-          capture(event, { kind: "float", origin: source, start: edit, handle: "move" });
+        const copy = event.ctrlKey || event.metaKey;
+        if (props.selectionOptions.outline && !copy) {
+          capture(event, { kind: "outline", origin: source, previous: selection });
           return;
         }
+        const edit = props.onBeginFloat(copy);
+        if (edit) capture(event, { kind: "float", origin: source, start: edit, handle: "move", fresh: true });
+        return;
       }
       if (tool === "wand") {
-        const incoming = wandSelection(props.target?.pixels ?? props.sample, width, height, point, {
-          tolerance: brush.tolerance, contiguous: brush.contiguous, sampleMerged: brush.sampleMerged, mergedPixels: props.sample,
-        });
-        props.onSelect(combineSelections(selection, incoming, mode));
+        beginRegion(event, point, at.x, { tool: "wand", mode });
       } else if (tool === "lasso" && brush.polygon) {
         const state = polygon.current ?? { points: [], previous: selection, mode };
         const first = state.points[0];
@@ -715,7 +821,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         const lasso = tool === "lasso";
         capture(event, { kind: "selection", origin: point, points: [{ x: point.x + 0.5, y: point.y + 0.5 }],
           previous: selection, mode, lasso });
-        if (!lasso) props.onSelect(combineSelections(selection, rectangleSelection(rectBetween(point, point), width, height), mode));
+        if (!lasso) props.onSelect(combineSelections(selection, marquee(props.selectionOptions.shape, rectBetween(point, point), width, height), mode));
       }
       return;
     }
@@ -736,29 +842,32 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     const color = effectiveTool === "eraser" ? TRANSPARENT
       : props.materialColor ?? unpackRgba(parseColor(secondary ? bg : fg));
     if (effectiveTool === "fill") {
-      const result = floodFill(target.pixels, width, height, point, color, {
-        ...paintOptions, tolerance: brush.tolerance, contiguous: brush.contiguous,
-        sampleMerged: !materialEditing && brush.sampleMerged, mergedPixels: props.sample,
-      });
-      if (result.dirty) props.onPaint(target, result.pixels, result.dirty, formatColor(packRgba(...color)));
+      beginRegion(event, point, at.x, { tool: "fill", target, color });
       return;
     }
     const seed = (point.x * 16381 + point.y * 733 + props.frame) >>> 0;
-    const pressure = event.pointerType === "pen" ? event.pressure : undefined;
-    const chainFrom = (effectiveTool === "pencil" || effectiveTool === "eraser") && event.shiftKey && lastStrokeEnd.current
-      ? lastStrokeEnd.current
-      : point;
+    const settings = effectiveTool === "eraser" ? props.eraserBrush : brush;
+    const pressure = event.pointerType === "pen" && settings.pressure !== "off" ? event.pressure : undefined;
+    const pen = effectiveTool === "pencil" || effectiveTool === "eraser";
+    const chainFrom = pen && event.shiftKey && lastStrokeEnd.current ? lastStrokeEnd.current : point;
+    const first = { point, pressure };
     const gesture: PaintGesture = { kind: "paint", target, tool: effectiveTool, origin: chainFrom, last: chainFrom, output: target.pixels, color,
-      secondary, options: paintOptions, stable: target.pixels, seed, random: createSeededRandom(seed), path: [],
-      perfect: (effectiveTool === "pencil" || effectiveTool === "eraser") && brush.perfect && brush.width === 1 && pressure === undefined && chainFrom === point
+      secondary, brush: settings, pressure, stable: target.pixels, seed, random: createSeededRandom(seed), path: [],
+      options: effectiveTool === tool ? paintOptions : { ...paintOptions, brush: createBrushMask(settings.width, settings.shape) },
+      input: isFreehand(effectiveTool) ? new StrokeInput(first, settings.stabilizer) : undefined,
+      perfect: pen && (settings.perfect || settings.cleanup) && settings.width === 1 && chainFrom === point
         ? startPixelPerfectStroke() : undefined };
     capture(event, gesture);
-    paint(gesture, point, event.shiftKey && chainFrom === point, pressure);
+    setHover(projected);
+    paint(gesture, point, event.shiftKey && chainFrom === point,
+      chainFrom === point ? [first] : [{ point: chainFrom, pressure }, first]);
   }
 
   function change(event: PointerEvent<HTMLDivElement>) {
-    const { at, source, point, projected } = pointer(event);
+    const { at, source, point, projected, viewport: bounds } = pointer(event);
     const activeKind = active.current?.gesture.kind;
+    pointerAt.current = at;
+    if (event.altKey !== altHeld) setAltHeld(event.altKey);
     const onHandle = Boolean((event.target as Element).closest("[data-canvas-handle]"));
     const hideBrush = onHandle || activeKind === "light" || activeKind === "axis" || activeKind === "guide" || activeKind === "curve" || activeKind === "float" || activeKind === "pan";
     if (hideBrush) {
@@ -766,10 +875,26 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     } else {
       setHover((last) => last?.x === projected?.x && last?.y === projected?.y ? last : projected);
     }
-    props.onHover(projected);
+    if (hideBrush || !projected) props.onHover(projected);
     if (active.current?.pointerId !== event.pointerId) return;
     const current = active.current.gesture;
     switch (current.kind) {
+      case "region":
+        current.tolerance = dragTolerance(current.initial, at.x - current.originX);
+        if (event.type !== "pointerup") scheduleRegion(current);
+        break;
+      case "sample":
+        if (event.type === "pointerup" && projected) current.confirmed = projected;
+        break;
+      case "size": {
+        const delta = at.x - current.origin;
+        if (!current.moved && Math.abs(delta) < 4) break;
+        current.moved = true;
+        const min = current.tool === "spray" || current.tool === "jumble" ? 2 : 1;
+        current.size = clamp(current.initial + Math.round(delta / 8), min, 32);
+        setTipSize(current.size);
+        break;
+      }
       case "layers": {
         const delta = moveDelta(current.geometry, { x: point.x - current.origin.x, y: point.y - current.origin.y },
           props.move.snap && !event.altKey ? Math.min(4, 5 / zoom) : 0, event.shiftKey);
@@ -802,45 +927,60 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         break;
       case "selection": {
         const end = { x: clamp(point.x, 0, width - 1), y: clamp(point.y, 0, height - 1) };
+        if (current.last?.x === end.x && current.last.y === end.y) break;
+        current.last = end;
         const last = current.points.at(-1)!;
         if (current.lasso && (last.x !== end.x + 0.5 || last.y !== end.y + 0.5)) {
           current.points.push({ x: end.x + 0.5, y: end.y + 0.5 });
           setPolyline(current.points.slice());
         }
         const incoming = current.lasso ? lassoSelection(current.points, width, height)
-          : rectangleSelection(rectBetween(current.origin, end), width, height);
+          : marquee(props.selectionOptions.shape, rectBetween(current.origin, end), width, height);
         if (!current.lasso || current.points.length > 2) props.onSelect(combineSelections(current.previous, incoming, current.mode));
         break;
       }
+      case "outline":
       case "float": {
-        const { image } = current.start;
-        let dx = Math.round(source.x - current.origin.x), dy = Math.round(source.y - current.origin.y);
-        if (current.handle === "move") {
-          if (props.guides?.visible && props.guides.snap && props.guides.items.length > 0 && !event.altKey) {
-            const snappedX = snapBoxToGuides(image.bounds.x + dx, image.bounds.w, props.guides.items, "x", 1);
-            const snappedY = snapBoxToGuides(image.bounds.y + dy, image.bounds.h, props.guides.items, "y", 1);
-            dx = snappedX - image.bounds.x;
-            dy = snappedY - image.bounds.y;
+        const dx = Math.round(source.x - current.origin.x), dy = Math.round(source.y - current.origin.y);
+        if (current.kind === "outline" || current.handle === "move") {
+          const b = current.kind === "outline" ? current.previous.bounds : current.start.image.bounds;
+          const delta = selectionDelta(b, { x: dx, y: dy }, width, height, props.guides,
+            props.selectionOptions.snap, zoom, event.shiftKey, event.altKey);
+          if (current.kind === "outline") {
+            const moved = moveOutline(current.previous, delta, width, height);
+            if (delta.x !== moved.bounds.x - b.x) delta.guideX = undefined;
+            if (delta.y !== moved.bounds.y - b.y) delta.guideY = undefined;
+            delta.x = moved.bounds.x - b.x;
+            delta.y = moved.bounds.y - b.y;
+            if (moved.bounds.x !== selection?.bounds.x || moved.bounds.y !== selection?.bounds.y) props.onSelect(moved);
+          } else if (floating?.image.bounds.x !== b.x + delta.x || floating?.image.bounds.y !== b.y + delta.y) {
+            props.onFloat({ ...current.start, image: translateFloating(current.start.image, delta.x, delta.y) });
           }
-          props.onFloat({ ...current.start, image: translateFloating(image, dx, dy) });
+          setSelectionDrag((prev) => prev?.x === delta.x && prev.y === delta.y &&
+            prev.guideX === delta.guideX && prev.guideY === delta.guideY ? prev : delta);
+          break;
         }
-        else if (current.handle === "rotate") {
+        const { image, aspect } = current.start;
+        const b = image.bounds;
+        let next: FloatingSelection;
+        if (current.handle === "rotate") {
           const angle = (p: Point) => Math.atan2(p.y - image.pivot.y, p.x - image.pivot.x) * 180 / Math.PI;
-          const delta = angle(source) - angle(current.origin);
-          const degrees = Math.round(delta / (event.shiftKey ? 15 : 1)) * (event.shiftKey ? 15 : 1);
-          props.onFloat({ ...current.start, image: rotateFloating(image, degrees, brush.rotation) });
+          const step = event.shiftKey ? 15 : 1;
+          const degrees = Math.round((angle(source) - angle(current.origin)) / step) * step;
+          next = rotateFloating(image, degrees, brush.rotation);
         } else if (current.handle.startsWith("shear-")) {
           const horizontal = current.handle.endsWith("n") || current.handle.endsWith("s");
-          if (event.ctrlKey || event.metaKey) props.onFloat({ ...current.start, image: skewFloating(image,
-            horizontal ? clamp(dx / Math.max(1, image.bounds.h / 2), -4, 4) * (current.handle.endsWith("n") ? -1 : 1) : 0,
-            horizontal ? 0 : clamp(dy / Math.max(1, image.bounds.w / 2), -4, 4) * (current.handle.endsWith("w") ? -1 : 1), brush.rotation) });
+          next = skewFloating(image,
+            horizontal ? clamp(dx / Math.max(1, b.h / 2), -4, 4) * (current.handle.endsWith("n") ? -1 : 1) : 0,
+            horizontal ? 0 : clamp(dy / Math.max(1, b.w / 2), -4, 4) * (current.handle.endsWith("w") ? -1 : 1), brush.rotation);
         } else {
-          const b = image.bounds;
-          const left = current.handle.includes("w"), top = current.handle.includes("n");
-          const w = clamp(b.w + (left ? -dx : dx), 1, 1024), h = clamp(b.h + (top ? -dy : dy), 1, 1024);
-          props.onFloat({ ...current.start, image: scaleFloating(image, { x: left ? b.x + b.w - w : b.x,
-            y: top ? b.y + b.h - h : b.y, w, h }) });
+          const bounds = resizeBounds(b, current.handle, { x: dx, y: dy }, aspect ?? (event.shiftKey ? b.w / b.h : undefined));
+          const last = floating?.image.bounds;
+          if (last && last.w === bounds.w && last.h === bounds.h && last.x === bounds.x && last.y === bounds.y) break;
+          props.onFloat({ ...current.start, image: scaleFloating(image, bounds) });
+          break;
         }
+        props.onFloat({ ...current.start, image: next, aspect: aspect && next.bounds.w / next.bounds.h });
         break;
       }
       case "guide": {
@@ -889,10 +1029,27 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         props.onReferencePreview({ id: current.layerId, ...current.current });
         break;
       case "paint": {
-        const end = { x: clamp(point.x, -width, width * 2 - 1), y: clamp(point.y, -height, height * 2 - 1) };
-        const pressure = event.pointerType === "pen" ? event.type === "pointerup" ? current.pressure : event.pressure : undefined;
-        if (current.last.x !== end.x || current.last.y !== end.y || isShape(current.tool)
-          || (pressure !== undefined && brush.pressure !== "off")) paint(current, end, event.shiftKey, pressure);
+        const bounded = (x: number, y: number) => ({
+          x: clamp(x, -width, width * 2 - 1), y: clamp(y, -height, height * 2 - 1),
+        });
+        const end = bounded(point.x, point.y);
+        if (current.input) {
+          const samples: StrokeSample[] = [];
+          const pen = event.pointerType === "pen" && current.brush.pressure !== "off";
+          const coalesced = event.type === "pointermove" ? event.nativeEvent.getCoalescedEvents?.() : undefined;
+          if (coalesced?.length) {
+            for (const e of coalesced) {
+              const p = bounded(Math.floor((e.clientX - bounds.x - boardX) / zoom), Math.floor((e.clientY - bounds.y - boardY) / zoom));
+              current.input.append(samples, p, pen ? e.pressure : undefined);
+            }
+          }
+          if (!coalesced?.length || current.input.raw.x !== end.x || current.input.raw.y !== end.y) {
+            current.input.append(samples, end, pen ? event.pressure : undefined, event.type === "pointerup");
+          }
+          if (samples.length) paint(current, samples[samples.length - 1].point, false, samples);
+        } else if (current.last.x !== end.x || current.last.y !== end.y || isShape(current.tool)) {
+          paint(current, end, event.shiftKey);
+        }
         break;
       }
     }
@@ -906,8 +1063,17 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     if (pane.current?.hasPointerCapture(pointerId)) pane.current.releasePointerCapture(pointerId);
     setDragging(false);
     setHandleDrag(null);
+    setSelectionDrag(null);
     setActiveGuideId(null);
-    if (gesture.kind === "paint") {
+    if (gesture.kind === "region") {
+      finishRegion(gesture, cancel);
+    } else if (gesture.kind === "paint") {
+      if (!cancel && gesture.input) {
+        const samples: StrokeSample[] = [];
+        gesture.input.append(samples, gesture.input.raw, undefined, true);
+        if (samples.length) paint(gesture, gesture.input.raw, false, samples);
+      }
+      setTipSize(null);
       if (!cancel && (gesture.tool === "pencil" || gesture.tool === "eraser")) {
         lastStrokeEnd.current = gesture.last;
       }
@@ -921,6 +1087,13 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         if (!cancel && gesture.dirty) props.onPaint(gesture.target, gesture.output, gesture.dirty,
           gesture.color[3] && gesture.tool !== "jumble" && gesture.tool !== "shade" ? formatColor(packRgba(...gesture.color)) : undefined);
       }
+    } else if (gesture.kind === "sample") {
+      setSampling(null);
+      if (!cancel && gesture.confirmed) props.onColor(sampledColor(gesture.confirmed, gesture.secondary), gesture.secondary);
+    } else if (gesture.kind === "size") {
+      setTipSize(null);
+      if (!cancel && gesture.moved) props.onBrushSize(gesture.size, gesture.tool);
+      else if (!cancel) props.onColor(gesture.sample, gesture.secondary);
     } else if (gesture.kind === "layers") {
       cancelAnimationFrame(gesture.tick);
       setLayerDrag(null);
@@ -929,7 +1102,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     } else if (gesture.kind === "tile") {
       props.onDocumentDraft(null);
       if (!cancel && gesture.doc !== doc) props.onTilePaint(gesture.doc);
-    } else if (gesture.kind === "selection") {
+    } else if (gesture.kind === "selection" || gesture.kind === "outline") {
       setPolyline([]);
       if (cancel) props.onSelect(gesture.previous);
     } else if (gesture.kind === "reference") {
@@ -938,7 +1111,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         props.onReferenceMove(gesture.layerId, gesture.current.x, gesture.current.y);
       }
     } else if (cancel) {
-      if (gesture.kind === "float") props.onFloat(gesture.start);
+      if (gesture.kind === "float") props.onFloat(gesture.fresh ? null : gesture.start);
       if (gesture.kind === "axis") props.onSymmetry(gesture.start);
       if (gesture.kind === "guide" && props.onGuides) props.onGuides(gesture.start);
       if (gesture.kind === "light") props.onPbr(gesture.start);
@@ -959,15 +1132,33 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     (!tileConfig.wrapY && (layerDrag.geometry.bounds.y + layerDrag.delta.y < 0 ||
       layerDrag.geometry.bounds.y + layerDrag.geometry.bounds.h + layerDrag.delta.y > height)));
   const checker = "checker-" + props.checker;
-  const paintOutline = hover && props.target && hasBrush(tool) && !floating && !space && !playing && !dragging && !handleDrag
-    ? brushPath(doc, hover, paintOptions, zoom) : "";
+  const drawing = active.current?.gesture;
+  const tip = drawing?.kind === "paint" ? drawing : null;
+  const tipTool = tip?.tool ?? tool, tipBrush = tip?.brush ?? brush;
+  const scatter = tipTool === "spray" || tipTool === "jumble";
+  const tipExtent = tipSize ?? effectiveSize(tipBrush, scatter);
+  const tipMask = useMemo(() => scatter ? sprayMask(tipExtent)
+    : createBrushMask(tipExtent, tipBrush.shape), [scatter, tipExtent, tipBrush.shape]);
+  const tilePick = !materialEditing && doc.layers[props.layer]?.kind === "tilemap" && props.tiles.mode !== "pixel";
+  const picking = sampling !== null || (!drawing && !space && !floating && !tilePick && !curve.current
+    && (tool === "picker" || (altHeld && !isSelectionTool(tool) && tool !== "move" && tool !== "hand" && tool !== "metadata")));
+  const samplePreview = picking && !playing && hover ? sampledColor(hover, sampling === "bg") : undefined;
+  useLayoutEffect(() => {
+    if (hover) props.onHover(hover, samplePreview);
+  }, [hover, samplePreview, props.onHover]);
+  const showTip = !picking && props.target && hasBrush(tipTool) && !floating && !space && !playing && !dragging && !handleDrag;
+  const paintOutline = useMemo(() => showTip && hover
+    ? brushPath(width, height, hover, { brush: tipMask, selection, symmetry, wrapX: tileConfig.wrapX, wrapY: tileConfig.wrapY }, zoom)
+    : "", [showTip, hover, width, height, tipMask, selection, symmetry, tileConfig.wrapX, tileConfig.wrapY, zoom]);
+  const overSelection = isSelectionTool(tool) && !space && hover && selection && props.selectionOptions.mode === "replace"
+    && isSelected(selection, hover.x, hover.y);
   const cursor = dragging || handleDrag === "light" || handleDrag === "curve" || handleDrag === "center"
     ? "grabbing"
-    : handleDrag === "axisX" || handleDrag === "guideX"
+    : regionPreview || handleDrag === "axisX" || handleDrag === "guideX"
       ? "ew-resize"
       : handleDrag === "axisY" || handleDrag === "guideY"
         ? "ns-resize"
-        : handleDrag === "float" || floating || tool === "move" && !space
+        : handleDrag === "float" || floating || overSelection || tool === "move" && !space
           ? "move"
           : space || tool === "hand" ? "grab" : "crosshair";
   const floatBox = floating?.image.bounds;
@@ -999,6 +1190,21 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     onPointerUp={(event) => finish(event, false)} onPointerCancel={(event) => finish(event, true)}
     onLostPointerCapture={(event) => finish(event, true)}
     onDoubleClick={() => closePolygon()} onPointerLeave={() => { setHover(null); props.onHover(null); }}>
+    {samplePreview && props.picker.loupe && hover && <ColorLoupe doc={doc} point={hover}
+      source={sourceForPicker} anchor={pointerAt.current} color={samplePreview}
+      secondary={sampling === "bg"} size={size} />}
+    {drawing?.kind === "size" && drawing.moved && <output className="brush-resize-value mono">
+      {scatter ? label("半径", "Radius") : label("笔宽", "Size")} {drawing.size} px
+    </output>}
+    {regionPreview && <output className="region-preview">
+      <span>{label("容差", "Tolerance")} <b>{regionPreview.tolerance}</b></span>
+      <span>{wandPreview ? label("选中", "Selected") : label("填色", "Fill")} <b>{regionPreview.count}</b> px</span>
+      <span>{label("↔ 横拖调节", "↔ Drag to adjust")} · Esc {label("取消", "to cancel")}</span>
+    </output>}
+    {(selectionDrag || clippedFloat) && <output className="layer-move-delta selection-delta mono">
+      {selectionDrag && <>ΔX {selectionDrag.x} · ΔY {selectionDrag.y}</>}
+      {clippedFloat && <strong>{selectionDrag ? " · " : ""}{label("超出画布将裁切", "Outside pixels will be cropped")}</strong>}
+    </output>}
     {layerDrag && <output className="layer-move-delta mono">ΔX {layerDrag.delta.x} · ΔY {layerDrag.delta.y} px
       {clippingMove && <strong> · {label("超出画布将裁切", "Outside pixels will be cropped")}</strong>}</output>}
     <div className="canvas-workarea">
@@ -1020,8 +1226,15 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
             <Artwork pixels={props.frameDiff} width={width} height={height} />
           )}
           {guide && <Artwork pixels={guide.pixels} width={width} height={height} style={{ opacity: 0.66 }} />}
+          {tint && tinted && <Artwork className="region-tint" pixels={tint} width={tinted.bounds.w} height={tinted.bounds.h}
+            style={{ left: tinted.bounds.x * zoom, top: tinted.bounds.y * zoom,
+              width: tinted.bounds.w * zoom, height: tinted.bounds.h * zoom }} />}
           {props.grid && zoom >= 4 && <div className="pixel-grid" style={{ "--pixel": zoom + "px" } as CSSProperties} />}
           <svg className="board-vectors" width={boardW} height={boardH} aria-hidden>
+            {selectionDrag && <g className="layer-move-outline selection-snap">
+              {selectionDrag.guideX != null && <line x1={selectionDrag.guideX * zoom} x2={selectionDrag.guideX * zoom} y1="0" y2={boardH} />}
+              {selectionDrag.guideY != null && <line x1="0" x2={boardW} y1={selectionDrag.guideY * zoom} y2={selectionDrag.guideY * zoom} />}
+            </g>}
             {layerDrag && <g className="layer-move-outline">
               <rect x={(layerDrag.geometry.bounds.x + layerDrag.delta.x) * zoom}
                 y={(layerDrag.geometry.bounds.y + layerDrag.delta.y) * zoom}
@@ -1034,7 +1247,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
               : grid.x.map((x) => "M" + x * zoom + " 0v" + boardH).join("")
                 + grid.y.map((y) => "M0 " + y * zoom + "h" + boardW).join("")} />
             {radial && <path className="radial-lines" d={radial} />}
-            {ants.length > 0 && <g><path className="ants-base" d={antPath(ants, zoom)} /><path className="ants-light" d={antPath(ants, zoom)} /></g>}
+            {!wandPreview && plane && outlinePath && <g transform={`translate(${plane.bounds.x * zoom} ${plane.bounds.y * zoom})`}>
+              <path className="ants-base" d={outlinePath} /><path className="ants-light" d={outlinePath} />
+            </g>}
             {paintOutline && <g><path className="brush-base" d={paintOutline} /><path className="brush-light" d={paintOutline} /></g>}
             {polyline.length > 1 && <polyline className="lasso-path" points={polyline.map((p) => p.x * zoom + "," + p.y * zoom).join(" ")} />}
             {curvePoints.length > 1 && <polyline className="curve-guide"
@@ -1075,7 +1290,8 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
           tabIndex={-1} style={{ left: lx * zoom, top: ly * zoom, color: "rgb(" + color.join(",") + ")" }}><Sun size={17} /></button>)}
         {floating && clippedFloat && <Artwork className="floating-overflow" style={clippedFloat}
           width={floating.image.bounds.w} height={floating.image.bounds.h} pixels={floating.image.pixels} />}
-        {floatStyle && <div className="floating-frame" style={floatStyle} data-canvas-handle="move">
+        {floatStyle && <div className="floating-frame" style={floatStyle} data-canvas-handle="move"
+          data-narrow={floatStyle.width < 30 || undefined} data-short={floatStyle.height < 30 || undefined}>
           {["nw", "ne", "sw", "se", "rotate", "shear-n", "shear-s", "shear-w", "shear-e"].map((corner) =>
             <button key={corner} type="button" className={"transform-handle " + corner} data-canvas-handle={corner}
               aria-label={corner === "rotate" ? label("自由旋转手柄", "Free rotate handle") : label("缩放手柄 ", "Transform handle ") + corner} tabIndex={-1} />)}

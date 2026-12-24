@@ -1,0 +1,109 @@
+import { useMemo, useState } from "react";
+import { AlertTriangle, ArrowLeft, CheckCircle2, FileOutput, RefreshCw, Upload } from "lucide-react";
+import type { BatchSyncReport, SyncChoice, WorkspaceAsset } from "../core/bridge";
+import { planSync, profileKey, summarizeSync } from "../core/projectAssets";
+import { ToggleChip } from "./ui/Controls";
+
+type Props = {
+  assets: readonly WorkspaceAsset[];
+  paths: Set<string>;
+  dirty: ReadonlySet<string>;
+  english: boolean;
+  busy: boolean;
+  onBack: () => void;
+  onSync: (choices: SyncChoice[], changedOnly: boolean) => Promise<BatchSyncReport | undefined>;
+};
+
+export function SyncReview({ assets, paths, dirty, english, busy, onBack, onSync }: Props) {
+  const t = (zh: string, en: string) => english ? en : zh;
+  const [changedOnly, setChangedOnly] = useState(true);
+  const [manual, setManual] = useState(false);
+  const [excluded, setExcluded] = useState(new Set<string>());
+  const [report, setReport] = useState<BatchSyncReport>();
+  const [retry, setRetry] = useState<Set<string>>();
+  const selected = retry ?? paths;
+  const projects = useMemo(() => assets.filter((a) => selected.has(a.path)), [assets, selected]);
+  const plan = useMemo(() => planSync(projects, dirty, changedOnly, manual, excluded), [projects, dirty, changedOnly, manual, excluded]);
+  const results = report && summarizeSync(report);
+  const relative = new Map(projects.map((a) => [a.path, a.relativePath]));
+  const skipped = selected.size - projects.length;
+  const submit = async () => {
+    if (busy || !plan.choices.length) return;
+    const result = await onSync(plan.choices, changedOnly);
+    if (result) setReport(result);
+  };
+  return <>
+    <div className="asset-review-heading">
+      <button type="button" className="pp-icon" disabled={busy} onClick={onBack} aria-label={t("返回资产列表", "Back to assets")}>
+        <ArrowLeft size={15} />
+      </button>
+      <strong>{report ? t("同步结果", "Sync results") : retry ? t("重试失败工程", "Retry failed projects") : t("同步预览", "Review sync")}</strong>
+    </div>
+    {report && results ? <>
+      <div role="status" className="asset-summary">
+        <strong>{t(`成功 ${results.synced} · 跳过 ${results.skipped} · 失败 ${results.failed.size}`,
+          `${results.synced} synced · ${results.skipped} skipped · ${results.failed.size} failed`)}</strong>
+        <span>{t(`共写入 ${results.files} 个文件`, `${results.files} files written`)}</span>
+      </div>
+      <ul className="pp-hub-list asset-report">
+        {report.entries.map((entry) => <li key={entry.path}>
+          <div className="asset-report-title" data-state={entry.status}>
+            {entry.status === "failed" ? <AlertTriangle size={14} /> : entry.status === "synced" ? <CheckCircle2 size={14} /> : <FileOutput size={14} />}
+            <strong>{relative.get(entry.path) ?? entry.path}</strong>
+            <span>{entry.status === "failed" ? t("失败", "Failed") : entry.status === "synced" ? t("成功", "Synced") : t("跳过", "Skipped")}</span>
+          </div>
+          {entry.error && <p className="field-error">{entry.error}</p>}
+          {!!entry.files.length && <details>
+            <summary>{t(`查看 ${entry.files.length} 个输出文件`, `Show ${entry.files.length} outputs`)}</summary>
+            {entry.files.map((file, i) => <p key={i}>{file}</p>)}
+          </details>}
+        </li>)}
+      </ul>
+      <div className="asset-footer">
+        <button type="button" className="pp-button" onClick={onBack}>{t("完成", "Done")}</button>
+        {!!results.failed.size && <button type="button" className="primary" onClick={() => {
+          setRetry(results.failed); setReport(undefined); setChangedOnly(true);
+        }}><RefreshCw size={12} />{t("仅重试失败项", "Retry failed")}</button>}
+      </div>
+    </> : <>
+      <div className="asset-scope">
+        <ToggleChip label={t("只同步变更", "Changed only")} checked={changedOnly} disabled={busy} onChange={setChangedOnly} />
+        <ToggleChip label={t("包含手动预设", "Include manual")} checked={manual} disabled={busy} onChange={setManual} />
+      </div>
+      <div className="asset-summary">
+        <strong>{t(`${plan.choices.length} 个工程 · ${plan.count} 个预设 · 预计 ${plan.files} 个文件`,
+          `${plan.choices.length} projects · ${plan.count} profiles · ~${plan.files} files`)}</strong>
+        <span>{t("使用已保存的工程，同名输出文件会被替换。", "Uses saved projects. Matching output files will be replaced.")}</span>
+        {!!plan.manual && <span>{t(`已排除 ${plan.manual} 个手动预设`, `${plan.manual} manual profiles excluded`)}</span>}
+        {!!plan.fresh && <span>{t(`${plan.fresh} 个预设已是最新`, `${plan.fresh} profiles up to date`)}</span>}
+        {!!plan.unsaved && <span>{t(`跳过 ${plan.unsaved} 个未保存工程`, `${plan.unsaved} unsaved projects excluded`)}</span>}
+        {plan.duplicate && <span className="field-error">{t("多个预设输出同名文件，请检查选择。", "Multiple profiles write the same file. Review the selection.")} {plan.duplicate}</span>}
+        {!!skipped && <span>{t(`${skipped} 个工程已移出目录`, `${skipped} projects no longer in folder`)}</span>}
+      </div>
+      <ul className="pp-hub-list asset-report" aria-label={t("待同步工程", "Projects to sync")}>
+        {plan.jobs.map(({ asset, profiles }) => <li key={asset.path}>
+          <strong>{asset.relativePath}</strong>
+          {profiles.map((p) => <div key={p.id} className="asset-profile">
+            <label>
+              <input type="checkbox" checked={!excluded.has(profileKey(asset.path, p.id))} disabled={busy}
+                aria-label={asset.relativePath + " · " + p.name} onChange={() => setExcluded((old) => {
+                  const next = new Set(old), key = profileKey(asset.path, p.id);
+                  if (next.has(key)) next.delete(key); else next.add(key);
+                  return next;
+                })} />
+              <span>{p.name} · {p.target} · {p.autoSyncOnSave ? t("自动", "Auto") : t("手动", "Manual")}</span>
+            </label>
+            <p>{p.outputDir || t("未设置输出目录", "No output folder")}</p>
+            <p>{p.firstFile ?? t("请检查预设配置", "Check this profile")}{p.fileCount > 1 ? ` +${p.fileCount - 1}` : ""}</p>
+          </div>)}
+        </li>)}
+        {!plan.jobs.length && <li>{t("当前范围没有可同步的预设。", "No profiles to sync in this scope.")}</li>}
+      </ul>
+      <div className="asset-footer">
+        <button type="button" className="pp-button" disabled={busy} onClick={onBack}>{t("取消", "Cancel")}</button>
+        <button type="button" className="primary" disabled={busy || !plan.count} onClick={() => void submit()}>
+          <Upload size={13} />{t("开始同步", "Start sync")}</button>
+      </div>
+    </>}
+  </>;
+}

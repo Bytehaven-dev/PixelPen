@@ -307,6 +307,38 @@ pub fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut File) -> FileResult<()>,
 ) -> FileResult<()> {
+    atomic_write_checked(path, None, write)
+}
+
+const FILE_CHANGED: &str = "PIXELPEN_FILE_CHANGED";
+const FILE_MISSING: &str = "PIXELPEN_FILE_MISSING";
+
+fn disk_version(path: &Path) -> FileResult<String> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FILE_MISSING.to_owned()),
+        Err(e) => return Err(e.into()),
+    };
+    let modified = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?;
+    // Keep sub-millisecond precision across the JSON bridge.
+    Ok(format!("{}-{}", modified.as_nanos(), metadata.len()))
+}
+
+fn check_version(path: &Path, expected: Option<&str>) -> FileResult<()> {
+    if let Some(expected) = expected {
+        if disk_version(path)? != expected {
+            return Err(FILE_CHANGED.into());
+        }
+    }
+    Ok(())
+}
+
+fn atomic_write_checked(
+    path: &Path,
+    expected: Option<&str>,
+    write: impl FnOnce(&mut File) -> FileResult<()>,
+) -> FileResult<()> {
+    check_version(path, expected)?;
     let folder = path
         .parent()
         .filter(|part| !part.as_os_str().is_empty())
@@ -314,6 +346,8 @@ pub fn atomic_write(
     let mut temp = NamedTempFile::new_in(folder)?;
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
+    // Encoding a large project can take long enough for another application to save it.
+    check_version(path, expected)?;
     temp.persist(path)?;
     Ok(())
 }
@@ -364,12 +398,20 @@ pub(crate) fn write_project_archive<P: AsRef<[u8]>>(
     path: &Path,
     project: &Project<P>,
 ) -> FileResult<()> {
+    write_checked_archive(path, project, None)
+}
+
+fn write_checked_archive<P: AsRef<[u8]>>(
+    path: &Path,
+    project: &Project<P>,
+    expected: Option<&str>,
+) -> FileResult<()> {
     let layout = validate_project_buffers(project)?;
     let manifest = serde_json::to_vec(&project.manifest.clone().with_material_maps())?;
     if manifest.len() > MAX_MANIFEST_BYTES {
         return Err("工程描述文件过大。".into());
     }
-    atomic_write(path, |output| {
+    atomic_write_checked(path, expected, |output| {
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         let mut archive = ZipWriter::new(output);
         archive.start_file("project.json", options)?;
@@ -403,6 +445,8 @@ struct PacketHeader<M, D> {
     destination: Option<D>,
     #[serde(skip_serializing_if = "Option::is_none")]
     macro_def: Option<MacroDef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_version: Option<String>,
 }
 
 /// PXP1, little-endian JSON length, UTF-8 header and zero padding to four bytes.
@@ -412,11 +456,20 @@ pub fn encode_project_packet<P: AsRef<[u8]>>(
     project: &Project<P>,
     destination: Option<&str>,
 ) -> FileResult<Vec<u8>> {
+    encode_versioned_packet(project, destination, None)
+}
+
+fn encode_versioned_packet<P: AsRef<[u8]>>(
+    project: &Project<P>,
+    destination: Option<&str>,
+    disk_version: Option<String>,
+) -> FileResult<Vec<u8>> {
     let layout = validate_project_buffers(project)?;
     let header = serde_json::to_vec(&PacketHeader {
         manifest: project.manifest.clone().with_material_maps(),
         destination,
         macro_def: None,
+        disk_version,
     })?;
     if header.len() > MAX_MANIFEST_BYTES {
         return Err("IPC 工程描述过大。".into());
@@ -453,6 +506,7 @@ pub fn decode_macro_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, MacroDef,
 }
 
 struct PacketOptions {
+    disk_version: Option<String>,
     destination: Option<String>,
     macro_def: Option<MacroDef>,
 }
@@ -474,6 +528,7 @@ fn decode_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, PacketOptions)> {
         manifest,
         destination,
         macro_def,
+        disk_version,
     }: PacketHeader<ProjectManifest, String> = parse_manifest(&data[PACKET_PREFIX..header_end])?;
     let manifest = manifest.with_material_maps();
     let layout = manifest.validated_buffers()?;
@@ -511,6 +566,7 @@ fn decode_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, PacketOptions)> {
             tile_pixel_store,
         },
         PacketOptions {
+            disk_version,
             destination,
             macro_def,
         },
@@ -555,23 +611,43 @@ pub(crate) async fn example_project() -> Result<Response, String> {
     .await
 }
 
-#[tauri::command]
-pub(crate) async fn open_project_file(path: PathBuf) -> Result<Response, String> {
-    run_file(move || project_response(&open_project(&path)?)).await
+fn open_file_packet(path: &Path) -> FileResult<Vec<u8>> {
+    if !has_extension(path, PROJECT_EXTENSION) {
+        return encode_project_packet(&open_project(path)?, None);
+    }
+    let version = disk_version(path)?;
+    if version == FILE_MISSING {
+        return Err(FILE_MISSING.into());
+    }
+    let project = open_project(path)?;
+    check_version(path, Some(&version))?;
+    encode_versioned_packet(&project, None, Some(version))
+}
+
+fn save_file_packet(bytes: &[u8]) -> FileResult<String> {
+    let (project, header) = decode_packet(bytes)?;
+    let path = Path::new(header.destination.as_deref().ok_or("缺少保存路径。")?);
+    if !has_extension(path, PROJECT_EXTENSION) {
+        return Err("工程文件扩展名须为 .pxp。".into());
+    }
+    // New destinations are selected in the native Save As dialog.
+    let version = match header.disk_version {
+        Some(version) => version,
+        None => disk_version(path)?,
+    };
+    write_checked_archive(path, &project, Some(&version))?;
+    disk_version(path)
 }
 
 #[tauri::command]
-pub(crate) async fn save_project_file(request: Request<'_>) -> Result<(), String> {
+pub(crate) async fn open_project_file(path: PathBuf) -> Result<Response, String> {
+    run_file(move || Ok(Response::new(open_file_packet(&path)?))).await
+}
+
+#[tauri::command]
+pub(crate) async fn save_project_file(request: Request<'_>) -> Result<String, String> {
     let bytes = copy_request_body(request)?;
-    run_file(move || {
-        let (project, destination) = decode_project_packet(&bytes)?;
-        let path = destination
-            .as_deref()
-            .filter(|path| !path.is_empty())
-            .ok_or("缺少保存路径。")?;
-        write_project(Path::new(path), &project)
-    })
-    .await
+    run_file(move || save_file_packet(&bytes)).await
 }
 
 #[tauri::command]
@@ -597,6 +673,57 @@ mod tests {
     };
 
     const FOX: &[u8] = include_bytes!("../assets/fox.pxp");
+
+    #[test]
+    fn project_packet_guards_changed_and_deleted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("精灵.pxp");
+        std::fs::write(&path, FOX).unwrap();
+        let packet = open_file_packet(&path).unwrap();
+        let (project, header) = decode_packet(&packet).unwrap();
+        let version = header.disk_version.unwrap();
+        assert_eq!(version, disk_version(&path).unwrap());
+        let save = encode_versioned_packet(&project, path.to_str(), Some(version)).unwrap();
+        std::fs::write(&path, b"external edit").unwrap();
+        assert_eq!(
+            save_file_packet(&save).unwrap_err().to_string(),
+            FILE_CHANGED
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"external edit");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            save_file_packet(&save).unwrap_err().to_string(),
+            FILE_CHANGED
+        );
+        assert_eq!(
+            open_file_packet(&path).unwrap_err().to_string(),
+            FILE_MISSING
+        );
+        assert!(!path.exists());
+
+        let new_file = encode_project_packet(&project, path.to_str()).unwrap();
+        let saved = save_file_packet(&new_file).unwrap();
+        assert_eq!(saved, disk_version(&path).unwrap());
+        let next = encode_versioned_packet(&project, path.to_str(), Some(saved)).unwrap();
+        save_file_packet(&next).unwrap();
+        assert_eq!(open_project(&path).unwrap().manifest, project.manifest);
+    }
+
+    #[test]
+    fn external_save_during_encoding_wins_over_the_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.pxp");
+        std::fs::write(&path, b"original").unwrap();
+        let version = disk_version(&path).unwrap();
+        let result = atomic_write_checked(&path, Some(&version), |temp| {
+            temp.write_all(b"staged")?;
+            std::fs::write(&path, b"edited elsewhere")?;
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), FILE_CHANGED);
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited elsewhere");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     fn fixture_zip(manifest: &Value, files: &[(&str, &[u8])]) -> Cursor<Vec<u8>> {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));

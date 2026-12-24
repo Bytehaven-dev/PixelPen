@@ -1,0 +1,33 @@
+.controls[data-selection] .control-fields { gap: 5px; }
+.controls[data-selection] .control-fields .pp-seg-btn { padding-inline: 5px; }
+.controls[data-selection] .control-fields .pp-seg-btn svg { flex: none; }
+.controls.is-horizontal[data-transform] { width: min(802px, calc(100% - 52px)); }
+.selection-numbers, .selection-confirm { display: flex; gap: 4px; align-items: center; }
+.selection-confirm { flex: none; }
+.controls .selection-confirm .icon-button { background: var(--well); border: 1px solid var(--border-control); }
+.controls .selection-confirm .icon-button:last-child { background: var(--accent); color: var(--accent-fg); }
+.controls .selection-confirm .icon-button:hover { filter: brightness(1.15); }
+.controls .selection-numbers .pp-scrub { padding-inline: 4px; gap: 2px; }
+.controls .selection-numbers .pp-scrub-input { width: 38px; flex-basis: 38px; min-width: 0; }
+.controls.is-vertical .selection-numbers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.controls.is-vertical .selection-confirm { width: 100%; }
+.controls.is-vertical .selection-confirm .icon-button { flex: 1; }
+.controls.is-vertical[data-selection] .control-transform-group:has(.wide-transform) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.controls.is-vertical[data-selection] .control-transform-group button[aria-pressed="true"] {
+  border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-text);
+}
+.floating-frame[data-narrow] :is(.shear-n, .shear-s),
+.floating-frame[data-short] :is(.shear-w, .shear-e) { display: none; }
+.floating-frame[data-narrow] :is(.nw, .sw) { left: -4px; }
+.floating-frame[data-narrow] :is(.ne, .se) { left: calc(100% + 4px); }
+.floating-frame[data-short] :is(.nw, .ne) { top: -4px; }
+.floating-frame[data-short] :is(.sw, .se) { top: calc(100% + 4px); }
+.canvas-viewport .selection-delta { top: 20%; white-space: nowrap; }
+@container editor (max-width: 730px) {
+  .controls.is-horizontal[data-selection] .zoom-controls > .icon-button,
+  .controls.is-horizontal[data-transform] .wide-transform { display: none; }
+}
+@container editor (max-width: 580px) {
+  .controls.is-horizontal[data-transform] .zoom-controls,
+  .controls.is-horizontal[data-transform] .controls-head { display: none; }
+}

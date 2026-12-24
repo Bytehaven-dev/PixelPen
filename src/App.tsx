@@ -4,19 +4,21 @@ import { createPortal, flushSync } from "react-dom";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { Update } from "@tauri-apps/plugin-updater";
 import {
-  Activity, ArrowDownToLine, Blend, Brush, Circle, Clipboard, Clock, Columns2, Contrast, Copy, CornerDownRight, Cpu, Crop, Crosshair,
+  Activity, AlertTriangle, ArrowDownToLine, Blend, Brush, Circle, Bookmark, Clipboard, Clock, Columns2, Contrast, Copy, CornerDownRight, Cpu, Crop, Crosshair,
   Download, Eraser, Eye, FileImage, FilePlus2, Film, FlipHorizontal2, FlipVertical2, Focus, Folder, FolderOpen,
   Gamepad2, GitCompareArrows, Grid2X2, Grid3X3, Grip, Hand, Image, Keyboard, Lasso, Layers, Maximize2, Merge, Moon, Move, Music,
   PaintBucket, Palette, PanelLeftOpen, Pencil, PictureInPicture2, Pipette, Play, Plus, Redo2, RefreshCw, Repeat2, RotateCcw, RotateCw,
-  Ruler, Save, Scan, Scissors, Settings as SettingsIcon, Slash, SlidersHorizontal, Sparkles, Square, Stamp, Sun, Tag, Trash2, Type, Undo2,
+  Ruler, Save, Scan, Scissors, Search, Settings as SettingsIcon, Slash, SlidersHorizontal, Sparkles, Square, Stamp, Sun, Tag, Trash2, Type, Undo2,
   Wand2, WandSparkles, X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Drawing, usePbrPixels } from "./Drawing";
-import type { BrushSettings, FloatingEdit, PaintTarget, StrokeDraft, ViewActions } from "./Drawing";
+import type { FloatingEdit, PaintTarget, StrokeDraft, ViewActions } from "./Drawing";
+import { changeToolBrush, initialBrush, readBrushLibrary } from "./core/drawing/brushPresets";
+import type { BrushSettings } from "./core/drawing/brushPresets";
 import { applyLayerAction, layerOrder, pickLayers } from "./core/layers/multi";
 import type { LayerAction, LayerSelection } from "./core/layers/multi";
 import { defaultMove, hitLayers, movableLayers, movePixels } from "./core/layers/move";
@@ -34,8 +36,11 @@ import { TitleBar } from "./components/TitleBar";
 import { PanelBoundary } from "./components/PanelBoundary";
 import { readSession, restoreView, SESSION_KEY, sessionTab, sessionTabs } from "./core/session";
 import type { SessionTab } from "./core/session";
+import { pointCopy, recoveryItems, sessionWithPending } from "./core/restorePoints";
 import { StartupSplash } from "./components/StartupSplash";
 import type { UiCommandPaletteItem } from "./components/CommandPalette";
+import { navigationItems } from "./core/navigation";
+import type { Destination, PaletteMode } from "./core/navigation";
 import { SegmentedControl } from "./components/ui/Controls";
 import { PixelTooltipHost } from "./components/ui/PixelTooltip";
 import { computeReorderShift, computeReorderSlot } from "./core/uiControlMath";
@@ -43,16 +48,17 @@ import type { DragItemMetric } from "./core/uiControlMath";
 import { detectDesktopPlatform, formatWindowTitle } from "./core/windowState";
 import { Artwork, decodeLocalImage, FrameThumbnail, frameThumbnailSource } from "./Artwork";
 import type { ArtworkPatch } from "./Artwork";
-import { allTools, familyModes, installShortcuts, mergeShortcuts, shortcutCommands, shortcutLabel, toolFamily, toolName, toolSearchKeywords } from "./shortcuts";
+import { allTools, familyModes, installShortcuts, isSelectionTool, mergeShortcuts, shortcutCommands, shortcutLabel, toolFamily, toolName, toolSearchKeywords } from "./shortcuts";
 import type { ShortcutActions, ShortcutId, Tool } from "./shortcuts";
 import type { PbrLightingView, TileLightView } from "./components/TileLightPanel";
 import type { AnnotationMode } from "./components/MetadataOverlay";
-import type { MacroDraft } from "./components/MacroDialog";
+import { actionGroups, macroKey, MACRO_FILE_SUFFIX, previewAction, readMacroLibrary, writesFiles } from "./core/macros";
+import type { MacroLibrary } from "./core/macros";
 import type { MotionPreview, MotionTracking } from "./components/MotionPanel";
 import type { TilemapPaletteView } from "./components/TilemapPalette";
 import * as bridge from "./core/bridge";
 import type { InstallInfo, RecoverySnapshot } from "./core/bridge";
-import { createWorkspace, openTab, closeTab, switchTab, reorderTab, uniqueDocumentName, markDirty, markSaved, isTabDirty, setTabSnapshot, setTabView } from "./core/workspace";
+import { adjacentTab, canBatchSave, cleanNeighbors, createWorkspace, openTab, closeTab, switchTab, reorderTab, uniqueDocumentName, markDirty, markSaved, isTabDirty, setTabSnapshot, setTabView } from "./core/workspace";
 import type { DocTab, SplitView, WorkspaceState } from "./core/workspace";
 import { applyCommand, captureCelPatch } from "./core/history";
 import type { DocPatch, DocPatchCommand, HistorySnapshotSlot } from "./core/history";
@@ -68,8 +74,8 @@ import { newRasterLayer } from "./core/layers/edit";
 import { PALETTE_PRESETS } from "./core/palette/presets";
 import { formatColor, packRgba, parseColor, unpackRgba } from "./core/palette/color";
 import type { RgbaImage } from "./core/palette/color";
-import { addPaletteColor, countPaletteColorPixels, liveRecolor, recolorPixelsPreview, setPaletteColor } from "./core/palette/ops";
-import { pushRecentColor } from "./core/palette/recent";
+import { appendUniqueColors, countPaletteColorPixels, liveRecolor, recolorPixelsPreview, setPaletteColor } from "./core/palette/ops";
+import { pushRecentColor, readColorPreferences, toggleFavorite } from "./core/palette/recent";
 import { upsertPaletteVariant } from "./core/palette/swap";
 import { DEFAULT_ONION_SETTINGS } from "./core/timeline/onion";
 import type { OnionSettings } from "./core/timeline/onion";
@@ -85,7 +91,9 @@ import type { SymmetryOptions } from "./core/drawing/symmetry";
 import { combineSelections, invertSelection, rectangleSelection } from "./core/selection/mask";
 import { borderSelection, contractSelection, expandSelection, strokeSelection } from "./core/selection/modify";
 import { wandSelection } from "./core/selection/wand";
-import { commitFloating, createFloatingSelection, extractFloating, flipFloating, rotateFloatingQuarter, translateFloating } from "./core/selection/transform";
+import { commitFloating, createFloatingSelection, extractFloating, flipFloating, previewFloating, rotateFloatingQuarter, scaleFloating, translateFloating } from "./core/selection/transform";
+import { alignmentDelta, defaultSelectionOptions, moveOutline, resizeBounds } from "./core/selection/workflow";
+import type { TransformAction } from "./core/selection/workflow";
 import { autoTrim, cropToSelection, flipCanvas, rotateCanvas, scaleCanvas2x, scaleCanvasNearest } from "./core/fx/canvasOps";
 import type { CanvasCrop } from "./core/fx/canvasOps";
 import { findIsolatedPixels } from "./core/fx/cleanup";
@@ -110,6 +118,7 @@ import { setLocale, t } from "./core/i18n";
 import { checkForUpdate, downloadUpdate, friendlyUpdateError, INITIAL_DOWNLOAD_PROGRESS, installUpdateAndRestart, shouldShowUpdateToast } from "./core/updater";
 import type { UpdateDialogState } from "./core/updater";
 import { basename, chooseSave, readPixels, stem, writePixels } from "./native";
+import { parentDirectory, pathKey } from "./core/projectAssets";
 
 const LazyHistory = lazy(() => import("./components/HistoryPanel").then(({ HistoryPanel }) => ({ default: HistoryPanel })));
 const LazyCommandPalette = lazy(() => import("./components/CommandPalette"));
@@ -118,6 +127,7 @@ const LazyProjectHub = lazy(() => import("./components/ProjectHubDrawer"));
 const LazyShortcutEditor = lazy(() => import("./components/ShortcutEditor"));
 const LazyUpdateDialog = lazy(() => import("./components/UpdateDialog"));
 const LazyUpdateToast = lazy(() => import("./components/UpdateToast"));
+const SaveManager = lazy(() => import("./components/SaveManager"));
 const LazyMacro = lazy(() => import("./components/MacroDialog"));
 const LazyMotion = lazy(() => import("./components/MotionPanel"));
 const LazyTiles = lazy(() => import("./components/TileLightPanel").then((module) => ({ default: module.TileWorkshopPanel })));
@@ -141,7 +151,9 @@ const LiveFxDialog = lazy(() => loadDialogs().then(({ LiveFxDialog }) => ({ defa
 const OperationDialog = lazy(() => loadDialogs().then(({ OperationDialog }) => ({ default: OperationDialog })));
 const PixelateDialog = lazy(() => loadDialogs().then(({ PixelateDialog }) => ({ default: PixelateDialog })));
 const PixelTextDialog = lazy(() => loadDialogs().then(({ PixelTextDialog }) => ({ default: PixelTextDialog })));
-const RecoveryDialog = lazy(() => loadDialogs().then(({ RecoveryDialog }) => ({ default: RecoveryDialog })));
+const RecoveryDialog = lazy(() => import("./components/RecoveryDialog"));
+const SpriteLibrary = lazy(() => import("./components/SpriteLibrary"));
+const RestorePoints = lazy(() => import("./components/RestorePoints"));
 const SelectionDialog = lazy(() => loadDialogs().then(({ SelectionDialog }) => ({ default: SelectionDialog })));
 const SheetSliceDialog = lazy(() => loadDialogs().then(({ SheetSliceDialog }) => ({ default: SheetSliceDialog })));
 const SizeDialog = lazy(() => loadDialogs().then(({ SizeDialog }) => ({ default: SizeDialog })));
@@ -149,6 +161,8 @@ const TextDialog = lazy(() => loadDialogs().then(({ TextDialog }) => ({ default:
 
 type Answer = "save" | "discard" | "cancel";
 type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" | "update" | "motion" | "batch" | "pixelate" | "pixelText" | "brushes" | "agentConnect" | "bmfont" | "stylePipeline" }
+  | { kind: "sprites"; capture: boolean }
+  | { kind: "saves"; focusId?: string }
   | { kind: "export"; slotItems?: boolean }
   | { kind: "liveFx"; layerId: LayerId }
   | { kind: "pixelTextAt"; point: Point }
@@ -158,10 +172,11 @@ type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" 
   | { kind: "operation"; operation: OperationKind }
   | { kind: "variant"; id?: string }
   | { kind: "confirm"; name: string; resolve: (answer: Answer) => void }
-  | { kind: "recovery"; snapshots: RecoverySnapshot[] };
+  | { kind: "recovery" | "restorePoints" };
 
 type EditorView = {
   renamingLayer?: LayerId | null;
+  locatedLayer?: { id: LayerId };
   layerSelection?: LayerSelection;
   inspector: InspectorTab; tile: TileLightView; symmetry: SymmetryOptions; guides: GuidesState; grid: boolean; dark: boolean | null;
   frameDiff: boolean;
@@ -179,20 +194,18 @@ type ClipboardSource = { image: FloatingEdit['image']; selected: SelectionMask }
 type HubState = { root: string | null; assets: bridge.WorkspaceAsset[]; query: string;
   activity: "idle" | "scanning" | "syncing"; message?: string; error?: string };
 
-const initialBrush: BrushSettings = {
-  width: 1, shape: "square", perfect: false, pattern: { kind: "bayer4" }, dual: false, shadeMode: "auto",
-  shadeStrength: 12, ramp: "", tolerance: 0, contiguous: true, sampleMerged: false, shapeMode: "stroke", polygon: false, rotation: "rotsprite",
-  pressure: "off", pressureCurve: "linear", gradientKind: "linear", gradientDither: "bayer4", gradientMidpoint: 50,
-  curveDegree: 2, sprayRadius: 4, sprayDensity: 35, stampTint: "original", stampSpacing: 1, stampRandom: false,
-};
+const brushKey = "pixelpen.brushes.v1";
+const colorKey = "pixelpen.colors.v1";
 const hints: Partial<Record<Tool, readonly [string, string]>> = {
   pencil: ["左键绘制 · 右键背景色 · Alt 取色", "Left draw · Right background · Alt pick"],
+  fill: ["按住预览 · 横拖调容差 · 松开填色 · Esc 取消", "Hold to preview · Drag sideways for tolerance · Release to fill · Esc cancels"],
+  wand: ["横拖调容差 · Shift 加选 · Alt 减选 · Esc 取消", "Drag sideways for tolerance · Shift adds · Alt subtracts · Esc cancels"],
   lasso: ["Shift 添加 · Alt 减去 · Shift+Alt 交集", "Shift add · Alt subtract · Shift+Alt intersect"],
+  picker: ["拖动预览，松开取色 · 左键前景 · 右键背景 · Esc 取消", "Drag to preview · Left for foreground · Right for background · Esc to cancel"],
   shade: ["左键提亮 · 右键压暗", "Left lighten · Right darken"],
   metadata: ["拖动标注 · 引擎检查器可精确编辑", "Drag annotations · Edit precisely in Engine inspector"],
   move: ["拖动移动图层 · Shift 锁轴 · 右键选层 · 方向键微调", "Drag to move · Shift locks axis · Right-click to pick · Arrows nudge"],
   hand: ["拖动平移 · 0 适应窗口", "Drag to pan · 0 to fit view"],
-  select: ["拖动选区像素 · Ctrl+T 自由变换", "Drag selection · Ctrl+T free transform"],
 };
 const runtime = isTauri();
 const OPEN_EXTENSIONS = [PROJECT_EXTENSION, "png", "ase", "aseprite", "gif"];
@@ -204,12 +217,12 @@ if (!document.head.querySelector('link[rel="icon"]')) document.head.append(icon)
 const blankPixels = (w: number, h: number): Pixels => new Uint8ClampedArray(w * h * 4);
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n));
 const fullCanvas = (doc: PixelDocument): Rect => ({ x: 0, y: 0, w: doc.width, h: doc.height });
-const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+const errorMessage = (error: unknown) => {
+  if (error === bridge.FILE_CHANGED) return label("磁盘版本已变化，请核对后再保存。", "The file changed on disk. Review it before saving.");
+  if (error === bridge.FILE_MISSING) return label("找不到工程文件，可能已移动或删除。", "The project file was moved or deleted.");
+  return error instanceof Error ? error.message : String(error);
+};
 const normalizedColor = (value: string) => formatColor(parseColor(value));
-function pathKey(path: string) {
-  return /^[A-Z]:[\\/]|^\\\\/i.test(path) ? path.replaceAll("/", "\\").toLowerCase() : path;
-}
-
 function freshDocument(name: string, width: number, height: number, fps = 8): PixelDocument {
   const normalMap = { enabled: false, cels: {} };
   return { format: PROJECT_FORMAT, version: PROJECT_VERSION, name, width, height, fps, activeFrame: 0, activeLayer: 0,
@@ -265,14 +278,17 @@ type StrokePreview = {
   visual?: StrokeComposite;
 };
 
-const CursorStatus = forwardRef<(point: Point | null) => void, { width: number; pixels: Pixels }>(
+type ShowCursor = (point: Point | null, sample?: string) => void;
+
+const CursorStatus = forwardRef<ShowCursor, { width: number; pixels: Pixels }>(
   function CursorStatus({ width, pixels }, ref) {
-    const [point, setPoint] = useState<Point | null>(null);
-    useImperativeHandle(ref, () => (next) => {
-      setPoint((last) => last?.x === next?.x && last?.y === next?.y ? last : next);
+    const [point, setPoint] = useState<(Point & { sample?: string }) | null>(null);
+    useImperativeHandle(ref, () => (next, sample) => {
+      setPoint((last) => last?.x === next?.x && last?.y === next?.y && last?.sample === sample ? last
+        : next && sample ? { ...next, sample } : next);
     }, []);
     return <><span className="coordinates mono">{point ? "X " + point.x + "  Y " + point.y : "X —  Y —"}</span>
-      {point && <span className="mono status-rgba">{pixelLabel(pixels, width, point)}</span>}</>;
+      {point && <span className="mono status-rgba">{point.sample ?? pixelLabel(pixels, width, point)}</span>}</>;
   });
 
 function documentDiff(before: PixelDocument, after: PixelDocument): DocPatchCommand | null {
@@ -417,7 +433,8 @@ export function App() {
   const [installInfo, setInstallInfo] = useState<InstallInfo | null>(null);
   const installInfoRef = useRef<InstallInfo | null>(null);
   const [updateState, setUpdateState] = useState<UpdateDialogState>({ kind: "idle" });
-  const [externalChange, setExternalChange] = useState<{ tabId: string; path: string; name: string } | null>(null);
+  const [showConflicts, setShowConflicts] = useState(true);
+  const conflicts = state.tabs.filter((item) => item.diskConflict);
   const diffBaselineRef = useRef<Map<string, { width: number; height: number; pixels: Pixels; label: string }>>(new Map());
   const [visualDiff, setVisualDiff] = useState<{ beforeLabel: string; beforePixels: Pixels; width: number; height: number } | null>(null);
   const updateStateRef = useRef<UpdateDialogState>(updateState);
@@ -436,12 +453,26 @@ export function App() {
   );
   const [tool, setTool] = useState<Tool>("pencil");
   const [move, setMove] = useState<MoveOptions>(defaultMove);
+  const [selectionOptions, setSelectionOptions] = useState(defaultSelectionOptions);
   const [frameRange, setFrameRange] = useState<string[]>([]);
   const updateFrameRange = useCallback((ids: string[]) => {
     setFrameRange(ids);
     if (ids.length < 2) setMove((old) => old.scope === "selected" ? { ...old, scope: "current" } : old);
   }, []);
-  const [brush, setBrush] = useState(initialBrush);
+  const [brushLibrary, setBrushLibrary] = useState(() => {
+    try { return readBrushLibrary(localStorage.getItem(brushKey)); }
+    catch { return readBrushLibrary(null); }
+  });
+  const savedLibrary = useRef(brushLibrary);
+  useEffect(() => {
+    if (savedLibrary.current === brushLibrary) return;
+    try {
+      localStorage.setItem(brushKey, JSON.stringify(brushLibrary));
+      savedLibrary.current = brushLibrary;
+    } catch { tell(label("笔刷设置无法写入本机，关闭后会丢失。", "Brush settings could not be saved on this device."), true); }
+  }, [brushLibrary]);
+  const brush = useMemo(() => ({ ...(brushLibrary.tools[tool] ?? initialBrush),
+    rotation: brushLibrary.tools.select?.rotation ?? initialBrush.rotation }), [brushLibrary.tools, tool]);
   const [fg, setFg] = useState("#26232F");
   const [bg, setBg] = useState("#F4E5C7");
   const [zoom, setZoom] = useState(1);
@@ -449,7 +480,7 @@ export function App() {
   const [focus, setFocus] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [onionHeld, setOnionHeld] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState<PaletteMode | false>(false);
   const platform = useMemo(() => detectDesktopPlatform(), []);
   const [windowFocused, setWindowFocused] = useState(true);
   const [windowMaximized, setWindowMaximized] = useState(false);
@@ -457,9 +488,9 @@ export function App() {
   const layoutControls = useWorkspaceLayout();
   const { layout, adjust } = layoutControls;
   const timelineHeight = layout.timeline;
-  const cursorStatus = useRef<(point: Point | null) => void>(null);
-  const updateHover = useCallback((point: Point | null) => {
-    cursorStatus.current?.(point);
+  const cursorStatus = useRef<ShowCursor>(null);
+  const updateHover = useCallback<ShowCursor>((point, sample) => {
+    cursorStatus.current?.(point, sample);
   }, []);
   const [draft, setDraft] = useState<StrokeDraft | null>(null);
   const committedStroke = useRef<FrameStroke | null>(null);
@@ -490,10 +521,26 @@ export function App() {
   const hubRequest = useRef(0);
   const [historyAnchor, setHistoryAnchor] = useState<HTMLElement | null>(null);
   const [comparingSlot, setComparingSlot] = useState<HistorySnapshotSlot | null>(null);
-  const [recentColors, setRecentColors] = useState<string[]>([]);
+  const [colorPrefs, setColorPrefs] = useState(() => {
+    try { return readColorPreferences(localStorage.getItem(colorKey)); }
+    catch { return readColorPreferences(null); }
+  });
+  const savedColors = useRef(colorPrefs);
+  useEffect(() => {
+    if (savedColors.current === colorPrefs) return;
+    try {
+      localStorage.setItem(colorKey, JSON.stringify(colorPrefs));
+      savedColors.current = colorPrefs;
+    } catch { tell(label("颜色偏好无法保存到本机。", "Cannot save local color preferences."), true); }
+  }, [colorPrefs]);
   const [stamp, setStamp] = useState<CapturedCustomBrush | null>(null);
   const [textStamp, setTextStamp] = useState<{ pixels: Pixels; w: number; h: number } | null>(null);
-  const [macro, setMacro] = useState<MacroDraft | null>(null);
+  const [macro, setMacro] = useState<bridge.MacroDef | null>(null);
+  const [macroLibrary, setMacroLibrary] = useState(() => {
+    try { return readMacroLibrary(localStorage.getItem(macroKey)); }
+    catch { return readMacroLibrary(null); }
+  });
+  const groups = useMemo(() => actionGroups(macroLibrary, settings.locale), [macroLibrary, settings.locale]);
   const [recoverySnapshots, setRecoverySnapshots] = useState<RecoverySnapshot[]>([]);
   const [paintReady, setPaintReady] = useState(false);
   const [nativeDialog, setNativeDialog] = useState(false);
@@ -519,6 +566,7 @@ export function App() {
   const canvasChecker = editor?.dark == null ? settings.themeChecker : editor.dark ? "dark" : "light";
   const compared = comparingSlot !== null ? active?.historySnapshots[comparingSlot] : null;
   const selection = active?.selection ?? null;
+  const editingOutline = selectionOptions.outline && isSelectionTool(tool) && !!selection?.bounds.w;
   const primaryId = doc?.layers[layer]?.id ?? "";
   const picked = editor?.layerSelection?.ids.includes(primaryId) ? editor.layerSelection : { ids: [primaryId], anchor: primaryId };
   const variant = doc?.paletteVariants.some(({ id }) => id === editor?.variant) ? editor.variant : null;
@@ -681,8 +729,10 @@ export function App() {
   }
 
   function historyStep(redo: boolean) {
-    view.current?.cancel();
+    const transforming = !!floatRef.current;
+    const cancelled = view.current?.cancel();
     setFloat(null);
+    if (transforming || (cancelled && (tool === "fill" || tool === "wand"))) { view.current?.focus(); return; }
     const item = tab();
     if (!item) return;
     const before = currentDoc(item);
@@ -714,13 +764,24 @@ export function App() {
       settle();
       setPlaying(false);
     }
-    if (layerId !== undefined) patchEditor({ layerSelection: undefined }, id);
+    if (layerId !== undefined) patchEditor({ layerSelection: undefined, locatedLayer: undefined }, id);
     patchTab(id, (item) => {
       const activeFrame = clamp(index, 0, item.doc.frames.length - 1);
       const target = layerId ? item.doc.layers.findIndex(({ id }) => id === layerId) : -1;
       const activeLayer = target >= 0 ? target : item.activeLayer;
       return activeFrame === item.activeFrame && activeLayer === item.activeLayer ? item : { ...item, activeFrame, activeLayer };
     });
+  }
+
+  function locate(target: Destination) {
+    if (target.kind === "layer") {
+      changeCell(frame, target.layerId);
+      setFocus(false);
+      patchEditor({ inspector: "paint", locatedLayer: { id: target.layerId } });
+    } else {
+      changeCell(target.index);
+      if (target.kind === "tag") patchEditor({ timelineTag: target.tagId, previewLoop: undefined });
+    }
   }
 
   function selectLayer(id: LayerId, toggle = false, range = false, order?: LayerId[]) {
@@ -855,7 +916,7 @@ export function App() {
     resetActiveTools();
     updateWorkspace((previous) => switchTab(previous, id));
   }
-  function addDocument(doc: PixelDocument, path: string | null, dirty: boolean, id: string = crypto.randomUUID()) {
+  function addDocument(doc: PixelDocument, path: string | null, dirty: boolean, id: string = crypto.randomUUID(), diskVersion?: string) {
     resetActiveTools();
     const existingNames = workspace.current.tabs
       .filter((item) => item.id !== id)
@@ -863,14 +924,21 @@ export function App() {
     const uniqueName = path ? doc.name : uniqueDocumentName(doc.name, existingNames);
     const finalDoc = uniqueName === doc.name ? doc : { ...doc, name: uniqueName };
     setViews((previous) => ({ ...previous, [id]: initialView(finalDoc) }));
-    updateWorkspace((previous) => openTab(previous, { id, doc: finalDoc, path, dirty }));
+    updateWorkspace((previous) => openTab(previous, { id, doc: finalDoc, path, diskVersion, dirty }));
   }
 
-  function pickColor(value: string, secondary: boolean) {
+  function rememberColor(value: string) {
+    setColorPrefs((old) => old.recent[0] === value ? old : { ...old, recent: pushRecentColor(old.recent, value) });
+  }
+  function pickColor(value: string, secondary: boolean, remember = true) {
     const pbr = editor?.pbr;
     if (pbr && !secondary && (pbr.channel === "normal" || pbr.channel === "emission")) {
       patchEditor({ pbr: { ...pbr, [pbr.channel === "normal" ? "normalColor" : "emissionColor"]: normalizedColor(value).slice(0, 7) } });
-    } else if (secondary) setBg(normalizedColor(value)); else setFg(normalizedColor(value));
+    } else {
+      const hex = normalizedColor(value);
+      if (secondary) setBg(hex); else setFg(hex);
+      if (remember) rememberColor(hex);
+    }
   }
 
   function pickTool(next: Tool) {
@@ -879,7 +947,16 @@ export function App() {
     view.current?.focus();
   }
 
-  function patchBrush(change: Partial<BrushSettings>) { setBrush((old) => ({ ...old, ...change })); }
+  function patchBrush(change: Partial<BrushSettings>, target: Tool = tool) {
+    setBrushLibrary((old) => changeToolBrush(old, change.rotation ? "select" : target, change));
+  }
+  function stepBrush(delta: number) {
+    const scatter = tool === "spray" || tool === "jumble";
+    const key = scatter ? "sprayRadius" : "width";
+    setBrushLibrary((old) => changeToolBrush(old, tool, {
+      [key]: Math.max(scatter ? 2 : 1, Math.min(32, (old.tools[tool] ?? initialBrush)[key] + delta)),
+    }));
+  }
   function setSelection(value: SelectionMask, id = tabId) {
     patchTab(id, (item) => item.selection === value ? item : { ...item, selection: value });
   }
@@ -945,18 +1022,22 @@ export function App() {
           ? { ...item, cels: { ...item.cels, [layerId]: newId } } : item) };
       }, id, toolName(tool), rememberComposite);
     }
-    if (color && !target.channel) setRecentColors((previous) => pushRecentColor(previous, color));
+    if (color && !target.channel) rememberColor(color);
   }
 
-  function beginFloat(useAll = false): FloatingEdit | null {
+  function beginFloat(useAll = false, copy = false): FloatingEdit | null {
     if (floatRef.current) return floatRef.current;
-    if (!doc || !target) return null;
+    if (!doc) return null;
+    if (!target) {
+      tell(label("请选择可见且未锁定的像素图层。", "Select a visible, unlocked raster layer."));
+      return null;
+    }
     if (target.alphaLock) { tell(label("请先关闭当前图层的 Alpha Lock。", "Disable Alpha Lock on the current layer first.")); return null; }
     const mask = selection ?? (useAll ? rectangleSelection(fullCanvas(doc), doc.width, doc.height) : null);
     if (!mask?.bounds.w) return null;
     const image = extractFloating(target.pixels, doc.width, doc.height, mask);
     if (!image) return null;
-    const edit = { image, target, cut: mask };
+    const edit = { image, target, cut: copy ? null : mask };
     setPlaying(false);
     setFloat(edit);
     return edit;
@@ -975,19 +1056,41 @@ export function App() {
     } catch (error) { fail(error); }
   }
 
-  function transform(kind: "start" | "cw" | "ccw" | "x" | "y" | "apply" | "cancel") {
-    if (kind === "apply") { dropFloat(); return; }
-    if (kind === "cancel") { setFloat(null); return; }
-    const edit = beginFloat(true);
+  function transform(action: TransformAction) {
+    if (action === "apply") { dropFloat(); view.current?.focus(); return; }
+    if (action === "cancel") { setFloat(null); view.current?.focus(); return; }
+    if (!doc) return;
+    if (typeof action === "object" && "align" in action && !floatRef.current && editingOutline && selection) {
+      const delta = alignmentDelta(selection.bounds, action.align, doc.width, doc.height);
+      setSelection(moveOutline(selection, delta, doc.width, doc.height));
+      view.current?.focus();
+      return;
+    }
+    const edit = beginFloat(true, action === "copy");
     if (!edit) return;
-    if (kind !== "start") {
-      const image = kind === "cw" || kind === "ccw" ? rotateFloatingQuarter(edit.image, kind === "cw" ? 1 : -1)
-        : flipFloating(edit.image, kind === "x" ? "horizontal" : "vertical");
-      setFloat({ ...edit, image });
+    const { image, aspect } = edit;
+    const b = image.bounds;
+    if (action === "link") {
+      setFloat({ ...edit, aspect: aspect ? undefined : b.w / b.h });
+    } else if (typeof action === "object") {
+      if ("align" in action) {
+        const delta = alignmentDelta(b, action.align, doc.width, doc.height);
+        setFloat({ ...edit, image: translateFloating(image, delta.x, delta.y) });
+      } else {
+        const { field, value } = action;
+        const next = field === "x" || field === "y"
+          ? translateFloating(image, field === "x" ? value - b.x : 0, field === "y" ? value - b.y : 0)
+          : scaleFloating(image, resizeBounds(b, "se", { x: field === "w" ? value - b.w : 0, y: field === "h" ? value - b.h : 0 }, aspect));
+        setFloat({ ...edit, image: next });
+        return;
+      }
+    } else if (action === "cw" || action === "ccw") {
+      setFloat({ ...edit, image: rotateFloatingQuarter(image, action === "cw" ? 1 : -1), aspect: aspect && 1 / aspect });
+    } else if (action === "x" || action === "y") {
+      setFloat({ ...edit, image: flipFloating(image, action === "x" ? "horizontal" : "vertical") });
     }
     view.current?.focus();
   }
-
 
   async function choose<T>(select: () => Promise<T>) {
     if (nativeDialogRef.current) return undefined;
@@ -1059,21 +1162,52 @@ export function App() {
     if (runtime) void bridge.clearRecoverySnapshot(id).catch(fail);
   }
 
+  function flagConflict(id: string, path: string) {
+    const item = tab(id);
+    if (!item?.path || pathKey(item.path) !== pathKey(path)) return;
+    patchTab(id, (value) => ({ ...value, diskConflict: true }));
+    setShowConflicts(true);
+  }
+
+  function openSaves(focusId?: string) {
+    if (!runtime) return;
+    showModal({ kind: "saves", focusId });
+  }
+
   function saveDocument(id: string, as = false): Promise<boolean> {
+    return writeDocument(id, as).catch((error) => {
+      if (error === bridge.FILE_CHANGED) openSaves(id);
+      else fail(error);
+      return false;
+    });
+  }
+
+  function writeDocument(id: string, as = false, reviewed?: { path: string; revision: number; version: string }, batchRevision?: number): Promise<boolean> {
     if (id === workspace.current.activeTabId) settle();
     return enqueueFile(id, async () => {
       const original = tab(id);
-      if (!original) return false;
+      if (!original || (batchRevision !== undefined && (!canBatchSave(original) || original.revision !== batchRevision))) return false;
       const path = !as && original.path ? original.path
         : await choose(() => chooseSave(original.path ? stem(original.path) : original.doc.name, PROJECT_EXTENSION, label("保存工程", "Save project"), original.path ?? lastPath.current));
       const snapshot = tab(id);
-      if (!path || !snapshot) return false;
+      if (!path || !snapshot || (batchRevision !== undefined && snapshot.revision !== batchRevision)) return false;
       if (workspace.current.tabs.some(other => other.id !== id && other.path && pathKey(other.path) === pathKey(path))) {
-        tell(label("该文件已在另一个标签中打开，请另选文件。", "This file is open in another tab. Choose a different file."), true);
-        return false;
+        throw new Error(label("该文件已在另一个标签中打开，请另选文件。", "This file is open in another tab. Choose a different file."));
       }
+      const same = snapshot.path && pathKey(snapshot.path) === pathKey(path);
+      if (reviewed && (reviewed.path !== path || reviewed.revision !== snapshot.revision)) {
+        throw new Error(label("工程已变化，请重新核对。", "The project changed. Review it again."));
+      }
+      if (same && snapshot.diskConflict && !reviewed) throw bridge.FILE_CHANGED;
       const doc = currentDoc(snapshot);
-      await bridge.saveProject(path, doc);
+      let diskVersion: string;
+      try {
+        diskVersion = await bridge.saveProject(path, doc, same ? reviewed?.version ?? snapshot.diskVersion : undefined);
+      } catch (error) {
+        if (same && error === bridge.FILE_CHANGED) flagConflict(id, path);
+        if (!same && error === bridge.FILE_CHANGED) throw new Error(errorMessage(error));
+        throw error;
+      }
       diffBaselineRef.current.set(id, {
         width: doc.width,
         height: doc.height,
@@ -1083,16 +1217,15 @@ export function App() {
       if (runtime) void bridge.markSelfSavedPath(path).catch(() => {});
       lastPath.current = path;
       rememberPath(path);
-      updateWorkspace((previous) => markSaved(previous, id, { revision: snapshot.revision, point: snapshot.history.point, path }));
+      updateWorkspace((previous) => markSaved(previous, id, { revision: snapshot.revision, point: snapshot.history.point, path, diskVersion }));
       const latest = tab(id);
       if (latest && !isTabDirty(latest)) clearRecovery(id);
-      setExternalChange((pending) => pending?.tabId === id ? null : pending);
       if (doc.exportProfiles.some(({ autoSyncOnSave }) => autoSyncOnSave)) {
         tell(label("已保存 · 正在同步 ", "Saved · Syncing ") + basename(path));
         await syncDocument(snapshot, path, true);
       } else tell(label("已保存 · ", "Saved · ") + basename(path));
       return true;
-    }).catch((error) => { fail(error); return false; });
+    });
   }
 
   async function openFile(path: string) {
@@ -1102,12 +1235,14 @@ export function App() {
     if (existing) { switchDocument(existing.id); rememberPath(path); return; }
     const aseprite = /\.ase(?:prite)?$/i.test(path);
     const gif = /\.gif$/i.test(path);
-    const doc = await (aseprite ? bridge.importAseprite(path) : gif ? bridge.importGif(path) : bridge.openProject(path));
+    const { doc, diskVersion } = aseprite || gif
+      ? { doc: await (aseprite ? bridge.importAseprite(path) : bridge.importGif(path)), diskVersion: undefined }
+      : await bridge.openProjectFile(path);
     const opened = isOpen();
     if (opened) { switchDocument(opened.id); return; }
     const imported = aseprite || gif || /\.png$/i.test(path);
     lastPath.current = path;
-    addDocument(doc, imported ? null : path, imported);
+    addDocument(doc, imported ? null : path, imported, undefined, diskVersion);
     rememberPath(path);
     if (imported) tell(label("已导入为可编辑工程 · ", "Imported as an editable project · ") + basename(path));
   }
@@ -1115,8 +1250,15 @@ export function App() {
   function requestOpen(exts: string[] = OPEN_EXTENSIONS) {
     if (nativeDialogRef.current || !runtime) return;
     settle();
-    void choose(() => open({ multiple: false, filters: [{ name: "PixelPen", extensions: exts }] }))
-      .then((path) => { if (typeof path === "string") return openFile(path); }).catch(fail);
+    void choose(() => open({ multiple: true, filters: [{ name: "PixelPen", extensions: exts }] }))
+      .then(async (paths) => {
+        const errors: string[] = [];
+        for (const path of paths ?? []) {
+          try { await openFile(path); }
+          catch (error) { errors.push(basename(path) + " · " + errorMessage(error)); }
+        }
+        if (errors.length) tell(errors.join(" / "), true);
+      }).catch(fail);
   }
 
   async function protect(id: string) {
@@ -1154,7 +1296,6 @@ export function App() {
       setFloat(null);
     }
     diffBaselineRef.current.delete(id);
-    setExternalChange((pending) => pending?.tabId === id ? null : pending);
     updateWorkspace((previous) => closeTab(previous, id));
     setViews((previous) => {
       const next = { ...previous }; delete next[id]; return next;
@@ -1183,6 +1324,38 @@ export function App() {
       .finally(() => { closeState.current.closing = false; });
   }
 
+  function stepTab(step: -1 | 1) {
+    const id = adjacentTab(workspace.current.tabs, workspace.current.activeTabId, step);
+    if (id) switchDocument(id);
+  }
+
+  function closeSavedNeighbors(id: string, rightOnly: boolean) {
+    if (closeState.current.closing || closeState.current.quitting || nativeDialogRef.current || modal) return;
+    settle();
+    const neighbors = cleanNeighbors(workspace.current.tabs, id, rightOnly, fileQueues.current);
+    if (neighbors.some((item) => item.id === workspace.current.activeTabId)) switchDocument(id);
+    for (const item of neighbors) removeDocument(item.id);
+    tell(label("已关闭保存完毕的工程 · ", "Closed saved projects · ") + neighbors.length);
+  }
+
+  function tabMenu(item: DocTab): MenuItem[] {
+    const id = item.id;
+    const count = (right: boolean) => cleanNeighbors(state.tabs, id, right, fileQueues.current).length;
+    return [
+      { text: t("common.save"), icon: Save, action: () => { void saveDocument(id); }, disabled: !runtime },
+      { text: label("另存为…", "Save as…"), icon: Save, action: () => { void saveDocument(id, true); }, disabled: !runtime },
+      { text: item.diskConflict ? label("核对磁盘版本…", "Review disk version…") : label("批量保存…", "Save multiple projects…"),
+        icon: item.diskConflict ? AlertTriangle : Layers, action: () => openSaves(id), disabled: !runtime },
+      null,
+      { text: label("关闭标签", "Close tab"), icon: X, action: () => requestClose(id) },
+      { text: label("关闭其他已保存标签", "Close other saved tabs"), disabled: !count(false), action: () => closeSavedNeighbors(id, false) },
+      { text: label("关闭右侧已保存标签", "Close saved tabs to the right"), disabled: !count(true), action: () => closeSavedNeighbors(id, true) },
+      null,
+      { text: label("重新打开关闭的工程", "Reopen closed project"), icon: RotateCcw, disabled: !closedTabs.length,
+        keys: shortcut("reopen"), action: () => { void reopenClosed().catch(fail); } },
+    ];
+  }
+
   function requestQuit() {
     if (closeState.current.closing || closeState.current.quitting || nativeDialogRef.current || modal) return;
     closeState.current.quitting = true;
@@ -1206,6 +1379,7 @@ export function App() {
 
   async function recover(ids: string[], discard: boolean, versions: Record<string, number>) {
     let activeId: string | undefined;
+    const errors: string[] = [];
     for (const id of ids) {
       const snapshot = recoverySnapshots.find(item => item.docId === id);
       if (!snapshot) continue;
@@ -1215,7 +1389,7 @@ export function App() {
         } else {
           if (snapshot.path) await openFile(snapshot.path);
           else {
-            const recovered = await bridge.loadRecoverySnapshot(id, versions[id] ?? 0);
+            const recovered = await bridge.loadRecoverySnapshot(id, versions[id] ?? snapshot.version ?? 0);
             addDocument(recovered, null, true, id);
             tell(label("已恢复为未保存副本 · ", "Recovered as an unsaved copy · ") + recovered.name);
           }
@@ -1227,17 +1401,20 @@ export function App() {
           }
         }
         setRecoverySnapshots((previous) => previous.filter(({ docId }) => docId !== id));
-      } catch (error) { fail(error); }
+      } catch (error) { errors.push([snapshot.name, errorMessage(error)].filter(Boolean).join(" · ")); }
     }
     if (activeId && tab(activeId)) switchDocument(activeId);
     const starter = tab(starterId.current);
     if (starter && !starter.revision && !starter.path && workspace.current.tabs.length > 1) removeDocument(starter.id);
+    if (!errors.length) setModal(null);
+    return errors;
   }
 
-  function rememberSession() {
+  function rememberSession(exiting = false) {
     try {
-      const items = sessionTabs(workspace.current);
-      if (items.length && settingsRef.current.recoveryIntervalSec) localStorage.setItem(SESSION_KEY, JSON.stringify(items));
+      const current = !exiting && settingsRef.current.recoveryIntervalSec ? sessionTabs(workspace.current) : [];
+      const items = sessionWithPending(current, lastSession, recoverySnapshots);
+      if (items.length) localStorage.setItem(SESSION_KEY, JSON.stringify(items));
       else localStorage.removeItem(SESSION_KEY);
     } catch { /* Snapshot archives remain usable when web storage is unavailable. */ }
   }
@@ -1252,11 +1429,11 @@ export function App() {
       if (settingsRef.current.recoveryIntervalSec) recoveryTick();
       throw new Error(message);
     }
-    try { localStorage.removeItem(SESSION_KEY); } catch { /* optional view state */ }
+    if (recoveryReady) rememberSession(true);
   }
 
   function recoveryTick() {
-    if (recoveryReady && !recoverySnapshots.length) rememberSession();
+    if (recoveryReady) rememberSession();
     for (const item of workspace.current.tabs) {
       if (!isTabDirty(item) || recoveryWrites.current.get(item.id) === item.revision) continue;
       recoveryWrites.current.set(item.id, item.revision);
@@ -1390,31 +1567,31 @@ export function App() {
     void bridge.openReleasesPage(url).catch(fail);
   }
 
-  async function reloadTabFromDisk(targetTabId: string, path: string, silent = false) {
+  async function reloadTabFromDisk(targetTabId: string, path: string, review?: { version: string; revision: number }) {
     await enqueueFile(targetTabId, async () => {
       const current = tab(targetTabId);
       if (!current?.path || pathKey(current.path) !== pathKey(path)) return;
-      const reloaded = await bridge.openProject(path);
+      const { doc: reloaded, diskVersion } = await bridge.openProjectFile(path);
+      if (!review && diskVersion && diskVersion === current.diskVersion) return;
       if (targetTabId === workspace.current.activeTabId) settle();
       const latest = tab(targetTabId);
       if (!latest) return;
-      if (latest.revision !== current.revision || (silent && isTabDirty(latest))) {
-        setExternalChange({ tabId: targetTabId, path, name: basename(path) });
+      if (latest.revision !== current.revision || (!review && (isTabDirty(latest) || latest.diskConflict))
+        || (review && (review.version !== diskVersion || latest.revision !== review.revision))) {
+        flagConflict(targetTabId, path);
+        if (review) throw bridge.FILE_CHANGED;
         return;
       }
-      if (!editDocument(() => reloaded, targetTabId, label("外部热重载", "External hot-reload"))) return;
+      if (!editDocument(() => reloaded, targetTabId, label("从磁盘重新加载", "Reload from disk"))) {
+        throw new Error(label("无法应用磁盘版本。", "Failed to load the disk version."));
+      }
       const after = tab(targetTabId);
       if (after) {
-        updateWorkspace((previous) => markSaved(previous, targetTabId, { revision: after.revision, path }));
+        updateWorkspace((previous) => markSaved(previous, targetTabId, { revision: after.revision, path, diskVersion }));
         clearRecovery(targetTabId);
       }
-      setExternalChange((prev) => (prev && prev.tabId === targetTabId ? null : prev));
-      tell(
-        (silent
-          ? label("已自动热重载外部更新 · ", "Hot-reloaded external update · ")
-          : label("已从磁盘重新加载 · ", "Reloaded from disk · ")) + basename(path),
-      );
-    }).catch(fail);
+      tell(label("已从磁盘重新加载 · ", "Reloaded from disk · ") + basename(path));
+    });
   }
 
   async function handleAgentOpRequest(payload: {
@@ -1473,11 +1650,11 @@ export function App() {
   function handleExternalFileChange(payload: { path: string; modifiedMs: number }) {
     const match = workspace.current.tabs.find((item) => item.path && pathKey(item.path) === pathKey(payload.path));
     if (!match) return;
-    if (!isTabDirty(match)) {
-      void reloadTabFromDisk(match.id, payload.path, true);
-    } else {
-      setExternalChange({ tabId: match.id, path: payload.path, name: basename(payload.path) });
-    }
+    if (isTabDirty(match) || match.diskConflict) flagConflict(match.id, payload.path);
+    else void reloadTabFromDisk(match.id, payload.path).catch((error) => {
+      flagConflict(match.id, payload.path);
+      fail(error);
+    });
   }
 
   const lifecycle = useRef({
@@ -1602,18 +1779,10 @@ export function App() {
       scan = requestAnimationFrame(() => {
         void bridge.listRecoverySnapshots().then((snapshots) => {
           if (stopped) return;
-          const pending = new Map(snapshots.map(snapshot => [snapshot.docId, snapshot]));
-          const items: RecoverySnapshot[] = [];
-          for (const saved of lastSession) {
-            const archived = pending.get(saved.id);
-            if (archived) items.push({ ...archived, name: saved.name });
-            else if (saved.path) items.push({ docId: saved.id, modifiedAtMs: 0, path: saved.path, name: basename(saved.path) });
-            pending.delete(saved.id);
-          }
-          items.push(...pending.values());
+          const items = recoveryItems(snapshots, lastSession);
           if (!items.length) return;
           setRecoverySnapshots(items);
-          setModal((current) => current ?? { kind: "recovery", snapshots: items });
+          setModal((current) => current ?? { kind: "recovery" });
         }).catch((error) => { if (!stopped) fail(error); })
           .finally(() => { if (!stopped) setRecoveryReady(true); });
       });
@@ -1666,12 +1835,12 @@ export function App() {
   }, [state]);
 
   useEffect(() => {
-    if (!runtime || !settingsLoaded || !recoveryReady || recoverySnapshots.length) return;
+    if (!runtime || !settingsLoaded || !recoveryReady) return;
     const timer = window.setTimeout(() => {
       if (!closeState.current.quitting) rememberSession();
     }, 350);
     return () => clearTimeout(timer);
-  }, [state, settingsLoaded, recoveryReady, settings.recoveryIntervalSec, recoverySnapshots.length]);
+  }, [state, settingsLoaded, recoveryReady, settings.recoveryIntervalSec, recoverySnapshots]);
 
   useEffect(() => {
     if (!runtime || !settings.recoveryIntervalSec) return;
@@ -1802,8 +1971,8 @@ export function App() {
   }
 
   const rawDoc = active?.doc;
-  const floatDraft = useMemo(() => doc && floating ? commitFloating(floating.target.pixels, doc.width, doc.height, floating.image,
-    { cut: floating.cut }).pixels : undefined, [floating, doc?.width, doc?.height]);
+  const floatDraft = useMemo(() => doc && floating ? previewFloating(floating.target.pixels, doc.width, doc.height, floating.image,
+    { cut: floating.cut }) : undefined, [floating?.target, floating?.image, floating?.cut, doc?.width, doc?.height]);
   const visual: StrokeDraft | null = draft ?? (floating && floatDraft ? { target: floating.target, pixels: floatDraft } : null);
   const hasFrameCels = Boolean(rawDoc && Object.keys(rawDoc.frames[frame].cels).length);
   const shouldPrepareStroke = hasFrameCels || visual !== null;
@@ -2213,7 +2382,8 @@ export function App() {
 
   async function scanProject(root: string, message?: string) {
     const request = ++hubRequest.current;
-    setHub((current) => ({ ...current, root, assets: current.root === root ? current.assets : [], activity: "scanning", error: undefined, message }));
+    setHub((current) => ({ ...current, root, assets: current.root === root ? current.assets : [],
+      query: current.root === root ? current.query : "", activity: "scanning", error: undefined, message }));
     try {
       const assets = await bridge.scanWorkspace(root);
       if (request === hubRequest.current) setHub((current) => ({ ...current, assets, activity: "idle" }));
@@ -2233,45 +2403,85 @@ export function App() {
     if (root) await scanProject(root);
   }
 
-  async function syncProject(root: string) {
+  async function syncProject(choices: bridge.SyncChoice[], changedOnly: boolean) {
+    const root = hub.root;
+    if (!root || !choices.length || hub.activity !== "idle") return;
+    const dirty = new Set(workspace.current.tabs.filter(isTabDirty).map((t) => t.path && pathKey(t.path)));
+    if (choices.some(({ path }) => dirty.has(pathKey(path)))) {
+      setHub((current) => ({ ...current, error: label("工程有未保存更改，请保存后刷新列表。", "Save changes and refresh the list before syncing.") }));
+      return;
+    }
     const request = ++hubRequest.current;
     setHub((current) => ({ ...current, activity: "syncing", message: undefined, error: undefined }));
     try {
-      const report = await bridge.batchSyncWorkspace(root, true);
+      const report = await bridge.batchSyncWorkspace(root, changedOnly, choices);
       if (request !== hubRequest.current) return;
-      const failed = report.entries.filter(({ status }) => status === "failed");
-      const synced = report.entries.filter(({ status }) => status === "synced").length;
-      await scanProject(root, label("同步 ", "Synced ") + synced + "/" + report.entries.length);
-      if (failed.length) setHub((current) => current.root === root ? { ...current,
-        error: failed.map(({ path, error }) => basename(path) + " · " + (error ?? label("同步失败", "Sync failed"))).join("\n") } : current);
+      await scanProject(root);
+      return report;
     } catch (error) {
       if (request === hubRequest.current) setHub((current) => ({ ...current, error: errorMessage(error), activity: "idle" }));
     }
   }
 
-  function openMacro() {
+  function openMacro(action?: bridge.MacroDef) {
+    if (!runtime) return;
     settle();
     setPlaying(false);
     setSpace(false);
-    void import("./components/MacroDialog").then(({ createMacroDraft }) => setMacro((value) => value ?? createMacroDraft())).catch(fail);
+    setMacro(action ?? macroLibrary.saved[0] ?? groups[1].actions[0]);
   }
 
-  async function runCurrentMacro(definition: bridge.MacroDef) {
+  function storeActions(next: MacroLibrary) {
+    try { localStorage.setItem(macroKey, JSON.stringify(next)); }
+    catch { throw new Error(label("无法写入本机动作库，请检查存储空间。", "Unable to save the library. Check available storage.")); }
+    setMacroLibrary(next);
+  }
+
+  async function saveMacroFile(definition: bridge.MacroDef) {
+    const title = label("导出动作宏", "Export macro");
+    const name = definition.name.replace(/\.pxmacro\.json$/i, "").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[.\s]+$/, "");
+    const path = await choose(() => saveDialog({ title, defaultPath: (name || "PixelPen") + MACRO_FILE_SUFFIX,
+      filters: [{ name: label("PixelPen 动作宏", "PixelPen macro"), extensions: ["json"] }] }));
+    if (!path) return false;
+    if (!path.toLowerCase().endsWith(MACRO_FILE_SUFFIX)) {
+      throw new Error(label("请使用 .pxmacro.json 扩展名。", "Use the .pxmacro.json extension."));
+    }
+    await invoke("save_macro_file", { path, definition });
+    return true;
+  }
+
+  function quickMacro(action: bridge.MacroDef) {
+    // Exporting commands always open the editor for review before any files can change.
+    if (writesFiles(action)) { openMacro(action); return; }
+    settle();
+    setPlaying(false);
+    setSpace(false);
+    void runCurrentMacro(action).then(() => tell(action.name + label(" · 已运行", " · Complete"))).catch(fail);
+  }
+
+  async function runCurrentMacro(definition: bridge.MacroDef, preview?: PixelDocument) {
     const item = tab();
     if (!item) throw new Error(label("请先打开工程。", "Open a project first."));
     await enqueueFile(item.id, async () => {
       const snapshot = tab(item.id);
-      if (!snapshot) return;
-      const next = await bridge.runMacro(currentDoc(snapshot), definition, snapshot.path ?? undefined);
+      if (!snapshot) throw new Error(label("工程已关闭。", "The project was closed."));
+      if (preview && (active?.id !== item.id || snapshot.revision !== active.revision)) {
+        throw new Error(label("工程已修改，请重新预览。", "The project changed. Preview again."));
+      }
+      const next = preview && !writesFiles(definition) ? preview
+        : await bridge.runMacro(currentDoc(snapshot), definition, snapshot.path ?? undefined);
       if (tab(item.id)?.revision !== snapshot.revision) {
         throw new Error(label("宏执行期间工程已修改。", "The project changed while the macro was running."));
       }
-      editDocument(() => next, item.id, definition.name);
+      if (previewAction(definition).steps.length && !editDocument(() => next, item.id, definition.name || label("动作宏", "Macro"))) {
+        throw new Error(label("无法应用动作结果。", "Could not apply the action."));
+      }
     });
   }
 
   async function runFolderMacro(root: string, definition: bridge.MacroDef) {
     const assets = (await bridge.scanWorkspace(root)).filter(({ kind }) => kind === PROJECT_EXTENSION);
+    const modifies = previewAction(definition).steps.length > 0;
     const errors: string[] = [];
     let completed = 0;
     for (const { path } of assets) {
@@ -2280,15 +2490,20 @@ export function App() {
         async function applyFile() {
           const loaded = id ? tab(id) : undefined;
           if (loaded && isTabDirty(loaded)) throw new Error(label("工程有未保存更改", "Project has unsaved changes"));
-          const doc = await bridge.openProject(path);
+          const { doc, diskVersion: sourceVersion } = await bridge.openProjectFile(path);
+          if (loaded && (loaded.diskConflict || loaded.diskVersion !== sourceVersion)) {
+            flagConflict(loaded.id, path);
+            throw bridge.FILE_CHANGED;
+          }
           const next = await bridge.runMacro(doc, definition, path);
           if (loaded && tab(loaded.id)?.revision !== loaded.revision) throw new Error(label("工程已修改", "Project changed"));
-          await bridge.saveProject(path, next);
+          if (!modifies) return;
+          const diskVersion = await bridge.saveProject(path, next, sourceVersion);
           if (runtime) void bridge.markSelfSavedPath(path).catch(() => {});
           if (loaded && tab(loaded.id)?.revision === loaded.revision) {
             if (!editDocument(() => next, loaded.id, definition.name)) throw new Error(label("无法载入宏结果", "Could not load macro result"));
             const tabAfter = tab(loaded.id)!;
-            updateWorkspace((state) => markSaved(state, loaded.id, { revision: tabAfter.revision, path }));
+            updateWorkspace((state) => markSaved(state, loaded.id, { revision: tabAfter.revision, path, diskVersion }));
           }
         }
         if (id) await enqueueFile(id, applyFile);
@@ -2299,7 +2514,7 @@ export function App() {
     if (hub.root === root) void scanProject(root);
     const progress = label("处理完成 ", "Processed ") + completed + "/" + assets.length;
     if (errors.length) throw new Error(progress + " · " + errors.join(" / "));
-    tell(progress);
+    return progress;
   }
 
   function captureStamp() {
@@ -2320,7 +2535,7 @@ export function App() {
       const celId = "brush_" + id;
       return { ...doc, celStore: new Map(doc.celStore).set(celId, stamp.pixels),
         customBrushes: [...doc.customBrushes ?? [], { id, name, celId, w: stamp.w, h: stamp.h,
-          tintMode: brush.stampTint, spacing: brush.stampSpacing }] };
+          tintMode: (brushLibrary.tools.stamp ?? initialBrush).stampTint, spacing: (brushLibrary.tools.stamp ?? initialBrush).stampSpacing }] };
     }, tabId, label("保存印章笔刷", "Save stamp"));
   }
 
@@ -2329,7 +2544,7 @@ export function App() {
     const pixels = saved && doc?.celStore.get(saved.celId);
     if (!saved || !pixels) return;
     setStamp({ w: saved.w, h: saved.h, pixels });
-    patchBrush({ stampSpacing: saved.spacing, stampTint: saved.tintMode });
+    patchBrush({ stampSpacing: saved.spacing, stampTint: saved.tintMode }, "stamp");
     setModal(null);
     pickTool("stamp");
   }
@@ -2399,7 +2614,7 @@ export function App() {
       items.push(null, {
         text: label("恢复未保存工程", "Recover unsaved projects"),
         icon: RotateCcw,
-        action: () => showModal({ kind: "recovery", snapshots: recoverySnapshots }),
+        action: () => showModal({ kind: "recovery" }),
       });
     }
     showMenu(anchor, items);
@@ -2445,10 +2660,20 @@ export function App() {
     else setPlaying(false);
   }
 
+  function openPalette(mode: PaletteMode) {
+    setMenu(null);
+    setHistoryAnchor(null);
+    setComparingSlot(null);
+    setSpace(false);
+    if (mode === "navigate") setPlaying(false);
+    setPaletteOpen(mode);
+  }
+
   const keys: ShortcutActions = {
     blocked: () => Boolean(menu || modal || macro || historyAnchor || paletteOpen || nativeDialogRef.current || splashOpen || tourOpen),
     available: (id) => !id.startsWith("tile") || id === "tileGrid" || doc?.layers[layer].kind === "tilemap",
-    floating: () => Boolean(floatRef.current), moving: () => tool === "move" && !!doc,
+    floating: () => Boolean(floatRef.current), moving: () => (tool === "move" || editingOutline) && !!doc,
+    tool, restoreAfterErase: (previous) => setTool((old) => old === "eraser" ? previous : old),
     selectTool: (next) => {
       if (next === toolFamily(next) && next === toolFamily(tool)) {
         const modes = familyModes(next).filter((id) => id !== "stamp" || stamp);
@@ -2459,15 +2684,20 @@ export function App() {
     nudge: (x, y) => {
       const edit = floatRef.current;
       if (edit) setFloat({ ...edit, image: translateFloating(edit.image, x, y) });
+      else if (editingOutline && doc && selection) setSelection(moveOutline(selection, { x, y }, doc.width, doc.height));
       else if (tool === "move") commitLayerMove(picked.ids, { x, y });
     },
     new: () => showModal({ kind: "new" }), open: () => requestOpen(),
     save: () => { if (active) void saveDocument(active.id); }, saveAs: () => { if (active) void saveDocument(active.id, true); },
+    restorePoints: () => { if (runtime) showModal({ kind: "restorePoints" }); },
+    saveAll: () => openSaves(), nextTab: () => stepTab(1), previousTab: () => stepTab(-1),
     close: () => requestClose(), reopen: () => { void reopenClosed().catch(fail); }, export: () => { if (doc) showModal({ kind: "export" }); }, sync: requestSync,
     selectAll: () => { if (doc) { dropFloat(); setSelection(rectangleSelection(fullCanvas(doc), doc.width, doc.height)); } },
     deselect: () => { dropFloat(); setSelection(null); },
     invert: () => { if (doc) { dropFloat(); setSelection(invertSelection(tab()?.selection ?? null, doc.width, doc.height)); } },
     transform: () => transform("start"), cut: () => copy(true), copy: () => copy(false), paste, clear: () => clearPixels(),
+    captureSprite: () => { if (doc) showModal({ kind: "sprites", capture: true }); },
+    spriteLibrary: () => showModal({ kind: "sprites", capture: false }),
     undo: () => historyStep(false), redo: () => historyStep(true), layer: () => appendLayer(),
     groupLayers: () => layerAction("group"), ungroupLayers: () => layerAction("ungroup"),
     duplicateLayers: () => layerAction("duplicate"),
@@ -2476,18 +2706,14 @@ export function App() {
     actual: () => view.current?.scale(1), fit: () => view.current?.fit(),
     grid: () => { if (editor) patchEditor({ grid: !editor.grid }); },
     tileGrid: toggleTileGrid, wrap: toggleWrap, swap: swapColors, help: () => showModal({ kind: "keys" }),
-    commandPalette: () => {
-      setMenu(null);
-      setHistoryAnchor(null);
-      setComparingSlot(null);
-      setPaletteOpen((open) => !open);
-    },
+    commandPalette: () => openPalette("commands"),
+    quickNavigate: () => openPalette("navigate"),
     focus: () => setFocus((value) => !value), cancel: cancelInteraction,
     enter: () => { if (floatRef.current) dropFloat(); else if (!view.current?.confirm?.()) togglePlayback(); },
     previousFrame: () => frameStep(-1), nextFrame: () => frameStep(1),
-    smallerBrush: () => setBrush((brush) => ({ ...brush, width: Math.max(1, brush.width - 1) })),
-    largerBrush: () => setBrush((brush) => ({ ...brush, width: Math.min(32, brush.width + 1) })),
+    smallerBrush: () => stepBrush(-1), largerBrush: () => stepBrush(1),
     projectHub: () => setHubOpen((open) => !open),
+    macroLibrary: () => openMacro(),
     valueCheck: () => { if (active) updateWorkspace((state) => setTabView(state, tabId, { valueCheck: !active.valueCheck })); },
     split: () => { if (active) changeSplit({ ...active.splitView, enabled: !active.splitView.enabled }); },
     captureBrush: captureStamp,
@@ -2517,10 +2743,14 @@ export function App() {
       { text: label("新建 Auto-Tile 模板", "New autotile template"), icon: Grid2X2, action: () => op("template") },
       ...assetMenu, null,
       { text: t("common.save"), icon: Save, action: keys.save, keys: shortcut("save"), disabled: noDoc || !runtime },
+      { text: label("批量保存…", "Save multiple projects…"), icon: Layers, action: keys.saveAll, keys: shortcut("saveAll"), disabled: noDoc || !runtime },
+      { text: label("工程还原点…", "Restore points…"), icon: Bookmark, action: keys.restorePoints, keys: shortcut("restorePoints"), disabled: !runtime },
       { text: label("另存为", "Save as"), icon: Save, action: keys.saveAs, keys: shortcut("saveAs"), disabled: noDoc || !runtime },
       { text: label("导出与引擎预设", "Export and engine profiles"), icon: Download, action: keys.export, keys: shortcut("export"), disabled: noDoc },
       { text: label("导出位图字体…", "Export bitmap font…"), icon: Type, action: () => showModal({ kind: "bmfont" }), disabled: noDoc },
       { text: label("重新打开关闭的工程", "Reopen closed project"), icon: RotateCcw, action: keys.reopen, keys: shortcut("reopen"), disabled: !closedTabs.length },
+      { text: label("上一个工程", "Previous project"), action: keys.previousTab, keys: shortcut("previousTab"), disabled: state.tabs.length < 2 },
+      { text: label("下一个工程", "Next project"), action: keys.nextTab, keys: shortcut("nextTab"), disabled: state.tabs.length < 2 },
       { text: label("关闭标签", "Close tab"), icon: X, action: keys.close, keys: shortcut("close"), disabled: noDoc },
     ]],
     [label("编辑", "Edit"), [
@@ -2529,6 +2759,8 @@ export function App() {
       { text: label("剪切", "Cut"), icon: Scissors, action: keys.cut, keys: shortcut("cut"), disabled: !target || target.alphaLock },
       { text: label("复制", "Copy"), icon: Copy, action: keys.copy, keys: shortcut("copy"), disabled: !target },
       { text: label("粘贴", "Paste"), icon: Clipboard, action: keys.paste, keys: shortcut("paste"), disabled: !target || target.alphaLock },
+      { text: label("收藏为素材…", "Capture sprite…"), icon: Stamp, action: keys.captureSprite, keys: shortcut("captureSprite"), disabled: noDoc },
+      { text: label("多帧素材库…", "Sprite library…"), icon: Grid2X2, action: keys.spriteLibrary, keys: shortcut("spriteLibrary") },
       { text: label("清除", "Clear"), icon: Trash2, action: keys.clear, keys: shortcut("clear"), disabled: !target || target.alphaLock }, null,
       { text: label("全选", "Select all"), icon: Scan, action: keys.selectAll, keys: shortcut("selectAll"), disabled: noDoc },
       { text: label("取消选区", "Deselect"), icon: X, action: keys.deselect, keys: shortcut("deselect"), disabled: !selection && !floating },
@@ -2586,7 +2818,7 @@ export function App() {
         if (doc && target) { setSelection(findIsolatedPixels(target.pixels, doc.width, doc.height, selection)); pickTool("select"); }
       }, disabled: !target },
       { text: label("移除孤立像素", "Remove isolated pixels"), icon: Sparkles, action: () => runFilter("stray"), disabled: noDoc },
-      { text: label("动作宏…", "Action macros…"), icon: Play, action: openMacro, disabled: !runtime },
+      { text: label("动作扩展库…", "Action library…"), icon: Play, keys: shortcut("macroLibrary"), action: keys.macroLibrary, disabled: !runtime },
       { text: label("批量 AI 资产风格统一管线…", "Batch AI asset style pipeline…"), icon: Sparkles, action: () => showModal({ kind: "stylePipeline" }) },
     ]],
     [label("动画", "Animation"), [
@@ -2598,6 +2830,7 @@ export function App() {
       { text: label("音频轨", "Audio track"), icon: Music, action: showAudioTrack, disabled: noDoc },
     ]],
     [label("视图", "View"), [
+      { text: label("快速定位…", "Quick navigation…"), icon: Search, action: keys.quickNavigate, keys: shortcut("quickNavigate") },
       { text: label("工作区布局", "Workspace layout"), icon: Columns2,
         children: layoutMenu(layoutControls, (inspector) => { setFocus(false); if (doc) patchEditor({ inspector }); }) }, null,
       { text: label("适应窗口", "Fit view"), icon: Focus, action: keys.fit, keys: shortcut("fit"), disabled: noDoc },
@@ -2986,53 +3219,81 @@ export function App() {
   const paletteItems: UiCommandPaletteItem[] = useMemo(() => {
     if (!paletteOpen) return [];
     const items: UiCommandPaletteItem[] = [];
-    for (const [category, menuItems] of menus) {
-      for (let index = 0; index < menuItems.length; index++) {
-        const entry = menuItems[index];
-        if (!entry || !entry.action) continue;
+    if (paletteOpen === "commands") {
+      for (const [category, menuItems] of menus) {
+        for (let index = 0; index < menuItems.length; index++) {
+          const entry = menuItems[index];
+          if (!entry || !entry.action) continue;
+          items.push({
+            kind: "command", id: `menu:${category}:${index}:${entry.text}`,
+            category,
+            title: entry.text,
+            keywords: entry.action === keys.macroLibrary ? "动作宏 宏编辑器 action macros" : undefined,
+            icon: entry.icon,
+            shortcut: entry.keys,
+            checked: entry.checked,
+            disabled: entry.disabled,
+            run: entry.action,
+          });
+        }
+      }
+      if (runtime) for (const group of groups) {
+        for (const action of group.actions) {
+          const review = writesFiles(action);
+          items.push({
+            kind: "macro", id: "macro:" + group.key + ":" + action.name, icon: review ? Download : Play,
+            title: action.name + (review ? label(" · 确认导出…", " · Review export…") : ""),
+            category: group.name, keywords: "动作宏 自动化 扩展 macro action " + group.name, disabled: noDoc,
+            run: () => quickMacro(action),
+          });
+        }
+      }
+      const toolCategory = t("palette.category.tools");
+      for (const toolId of allTools()) {
+        const unavailable = noDoc || (toolId === "stamp" && !stamp);
         items.push({
-          id: `menu:${category}:${index}:${entry.text}`,
-          category,
-          title: entry.text,
-          icon: entry.icon,
-          shortcut: entry.keys,
-          checked: entry.checked,
-          disabled: entry.disabled,
-          run: entry.action,
+          kind: "tool", id: `tool:${toolId}`,
+          category: toolCategory,
+          title: toolName(toolId),
+          icon: toolPaletteIcons[toolFamily(toolId)] ?? Pencil,
+          shortcut: shortcut(("tool." + toolId) as ShortcutId) || undefined,
+          keywords: toolSearchKeywords(toolId),
+          checked: tool === toolId,
+          disabled: unavailable,
+          run: () => keys.selectTool(toolId),
+        });
+      }
+    } else if (doc) {
+      for (const target of navigationItems(doc, editor?.timelineTag ?? null, settings.locale)) {
+        items.push({ ...target,
+          icon: target.kind === "layer" ? Layers : target.kind === "tag" ? Tag : target.annotated ? Bookmark : Film,
+          preview: { doc, frame: target.index, variant, cache: frameCache, source: thumbnailSource, target },
+          run: () => locate(target),
         });
       }
     }
-    const toolCategory = t("palette.category.tools");
-    for (const toolId of allTools()) {
-      const unavailable = noDoc || (toolId === "stamp" && !stamp);
-      items.push({
-        id: `tool:${toolId}`,
-        category: toolCategory,
-        title: toolName(toolId),
-        icon: toolPaletteIcons[toolFamily(toolId)] ?? Pencil,
-        shortcut: shortcut(("tool." + toolId) as ShortcutId) || undefined,
-        keywords: toolSearchKeywords(toolId),
-        checked: tool === toolId,
-        disabled: unavailable,
-        run: () => keys.selectTool(toolId),
-      });
-    }
-    const tabCategory = t("palette.category.tabs");
+    const openPaths = new Set<string>();
     for (const item of state.tabs) {
+      if (item.path) openPaths.add(pathKey(item.path));
       const name = item.path ? basename(item.path) : item.doc.name;
       items.push({
-        id: `tab:${item.id}`,
-        category: tabCategory,
-        title: name,
-        icon: FileImage,
-        keywords: item.path ?? undefined,
-        checked: item.id === tabId,
-        disabled: false,
+        kind: "project", id: "tab:" + item.id, category: t("palette.category.tabs"),
+        title: name, icon: FileImage, keywords: item.path ?? undefined,
+        detail: item.path ?? label("未保存", "Unsaved"), checked: item.id === tabId,
+        preview: { doc: item.doc, frame: item.activeFrame },
         run: () => switchDocument(item.id),
       });
     }
+    if (runtime) for (const { path } of settings.recentFiles) {
+      const key = pathKey(path);
+      if (openPaths.has(key)) continue;
+      openPaths.add(key);
+      items.push({ kind: "project", id: "recent:" + key, category: label("最近打开", "Recent"),
+        title: basename(path), detail: path, keywords: path, icon: Clock, run: () => { void openFile(path).catch(fail); } });
+    }
     return items;
-  }, [paletteOpen, menus, noDoc, stamp, tool, state.tabs, tabId]);
+  }, [paletteOpen, menus, noDoc, stamp, tool, state.tabs, tabId, groups, settings.locale, settings.recentFiles,
+    doc, editor?.timelineTag, variant, frameCache, thumbnailSource]);
 
   const shellClassName = "shell"
     + (windowFocused ? "" : " is-unfocused")
@@ -3053,12 +3314,7 @@ export function App() {
         welcomeRef={welcomeButton}
         onShowWelcome={showWelcome}
         onShowMenu={showMenu}
-        onOpenCommandPalette={() => {
-          setMenu(null);
-          setHistoryAnchor(null);
-          setComparingSlot(null);
-          setPaletteOpen(true);
-        }}
+        onOpenCommandPalette={keys.commandPalette}
         onExitFocus={() => setFocus(false)}
         canUndo={Boolean(active?.history.undoDepth)}
         canRedo={Boolean(active?.history.redoDepth)}
@@ -3114,8 +3370,11 @@ export function App() {
                 onQueryChange={(query) => setHub((current) => ({ ...current, query }))}
                 onOpenDirectory={() => void chooseProject().catch((error) => setHub((current) => ({ ...current, error: errorMessage(error) })))}
                 onRefresh={() => { if (hub.root) void scanProject(hub.root); }}
-                onSyncAll={() => { if (hub.root) void syncProject(hub.root); }}
-                onOpenProject={(path) => { void openFile(path).catch(fail); }}
+                dirtyPaths={state.tabs.flatMap((item) => item.path && (isTabDirty(item) ||
+                  item.id === state.activeTabId && (floating || draft || documentDraft)) ? [item.path] : [])}
+                onUseCurrentFolder={() => { const root = parentDirectory(active?.path); if (root) void scanProject(root); }}
+                onSync={syncProject}
+                onOpenProject={(path) => { void openFile(path).then(() => setHubOpen(false)).catch(fail); }}
                 onLintCurrent={doc ? (rules) => lintDocument(doc, rules, active?.path ?? doc.name, synced) : undefined}
                 onLintWorkspace={runtime && hub.root ? (rules) => bridge.validateWorkspace(hub.root!, rules) : undefined}
                 onJumpViolation={(targetPath, violation) => {
@@ -3162,11 +3421,16 @@ export function App() {
                   data-dragging={isDraggedSource ? "true" : undefined}
                   data-shift={shiftX ? (shiftX < 0 ? "left" : "right") : undefined}
                   onPointerDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    showMenu({ x: event.clientX, y: event.clientY }, tabMenu(item));
+                  }}
                   onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); requestClose(item.id); } }}>
                   <button type="button" className="doc-name" role="tab" aria-selected={selected}
                     data-tip={tabGhost ? undefined : (item.path ?? undefined)}
                     onPointerDown={(event) => startTabDrag(event, item, index, title)}
                     onClick={() => switchDocument(item.id)}>
+                    {item.diskConflict && <AlertTriangle size={13} className="doc-conflict" aria-label={label("磁盘版本已变化", "Changed on disk")} />}
                     {isTabDirty(item) && <i className="doc-dirty" aria-label={label("有未保存更改", "Unsaved changes")} />}
                     <span>{title}</span>
                   </button>
@@ -3228,10 +3492,13 @@ export function App() {
               <Drawing key={"drawing-" + tabId} ref={view} doc={doc} frame={frame} layer={layer} target={target}
                 viewport={active.viewport} onViewport={(viewport) => patchTab(tabId, (tab) => ({ ...tab, viewport }))}
                 onZoom={setZoom} pixels={displayPixels} patch={recolorPreview ? undefined : rendered.patch}
-                sample={rendered.diffuse} variantId={variant}
+                sample={rendered.diffuse} variantId={variant} picker={colorPrefs.picker}
                 material={material} materialColor={materialColor} lit={lit} pbr={editor.pbr}
                 onPbr={(pbr) => patchEditor({ pbr })} valueCheck={active.valueCheck}
-                tool={tool} fg={fg} bg={bg} brush={brush} grid={editor.grid} checker={canvasChecker} space={space}
+                tool={tool} fg={fg} bg={bg} brush={brush} eraserBrush={brushLibrary.tools.eraser ?? initialBrush}
+                onTolerance={(tolerance, source) => patchBrush({ tolerance }, source)}
+                onBrushSize={(size, tool) => patchBrush(tool === "spray" || tool === "jumble" ? { sprayRadius: size } : { width: size }, tool)}
+                grid={editor.grid} checker={canvasChecker} space={space}
                 symmetry={editor.symmetry} onSymmetry={(symmetry) => patchEditor({ symmetry })}
                 guides={editor.guides} onGuides={(guides) => patchEditor({ guides })}
                 rightClickAction={resolveRightClickAction(settings.rightClickAction)}
@@ -3243,7 +3510,7 @@ export function App() {
                 onPaint={(target, pixels, dirty, color) => commitPaint(target, pixels, tabId, dirty, color)}
                 stamp={stamp} tiles={editor.tiles} onTiles={(tiles) => patchEditor({ tiles })} onDocumentDraft={setDocumentDraft}
                 onTilePaint={(next) => editDocument(() => next, tabId, label("绘制瓦片", "Paint tiles"))} onText={placeText} onError={fail}
-                onBeginFloat={beginFloat} onFloat={setFloat} onDropFloat={dropFloat}
+                selectionOptions={selectionOptions} onBeginFloat={(copy) => beginFloat(false, copy)} onFloat={setFloat} onDropFloat={dropFloat}
                 onReferencePreview={setReferenceDraft} onReferenceMove={(id, x, y) => editDocument((doc) => updateReferenceLayer(doc, id, { x, y }))}
                 overlay={{ mode: editor.annotation, name: editor.annotationName, hold: editor.hold, hiddenIds: editor.hidden,
                   visible: editor.annotationsVisible, selectedId: editor.annotationId, projectPath: active.path,
@@ -3276,8 +3543,11 @@ export function App() {
               </>}
               </PanelBoundary>
               </div>
-              <ToolControls tool={tool} move={move} setMove={setMove} moveCount={picked.ids.length} frameCount={frameRange.length} brush={brush} changeBrush={patchBrush} customPattern={() => showModal({ kind: "dither" })}
-                editRamp={() => showModal({ kind: "ramp" })} selection={selection} floating={Boolean(floating)} transform={transform}
+              <ToolControls tool={tool} library={brushLibrary} setLibrary={setBrushLibrary}
+                picker={colorPrefs.picker} changePicker={(patch) => setColorPrefs((old) => ({ ...old, picker: { ...old.picker, ...patch } }))}
+                move={move} setMove={setMove} moveCount={picked.ids.length} frameCount={frameRange.length} brush={brush} changeBrush={patchBrush} customPattern={() => showModal({ kind: "dither" })}
+                editRamp={() => showModal({ kind: "ramp" })} selection={selection} floating={floating} transform={transform}
+                selectionOptions={selectionOptions} changeSelection={(patch) => setSelectionOptions((prev) => ({ ...prev, ...patch }))}
                 onTool={pickTool} onManageBrushes={() => showModal({ kind: "brushes" })} onCaptureBrush={captureStamp}
                 onText={() => showModal({ kind: "pixelText" })} hasStamp={Boolean(stamp)} shortcut={shortcut}
                 mode={editor.annotation} annotationName={editor.annotationName} hold={editor.hold} onMode={selectAnnotationMode}
@@ -3304,7 +3574,7 @@ export function App() {
               dropped={droppedFrames}
               onOnionChange={(onionEnabled, onion) => patchEditor({ onionEnabled: onionEnabled !== onionHeld, onion })}
               renderThumbnail={(index) => <FrameThumbnail doc={rawDoc!} index={index} variantId={variant}
-                source={thumbnailSource} />} height={timelineHeight} onHeightChange={(timeline) => adjust({ timeline })} />
+                source={thumbnailSource} cache={frameCache} />} height={timelineHeight} onHeightChange={(timeline) => adjust({ timeline })} />
                 : <div className="timeline-placeholder" style={{ height: timelineHeight }} />}
               </Suspense>
               </PanelBoundary>
@@ -3318,11 +3588,16 @@ export function App() {
           <Inspector key={tabId} layout={layout} adjust={adjust} moveTool={() => pickTool("move")} doc={doc} frame={frame} layer={layer} pixels={rendered.diffuse}
           blankPreview={rendered.diffuse === blank} frameCache={frameCache}
           valueCheck={active.valueCheck} themeChecker={settings.themeChecker} shortcut={shortcut}
-          locale={settings.locale} paintReady={paintReady} recentColors={recentColors}
-          addRamp={(colors) => editDocument((doc) => colors.reduce((next, color) =>
-            next.palette.includes(color) ? next : addPaletteColor(next, color), doc), tabId, label("添加色阶", "Add palette ramp"))}
+          locale={settings.locale} paintReady={paintReady} recentColors={colorPrefs.recent}
+          favorites={colorPrefs.favorites} favorite={(hex) => setColorPrefs((old) => ({ ...old, favorites: toggleFavorite(old.favorites, hex) }))}
+          addRamp={(colors) => editDocument((doc) => appendUniqueColors(doc, colors), tabId, label("添加色阶", "Add palette ramp"))}
+          setGradientRamp={(ramp) => {
+            patchBrush({ ramp }, "gradient");
+            pickTool("gradient");
+            tell(label("已将色阶用于渐变工具", "Applied ramp to the gradient tool"));
+          }}
           setShadingRamp={(ramp) => {
-            patchBrush({ ramp, shadeMode: "ramp" });
+            patchBrush({ ramp, shadeMode: "ramp" }, "shade");
             pickTool("shade");
             tell(label("已设为明暗色带并切换至明暗笔", "Applied shading ramp and switched to Shade tool"));
           }}
@@ -3341,7 +3616,7 @@ export function App() {
           selectedIds={picked.ids} layerAction={layerAction}
           setVariant={(variant) => patchEditor({ variant })} setLiveRecolor={(liveRecolor) => patchEditor({ liveRecolor })}
           choose={pickColor} editColor={(index) => showModal({ kind: "color", target: index })} selectColor={selectColor}
-          editVariant={(id) => showModal({ kind: "variant", id })} renamingLayer={editor.renamingLayer} renameLayer={renameLayer}
+          editVariant={(id) => showModal({ kind: "variant", id })} renamingLayer={editor.renamingLayer} locatedLayer={editor.locatedLayer} renameLayer={renameLayer}
           importReference={importReference} solo={soloLayer} showMenu={showMenu} setOpacityDraft={setOpacityDraft}
           engine={{
             hiddenIds: editor.hidden, onSetAnnotationHidden: (id, hidden) => {
@@ -3404,11 +3679,16 @@ export function App() {
         <div className="status-cell status-main">
           <span className={"status-hint" + (notice?.error ? " field-error" : "")}
             role="status" data-tip={notice?.text}>{notice?.text ?? (floating
-              ? [shortcutTitle(label("落位", "Commit"), "enter"), shortcutTitle(t("common.cancel"), "cancel")].join(" · ")
+              ? [shortcutTitle(label("落位", "Commit"), "enter"), shortcutTitle(t("common.cancel"), "cancel"),
+                label("Shift 锁轴或等比缩放 · Ctrl 拖边斜切 · Alt 暂停吸附", "Shift constrains · Ctrl + edge skews · Alt suspends snapping")].join(" · ")
+              : editingOutline ? label("仅移选框 · 拖动或方向键微调 · Shift + 方向键移动 8 px", "Move outline only · Arrows nudge · Shift + arrows move 8 px")
+              : selection && !selection.bounds.w ? label("选区为空 · 按 Esc 取消选区", "Empty selection · Esc to deselect")
+              : tool === "wand" ? description(tool, editor)
+              : isSelectionTool(tool) ? label("Shift 加选 · Alt 减选 · Shift + Alt 交集 · Ctrl 拖动复制 · Ctrl+T 变换", "Shift adds · Alt subtracts · Shift + Alt intersects · Ctrl-drag copies · Ctrl+T transforms")
               : frameDiffData
                 ? label(`帧差异检查 · 对比上一帧共 ${frameDiffData.changedCount} 像素变动（青=新增/修改，红=移除）`,
                   `Frame diff · ${frameDiffData.changedCount} pixel(s) changed vs previous (cyan=added/changed, red=removed)`)
-                : description(tool, editor, resolveRightClickAction(settings.rightClickAction)))}</span>
+                : description(tool, editor, resolveRightClickAction(settings.rightClickAction), brush.shadeDirection))}</span>
         </div>
         <div className="status-cell status-meta">
           <CursorStatus ref={cursorStatus} width={doc?.width ?? 1} pixels={rendered.diffuse} />
@@ -3437,44 +3717,27 @@ export function App() {
         <LazyOnboardingTour open={tourOpen} locale={settings.locale} onComplete={finishTour} />
       </Suspense>
     )}
-    {externalChange && (
+    {showConflicts && conflicts.length > 0 && !modal && !macro && (
       <aside className="pp-update-toast" role="status" aria-live="polite">
         <div className="pp-update-toast-head">
-          <div className="pp-update-toast-icon" aria-hidden="true">
-            <RefreshCw size={15} />
-          </div>
+          <div className="pp-update-toast-icon"><AlertTriangle size={15} /></div>
           <div className="pp-update-toast-copy">
-            <strong>{label("工程已被外部修改", "Project modified externally")}</strong>
-            <span>{label(`「${externalChange.name}」在磁盘上已更新，当前标签有未保存更改。`, `"${externalChange.name}" changed on disk while this tab has unsaved edits.`)}</span>
+            <strong>{label("磁盘版本已变化", "Projects changed on disk")} · {conflicts.length}</strong>
+            <span>{conflicts.length === 1 ? basename(conflicts[0].path!) : label("多个工程需要核对", "Several files need review")}
+              {label("，已保留编辑器中的内容。", " · Your edits are still open.")}</span>
           </div>
-          <button
-            type="button"
-            className="pp-update-toast-close"
-            aria-label={t("common.close")}
-            onClick={() => setExternalChange(null)}
-          >
-            <X size={13} />
-          </button>
+          <button type="button" className="pp-update-toast-close" aria-label={t("common.close")}
+            onClick={() => setShowConflicts(false)}><X size={13} /></button>
         </div>
         <div className="pp-update-toast-actions">
-          <button type="button" className="secondary" onClick={() => setExternalChange(null)}>
-            {label("保留当前", "Keep current")}
-          </button>
-          <button
-            type="button"
-            className="primary"
-            onClick={() => {
-              const pending = externalChange;
-              setExternalChange(null);
-              void reloadTabFromDisk(pending.tabId, pending.path, false);
-            }}
-          >
-            {label("重新加载", "Reload")}
+          <button className="secondary" onClick={() => setShowConflicts(false)}>{label("稍后处理", "Later")}</button>
+          <button className="primary" onClick={() => openSaves(active?.diskConflict ? active.id : conflicts[0].id)}>
+            {label("核对版本", "Review versions")}
           </button>
         </div>
       </aside>
     )}
-    {updateState.kind === "available" && !externalChange && shouldShowUpdateToast({
+    {updateState.kind === "available" && !(showConflicts && conflicts.length) && shouldShowUpdateToast({
       state: updateState,
       dismissedVersion: dismissedUpdateVersion,
       splashOpen,
@@ -3492,10 +3755,11 @@ export function App() {
       </Suspense>
     )}
     {paletteOpen && <Suspense fallback={null}>
-      <LazyCommandPalette open={paletteOpen} items={paletteItems} locale={settings.locale} onClose={() => setPaletteOpen(false)} />
+      <LazyCommandPalette key={paletteOpen} mode={paletteOpen} items={paletteItems} locale={settings.locale} bindings={bindings}
+        onMode={openPalette} onClose={() => setPaletteOpen(false)} />
     </Suspense>}
     {historyAnchor && active && <Suspense fallback={null}><LazyHistory history={active.history} snapshots={active.historySnapshots} comparingSlot={comparingSlot}
-      locale={settings.locale} anchor={historyAnchor} onJump={jumpHistory}
+      locale={settings.locale} anchor={historyAnchor} onJump={jumpHistory} onRestorePoints={runtime ? keys.restorePoints : undefined}
       onCompareSnapshot={setComparingSlot} onClose={() => { setHistoryAnchor(null); setComparingSlot(null); }}
       onSaveSnapshot={(slot) => {
         const { width, height } = active.doc;
@@ -3509,6 +3773,8 @@ export function App() {
       {modal?.kind === "update" && <LazyUpdateDialog locale={settings.locale} installInfo={installInfo} state={updateState}
         onCheck={() => void runUpdateCheck(false)} onInstall={() => void installPendingUpdate()}
         onOpenRelease={openReleaseLink} onClose={closeModal} />}
+      {modal?.kind === "saves" && <SaveManager tabs={state.tabs} initialId={modal.focusId ?? tabId} locale={settings.locale}
+        save={writeDocument} reload={reloadTabFromDisk} onClose={closeModal} />}
       {modal?.kind === "agentConnect" && <LazyAgentConnect onClose={closeModal} />}
       {modal?.kind === "bmfont" && doc && <LazyBmfont doc={doc} onClose={closeModal} onDone={(msg) => tell(msg)} />}
       {modal?.kind === "stylePipeline" && <LazyStylePipeline doc={doc} onClose={closeModal} onDone={(msg) => tell(msg)} />}
@@ -3530,8 +3796,9 @@ export function App() {
           tracking={editor.motion} onTrackingChange={(motion) => patchEditor({ motion })} onClose={closeModal}
           onPreview={(preview) => setModal({ kind: "motionPreview", preview })} locale={settings.locale} />
       </Dialog>}
-      {macro && <LazyMacro draft={macro} onDraftChange={setMacro} canRunCurrent={Boolean(doc)}
-        onRunCurrent={runCurrentMacro} onChooseFolder={() => chooseDirectory(label("选择动作宏目录", "Choose a macro folder"))}
+      {macro && <LazyMacro initial={macro} doc={doc} variant={variant} library={macroLibrary} onLibraryChange={storeActions}
+        groups={groups} onSaveFile={saveMacroFile} onRunCurrent={runCurrentMacro}
+        onChooseFolder={() => chooseDirectory(label("选择动作宏目录", "Choose a macro folder"))}
         onRunFolder={runFolderMacro} onClose={() => setMacro(null)} locale={settings.locale} />}
     {modal?.kind === "new" && <SizeDialog
       defaults={settings.defaultCanvas}
@@ -3595,9 +3862,23 @@ export function App() {
     {modal?.kind === "confirm" && <ConfirmDialog title={modal.name} cancel={closeModal} answer={(save) => {
       modal.resolve(save ? "save" : "discard"); setModal(null);
     }} />}
-    {modal?.kind === "recovery" && <RecoveryDialog snapshots={modal.snapshots} cancel={closeModal} resolve={(ids, discard, versions) => {
-      setModal(null); void recover(ids, discard, versions);
-    }} />}
+    {modal?.kind === "sprites" && <SpriteLibrary doc={doc} title={title} capture={modal.capture} selection={selection}
+      layerIds={picked.ids} frameIds={frameRange} variant={variant} onClose={closeModal} blank={freshDocument}
+      onOpen={(project) => { addDocument(project, null, true); closeModal(); }}
+      onInsert={(next) => {
+        if (!editDocument(() => next, tabId, label("插入素材", "Insert sprite"))) return;
+        patchEditor({ inspector: "paint", solo: null, pbr: null });
+        closeModal();
+        tell(label("素材已放到新图层", "Sprite placed on a new layer"));
+      }} />}
+    {modal?.kind === "restorePoints" && <RestorePoints doc={doc} tabId={tabId} path={active?.path ?? null}
+      pending={recoverySnapshots.length} onRecover={() => showModal({ kind: "recovery" })} onClose={closeModal}
+      onCopy={(snapshot) => {
+        addDocument(pointCopy(snapshot, label("-副本", "-copy")), null, true);
+        setModal(null);
+        tell(label("已打开还原点副本，原工程保持不变。", "Opened a copy. The original is unchanged."));
+      }} />}
+    {modal?.kind === "recovery" && <RecoveryDialog snapshots={recoverySnapshots} cancel={closeModal} resolve={recover} />}
     {modal?.kind === "export" && active && doc && <ExportDialog doc={doc} path={active.path} frame={frame} slotItems={modal.slotItems} cancel={closeModal}
       saveProfile={(profile) => editDocument((doc) => ({ ...doc, exportProfiles: doc.exportProfiles.some(({ id }) => id === profile.id)
         ? doc.exportProfiles.map((item) => item.id === profile.id ? profile : item) : [...doc.exportProfiles, profile] }))}
@@ -3652,7 +3933,7 @@ export function App() {
   </>;
 }
 
-function description(tool: Tool, editor?: EditorView, rightClickAction: RightClickAction = "bg") {
+function description(tool: Tool, editor?: EditorView, rightClickAction: RightClickAction = "bg", shade = "lighten") {
   const name = toolName(tool);
   if (editor?.pbr && editor.pbr.channel !== "diffuse") return name + " · " + label("编辑材质", "Editing material");
   if (tool === "bezier") return name + " · " + label("拖出曲线，调整控制点后确认", "Drag a curve, adjust its handles, then confirm");
@@ -3663,8 +3944,9 @@ function description(tool: Tool, editor?: EditorView, rightClickAction: RightCli
       : rightClickAction === "picker"
         ? label("右键吸管", "Right pick")
         : label("右键背景色", "Right background");
-    return name + " · " + label(`左键绘制 · ${rightLabel} · Shift 直线 · Alt 取色`, `Left draw · ${rightLabel} · Shift line · Alt pick`);
+    return name + " · " + label(`左键绘制 · ${rightLabel} · Shift 直线 · Alt 取色 · Alt+右拖调笔宽`, `Left draw · ${rightLabel} · Shift line · Alt pick · Alt+right drag size`);
   }
+  if (tool === "shade" && shade === "darken") return name + " · " + label("左键压暗 · 右键提亮", "Left darken · Right lighten");
   const hint = hints[tool];
   return hint ? name + " · " + label(...hint) : name;
 }

@@ -1,6 +1,19 @@
 import { hsvToRgb, rgbToHsv, shiftHueToward } from "../drawing/color";
 import { formatColor, packRgba, parseColor, unpackRgba } from "./color";
 
+/** Interpolate premultiplied RGBA so a transparent endpoint doesn't tint the visible steps. */
+export function blendRamp(start: string, end: string, steps: number): string[] {
+  if (!Number.isInteger(steps) || steps < 2 || steps > 256) throw new RangeError("Invalid ramp length.");
+  const a = unpackRgba(parseColor(start)), b = unpackRgba(parseColor(end));
+  return Array.from({ length: steps }, (_, i) => {
+    const t = i / (steps - 1);
+    const alpha = a[3] * (1 - t) + b[3] * t;
+    const weight = alpha ? b[3] * t / alpha : t;
+    const mix = (k: number) => Math.round(a[k] * (1 - weight) + b[k] * weight);
+    return formatColor(packRgba(mix(0), mix(1), mix(2), Math.round(alpha)));
+  });
+}
+
 /** Return darkest to lightest swatches, preserving the base color and alpha. */
 export function generateHueShiftedRamp(baseHex: string, stepsEachSide = 3, hueShiftDeg = 18): string[] {
   if (!Number.isSafeInteger(stepsEachSide) || stepsEachSide < 0

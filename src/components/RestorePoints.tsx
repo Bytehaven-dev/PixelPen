@@ -1,0 +1,188 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Bookmark, BookmarkPlus, Check, CopyPlus, History, Pencil, Search, Trash2, X } from "lucide-react";
+import { createRestorePoint, deleteRestorePoint, listRestorePoints, renameRestorePoint } from "../core/bridge";
+import type { RestorePoint } from "../core/bridge";
+import { belongsToTab, filterPoints } from "../core/restorePoints";
+import type { PixelDocument } from "../core/types";
+import { basename } from "../native";
+import { Dialog, label as t } from "../ui";
+import { RestorePreview, restoreDate, restoreError, useRestorePreview } from "./RestorePreview";
+
+type Props = {
+  doc: PixelDocument | null;
+  tabId: string;
+  path: string | null;
+  pending: number;
+  onRecover: () => void;
+  onCopy: (doc: PixelDocument) => void;
+  onClose: () => void;
+};
+
+function size(bytes: number) {
+  if (bytes < 1024) return bytes + " B";
+  return bytes < 1024 * 1024 ? (bytes / 1024).toFixed(1) + " KB" : (bytes / 1048576).toFixed(1) + " MB";
+}
+
+export default function RestorePoints({ doc, tabId, path, pending, onRecover, onCopy, onClose }: Props) {
+  const [points, setPoints] = useState<RestorePoint[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+  const [query, setQuery] = useState("");
+  const [local, setLocal] = useState(false);
+  const [selected, select] = useState("");
+  const [name, setName] = useState("");
+  const [edited, setEdited] = useState<string>();
+  const [deleting, setDeleting] = useState(false);
+  const list = useRef<HTMLDivElement>(null);
+  const lock = useRef(false);
+  const filtered = useMemo(() => filterPoints(points, query, local ? { id: tabId, path } : undefined), [points, query, local, tabId, path]);
+  const point = filtered.find((item) => item.id === selected) ?? filtered[0];
+  const preview = useRestorePreview(point?.id);
+  const matches = point && belongsToTab(point, tabId, path);
+  const blocked = working || deleting || edited !== undefined;
+  const project = path ? basename(path) : doc?.name;
+  const total = useMemo(() => points.reduce((sum, item) => sum + item.bytes, 0), [points]);
+
+  useEffect(() => {
+    let stale = false;
+    void listRestorePoints().then((items) => {
+      if (stale) return;
+      setPoints(items);
+      select(items.find((item) => belongsToTab(item, tabId, path))?.id ?? "");
+    }).catch((reason) => { if (!stale) setError(restoreError(reason)); })
+      .finally(() => { if (!stale) setLoading(false); });
+    return () => { stale = true; };
+  }, [tabId, path]);
+
+  useEffect(() => {
+    list.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [point?.id, query, local]);
+
+  function close() {
+    if (lock.current) return;
+    if (edited !== undefined) setEdited(undefined);
+    else if (deleting) setDeleting(false);
+    else onClose();
+  }
+
+  async function run(action: () => Promise<void>) {
+    if (lock.current) return;
+    lock.current = true;
+    setWorking(true);
+    setError("");
+    try { await action(); }
+    catch (reason) { setError(restoreError(reason)); }
+    finally { lock.current = false; setWorking(false); }
+  }
+
+  function create() {
+    if (!doc || !name.trim() || blocked || loading) return;
+    void run(async () => {
+      const created = await createRestorePoint(doc, name.trim(), tabId, path);
+      setPoints((items) => [created, ...items]);
+      setName("");
+      setQuery("");
+      select(created.id);
+    });
+  }
+
+  function rename() {
+    if (!edited?.trim() || !point) return;
+    const label = edited.trim();
+    void run(async () => {
+      await renameRestorePoint(point.id, label);
+      setPoints((items) => items.map((item) => item.id === point.id ? { ...item, label } : item));
+      setEdited(undefined);
+      select(point.id);
+      setQuery("");
+    });
+  }
+
+  function remove() {
+    if (!point || !deleting) return;
+    void run(async () => {
+      await deleteRestorePoint(point.id);
+      setPoints((items) => items.filter((item) => item.id !== point.id));
+      setDeleting(false);
+    });
+  }
+
+  return <Dialog className="pp-dialog restore-center" icon={Bookmark} title={t("工程还原点", "Restore points")} close={close}>
+    {doc && <div className="point-create">
+      <b title={path ?? project}>{project}</b>
+      <input maxLength={64} aria-label={t("还原点名称", "Restore point name")} placeholder={t("为这个版本命名，例如「上色前」", "Name this version, e.g. Before shading")}
+        disabled={blocked} value={name} onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); create(); } }} />
+      <button className="primary" disabled={blocked || loading || !name.trim()} onClick={create}><BookmarkPlus />{t("创建还原点", "Create point")}</button>
+    </div>}
+    <div className="restore-layout">
+      <section className="restore-list">
+        <div className="point-search">
+          <Search size={14} />
+          <input type="search" aria-label={t("搜索还原点", "Search points")} placeholder={t("搜索名称或工程路径", "Search name or path")}
+            value={query} disabled={blocked} onChange={(e) => setQuery(e.target.value)} />
+        </div>
+        <div className="restore-heading">
+          <b>{t("本机", "Local")} · {filtered.length}</b>
+          {doc && <label><input type="checkbox" checked={local} disabled={blocked} onChange={(e) => setLocal(e.target.checked)} />{t("仅当前工程", "Current only")}</label>}
+        </div>
+        <div className="restore-rows" ref={list}>
+          {filtered.map((item) => <button className="point-item" key={item.id} disabled={blocked} aria-pressed={item.id === point?.id}
+            title={item.sourcePath ?? item.projectName} onClick={() => { select(item.id); setError(""); }}>
+            <Bookmark size={15} /><span>
+              <b>{item.label}</b>
+              <span>{item.sourcePath ? basename(item.sourcePath) : item.projectName}</span>
+              <small>{restoreDate(item.createdAtMs)}</small>
+            </span>
+          </button>)}
+          {!point && <p className="restore-hint">{loading ? t("读取中…", "Loading…")
+            : points.length ? t("没有匹配的还原点", "No matching points") : t("还没有还原点", "No restore points yet")}</p>}
+        </div>
+        <div className="restore-total">{t("共 ", "Total ")}{points.length} {t("个", "points")} · {size(total)}</div>
+      </section>
+      <section className="restore-detail">
+        {point ? <>
+          <div className="restore-heading">
+            {edited !== undefined ? <>
+              <input autoFocus maxLength={64} aria-label={t("新的还原点名称", "New restore point name")} disabled={working} value={edited}
+                onFocus={(e) => e.currentTarget.select()} onChange={(e) => setEdited(e.target.value)}
+                onKeyDown={(e) => { if (!e.nativeEvent.isComposing && e.key === "Enter") { e.preventDefault(); rename(); } }} />
+              <button className="pp-icon" aria-label={t("保存名称", "Save name")} disabled={working || !edited.trim()} onClick={rename}><Check /></button>
+              <button className="pp-icon" aria-label={t("取消改名", "Cancel rename")} disabled={working} onClick={close}><X /></button>
+            </> : <>
+              <b title={point.label}>{point.label}</b>
+              <button className="pp-icon" disabled={blocked} title={t("重命名还原点", "Rename point")}
+                aria-label={t("重命名还原点", "Rename point")} onClick={() => setEdited(point.label)}><Pencil /></button>
+              <small>{size(point.bytes)}</small>
+            </>}
+          </div>
+          <span className="restore-path" title={point.sourcePath ?? undefined}>{point.sourcePath || point.projectName}</span>
+          {preview?.doc ? <RestorePreview key={point.id} doc={preview.doc} current={matches && doc ? doc : undefined} title={t("还原点", "Restore point")} />
+            : <div className="restore-empty">{preview?.error || t("正在载入预览…", "Loading preview…")}</div>}
+          <p className="restore-hint">{t("打开为未保存副本，原工程和还原点都会保留。", "Opens an unsaved copy. The original and this point are kept.")}
+            {preview?.doc?.exportProfiles.some((profile) => profile.autoSyncOnSave) && t("副本的自动同步默认关闭。", " Automatic sync is off for the copy.")}</p>
+        </> : <>
+          {doc && <RestorePreview doc={doc} title={t("当前工程", "Current project")} />}
+          <p className="restore-hint">{t("手动还原点保留全部图层、帧和调色板。保存工程或退出软件后仍可使用。", "Manual points keep all layers, frames and palettes, even after saving or quitting.")}</p>
+        </>}
+      </section>
+    </div>
+    {error && <p role="alert" className="restore-error">{error}</p>}
+    <div className="restore-actions">
+      {deleting && point ? <>
+        <strong className="restore-error" role="alert">{t("永久删除还原点「", "Permanently delete “") + point.label + t("」？", "”?")}</strong>
+        <button className="pp-button" disabled={working} onClick={close}>{t("取消", "Cancel")}</button>
+        <button className="danger" disabled={working} onClick={remove}>{t("确认删除", "Delete point")}</button>
+      </> : <>
+        {pending > 0 && <button className="pp-button" disabled={blocked} onClick={onRecover}><History />{t("待恢复", "Pending recovery")} · {pending}</button>}
+        {point && <button className="pp-button" disabled={blocked} onClick={() => setDeleting(true)}><Trash2 />{t("删除…", "Delete…")}</button>}
+        <span role="status">{working && t("处理中…", "Working…")}</span>
+        <button className="pp-button" disabled={working} onClick={close}>{t("关闭", "Close")}</button>
+        <button className="primary" disabled={blocked || !preview?.doc} onClick={() => { if (preview?.doc) onCopy(preview.doc); }}>
+          <CopyPlus />{t("打开为副本", "Open as copy")}
+        </button>
+      </>}
+    </div>
+  </Dialog>;
+}
