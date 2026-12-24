@@ -1,6 +1,7 @@
 import type { CelId, PixelDocument, Pixels, ProjectManifest, Rect } from "./types";
 
 export const MAX_HISTORY_STEPS = 200;
+export const MAX_HISTORY_PIXEL_BYTES = 96 * 1024 * 1024;
 export const MAX_HISTORY_SNAPSHOTS = 3;
 
 export type CelPatchCommand = {
@@ -154,18 +155,60 @@ function mergeCommands(first: HistoryCommand, second: HistoryCommand): HistoryCo
   }
 }
 
+type Step = HistoryEntry & { point: symbol };
 type HistoryState = {
-  past: readonly HistoryEntry[];
-  future: readonly HistoryEntry[];
-  transaction: HistoryEntry | null;
+  base: symbol;
+  past: readonly Step[];
+  future: readonly Step[];
+  transaction: Step | null;
 };
 
+const sizes = new WeakMap<HistoryEntry, number>();
+
+function pixelBytes(entry: HistoryEntry) {
+  const known = sizes.get(entry);
+  if (known !== undefined) return known;
+  let bytes = 0;
+  for (const command of entry.commands) {
+    if (command.kind === "celPatch") {
+      bytes += command.before.byteLength + command.after.byteLength;
+      continue;
+    }
+    for (const patch of [command.before, command.after]) {
+      for (const store of [patch.celStore, patch.tilemapStore, patch.tilePixelStore]) {
+        if (store) for (const buffer of store.values()) bytes += buffer?.byteLength ?? 0;
+      }
+    }
+  }
+  sizes.set(entry, bytes);
+  return bytes;
+}
+
+function appendStep(state: HistoryState, entry: Step) {
+  const past = [...state.past, entry];
+  // Preserve at least the last operation, even for one very large transformation.
+  let bytes = pixelBytes(entry);
+  let first = past.length - 1;
+  while (first > 0 && past.length - first < MAX_HISTORY_STEPS) {
+    bytes += pixelBytes(past[first - 1]);
+    if (bytes > MAX_HISTORY_PIXEL_BYTES) break;
+    first--;
+  }
+  return first ? { past: past.slice(first), base: past[first - 1].point } : { past, base: state.base };
+}
+
 export class HistoryStack {
-  private state: HistoryState = { past: [], future: [], transaction: null };
+  private state: HistoryState = { base: Symbol(), past: [], future: [], transaction: null };
+
+  /** Identity survives undo/redo, unlike depth. A saved point retains no pixel buffers. */
+  get point(): symbol {
+    const { base, past, transaction } = this.state;
+    return transaction?.commands.length ? transaction.point : past.at(-1)?.point ?? base;
+  }
 
   get undoDepth(): number {
     const { past, transaction } = this.state;
-    return Math.min(MAX_HISTORY_STEPS, past.length + Number(Boolean(transaction?.commands.length)));
+    return transaction?.commands.length ? appendStep(this.state, transaction).past.length : past.length;
   }
 
   get redoDepth(): number {
@@ -175,7 +218,7 @@ export class HistoryStack {
   /** Oldest to newest. undoDepth is the number of entries currently applied. */
   get entries(): readonly HistoryEntry[] {
     const { past, future, transaction } = this.state;
-    const recorded = transaction?.commands.length ? [...past, transaction].slice(-MAX_HISTORY_STEPS) : past;
+    const recorded = transaction?.commands.length ? appendStep(this.state, transaction).past : past;
     return [...recorded, ...[...future].reverse()];
   }
 
@@ -186,30 +229,30 @@ export class HistoryStack {
   }
 
   beginTransaction(info: HistoryEntryInfo = {}): HistoryStack {
-    return this.state.transaction ? this : this.with({ transaction: { ...info, commands: [] } });
+    return this.state.transaction ? this : this.with({ transaction: { ...info, commands: [], point: this.point } });
   }
 
   commitTransaction(): HistoryStack {
-    const { past, transaction } = this.state;
+    const { transaction } = this.state;
     if (!transaction) return this;
     return this.with({
-      past: transaction.commands.length ? [...past, transaction].slice(-MAX_HISTORY_STEPS) : past,
+      ...(transaction.commands.length ? appendStep(this.state, transaction) : {}),
       transaction: null,
     });
   }
 
   /** Record a change already applied by the caller. */
   record(command: HistoryCommand, info: HistoryEntryInfo = {}): HistoryStack {
-    const { past, transaction } = this.state;
+    const { transaction } = this.state;
     if (!transaction) {
-      const entry = { label: info.label, timestamp: info.timestamp ?? Date.now(), commands: [command] };
-      return this.with({ past: [...past, entry].slice(-MAX_HISTORY_STEPS), future: [] });
+      const entry = { label: info.label, timestamp: info.timestamp ?? Date.now(), commands: [command], point: Symbol() };
+      return this.with({ ...appendStep(this.state, entry), future: [] });
     }
     const previous = transaction.commands.at(-1);
     const merged = previous && mergeCommands(previous, command);
     const commands = merged ? [...transaction.commands.slice(0, -1), merged] : [...transaction.commands, command];
     return this.with({
-      transaction: { label: transaction.label ?? info.label, timestamp: transaction.timestamp ?? info.timestamp ?? Date.now(), commands },
+      transaction: { label: transaction.label ?? info.label, timestamp: transaction.timestamp ?? info.timestamp ?? Date.now(), commands, point: Symbol() },
       future: [],
     });
   }

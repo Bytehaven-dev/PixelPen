@@ -5,6 +5,7 @@ import "../../src/core/drawing/testSetup.mjs";
 
 const { compositeFrame, prepareStrokeComposite } = await import("../../src/core/compositor.ts");
 const { rasterLine } = await import("../../src/core/drawing/geometry.ts");
+const { createFrameCache } = await import("../../src/core/frameCache.ts");
 
 const path = process.argv[2];
 if (!path) throw new Error("Usage: node tests/benchmarks/brush-preview-bench.mjs <stroke.pxp>");
@@ -94,8 +95,15 @@ for (let i = 0; i < 30; i++) stroke(i);
 const series = Array.from({ length: 160 }, (_, i) => stroke(i + 30));
 assert.deepEqual(cache.base.pixels, compositeFrame(current, activeFrame, options));
 
+const cacheInput = { doc, layer: layer.id, variant: null };
+const frameCache = createFrameCache(cacheInput);
+assert.deepEqual(frameCache.get(0).pixels, base.base.pixels);
+assert.equal(frameCache.get(1), frameCache.get(0));
+
 console.log(JSON.stringify({
   activeLayer: layer.id,
+  uncachedPrepareMs: measure(() => createFrameCache(cacheInput).get(0), 20),
+  cachedLinkedLookupMs: measure(() => frameCache.get(1), 60),
   diagonalSourceBounds: diagonal.dirty,
   diagonalWriteRegions: diagonalPreview.regions.length,
   diagonalWrittenPixels: diagonalPreview.regions.reduce((area, rect) => area + rect.w * rect.h, 0),

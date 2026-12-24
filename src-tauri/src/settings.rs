@@ -90,7 +90,7 @@ impl Default for DefaultCanvas {
     }
 }
 
-fn default_auto_check_updates() -> bool {
+fn enabled_by_default() -> bool {
     true
 }
 
@@ -110,7 +110,9 @@ pub struct Settings {
     pub control_bar_position: ControlBarPosition,
     #[serde(default)]
     pub right_click_action: RightClickAction,
-    #[serde(default = "default_auto_check_updates")]
+    #[serde(default = "enabled_by_default")]
+    pub fast_startup: bool,
+    #[serde(default = "enabled_by_default")]
     pub auto_check_updates: bool,
     #[serde(default)]
     pub onboarding_completed: bool,
@@ -128,6 +130,7 @@ impl Default for Settings {
             theme_mode: ThemeMode::default(),
             control_bar_position: ControlBarPosition::default(),
             right_click_action: RightClickAction::default(),
+            fast_startup: true,
             auto_check_updates: true,
             onboarding_completed: false,
         }
@@ -255,6 +258,7 @@ mod tests {
             control_bar_position: ControlBarPosition::Right,
             right_click_action: RightClickAction::Eraser,
             recovery_interval_sec: 0,
+            fast_startup: false,
             auto_check_updates: false,
             onboarding_completed: true,
             default_canvas: DefaultCanvas {
@@ -321,6 +325,7 @@ mod tests {
         assert_eq!(legacy.theme_mode, ThemeMode::Dark);
         assert_eq!(legacy.control_bar_position, ControlBarPosition::Bottom);
         assert_eq!(legacy.right_click_action, RightClickAction::Bg);
+        assert!(legacy.fast_startup);
         assert!(legacy.auto_check_updates);
         assert!(!legacy.onboarding_completed);
     }

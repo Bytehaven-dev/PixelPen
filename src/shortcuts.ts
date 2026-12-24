@@ -51,6 +51,7 @@ type Binding = readonly [zh: string, en: string, ...defaults: string[]];
 const commands = {
   new: ["新建工程", "New project", "Ctrl+N"], open: ["打开", "Open", "Ctrl+O"],
   save: ["保存", "Save", "Ctrl+S"], saveAs: ["另存为", "Save as", "Ctrl+Shift+S"],
+  reopen: ["重新打开关闭的标签", "Reopen closed tab", "Ctrl+Shift+T"],
   close: ["关闭标签", "Close tab", "Ctrl+W"], export: ["导出", "Export", "Ctrl+E"],
   sync: ["同步预设", "Sync profiles", "Ctrl+Shift+E"], projectHub: ["项目抽屉", "Project assets", "Ctrl+Shift+B"],
   selectAll: ["全选", "Select all", "Ctrl+A"], deselect: ["取消选区", "Deselect", "Ctrl+D"],
@@ -93,7 +94,7 @@ type MovementCommand = keyof typeof movement;
 export type ShortcutId = ShortcutCommand | MovementCommand | ToolShortcut;
 
 const groups = [
-  [["文件", "File"], ["new", "open", "save", "saveAs", "close", "export", "sync", "projectHub"]],
+  [["文件", "File"], ["new", "open", "save", "saveAs", "close", "reopen", "export", "sync", "projectHub"]],
   [["编辑", "Edit"], ["undo", "redo", "cut", "copy", "paste", "clear", "selectAll", "deselect", "invert", "transform", "cancel"]],
   [["绘制", "Drawing"], ["swap", "smallerBrush", "largerBrush", "captureBrush"]],
   [["图层", "Layers"], ["layer", "merge", "clipping"]],

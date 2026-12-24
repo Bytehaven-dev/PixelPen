@@ -1464,6 +1464,10 @@ button.titlebar-version-pill.has-update:not(:disabled):hover {
 .key-list div { display: grid; grid-template-columns: 1fr 1.4fr; gap: 7px; padding: 5px 0; border-bottom: 1px solid var(--border-subtle); }
 .key-list kbd { color: var(--accent-text); font-size: 11px; }
 .recovery-list label { display: flex; padding: 5px; }
+.recovery-project { display: grid; gap: 4px; padding: 6px 0; overflow-wrap: anywhere; }
+.recovery-project small { color: var(--muted); }
+.panel-fallback { display: flex; flex-flow: column; gap: 10px; align-items: center; justify-content: center; text-align: center; padding: 16px; color: var(--muted); }
+.panel-fallback strong { color: var(--text); }
 .field-error { color: var(--danger); font-size: 12px; }
 .export-dialog { width: min(920px, calc(100vw - 24px)); }
 .export-body {

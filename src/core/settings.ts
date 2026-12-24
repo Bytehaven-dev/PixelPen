@@ -18,6 +18,7 @@ export type Settings = {
   themeMode: ThemeMode;
   controlBarPosition: ControlBarPosition;
   rightClickAction: RightClickAction;
+  fastStartup: boolean;
   autoCheckUpdates: boolean;
   onboardingCompleted: boolean;
 };
@@ -35,6 +36,7 @@ export function defaultSettings(): Settings {
     themeMode: "dark",
     controlBarPosition: "bottom",
     rightClickAction: "bg",
+    fastStartup: true,
     autoCheckUpdates: true,
     onboardingCompleted: false,
   };

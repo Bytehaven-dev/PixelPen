@@ -714,13 +714,12 @@ export type StrokeCompositor = {
 
 type StrokeCompositeOptions = Omit<CompositeFrameOptions, "draft">;
 
-/**
- * Prepare the active raster's preview alongside the initial full render. Use base.pixels in place
- * of a separate compositeFrame call. Use one cache per displayed variant and reference-image set.
- */
-export function prepareStrokeComposite(
+/** Immutable, structured-cloneable part of a stroke compositor. Never transfer document pixels. */
+export type StrokePreparation = { plan: StrokeRenderPlan; pixels: Pixels; readHalo: Halo; writeHalo: Halo };
+
+export function prepareStrokeData(
   doc: PixelDocument, frameIndex: number, layerId: LayerId, options: StrokeCompositeOptions = {},
-): StrokeCompositor {
+): StrokePreparation {
   const frame = doc.frames[frameIndex];
   if (!frame) throw new RangeError("帧索引无效。");
   if (doc.layers.find(({ id }) => id === layerId)?.kind !== "raster") {
@@ -753,10 +752,26 @@ export function prepareStrokeComposite(
   const writeHalo = liveFxHalo(children, null, affected);
   const source = celId === undefined ? null : doc.celStore.get(celId);
   if (source === undefined) throw new RangeError("图层 Cel 像素缺失。");
-  const base = { source, pixels: renderBounds(doc, frameIndex, options, canvas, children, { capture: true, plan }), regions: [] };
+  const pixels = renderBounds(doc, frameIndex, options, canvas, children, { capture: true, plan });
   const remaining = new Map(children);
   remaining.set(null, roots.slice(firstRoot));
   const readHalo = liveFxHalo(remaining, null, undefined, (id) => plan.clipPrefixes.has(id) || plan.staticSources.has(id));
+  return { plan, pixels, readHalo, writeHalo };
+}
+
+/** Bind cached or worker-prepared pixels to this frame's actual source and edit history. */
+export function prepareStrokeComposite(
+  doc: PixelDocument, frameIndex: number, layerId: LayerId, options: StrokeCompositeOptions = {},
+  data = prepareStrokeData(doc, frameIndex, layerId, options),
+): StrokeCompositor {
+  const { plan, pixels, readHalo, writeHalo } = data;
+  const { changedLayers, firstRoot } = plan;
+  const roots = plan.children.get(null) ?? [];
+  const canvas = canvasBounds(doc);
+  const cels = doc.frames[frameIndex].cels;
+  const source = Object.hasOwn(cels, layerId) ? doc.celStore.get(cels[layerId]) : null;
+  if (source === undefined) throw new RangeError("图层 Cel 像素缺失。");
+  const base = { source, pixels, regions: [] };
   const results = new WeakSet<StrokeComposite>([base]);
 
   function session(current: PixelDocument, base: StrokeComposite): StrokeCompositor {

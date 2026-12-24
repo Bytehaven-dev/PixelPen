@@ -22,7 +22,8 @@ import { shortcutCommands, shortcutLabel } from "./shortcuts";
 import type { ShortcutId } from "./shortcuts";
 import { rasterizePixelText } from "./core/drawing/pixelText";
 import type { PixelTextOptions } from "./core/drawing/pixelText";
-import { pixelate } from "./core/fx/pixelate";
+import { runRasterJob } from "./core/fx/rasterRunner";
+import type { OperationKind, OperationValues } from "./core/fx/rasterJob";
 import { applyOutline } from "./core/fx/outline";
 import { removeIsolatedPixels } from "./core/fx/cleanup";
 import { replaceColor } from "./core/fx/colorAdjust";
@@ -499,9 +500,6 @@ export function ExportDialog({ doc, path, frame, slotItems, cancel, saveProfile,
   </Dialog>;
 }
 
-export type OperationKind = "outline" | "dropShadow" | "quantize" | "shear" | "isoCube" | "hsv" | "contrast" | "replace" | "offset" | "trim" | "scale" | "template" | "slice";
-export type OperationValues = { a: number; b: number; c: number; mode: string; scope: string; source: string; color: string };
-
 const operationLabels: Record<OperationKind, readonly [string, string]> = {
   outline: ["自动描边", "Outline"],
   dropShadow: ["像素投影", "Drop shadow"],
@@ -948,22 +946,33 @@ export function ConfirmDialog({ title, cancel, answer }: Buttons & { title: stri
 }
 
 export function RecoveryDialog({ snapshots, cancel, resolve }: Buttons & {
-  snapshots: RecoverySnapshot[]; resolve: (ids: string[], discard: boolean) => void;
+  snapshots: RecoverySnapshot[]; resolve: (ids: string[], discard: boolean, versions: Record<string, number>) => void;
 }) {
   const [selected, setSelected] = useState(() => new Set(snapshots.map(({ docId }) => docId)));
+  const [versions, setVersions] = useState<Record<string, number>>({});
   const locale = getLocale();
-  return <Dialog title={label("恢复未保存的工程", "Recover unsaved projects")} close={cancel}>
-    <p className="confirm-message">{label(`检测到 ${snapshots.length} 份恢复快照。`, `Found ${snapshots.length} recovery snapshot(s).`)}</p>
-    <div className="recovery-list">{snapshots.map(({ docId, modifiedAtMs }, index) =>
-      <Check key={docId} checked={selected.has(docId)} label={t("history.snapshot", { slot: index + 1 }) + " · " + new Date(modifiedAtMs).toLocaleString(locale)}
+  const date = (time: number) => new Date(time).toLocaleString(locale);
+  return <Dialog title={label("恢复上次工作区", "Recover workspace")} close={cancel}>
+    <p className="confirm-message">{label("快照将作为未保存副本打开。丢弃会移除所选工程的全部恢复版本，不会删除原文件。",
+      "Snapshots open as unsaved copies. Discard removes all recovery versions for the selected projects. Original files are kept.")}</p>
+    <div className="recovery-list">{snapshots.map(({ docId, name, path, modifiedAtMs, previous }, index) =>
+      <div className="recovery-project" key={docId}>
+      <Check checked={selected.has(docId)} label={name || t("history.snapshot", { slot: index + 1 })}
         change={(checked) => setSelected((previous) => {
           const next = new Set(previous);
           if (checked) next.add(docId); else next.delete(docId);
           return next;
-        })} />)}</div>
+        })} />
+      {previous?.length ? <VisualSelect size="xs" ariaLabel={label("恢复版本", "Recovery version")}
+        value={String(versions[docId] ?? 0)}
+        options={[{ value: "0", label: label("最新 · ", "Latest · ") + date(modifiedAtMs) },
+          ...previous.map(v => ({ value: String(v.version), label: label("较早 · ", "Earlier · ") + date(v.modifiedAtMs) }))]}
+        onChange={value => setVersions(old => ({ ...old, [docId]: Number(value) }))} />
+        : <small>{path ?? date(modifiedAtMs)}</small>}
+      </div>)}</div>
     <div className="dialog-footer"><button type="button" onClick={cancel}>{label("稍后", "Later")}</button>
-      <button type="button" disabled={!selected.size} onClick={() => resolve([...selected], true)}>{label("丢弃所选", "Discard selected")}</button>
-      <button type="button" autoFocus className="primary" disabled={!selected.size} onClick={() => resolve([...selected], false)}>{label("恢复所选", "Recover selected")}</button></div>
+      <button type="button" disabled={!selected.size} onClick={() => resolve([...selected], true, versions)}>{label("丢弃所选", "Discard selected")}</button>
+      <button type="button" autoFocus className="primary" disabled={!selected.size} onClick={() => resolve([...selected], false, versions)}>{label("恢复所选", "Recover selected")}</button></div>
   </Dialog>;
 }
 
@@ -1317,16 +1326,18 @@ export function PixelateDialog({ palette, cancel, apply }: Buttons & {
   useEffect(() => {
     if (!source) return;
     setPreview(undefined);
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      try {
-        const pixels = pixelate(source.pixels, source.width, source.height, w, h, {
-          sampling, palette: usePalette ? palette : undefined, colorCount: colors, ditherStrength: strength / 100,
-        });
+      void runRasterJob({
+        kind: "pixelate", width: source.width, height: source.height, w, h,
+        options: { sampling, palette: usePalette ? palette : undefined, colorCount: colors, ditherStrength: strength / 100 },
+      }, [source.pixels], controller.signal).then(([pixels]) => {
+        if (controller.signal.aborted) return;
         setPreview({ pixels, w, h });
         setError("");
-      } catch (error) { setError(String(error)); }
+      }).catch(error => { if (!controller.signal.aborted) setError(String(error)); });
     }, 50);
-    return () => clearTimeout(timer);
+    return () => { clearTimeout(timer); controller.abort(); };
   }, [source, w, h, sampling, usePalette, palette, colors, strength]);
   return <Dialog title={label("概念图智能像素化", "Pixelate concept image")} icon={Wand2} close={cancel}>
     <form className="dialog-form" onSubmit={(event) => {
