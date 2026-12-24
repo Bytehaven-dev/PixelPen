@@ -32,8 +32,8 @@ export function applyGradient(
   if (![start.x, start.y, end.x, end.y].every((coordinate) => Number.isSafeInteger(Math.round(coordinate)))) {
     throw new RangeError("Gradient handles exceed the supported pixel coordinates.");
   }
-  if (colors.length === 0 || !Number.isFinite(midpoint) || midpoint < 0.1 || midpoint > 0.9) {
-    throw new RangeError("A gradient requires a color ramp and a midpoint between 0.1 and 0.9.");
+  if (colors.length === 0 || !Number.isFinite(midpoint) || midpoint < 0.01 || midpoint > 0.99) {
+    throw new RangeError("A gradient requires a color ramp and a midpoint between 0.01 and 0.99.");
   }
 
   const edit = new PixelEditor(pixels, width, height);

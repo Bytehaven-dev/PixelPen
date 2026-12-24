@@ -1,0 +1,56 @@
+{
+  "format": "pixelpen.actions.v1",
+  "id": "pixelpen.sprite-tools",
+  "name": "精灵加工坊",
+  "version": "1.0.0",
+  "description": "为游戏道具添加轮廓、清理透明边距，或为精灵生成法线。不会写入导出目录。",
+  "actions": [
+    {
+      "name": "道具双层描边",
+      "steps": [
+        {
+          "kind": "outline",
+          "mode": "solid",
+          "connectivity": 4,
+          "inner": false,
+          "thickness": 1,
+          "color": "#24203b"
+        },
+        {
+          "kind": "outline",
+          "mode": "solid",
+          "connectivity": 8,
+          "inner": false,
+          "thickness": 1,
+          "color": "#fff4cd"
+        },
+        {
+          "kind": "autoTrim",
+          "margin": 1
+        }
+      ]
+    },
+    {
+      "name": "图标紧凑裁边",
+      "steps": [
+        {
+          "kind": "cleanup",
+          "maxIslandSize": 1
+        },
+        {
+          "kind": "autoTrim",
+          "margin": 0
+        }
+      ]
+    },
+    {
+      "name": "柔和法线",
+      "steps": [
+        {
+          "kind": "generateNormals",
+          "bevel": 5
+        }
+      ]
+    }
+  ]
+}

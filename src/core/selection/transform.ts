@@ -13,6 +13,8 @@ export type FloatingSelection = {
   mask: Uint8Array;
   /** Canvas edge coordinates; stable across rotations with different parity. */
   pivot: Point;
+  /** Repeated size edits sample the original planes until the next flip, skew or rotation. */
+  scaleSource?: PixelRaster;
 };
 export type RotationMethod = "nearest" | "rotsprite";
 export type FloatingCommit = PixelEdit & { selection: ActiveSelection };
@@ -113,7 +115,11 @@ export function flipFloating(floating: FloatingSelection, axis: FlipAxis): Float
 export function scaleFloating(floating: FloatingSelection, target: Rect): FloatingSelection {
   const { x, y, w, h } = target;
   checkPixelPoint({ x, y });
-  return replaceRaster(resizeNearest(raster(floating), w, h), { x, y }, center(target));
+  if (w === floating.bounds.w && h === floating.bounds.h) {
+    return translateFloating(floating, x - floating.bounds.x, y - floating.bounds.y);
+  }
+  const source = floating.scaleSource ?? raster(floating);
+  return { ...replaceRaster(resizeNearest(source, w, h), { x, y }, center(target)), scaleSource: source };
 }
 
 /** Factors are pixels of displacement per perpendicular pixel, applied X then Y about the pivot. */
@@ -137,9 +143,9 @@ function sourceOver(source: Color, destination: Color): Color {
 }
 
 /** Clear original visible coverage for a move, then source-over the clipped floating raster. */
-export function commitFloating(
-  pixels: Pixels, width: number, height: number, floating: FloatingSelection, options: CommitFloatingOptions = {},
-): FloatingCommit {
+function paintFloating(
+  pixels: Pixels, width: number, height: number, floating: FloatingSelection, options: CommitFloatingOptions,
+) {
   const edit = new PixelEditor(pixels, width, height);
   const canvas = { x: 0, y: 0, w: width, h: height };
   checkPixels(floating.pixels, floating.bounds.w, floating.bounds.h);
@@ -157,19 +163,40 @@ export function commitFloating(
   }
 
   const bounds = intersectRects(canvas, floating.bounds);
-  const mask = new Uint8Array(bounds.w * bounds.h);
   for (let row = 0; row < bounds.h; row++) {
     const y = bounds.y + row;
     for (let column = 0; column < bounds.w; column++) {
       const x = bounds.x + column;
       const from = (y - floating.bounds.y) * floating.bounds.w + x - floating.bounds.x;
       if (!floating.mask[from]) continue;
-      mask[row * bounds.w + column] = 1;
       const color = readColor(floating.pixels, from);
       if (!color[3]) continue;
       const i = y * width + x;
       edit.write(i, sourceOver(color, readColor(edit.pixels, i)));
     }
+  }
+  return { edit, bounds };
+}
+
+/** Pointer previews need neither a new selection mask nor a dirty-region comparison. */
+export function previewFloating(
+  pixels: Pixels, width: number, height: number, floating: FloatingSelection, options: CommitFloatingOptions = {},
+): Pixels {
+  return paintFloating(pixels, width, height, floating, options).edit.pixels;
+}
+
+export function commitFloating(
+  pixels: Pixels, width: number, height: number, floating: FloatingSelection, options: CommitFloatingOptions = {},
+): FloatingCommit {
+  const { edit, bounds } = paintFloating(pixels, width, height, floating, options);
+  const b = floating.bounds;
+  if (bounds.w === b.w && bounds.h === b.h) {
+    return { ...edit.finish(), selection: createSelectionMask(bounds, floating.mask) };
+  }
+  const mask = new Uint8Array(bounds.w * bounds.h);
+  for (let row = 0; row < bounds.h; row++) {
+    const offset = (bounds.y + row - b.y) * b.w + bounds.x - b.x;
+    mask.set(floating.mask.subarray(offset, offset + bounds.w), row * bounds.w);
   }
   return { ...edit.finish(), selection: createSelectionMask(bounds, mask) };
 }

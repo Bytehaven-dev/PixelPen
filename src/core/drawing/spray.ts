@@ -1,7 +1,7 @@
 import type { Color, Pixels, Point } from "../types";
 import { isSelected } from "../selection/mask";
 import { createPaintProjector } from "./brushes";
-import type { PaintOptions } from "./brushes";
+import type { BrushMask, PaintOptions } from "./brushes";
 import { checkPixelPoint } from "./geometry";
 import { PixelEditor, readColor } from "./pixels";
 import type { PixelEdit } from "./pixels";
@@ -35,14 +35,28 @@ function circleOffsets(radius: number): Point[] {
   return offsets;
 }
 
+export function sprayMask(radius: number): BrushMask {
+  const size = radius * 2 + 1;
+  const mask = new Uint8Array(size * size);
+  for (const { x, y } of circleOffsets(radius)) mask[(y + radius) * size + x + radius] = 1;
+  return { size, anchor: { x: radius, y: radius }, mask };
+}
+
 export function stampSpray(
   pixels: Pixels, width: number, height: number, points: Iterable<Point>, options: SprayOptions,
 ): PixelEdit {
+  const edit = new PixelEditor(pixels, width, height);
+  paintSpray(edit, width, height, points, options);
+  return edit.finish();
+}
+
+export function paintSpray(
+  edit: PixelEditor, width: number, height: number, points: Iterable<Point>, options: SprayOptions,
+) {
   const { radius, density, foreground, ramp } = options;
   if (!Number.isFinite(density) || density < 0.05 || density > 1) {
     throw new RangeError("Spray density must be between 0.05 and 1.");
   }
-  const edit = new PixelEditor(pixels, width, height);
   const offsets = circleOffsets(radius);
   const random = randomSource(options);
   const project = createPaintProjector<Color>(width, height, options,
@@ -55,7 +69,6 @@ export function stampSpray(
       project(point.x + x, point.y + y, color);
     }
   }
-  return edit.finish();
 }
 
 const neighbors: readonly Point[] = [{ x: 1, y: 0 }, { x: 0, y: 1 }, { x: -1, y: 0 }, { x: 0, y: -1 }];
@@ -64,11 +77,18 @@ const neighbors: readonly Point[] = [{ x: 1, y: 0 }, { x: 0, y: 1 }, { x: -1, y:
 export function stampJumble(
   pixels: Pixels, width: number, height: number, points: Iterable<Point>, options: JumbleOptions,
 ): PixelEdit {
+  const edit = new PixelEditor(pixels, width, height);
+  paintJumble(edit, width, height, points, options);
+  return edit.finish();
+}
+
+export function paintJumble(
+  edit: PixelEditor, width: number, height: number, points: Iterable<Point>, options: JumbleOptions,
+) {
   const { radius, density = 0.5, selection, wrapX, wrapY, alphaLock } = options;
   if (!Number.isFinite(density) || density < 0 || density > 1) {
     throw new RangeError("Jumble density must be between 0 and 1.");
   }
-  const edit = new PixelEditor(pixels, width, height);
   const offsets = circleOffsets(radius);
   const random = randomSource(options);
   const indexAt = (x: number, y: number): number => {
@@ -99,5 +119,4 @@ export function stampJumble(
       swapped.add(b);
     }
   }
-  return edit.finish();
 }

@@ -898,20 +898,28 @@ export function compositeFrame(
   return renderBounds(doc, frameIndex, options, canvasBounds(doc));
 }
 
+/** Reuse immutable layer structure and effect padding across tiles of a single frame. */
+export function frameViewportReader(doc: PixelDocument, frameIndex: number, options: CompositeFrameOptions) {
+  const canvas = canvasBounds(doc);
+  const children = groupLayersByParent(doc.layers);
+  const halo = liveFxHalo(children);
+  return (viewport: Rect): Pixels => {
+    const rect = clippedRect(canvas, viewport);
+    if (rect.w === 0 || rect.h === 0) return new Uint8ClampedArray();
+    const read = padBounds(rect, canvas, halo);
+    const pixels = renderBounds(doc, frameIndex, options, read, children);
+    if (read.w === rect.w && read.h === rect.h) return pixels;
+    const output = new Uint8ClampedArray(rect.w * rect.h * 4);
+    copyRect(pixels, read, output, rect, rect);
+    return output;
+  };
+}
+
 /** Render the viewport's intersection with the canvas as tightly packed RGBA8. */
 export function compositeFrameViewport(
   doc: PixelDocument, frameIndex: number, options: CompositeFrameOptions, viewport: Rect,
 ): Pixels {
-  const canvas = canvasBounds(doc);
-  const rect = clippedRect(canvas, viewport);
-  if (rect.w === 0 || rect.h === 0) return new Uint8ClampedArray();
-  const children = groupLayersByParent(doc.layers);
-  const read = padBounds(rect, canvas, liveFxHalo(children));
-  const pixels = renderBounds(doc, frameIndex, options, read, children);
-  if (read.w === rect.w && read.h === rect.h) return pixels;
-  const output = new Uint8ClampedArray(rect.w * rect.h * 4);
-  copyRect(pixels, read, output, rect, rect);
-  return output;
+  return frameViewportReader(doc, frameIndex, options)(viewport);
 }
 
 /**

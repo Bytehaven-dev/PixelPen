@@ -1,0 +1,65 @@
+.asset-browser:not([hidden]) {
+  display: flex; flex: 1 1 auto; flex-direction: column; gap: 8px;
+  min-width: 0; min-height: 0; color: var(--text); font-size: 12px;
+}
+.asset-browser .pp-hub-search-wrap { flex: none; }
+.asset-browser .pp-hub-state { max-height: 70px; overflow: auto; }
+.asset-browser .pp-hub-actions .pp-button { white-space: nowrap; }
+.asset-browser .pp-hub-actions .pp-button svg { width: 14px; height: 14px; }
+.asset-filters { display: grid; grid-template-columns: 1.06fr 1.14fr 1fr 24px; gap: 4px; }
+.asset-filters .pp-select { min-width: 0; width: 100%; padding-inline: 6px; }
+.asset-count, .asset-footer, .asset-scope, .asset-review-heading, .asset-report-title {
+  display: flex; align-items: center; gap: 6px;
+}
+.asset-count, .asset-footer { justify-content: space-between; }
+.asset-count { font-size: 11px; color: var(--muted); padding-inline: 2px; }
+.asset-count button { padding: 2px 4px; font-size: 11px; color: var(--accent-text); }
+.asset-browser .pp-hub-list { flex: 1 1 0; scrollbar-gutter: stable; gap: 4px; min-height: 0; }
+.asset-rows > li { display: flex; flex: none; align-items: center; padding: 3px; gap: 3px; border-radius: 9px; }
+.asset-rows > li[data-selected] { background: var(--accent-soft); }
+.asset-rows > li:hover { box-shadow: inset 0 0 0 1px var(--border-control); }
+.asset-rows input[type="checkbox"], .asset-profile input[type="checkbox"] {
+  flex: none; width: 14px; height: 14px; margin: 2px; cursor: pointer; accent-color: var(--accent);
+}
+.asset-rows input:disabled { visibility: hidden; }
+.asset-rows .pp-asset {
+  grid-template-columns: 36px minmax(0, 1fr) auto; gap: 7px; padding: 5px;
+  flex: 1; min-width: 0; height: auto; white-space: normal;
+}
+.asset-rows .pp-asset-details small { color: var(--muted); line-height: 1.26; font-size: 10.5px; }
+.asset-browser .asset-star[aria-pressed="true"] { color: var(--warning); }
+.asset-browser .asset-star[aria-pressed="true"] svg { fill: currentColor; }
+.asset-state { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.asset-browser [data-state="stale"], .asset-browser [data-state="dirty"] { color: var(--warning); }
+.asset-browser [data-state="synced"] { color: var(--accent-text); }
+.asset-browser [data-state="error"], .asset-browser [data-state="failed"] { color: var(--danger); }
+.asset-browser .asset-none { color: var(--muted); justify-content: center; text-align: center; padding: 24px; }
+.asset-rows > li > .pp-button { margin: auto; }
+.asset-footer { flex: none; padding-top: 9px; border-top: 1px solid var(--border-subtle); }
+.asset-footer button { min-height: 28px; padding-inline: 10px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; font-size: 12px; }
+.asset-scope > button { flex: 1; justify-content: center; min-width: 0; }
+.asset-review-heading strong { font-size: 13px; }
+.asset-summary {
+  display: grid; gap: 4px; border-radius: 9px; background: var(--well);
+  border: 1px solid var(--border-subtle); padding: 9px 10px; color: var(--muted); font-size: 11px;
+}
+.asset-summary { overflow-wrap: anywhere; max-height: 155px; overflow-y: auto; }
+.asset-summary strong { font-size: 12px; color: var(--text); }
+.asset-report > li {
+  overflow-wrap: anywhere; padding: 9px 10px; border-radius: 9px; background: var(--well);
+  line-height: 1.45; border: 1px solid var(--border-subtle);
+}
+.asset-report-title svg { flex: none; }
+.asset-report-title span { margin-inline-start: auto; white-space: nowrap; }
+.asset-report-title strong { color: var(--text); }
+.asset-report details { margin-top: 6px; }
+.asset-report summary { cursor: pointer; color: var(--muted); font-size: 11px; }
+.asset-report p { font-size: 11px; margin: 4px 0 0; white-space: pre-wrap; user-select: text; cursor: text; }
+.asset-report p:not(.field-error) { color: var(--muted); font-family: var(--mono); }
+.asset-profile { padding-top: 6px; margin-top: 6px; border-top: 1px solid var(--border-subtle); }
+.asset-profile label { display: flex; align-items: center; gap: 5px; cursor: pointer; font-size: 11px; }
+.asset-profile p { margin-inline-start: 23px; }
+@media (max-height: 570px) {
+  .asset-browser:not([hidden]) { gap: 5px; }
+  .asset-browser .pp-hub-path { display: none; }
+}

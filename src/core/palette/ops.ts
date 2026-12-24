@@ -25,6 +25,22 @@ export function addPaletteColor(doc: PixelDocument, color: string, index = doc.p
   return changeSlots(doc, slots, formatColor(parseColor(color)));
 }
 
+/** Extend every skin in a single edit, keeping existing swatch indices stable. */
+export function appendUniqueColors(doc: PixelDocument, values: readonly string[]): PixelDocument {
+  const seen = new Set(doc.palette.map(parseColor));
+  const extra: string[] = [];
+  for (const value of values) {
+    const color = parseColor(value);
+    if (seen.has(color)) continue;
+    extra.push(formatColor(color));
+    seen.add(color);
+  }
+  if (!extra.length) return doc;
+  return { ...doc, palette: [...doc.palette, ...extra], paletteVariants: doc.paletteVariants.map((variant) => ({
+    ...variant, colors: [...doc.palette.map((color, i) => variant.colors[i] ?? color), ...extra],
+  })) };
+}
+
 export function removePaletteColor(doc: PixelDocument, index: number): PixelDocument {
   checkIndex(index, doc.palette.length);
   return changeSlots(doc, doc.palette.map((_, i) => i).filter((i) => i !== index));

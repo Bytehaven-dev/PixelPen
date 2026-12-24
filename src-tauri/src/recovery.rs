@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{BufReader, ErrorKind},
     path::{Path, PathBuf},
@@ -34,11 +35,12 @@ pub(crate) struct PreviousVersion {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RecoverySnapshot {
     doc_id: String,
+    version: u8,
     modified_at_ms: u64,
     previous: Vec<PreviousVersion>,
 }
 
-fn directory(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn directory(app: &AppHandle) -> Result<PathBuf, String> {
     if let Some(directory) = app_data_dir_override()? {
         return Ok(directory.join("recovery"));
     }
@@ -87,7 +89,7 @@ fn save<P: AsRef<[u8]>>(folder: &Path, doc_id: &str, project: &Project<P>) -> Fi
     Ok(())
 }
 
-fn modified_ms(metadata: &fs::Metadata) -> FileResult<u64> {
+pub(crate) fn modified_ms(metadata: &fs::Metadata) -> FileResult<u64> {
     Ok(metadata
         .modified()?
         .duration_since(UNIX_EPOCH)
@@ -100,42 +102,48 @@ fn list(folder: &Path) -> FileResult<Vec<RecoverySnapshot>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
-    let mut snapshots = Vec::new();
+    // Enumerate the surviving files, even when the newest archive is missing.
+    let mut groups: BTreeMap<String, Vec<PreviousVersion>> = BTreeMap::new();
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(doc_id) = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(SNAPSHOT_SUFFIX))
-        else {
+        let Some(name) = name.to_str() else { continue };
+        let Some((doc_id, suffix)) = name.split_once(SNAPSHOT_SUFFIX) else {
             continue;
         };
         if !valid_storage_id(doc_id) {
             continue;
         }
+        let version = match suffix.as_bytes() {
+            [] => 0,
+            [b'.', digit @ b'1'..=b'9'] if digit - b'0' <= PREVIOUS_VERSIONS => digit - b'0',
+            _ => continue,
+        };
         let metadata = match fs::symlink_metadata(entry.path()) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
         if metadata.is_file() {
-            let mut previous = Vec::new();
-            for version in 1..=PREVIOUS_VERSIONS {
-                if let Ok(meta) = fs::symlink_metadata(version_path(&entry.path(), version)?) {
-                    if meta.is_file() {
-                        previous.push(PreviousVersion {
-                            version,
-                            modified_at_ms: modified_ms(&meta)?,
-                        });
-                    }
-                }
-            }
-            snapshots.push(RecoverySnapshot {
-                doc_id: doc_id.to_owned(),
-                modified_at_ms: modified_ms(&metadata)?,
-                previous,
-            });
+            groups
+                .entry(doc_id.to_owned())
+                .or_default()
+                .push(PreviousVersion {
+                    version,
+                    modified_at_ms: modified_ms(&metadata)?,
+                });
         }
+    }
+    let mut snapshots = Vec::new();
+    for (doc_id, mut previous) in groups {
+        previous.sort_by_key(|v| v.version);
+        let first = previous.remove(0);
+        snapshots.push(RecoverySnapshot {
+            doc_id,
+            version: first.version,
+            modified_at_ms: first.modified_at_ms,
+            previous,
+        });
     }
     snapshots.sort_by(|a, b| {
         b.modified_at_ms
@@ -206,6 +214,33 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn earlier_versions_are_listed_without_the_latest_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let data = include_bytes!("../assets/fox.pxp");
+        for name in [
+            "a.pxp.bak.1",
+            "a.pxp.bak.2",
+            "b.pxp.bak.2",
+            "noise.pxp.bak.03",
+            "c.pxp.bak.0",
+        ] {
+            fs::write(folder.join(name), data).unwrap();
+        }
+        let rows = list(folder).unwrap();
+        assert_eq!(rows.len(), 2);
+        let first = rows.iter().find(|s| s.doc_id == "a").unwrap();
+        assert_eq!(first.version, 1);
+        assert_eq!(first.previous.len(), 1);
+        assert_eq!(first.previous[0].version, 2);
+        let second = rows.iter().find(|s| s.doc_id == "b").unwrap();
+        assert_eq!(second.version, 2);
+        assert!(load(folder, &second.doc_id, second.version).is_ok());
+        clear(folder, &first.doc_id).unwrap();
+        assert_eq!(list(folder).unwrap().len(), 1);
+    }
 
     #[test]
     fn snapshot_write_list_load_overwrite_and_clear() {

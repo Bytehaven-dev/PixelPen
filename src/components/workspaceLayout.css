@@ -49,11 +49,12 @@
 .layers-card .layer-batch .icon-button svg, .layer-search .icon-button svg { width: 14px; height: 14px; }
 .empty-layers { color: var(--muted); padding: 10px; text-align: center; font-size: 12px; }
 .move-count { color: var(--muted); font-size: 11px; white-space: nowrap; }
-.canvas-viewport .layer-move-delta {
+.canvas-viewport .layer-move-delta, .canvas-viewport .brush-resize-value {
   position: absolute; left: 50%; top: 32px; transform: translateX(-50%); pointer-events: none; z-index: 8;
   padding: 5px 10px; font-size: 12px; border-radius: 7px; color: var(--text);
   border: 1px solid var(--accent-border); background: var(--raised-solid); box-shadow: var(--shadow-card);
 }
+.canvas-viewport .brush-resize-value { top: 20%; }
 .layer-move-delta strong { color: var(--warning, #e9a052); }
 .board-vectors .layer-move-outline { fill: none; stroke: var(--accent); stroke-width: 1.5; pointer-events: none; }
 .board-vectors .layer-move-outline rect { stroke-dasharray: 5 3; }

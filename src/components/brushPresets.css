@@ -1,0 +1,70 @@
+.controls.is-horizontal[data-brush] {
+  width: min(948px, calc(100% - 52px)); container: brush-bar / inline-size;
+}
+.controls.is-horizontal[data-brush] .control-fields { gap: 6px; }
+.controls.is-horizontal[data-brush] .pp-scrub-input { width: 25px; min-width: 23px; flex-basis: 23px; }
+.controls.is-horizontal[data-brush] .controls-tool-select { width: 84px; }
+@container brush-bar (max-width: 890px) {
+  .controls.is-horizontal[data-brush] .control-fields { gap: 4px; }
+  .controls[data-brush] .pp-select { gap: 3px; padding-inline: 6px; }
+  .controls[data-brush] .pp-chip { padding-inline: 6px; }
+  .controls[data-brush]:not([data-pressure=off]) .brush-pressure .pp-select-icon { display: none; }
+}
+@container brush-bar (max-width: 815px) {
+  .controls[data-brush] .brush-trigger span, .controls[data-brush] .brush-clean span,
+  .controls[data-brush] .pp-scrub-handle:has(svg) .pp-scrub-label { display: none; }
+  .controls.is-horizontal[data-brush] .controls-tool-select { width: 74px; }
+}
+@container brush-bar (max-width: 780px) {
+  .controls[data-brush] .control-fields .pp-chip span { display: none; }
+  .controls.is-horizontal[data-brush] .control-fields { scrollbar-width: thin; overflow-x: auto; }
+  .controls[data-brush] .control-fields::-webkit-scrollbar { display: block; height: 4px; }
+  .controls[data-brush] .control-fields::-webkit-scrollbar-thumb { border: 0; }
+  .controls[data-brush] .zoom-controls .icon-button:not(:last-child) { display: none; }
+}
+@container brush-bar (max-width: 585px) {
+  .controls[data-brush] .controls-tool-badge { display: none; }
+  .controls[data-brush] .zoom-controls .icon-button { display: none; }
+}
+@container brush-bar (max-width: 920px) {
+  :lang(en).controls[data-brush] .pp-chip span { display: none; }
+}
+.brush-library {
+  position: fixed; z-index: 1100; width: min(336px, calc(100vw - 12px));
+  display: flex; flex-direction: column; gap: 8px; padding: 10px;
+  border: 1px solid var(--border-control); border-radius: 13px; outline: none;
+  font-size: 12px; background: var(--popover-bg); color: var(--text);
+  backdrop-filter: blur(28px) saturate(165%); box-shadow: var(--shadow-float);
+}
+.brush-library header, .brush-library form, .brush-row, .brush-library .brush-pick {
+  display: flex; align-items: center; gap: 5px; min-width: 0;
+}
+.brush-library header { padding-left: 4px; }
+.brush-library header strong { font-weight: 600; font-size: 13px; }
+.brush-library header span { margin-right: auto; margin-left: 5px; color: var(--muted); font-size: 11px; }
+.brush-library .icon-button { width: 24px; height: 24px; flex: none; }
+.brush-library .icon-button svg { width: 13px; height: 13px; }
+.brush-library .brush-favorite[aria-pressed=true] { background: transparent; color: var(--accent-text); }
+.brush-library .brush-favorite[aria-pressed=true] svg { fill: currentColor; }
+.brush-list { max-height: 322px; overflow: hidden auto; overscroll-behavior: contain; min-height: 0; }
+.brush-list p { text-align: center; padding: 18px 0; color: var(--muted); }
+.brush-row { height: 46px; padding: 2px 4px; gap: 2px; border-radius: 7px; }
+.brush-row:hover, .brush-row:focus-within { background: var(--hover-fill); }
+.brush-row[data-current] { background: var(--accent-soft); }
+.brush-library .brush-pick {
+  flex: 1; height: 100%; padding: 0 3px; border: 0; background: none;
+  color: var(--text); text-align: left; gap: 11px;
+}
+.brush-swatch { width: 90px; height: 30px; border-radius: 5px; image-rendering: pixelated; background: #1b2728; }
+.brush-pick span { display: grid; min-width: 0; gap: 2px; }
+.brush-pick b, .brush-pick small { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.brush-pick b { font-size: 12px; font-weight: 500; }
+.brush-pick small { font-size: 10.5px; color: var(--muted); }
+.brush-library .brush-save, .brush-library .brush-confirm {
+  display: flex; align-items: center; justify-content: center; flex: none; gap: 5px;
+  padding: 0 9px; height: 28px; background: var(--accent-soft); border: 1px solid var(--accent-border);
+  border-radius: 7px; color: var(--accent-text); font-size: 12px;
+}
+.brush-library .brush-save:hover, .brush-library .brush-confirm:hover { background: var(--accent-soft-hover); }
+.brush-library .brush-remove { color: var(--danger); padding: 4px 6px; font-size: 11px; background: var(--danger-soft); }
+.brush-library form input { flex: 1; min-width: 0; height: 28px; padding: 0 7px; font-size: 12px; }

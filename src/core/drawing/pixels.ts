@@ -83,6 +83,7 @@ export class PixelEditor {
     this.output[offset + 2] = b;
     this.output[offset + 3] = a;
     this.touched.add(index % this.width, Math.floor(index / this.width));
+    return true;
   }
 
   finish(): PixelEdit {

@@ -30,13 +30,12 @@ import { replaceColor } from "./core/fx/colorAdjust";
 import { parseColor, unpackRgba } from "./core/palette/color";
 import type { BatchCelOperation, BatchCelScope } from "./core/selection/batchTransform";
 import type { SelectionStrokePlacement } from "./core/selection/modify";
-import { getLocale, t } from "./core/i18n";
+import { t } from "./core/i18n";
 import type { DefaultCanvas } from "./core/settings";
 import { MAX_CUSTOM_BRUSHES, MAX_SIDE } from "./core/types";
 import type { ExportProfile, ExportTarget, LiveLayerFx, PackingOptions, PixelDocument, Pixels, Point } from "./core/types";
 import { buildAtlasPreview } from "./core/atlasPreview";
 import { detectSheetGridRects, detectSmartSheetRects, sliceSheetToDocument } from "./core/sheetSlicer";
-import type { RecoverySnapshot } from "./core/bridge";
 
 type Buttons = { cancel: () => void };
 const anchorNames: readonly (readonly [string, string])[] = [
@@ -942,37 +941,6 @@ export function ConfirmDialog({ title, cancel, answer }: Buttons & { title: stri
       <button type="button" className="danger" onClick={() => answer(false)}>{label("放弃更改", "Discard changes")}</button>
       <button type="button" autoFocus className="primary" onClick={() => answer(true)}>{label("保存", "Save")}</button>
     </div>
-  </Dialog>;
-}
-
-export function RecoveryDialog({ snapshots, cancel, resolve }: Buttons & {
-  snapshots: RecoverySnapshot[]; resolve: (ids: string[], discard: boolean, versions: Record<string, number>) => void;
-}) {
-  const [selected, setSelected] = useState(() => new Set(snapshots.map(({ docId }) => docId)));
-  const [versions, setVersions] = useState<Record<string, number>>({});
-  const locale = getLocale();
-  const date = (time: number) => new Date(time).toLocaleString(locale);
-  return <Dialog title={label("恢复上次工作区", "Recover workspace")} close={cancel}>
-    <p className="confirm-message">{label("快照将作为未保存副本打开。丢弃会移除所选工程的全部恢复版本，不会删除原文件。",
-      "Snapshots open as unsaved copies. Discard removes all recovery versions for the selected projects. Original files are kept.")}</p>
-    <div className="recovery-list">{snapshots.map(({ docId, name, path, modifiedAtMs, previous }, index) =>
-      <div className="recovery-project" key={docId}>
-      <Check checked={selected.has(docId)} label={name || t("history.snapshot", { slot: index + 1 })}
-        change={(checked) => setSelected((previous) => {
-          const next = new Set(previous);
-          if (checked) next.add(docId); else next.delete(docId);
-          return next;
-        })} />
-      {previous?.length ? <VisualSelect size="xs" ariaLabel={label("恢复版本", "Recovery version")}
-        value={String(versions[docId] ?? 0)}
-        options={[{ value: "0", label: label("最新 · ", "Latest · ") + date(modifiedAtMs) },
-          ...previous.map(v => ({ value: String(v.version), label: label("较早 · ", "Earlier · ") + date(v.modifiedAtMs) }))]}
-        onChange={value => setVersions(old => ({ ...old, [docId]: Number(value) }))} />
-        : <small>{path ?? date(modifiedAtMs)}</small>}
-      </div>)}</div>
-    <div className="dialog-footer"><button type="button" onClick={cancel}>{label("稍后", "Later")}</button>
-      <button type="button" disabled={!selected.size} onClick={() => resolve([...selected], true, versions)}>{label("丢弃所选", "Discard selected")}</button>
-      <button type="button" autoFocus className="primary" disabled={!selected.size} onClick={() => resolve([...selected], false, versions)}>{label("恢复所选", "Recover selected")}</button></div>
   </Dialog>;
 }
 

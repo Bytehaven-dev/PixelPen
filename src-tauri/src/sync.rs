@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,8 @@ use crate::exporters::{clips, ExportOptions, PaletteMode, SheetExport};
 use crate::project_io::{copy_request_body, decode_project_packet, open_project, run_file};
 use crate::schema::{
     BatchSyncEntry, BatchSyncReport, BatchSyncStatus, ExportProfile, ExportTarget, LayerKind,
-    LayerSplit, Project, ProjectManifest, WorkspaceAssetKind, WorkspaceSyncStatus,
+    LayerSplit, Project, ProjectManifest, WorkspaceAssetKind, WorkspaceProfile,
+    WorkspaceSyncStatus,
 };
 
 static EXPORT_LOCK: Mutex<()> = Mutex::new(());
@@ -922,14 +923,47 @@ fn profile_fresh<P: AsRef<[u8]>>(
     path: &Path,
     source_time: SystemTime,
 ) -> bool {
-    expected_files(project, profile, path).is_ok_and(|files| {
-        !files.is_empty()
-            && files.iter().all(|path| {
-                fs::metadata(path).is_ok_and(|metadata| {
-                    metadata.is_file() && metadata.modified().is_ok_and(|time| time >= source_time)
-                })
+    expected_files(project, profile, path).is_ok_and(|files| files_fresh(&files, source_time))
+}
+
+fn files_fresh(files: &[PathBuf], source_time: SystemTime) -> bool {
+    !files.is_empty()
+        && files.iter().all(|path| {
+            fs::metadata(path).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.modified().is_ok_and(|time| time >= source_time)
             })
-    })
+        })
+}
+
+/// Preview output locations and freshness without writing files or returning entire sequences.
+pub(crate) fn workspace_profiles<P: AsRef<[u8]>>(
+    project: &Project<P>,
+    path: &Path,
+    modified_at: SystemTime,
+) -> Vec<WorkspaceProfile> {
+    project
+        .manifest
+        .export_profiles
+        .iter()
+        .map(|profile| {
+            let files = expected_files(project, profile, path).unwrap_or_default();
+            WorkspaceProfile {
+                id: profile.id.clone(),
+                name: profile.name.clone(),
+                target: profile.target,
+                auto_sync_on_save: profile.auto_sync_on_save,
+                fresh: files_fresh(&files, modified_at),
+                output_dir: resolve_directory(&profile.output_dir, Some(path))
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| profile.output_dir.clone()),
+                file_count: files.len(),
+                first_file: files
+                    .first()
+                    .and_then(|file| file.file_name())
+                    .map(|name| name.to_string_lossy().into_owned()),
+            }
+        })
+        .collect()
 }
 
 pub fn workspace_sync_status<P: AsRef<[u8]>>(
@@ -1064,19 +1098,70 @@ pub fn sync_workspace(
     changed_only: bool,
     all_profiles: bool,
 ) -> Result<BatchSyncReport, String> {
+    sync_workspace_jobs(root_dir, changed_only, all_profiles, None)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncChoice {
+    path: PathBuf,
+    modified_at_ms: u64,
+    profile_ids: HashSet<String>,
+}
+
+fn sync_workspace_jobs(
+    root_dir: &Path,
+    changed_only: bool,
+    all_profiles: bool,
+    choices: Option<Vec<SyncChoice>>,
+) -> Result<BatchSyncReport, String> {
     use BatchSyncStatus::{Failed, Skipped, Synced};
+    // Only a directory scan can supply input paths. An empty explicit list must never mean "all".
+    let mut selection = choices.map(|list| {
+        list.into_iter()
+            .map(|item| (item.path.clone(), item))
+            .collect::<BTreeMap<_, _>>()
+    });
     let mut entries = Vec::new();
     for asset in crate::workspace_scan::asset_paths(root_dir)? {
         if asset.kind != WorkspaceAssetKind::Pxp {
             continue;
         }
         let path = asset.path;
+        let choice = if let Some(selected) = &mut selection {
+            let Some(choice) = selected.remove(&path) else {
+                continue;
+            };
+            Some(choice)
+        } else {
+            None
+        };
         let mut entry = BatchSyncEntry {
             path: path.to_string_lossy().into_owned(),
             status: Skipped,
             files: Vec::new(),
             error: None,
         };
+        // A long-running job can outlive the original directory listing.
+        if choice.as_ref().is_some_and(|item| {
+            fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .map(|time| {
+                    time != asset.modified
+                        || time
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64
+                            != item.modified_at_ms
+                })
+                .unwrap_or(true)
+        }) {
+            entry.status = Failed;
+            entry.error =
+                Some("Project changed after scan. Refresh and review before syncing.".into());
+            entries.push(entry);
+            continue;
+        }
         let project = match open_project(&path) {
             Ok(project) => project,
             Err(error) => {
@@ -1090,7 +1175,10 @@ pub fn sync_workspace(
             .manifest
             .export_profiles
             .iter()
-            .filter(|profile| all_profiles || profile.auto_sync_on_save)
+            .filter(|profile| match &choice {
+                Some(item) => item.profile_ids.contains(&profile.id),
+                None => all_profiles || profile.auto_sync_on_save,
+            })
             .peekable();
         if selected.peek().is_some() {
             // Use the same ordered write lock as GUI single-project sync.
@@ -1117,6 +1205,18 @@ pub fn sync_workspace(
         }
         entries.push(entry);
     }
+    if let Some(missing) = selection {
+        for (path, _) in missing {
+            entries.push(BatchSyncEntry {
+                path: path.to_string_lossy().into_owned(),
+                status: Failed,
+                files: Vec::new(),
+                error: Some(
+                    "Project missing from this folder. Refresh and review before syncing.".into(),
+                ),
+            });
+        }
+    }
     Ok(BatchSyncReport { entries })
 }
 
@@ -1124,8 +1224,17 @@ pub fn sync_workspace(
 pub async fn batch_sync_workspace(
     root_dir: PathBuf,
     changed_only: bool,
+    choices: Option<Vec<SyncChoice>>,
 ) -> Result<BatchSyncReport, String> {
-    run_file(move || Ok(sync_workspace(&root_dir, changed_only, false)?)).await
+    run_file(move || {
+        Ok(sync_workspace_jobs(
+            &root_dir,
+            changed_only,
+            false,
+            choices,
+        )?)
+    })
+    .await
 }
 
 fn resolve_directory(value: &str, project_path: Option<&Path>) -> Result<PathBuf, String> {
@@ -1412,6 +1521,82 @@ mod tests {
         assert_eq!(result[1].files.len(), 1);
         let png = image::open(temp.path().join("assets/sprites/hero.png")).unwrap();
         assert_eq!((png.width(), png.height()), (48, 48));
+    }
+
+    #[test]
+    fn selected_workspace_sync_only_writes_reviewed_projects_and_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut doc = project();
+        let auto = profile("auto", ExportTarget::PngSheet);
+        let mut manual = profile("manual", ExportTarget::PngSheet);
+        manual.id = "manual".into();
+        manual.name = "Manual".into();
+        manual.auto_sync_on_save = false;
+        doc.manifest.export_profiles = vec![auto, manual];
+        let path = root.join("a.pxp");
+        crate::project_io::write_project(&path, &doc).unwrap();
+        doc.manifest.export_profiles[1].output_dir = "other".into();
+        crate::project_io::write_project(&root.join("b.pxp"), &doc).unwrap();
+        let asset = crate::workspace_scan::scan(root)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.name == "a.pxp")
+            .unwrap();
+        assert_eq!(asset.profiles.len(), 2);
+        assert_eq!(asset.profiles[0].first_file.as_deref(), Some("hero.png"));
+        assert!(!asset.profiles[1].auto_sync_on_save);
+        let choose = || SyncChoice {
+            path: path.clone(),
+            modified_at_ms: asset.modified_at_ms,
+            profile_ids: HashSet::from(["manual".into()]),
+        };
+        let sync = |choices| {
+            sync_workspace_jobs(root, true, false, Some(choices))
+                .unwrap()
+                .entries
+        };
+        assert!(sync(vec![]).is_empty());
+        let entries = sync(vec![choose(), choose()]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, BatchSyncStatus::Synced);
+        assert!(root.join("manual/hero.png").is_file());
+        assert!(!root.join("auto").exists());
+        assert!(!root.join("other").exists());
+        assert_eq!(sync(vec![choose()])[0].status, BatchSyncStatus::Skipped);
+        let updated = crate::workspace_scan::scan(root)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.name == "a.pxp")
+            .unwrap();
+        assert!(!updated.profiles[0].fresh && updated.profiles[1].fresh);
+    }
+
+    #[test]
+    fn selected_workspace_sync_rejects_changes_and_unscanned_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut doc = project();
+        doc.manifest.export_profiles = vec![profile("export", ExportTarget::PngSheet)];
+        let path = root.join("hero.pxp");
+        crate::project_io::write_project(&path, &doc).unwrap();
+        let choice = |path| SyncChoice {
+            path,
+            modified_at_ms: 0,
+            profile_ids: HashSet::from(["local".into()]),
+        };
+        let inputs = vec![
+            choice(path),
+            choice(root.join("missing.pxp")),
+            choice(root.join("../hidden.pxp")),
+        ];
+        let report = sync_workspace_jobs(root, false, true, Some(inputs)).unwrap();
+        assert_eq!(report.entries.len(), 3);
+        assert!(report
+            .entries
+            .iter()
+            .all(|entry| entry.status == BatchSyncStatus::Failed));
+        assert!(!root.join("export").exists());
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::{
         LayerKind, Project, WorkspaceAsset, WorkspaceAssetKind, WorkspaceSyncStatus,
         MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, TILE_INDEX_MASK,
     },
-    sync::workspace_sync_status,
+    sync::workspace_profiles,
 };
 
 const THUMB_SIDE: u32 = 32;
@@ -132,6 +132,7 @@ pub fn scan(root: &Path) -> Result<Vec<WorkspaceAsset>, String> {
                     .unwrap_or_default()
                     .as_millis() as u64,
                 sync_status: WorkspaceSyncStatus::Unconfigured,
+                profiles: Vec::new(),
                 width: None,
                 height: None,
                 frame_count: None,
@@ -167,7 +168,14 @@ fn summarize(asset: &AssetPath, summary: &mut WorkspaceAsset) -> FileResult<()> 
     summary.frame_count = Some(manifest.frames.len());
     summary.tag_count = Some(manifest.tags.len());
     if asset.kind == WorkspaceAssetKind::Pxp {
-        summary.sync_status = workspace_sync_status(&project, &asset.path, asset.modified);
+        summary.profiles = workspace_profiles(&project, &asset.path, asset.modified);
+        if !summary.profiles.is_empty() {
+            summary.sync_status = if summary.profiles.iter().all(|p| p.fresh) {
+                WorkspaceSyncStatus::Synced
+            } else {
+                WorkspaceSyncStatus::Stale
+            };
+        }
     }
     summary.thumbnail_png = Some(thumbnail(asset, || {
         if u64::from(manifest.width) * u64::from(manifest.height) <= 4 * 1024 * 1024

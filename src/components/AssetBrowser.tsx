@@ -1,0 +1,197 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { RefObject } from "react";
+import { Folder, FolderOpen, Image, LocateFixed, RefreshCw, Search, Star, Upload, X } from "lucide-react";
+import type { WorkspaceAsset, SyncChoice, BatchSyncReport } from "../core/bridge";
+import type { Locale } from "../core/settings";
+import { bookmarkKey, filterAssets, initialFilter, parentDirectory, pathKey, readStars } from "../core/projectAssets";
+import type { AssetFilter } from "../core/projectAssets";
+import { SyncReview } from "./SyncReview";
+import { VisualSelect } from "./ui/Controls";
+import "./assetBrowser.css";
+
+export type AssetBrowserProps = {
+  rootDir: string | null;
+  assets: readonly WorkspaceAsset[];
+  query: string;
+  activePath?: string | null;
+  dirtyPaths: string[];
+  activity: "idle" | "scanning" | "syncing";
+  message?: string;
+  error?: string;
+  onQueryChange: (query: string) => void;
+  onOpenDirectory: () => void;
+  onUseCurrentFolder: () => void;
+  onRefresh: () => void;
+  onSync: (choices: SyncChoice[], changedOnly: boolean) => Promise<BatchSyncReport | undefined>;
+  onOpenProject: (path: string) => void;
+  locale?: Locale;
+};
+
+function AssetThumbnail({ png }: { png: number[] }) {
+  const ref = useRef<HTMLImageElement>(null);
+  useEffect(() => {
+    const image = ref.current!;
+    const url = URL.createObjectURL(new Blob([Uint8Array.from(png)], { type: "image/png" }));
+    image.src = url;
+    return () => URL.revokeObjectURL(url);
+  }, [png]);
+  return <img ref={ref} width={34} height={34} alt="" loading="lazy" decoding="async" />;
+}
+
+const PAGE = 60;
+
+export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTMLInputElement | null> }) {
+  const { assets, dirtyPaths, query, search, rootDir, activePath, activity, locale = "zh-CN" } = props;
+  const english = locale === "en-US";
+  const t = (zh: string, en: string) => english ? en : zh;
+  const [filter, setFilter] = useState(initialFilter);
+  const [limit, setLimit] = useState(PAGE);
+  const [stars, setStars] = useState(() => {
+    try { return readStars(localStorage.getItem(bookmarkKey)); } catch { return new Set<string>(); }
+  });
+  const [starError, setStarError] = useState(false);
+  const [checked, setChecked] = useState(new Set<string>());
+  const [review, setReview] = useState<Set<string>>();
+  const list = useRef<HTMLUListElement>(null);
+  // Canvas redraws supply new tab arrays even when the list of unsaved projects hasn't changed.
+  const dirtyKey = dirtyPaths.map(pathKey).join("\0");
+  const dirty = useMemo(() => new Set(dirtyKey ? dirtyKey.split("\0") : []), [dirtyKey]);
+  const shown = useMemo(() => filterAssets(assets, query, filter, stars, dirty, locale),
+    [assets, query, filter, stars, dirty, locale]);
+  const eligible = useMemo(() => shown.filter((a) => a.kind === "pxp" && !a.error &&
+    a.profiles?.length && !dirty.has(pathKey(a.path))), [shown, dirty]);
+  const chosen = useMemo(() => eligible.filter((asset) => checked.has(asset.path)), [eligible, checked]);
+  const busy = activity !== "idle";
+  const status = activity === "syncing" ? t("正在同步工程…", "Syncing projects…")
+    : activity === "scanning" ? t("正在扫描目录…", "Scanning folder…") : props.message;
+  const stateLabels = {
+    synced: t("已同步", "Synced"), stale: t("待同步", "Pending"), unconfigured: t("无预设", "No profiles"),
+    error: t("读取失败", "Unreadable"), dirty: t("未保存", "Unsaved"),
+  };
+  const currentDir = parentDirectory(activePath);
+  function resetRange() {
+    setLimit(PAGE);
+    setChecked(new Set());
+    list.current?.scrollTo({ top: 0 });
+  }
+  function update(patch: Partial<AssetFilter>) {
+    setFilter((prev) => ({ ...prev, ...patch }));
+    resetRange();
+  }
+  function searchFor(value: string) {
+    props.onQueryChange(value);
+    resetRange();
+  }
+  function toggleStar(key: string) {
+    const next = new Set(stars);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    setStars(next);
+    try { localStorage.setItem(bookmarkKey, JSON.stringify([...next])); setStarError(false); }
+    catch { setStarError(true); }
+  }
+  const open = t("打开项目目录", "Open project folder");
+  const refresh = t("刷新项目资产", "Refresh project assets");
+  const onlyStars = t("只看收藏", "Favorites only");
+  const keyword = t("搜索文件、路径、预设或引擎", "Search files, paths, profiles or engines");
+
+  return <>
+    {status && <p className="pp-hub-state" role="status">{status}</p>}
+    {props.error && <p className="pp-hub-state pp-error" role="alert">{props.error}</p>}
+    {starError && <p className="pp-hub-state pp-error">{t("收藏暂时无法保存在本机。", "Could not save favorites locally.")}</p>}
+    {review ? <SyncReview assets={assets} paths={review} english={english} dirty={dirty} busy={busy}
+      onBack={() => setReview(undefined)} onSync={props.onSync} /> : <>
+      <div className="pp-hub-actions">
+        <button type="button" className="pp-button pp-hub-open-btn" disabled={busy} onClick={props.onOpenDirectory} aria-label={open}>
+          <FolderOpen size={14} />{t("打开目录", "Open folder")}</button>
+        <button type="button" className="pp-button pp-hub-open-btn" disabled={busy || !currentDir}
+          onClick={props.onUseCurrentFolder} data-tip={currentDir ?? t("先保存或打开一个工程", "Save or open a project first")}>
+          <LocateFixed size={14} />{t("当前工程目录", "Project folder")}</button>
+        <button type="button" className={"pp-icon" + (activity === "scanning" ? " is-spinning" : "")}
+          disabled={busy || !rootDir} onClick={props.onRefresh} data-tip={refresh} aria-label={refresh}><RefreshCw /></button>
+      </div>
+      {rootDir ? <>
+        <div className="pp-hub-path" data-tip={rootDir}><Folder size={12} /><span className="pp-ellipsis">{rootDir}</span></div>
+        <div className="pp-hub-search-wrap">
+          <Search size={13} />
+          <input ref={search} type="text" className="pp-hub-search" value={query} placeholder={keyword}
+            aria-label={keyword} onChange={(e) => searchFor(e.currentTarget.value)} />
+          {query && <button type="button" className="pp-hub-search-clear" aria-label={t("清空搜索", "Clear search")}
+            onClick={() => { searchFor(""); search.current?.focus(); }}><X size={12} /></button>}
+        </div>
+        <div className="asset-filters">
+          <VisualSelect size="xs" ariaLabel={t("资产类型", "File type")} value={filter.kind} onChange={(kind) => update({ kind })}
+            options={[{ value: "all", label: t("全部类型", "All types") }, { value: "pxp", label: "PXP" },
+              { value: "png", label: "PNG" }, { value: "aseprite", label: "Aseprite" }]} />
+          <VisualSelect size="xs" ariaLabel={t("同步状态", "Sync status")} value={filter.status} onChange={(status) => update({ status })}
+            options={[{ value: "all", label: t("全部状态", "Any status") }, ...Object.entries(stateLabels)
+              .map(([value, label]) => ({ value: value as AssetFilter["status"], label }))]} />
+          <VisualSelect size="xs" align="right" ariaLabel={t("资产排序", "Sort assets")} value={filter.order}
+            onChange={(order) => setFilter((prev) => ({ ...prev, order }))}
+            options={[{ value: "name", label: t("路径", "Path") }, { value: "modified", label: t("最新", "Recent") },
+              { value: "frames", label: t("帧数", "Frames") }]} />
+          <button type="button" className="pp-icon asset-star" aria-label={onlyStars} data-tip={onlyStars} aria-pressed={filter.starred}
+            onClick={() => update({ starred: !filter.starred })}><Star /></button>
+        </div>
+        <div className="asset-count">
+          <span>{t(`${shown.length} 项 · ${eligible.length} 个可同步工程`, `${shown.length} items · ${eligible.length} syncable`)}</span>
+          <button type="button" className="text-button" onClick={() => { update(initialFilter); props.onQueryChange(""); }}>{t("重置筛选", "Reset filters")}</button>
+        </div>
+        <ul className="pp-hub-list asset-rows" aria-label={t("资产列表", "Assets")} aria-busy={busy} ref={list}>
+          {shown.slice(0, limit).map((asset) => {
+            const key = pathKey(asset.path), starred = stars.has(key);
+            const state = asset.error ? "error" : dirty.has(key) ? "dirty" : asset.kind === "pxp" ? asset.syncStatus : null;
+            const selectable = !asset.error && !!asset.profiles?.length && state !== "dirty" && asset.kind === "pxp";
+            const starLabel = starred ? t("取消收藏", "Unstar") : t("收藏", "Star");
+            const folder = parentDirectory(asset.relativePath);
+            return <li key={asset.path} data-selected={selectable && checked.has(asset.path) || undefined}>
+              <input type="checkbox" disabled={busy || !selectable} checked={selectable && checked.has(asset.path)}
+                aria-label={t("选择 ", "Select ") + asset.relativePath} onChange={() => setChecked((old) => {
+                  const next = new Set(old);
+                  if (next.has(asset.path)) next.delete(asset.path); else next.add(asset.path);
+                  return next;
+                })} />
+              <button type="button" className="pp-asset" onClick={() => props.onOpenProject(asset.path)}
+                aria-current={activePath && pathKey(activePath) === key ? "true" : undefined}
+                data-tip={asset.error ? asset.relativePath + " · " + asset.error : asset.relativePath}>
+                <span className="pp-hub-thumb checker checker-slate" aria-hidden="true">
+                  {asset.thumbnailPng?.length ? <AssetThumbnail png={asset.thumbnailPng} /> : <Image size={14} />}
+                </span>
+                <span className="pp-asset-details">
+                  <span className="pp-ellipsis pp-asset-name">{asset.name}</span>
+                  {folder && <small className="pp-ellipsis">{folder}</small>}
+                  <span className="pp-asset-meta">
+                    {!!asset.width && <span>{asset.width}×{asset.height}</span>}
+                    {!!asset.frameCount && <span>{asset.frameCount}{t(" 帧", " fr")}</span>}
+                    {!!asset.tagCount && <span>{asset.tagCount}{t(" 标签", " tags")}</span>}
+                  </span>
+                </span>
+                {state && <span className="asset-state" data-state={state} data-tip={asset.error ?? stateLabels[state]}>{stateLabels[state]}</span>}
+              </button>
+              <button type="button" className="pp-icon asset-star" aria-label={starLabel + " " + asset.relativePath}
+                data-tip={starLabel} aria-pressed={starred} onClick={() => toggleStar(key)}><Star /></button>
+            </li>;
+          })}
+          {shown.length > limit && <li><button className="pp-button" type="button" onClick={() => setLimit(limit + PAGE)}>
+            {t("显示更多", "Show more")}</button></li>}
+          {!shown.length && !busy && <li className="asset-none">{assets.length ? t("没有匹配的资产", "No matching assets")
+            : t("目录中没有可用的 PXP、PNG 或 Aseprite 文件。", "No PXP, PNG or Aseprite files found.")}</li>}
+        </ul>
+        <div className="asset-footer">
+          <button type="button" className="pp-button" disabled={busy || !eligible.length}
+            onClick={() => setChecked(chosen.length === eligible.length ? new Set() : new Set(eligible.map((a) => a.path)))}>
+            {chosen.length && chosen.length === eligible.length ? t("取消全选", "Clear all") : t("全选可同步", "Select all")}</button>
+          <button type="button" className="primary" disabled={busy || !eligible.length} onClick={() =>
+            setReview(new Set((chosen.length ? chosen : eligible).map((a) => a.path)))}>
+            <Upload size={13} />{chosen.length ? t("预览所选", "Review selected") : t("预览同步", "Review sync")} ({chosen.length || eligible.length})
+          </button>
+        </div>
+      </> : <div className="pp-hub-empty">
+        <div className="pp-hub-empty-card">
+          <span className="pp-hub-empty-icon"><FolderOpen size={18} /></span>
+          <strong>{t("尚未选择项目目录", "Choose a project folder")}</strong>
+          <p>{t("浏览精灵、收藏常用资产，按导出预设批量同步到游戏项目。", "Browse sprites, star assets and sync export profiles to a game project.")}</p>
+        </div>
+      </div>}
+    </>}
+  </>;
+}

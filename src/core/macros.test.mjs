@@ -1,0 +1,83 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { actionGroups, createMacroDraft, installPack, macroFromDraft, parseActionPack, parseMacroFile,
+  previewAction, readMacroLibrary, saveAction, writesFiles } from "./macros.ts";
+
+const pack = parseActionPack(readFileSync(new URL("../../examples/sprite-tools.pxpack.json", import.meta.url), "utf8"));
+const blank = () => readMacroLibrary(null);
+const sync = { kind: "syncAllProfiles" };
+const trim = { kind: "autoTrim", margin: 2 };
+const action = { name: "Tidy", steps: [trim] };
+
+test("legacy macros load with a BOM, no name, or an empty draft", () => {
+  assert.deepEqual(parseMacroFile('\uFEFF{"name":"","steps":[]}'), { name: "", steps: [] });
+  assert.deepEqual(parseMacroFile(JSON.stringify(action)), action);
+  assert.throws(() => parseMacroFile("["), /JSON/);
+});
+
+test("drafts preserve repeated steps in execution order and skip disabled defaults", () => {
+  const [double] = pack.actions;
+  const draft = createMacroDraft(double);
+  assert.equal(new Set(draft.steps.map((row) => row.id)).size, draft.steps.length);
+  assert.deepEqual(macroFromDraft(draft), double);
+  assert.deepEqual(macroFromDraft({ ...draft, steps: draft.steps.slice(1) }).steps, double.steps.slice(1));
+  assert.equal(draft.steps.filter((row) => row.definition.kind === "outline").length, 2);
+});
+
+test("invalid steps and native parameter errors fail before loading a pack", () => {
+  for (const item of [{ kind: "runScript" }, { ...trim, margin: -1 }, { kind: "cleanup", maxIslandSize: 1.5 },
+    { ...pack.actions[0].steps[0], color: "#abcd" }, { ...pack.actions[0].steps[0], connectivity: 6 },
+    { kind: "generateNormals", bevel: 0 }, { kind: "generateNormals", bevel: 17 }]) {
+    assert.throws(() => parseActionPack(JSON.stringify({ ...pack, actions: [action, { name: "bad", steps: [trim, item] }] })), /第 2 个动作.*第 2 步/);
+  }
+  assert.deepEqual(parseMacroFile(JSON.stringify({ ...action, steps: [{ ...trim, extra: "ignored" }] })), action);
+});
+
+test("packs reject duplicate actions, unrecognized formats and excessive steps", () => {
+  for (const bad of [{ format: "other" }, { id: "../other" }, { actions: [] }, { actions: [action, action] },
+    { actions: [{ ...action, steps: Array(65).fill(trim) }] }, { actions: [{ name: " ", steps: [trim] }] }]) {
+    assert.throws(() => parseActionPack(JSON.stringify({ ...pack, ...bad })));
+  }
+});
+
+test("preview drops every export without mutating the runnable action", () => {
+  const steps = [sync, ...pack.actions[0].steps, sync, trim, sync];
+  const work = { name: "Preview", steps };
+  const preview = previewAction(work);
+  assert.deepEqual(preview.steps, [...pack.actions[0].steps, trim]);
+  assert.equal(writesFiles(work), true);
+  assert.equal(writesFiles(preview), false);
+  assert.deepEqual(previewAction({ name: "Sync", steps: [sync] }).steps, []);
+});
+
+test("disabling packs removes their commands, replacement keeps them disabled and leaves local copies alone", () => {
+  const shelf = installPack(saveAction(blank(), pack.actions[0], null, "en-US"), pack);
+  const commands = (library) => actionGroups(library, "en-US").filter((group) => group.key.startsWith("pack:"));
+  assert.deepEqual(commands(shelf)[0].actions, pack.actions);
+  const off = { ...shelf, packs: [{ ...shelf.packs[0], enabled: false }] };
+  const updated = installPack(off, { ...pack, version: "2", actions: [action] });
+  assert.equal(updated.packs.length, 1);
+  assert.deepEqual(commands(updated), []);
+  assert.deepEqual(updated.packs[0].actions, [action]);
+  assert.deepEqual(updated.saved, [pack.actions[0]]);
+  assert.deepEqual(readMacroLibrary(JSON.stringify(updated)), updated);
+});
+
+test("local save supports rename, rejects collisions and does not overwrite the previous version", () => {
+  const shelf = saveAction(blank(), action, null, "en-US");
+  assert.throws(() => saveAction(shelf, { ...action, name: " Tidy " }, null, "en-US"), /different/);
+  const updated = saveAction(shelf, { name: "Renamed", steps: [sync, trim] }, shelf.saved[0], "en-US");
+  assert.deepEqual(updated.saved, [{ name: "Renamed", steps: [sync, trim] }]);
+  assert.deepEqual(shelf.saved, [action]);
+});
+
+test("a malformed local entry does not hide valid actions or enable a broken pack", () => {
+  const library = readMacroLibrary(JSON.stringify({ saved: [null, action, action], packs: [{ enabled: true, name: "x" }, pack] }));
+  assert.deepEqual(library.saved, [action]);
+  assert.deepEqual(library.packs, [{ ...pack, enabled: false }]);
+  assert.deepEqual(readMacroLibrary("broken"), blank());
+  const templates = actionGroups(blank(), "zh-CN")[1].actions;
+  assert.equal(templates.length, 4);
+  for (const template of templates) assert.deepEqual(parseMacroFile(JSON.stringify(template)), template);
+});

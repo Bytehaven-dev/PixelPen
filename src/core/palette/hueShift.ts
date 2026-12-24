@@ -111,7 +111,7 @@ export function hslToRgb(h: number, s: number, l: number): [number, number, numb
  */
 export function generateHueShiftRamp(baseHex: string, options: HueShiftOptions): string[] {
   const count = Math.max(3, Math.min(11, Math.round(options.steps)));
-  const [r, g, b] = unpackRgba(parseColor(baseHex));
+  const [r, g, b, alpha] = unpackRgba(parseColor(baseHex));
   const [baseH, baseS, baseL] = rgbToHsl(r, g, b);
   const contrast = Math.max(0.12, Math.min(0.46, options.contrast));
   const satBoost = Math.max(-0.3, Math.min(0.4, options.saturationBoost));
@@ -128,7 +128,7 @@ export function generateHueShiftRamp(baseHex: string, options: HueShiftOptions):
   for (let i = 0; i < count; i++) {
     const t = center === 0 ? 0 : (i - center) / center; // -1 (deep shadow) .. 0 (base) .. +1 (highlight)
     if (Math.abs(t) < 1e-6) {
-      ramp.push(formatColor(packRgba(r, g, b, 255)));
+      ramp.push(formatColor(packRgba(r, g, b, alpha)));
       continue;
     }
     const mag = Math.abs(t);
@@ -145,7 +145,7 @@ export function generateHueShiftRamp(baseHex: string, options: HueShiftOptions):
       ? clamp01(baseS + satBoost * curved)
       : clamp01(baseS + satBoost * 0.45 * curved - 0.08 * Math.pow(mag, 2));
     const [nr, ng, nb] = hslToRgb(nextH, nextS, nextL);
-    ramp.push(formatColor(packRgba(nr, ng, nb, 255)));
+    ramp.push(formatColor(packRgba(nr, ng, nb, alpha)));
   }
   return ramp;
 }

@@ -39,10 +39,13 @@ It ships with the built-in sample project **Forest Courier** (`fox.pxp`, multi-l
     <td width="50%" valign="top">
       <h3>Pixel-First Drawing Engine</h3>
       <ul>
+        <li><b>Fill and Magic Wand</b> let you hold to preview, drag sideways for tolerance and release to apply. Include diagonal neighbors, bridge gaps in same-color horizontal or vertical strokes, or grow and shrink a region. Sample visible layers to color a separate layer.</li>
+        <li><b>Brush presets and freehand drawing</b> include seven built-in brushes, custom favorites, recent presets, per-tool memory, four stabilization levels, pen pressure curves and optional 1 px stroke cleanup.</li>
         <li><b>Complete Toolset</b>: Pencil (pixel-perfect &amp; pressure), Eraser, Custom Stamp Brushes (up to 16), Dither, Spray, Shade, Jumble, Flood Fill, Pixel Gradient, Line, Bézier Curve, Pixel Text, Shapes, Symmetry, and Isometric Grid.</li>
-        <li><b>Selection &amp; Transform</b>: Marquee, Lasso, Magic Wand, <b>RotSprite</b> pixel-preserving free transform, and batch transform across layers &amp; frames.</li>
+        <li><b>Selection and transforms</b> include rectangular and elliptical marquees, lasso, magic wand, moving outlines, drag-to-copy, canvas alignment, precise position and size controls, <b>RotSprite</b> rotation and batch transforms across layers and frames.</li>
         <li><b>Rich Layer Stack</b>: Raster, Group, Reference, and Tilemap layers with clipping masks, alpha lock, 12 blend modes (pixel-identical between TypeScript and Rust), and non-destructive Live Outline FX (Solid / SelOut).</li>
-        <li><b>Color &amp; Palettes</b>: Built-in presets, color harmony helpers, grayscale value check (<code>V</code>), multi-skin palette variants, and LUT palette-swap export.</li>
+        <li><b>Color picking</b> includes a 7×7 pixel loupe, sampling from visible layers or the active raster layer, optional alpha retention, RGB / HSV controls, the last 12 colors and saved favorites.</li>
+        <li><b>Ramps and palettes</b> let you pin a base color, generate hue shifts or blend foreground and background, then apply the ramp to shading, gradients or the palette. Also includes palette presets, grayscale value check (<code>V</code>), palette variants and LUT export.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -69,7 +72,13 @@ It ships with the built-in sample project **Forest Courier** (`fox.pxp`, multi-l
       <ul>
         <li><b>Engine Annotations</b>: Author per-frame pivots, 9-slice borders, hitboxes/hurtboxes, angled named sockets, and frame events visually over the canvas.</li>
         <li><b>Paper-Doll Rigs</b>: Turn layer groups into Slots, define equipment items and Outfit presets, and export cleanly with <code>bySlotItem</code> manifests.</li>
-        <li><b>Save-to-Sync</b>: Save reusable export profiles; enable auto-sync on save so every <code>Ctrl+S</code> updates your engine folders automatically, or trigger all profiles with <code>Ctrl+Shift+E</code>.</li>
+        <li><b>Sprite library</b> saves a selection, layer group or animation locally with <code>Ctrl+Shift+C</code>. Use <code>Ctrl+Shift+V</code> in another project to preview, drag and place the sprite on a new layer or open it as a separate project. Each frame keeps its offset and timing.</li>
+        <li><b>Restore points</b> let you save named local versions with <code>Ctrl+Alt+R</code>. Search by name, compare frames and open an independent copy. Points survive saves and restarts. Copies have automatic sync disabled by default.</li>
+        <li><b>Save multiple projects</b> with <code>Ctrl+Alt+S</code>. Changed files stay out of the batch until reviewed. Compare your work against the disk version, save a copy, reload or confirm an overwrite.</li>
+        <li><b>Quick navigation</b> opens with <code>Ctrl+P</code>. Search layers and groups, animation tags, markers, events or projects. Enter <code>#128</code> to jump to frame 128. Use <code>Ctrl+K</code> to switch to commands.</li>
+        <li><b>Action library</b> opens with <code>Ctrl+Shift+M</code>. Edit outlines, cleanup, auto-trim, normal maps and sync steps. Preview frames and run saved actions via <code>Ctrl+K</code>. Try the <a href="examples/sprite-tools.pxpack.json">sprite tools sample pack</a> or follow the <a href="docs/action-packs.md">pack format guide (Chinese)</a>.</li>
+        <li><b>Project assets and batch sync</b> are available with <code>Ctrl+Shift+B</code>. Filter by path, preset, engine or sync status, star assets, review outputs across projects and retry failed projects. By default only changed automatic profiles run. Manual profiles are optional.</li>
+        <li><b>Save-to-Sync</b> updates engine folders for profiles with auto-sync enabled when you press <code>Ctrl+S</code>. Press <code>Ctrl+Shift+E</code> to sync all profiles of the current project.</li>
       </ul>
     </td>
   </tr>
@@ -177,7 +186,8 @@ PixelPen.exe --cli import-aseprite .\hero.aseprite --out .\hero.pxp
 # 4. Validate assets against team rules (canvas size, atlas memory, palette, tags, hitboxes, sync freshness)
 PixelPen.exe --cli validate .\art --rules .\asset-rules.json
 
-# 5. Inspect project stats & memory or execute batch macros (outline, cleanup, auto-trim, normals, sync)
+# 5. Back up the target folder first. The CLI writes changes to PXP files and runs configured exports.
+# Inspect project stats & memory or execute batch macros (outline, cleanup, auto-trim, normals, sync)
 PixelPen.exe --cli inspect .\hero.pxp
 PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 ```
@@ -196,11 +206,18 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 | --- | --- | --- |
 | **Drawing** | Pencil / Eraser / Dither / Shade | `B` / `E` / `D` / `S` |
 | | Fill / Pixel Gradient / Eyedropper | `G` / `Shift+G` / `I` |
+| | Preview Fill or Magic Wand / Adjust tolerance / Cancel | Hold / Drag sideways / `Esc` |
 | | Line / Bézier Curve / Pixel Text | `L` / `Shift+L` / `Shift+T` |
 | | Rectangle / Ellipse (hold `Shift` to constrain) | `U` / `O` |
-| | Marquee / Lasso / Magic Wand / Pan / Game Annotations | `M` / `Q` / `W` / `H` / `J` |
-| | Brush size / Capture stamp / Swap colors / Temp pick | `[` `]` / `Ctrl+B` / `X` / `Alt+Click` |
+| | Rectangle or ellipse marquee / Lasso / Magic Wand / Pan / Game Annotations | `M` / `Q` / `W` / `H` / `J` |
+| | Temporary eraser / Adjust size or radius / Reset size | Hold `E` / `Alt+right drag` / Double-click the size or radius label |
+| | Brush size / Capture stamp / Swap colors | `[` `]` / `Ctrl+B` / `X` |
+| | Temporary picker / Pick foreground or background / Cancel sampling | Hold `Alt` / Drag and release the left or right button with the eyedropper / `Esc` |
+| | Recent and favorite colors | Click to use, `Shift+Click` to set the background, right-click to toggle a favorite |
 | **Selection & Edit** | Free transform / Commit or play / Cancel | `Ctrl+T` / `Enter` / `Esc` |
+| | Add / Subtract / Intersect | Hold `Shift` / `Alt` / `Shift+Alt` when selecting |
+| | Copy selected pixels / Nudge outline or floating pixels | `Ctrl+Drag` / Arrow keys move 1 px, hold `Shift` for 8 px |
+| | Lock axis / Scale proportionally / Skew / Suspend snapping | `Shift+Drag` / `Shift+Drag handle` / `Ctrl+Drag edge` / Hold `Alt` while dragging |
 | | Cut / Copy / Paste / Select all / Deselect / Invert | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` / `Ctrl+D` / `Ctrl+Shift+I` |
 | | Undo / Redo / Nudge 1px (`+Shift` 8px) | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` / `Arrows` |
 | **Layers & Timeline** | New layer / Rename layer / Merge down / Clipping mask | `Ctrl+Shift+N` / `F2` / `Ctrl+M` / `Ctrl+Alt+G` |
@@ -214,6 +231,11 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 | | Grayscale value check / Split view / Focus mode | `V` / `Shift+V` / `F4` |
 | | Rotate / Flip H / Flip V tile stamp | `R` / `F` / `Shift+F` |
 | **File & Sync** | New / Open / Save / Save as / Close tab | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+W` |
+| | Capture sprite / Sprite library | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
+| | Restore points | `Ctrl+Alt+R` |
+| | Save multiple projects / Next project / Previous project | `Ctrl+Alt+S` / `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| | Quick navigation / Cycle search filters | `Ctrl+P` / `Tab` or `Shift+Tab` |
+| | Action library | `Ctrl+Shift+M` |
 | | Command palette / Export / Sync all profiles / Project assets drawer | `Ctrl+K` / `Ctrl+E` / `Ctrl+Shift+E` / `Ctrl+Shift+B` |
 
 </details>
