@@ -8,6 +8,7 @@ import type { HSV } from "../core/drawing/color";
 import { formatColor, packRgba, parseColor, unpackRgba } from "../core/palette/color";
 import { generateHueShiftedRamp } from "../core/palette/harmony";
 import type { Locale } from "../core/settings";
+import { IconButton } from "../ui";
 import "./panels.css";
 
 export type ColorPickerTarget = "foreground" | "background";
@@ -128,7 +129,7 @@ export function InlineColorPicker({
     setInput(null);
   }
 
-  return <section className="pp-picker" aria-label={title} onKeyDown={(event) => {
+  return <section className={"inspector-card pp-picker" + (collapsed ? " is-collapsed" : "")} aria-label={title} onKeyDown={(event) => {
     if (event.key !== "Escape" || collapsed) return;
     event.preventDefault();
     event.stopPropagation();
@@ -136,21 +137,29 @@ export function InlineColorPicker({
     heading.current?.focus();
     onCollapsedChange(true);
   }}>
-    <div className="pp-picker-head">
-    <button ref={heading} type="button" className="pp-picker-heading" aria-expanded={!collapsed} aria-controls={pickerId}
-      onClick={() => onCollapsedChange(!collapsed)}>
-      <CollapseChevron open={!collapsed} size={14} />{title}
-    </button>
-    {!collapsed && <>
+    <header className="pp-picker-head">
+      <button ref={heading} type="button" className="section-toggle" aria-expanded={!collapsed} aria-controls={pickerId}
+        onClick={() => onCollapsedChange(!collapsed)}>
+        <CollapseChevron open={!collapsed} size={14} />{title}
+      </button>
       <SegmentedControl size="xs" ariaLabel={english ? "Color history" : "颜色列表"} value={view}
         options={[{ value: "recent", label: english ? "Recent" : "最近" }, { value: "favorites", label: english ? "Stars" : "收藏" }]}
-        onChange={(value) => setView(value)} />
-      <button type="button" className="pp-icon pp-star" aria-pressed={starred} aria-label={starLabel} data-tip={starLabel}
-        onClick={() => { favorite(color); if (!starred) setView("favorites"); }}><Star /></button>
-      <button type="button" className="pp-icon" aria-pressed={!!channels} aria-label={channelLabel} data-tip={channelLabel}
-        onClick={() => setChannels(channels ? null : "rgb")}><SlidersHorizontal /></button>
-    </>}
-    </div>
+        onChange={(value) => {
+          setView(value);
+          if (collapsed) onCollapsedChange(false);
+        }} />
+      <IconButton icon={Star} className="pp-star" title={starLabel} active={starred}
+        click={() => { favorite(color); if (!starred) setView("favorites"); }} />
+      <IconButton icon={SlidersHorizontal} title={channelLabel} active={!!channels}
+        click={() => {
+          if (collapsed) {
+            onCollapsedChange(false);
+            if (!channels) setChannels("rgb");
+            return;
+          }
+          setChannels(channels ? null : "rgb");
+        }} />
+    </header>
     <CollapsibleSection id={pickerId} open={!collapsed}>
       <div className="pp-picker-body">
         <div className="pp-picker-controls">

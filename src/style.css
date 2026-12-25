@@ -1282,18 +1282,25 @@ button.titlebar-version-pill.has-update:not(:disabled):hover {
   min-width: 0; padding: 8px 9px 9px; border: 1px solid var(--border-subtle); border-radius: 11px;
   background: var(--raised); box-shadow: var(--shadow-card);
 }
-.inspector-card header { display: flex; align-items: center; gap: 4px; min-height: 24px; margin-bottom: 6px; }
+.inspector-card header {
+  display: flex; align-items: center; gap: 3px; min-height: 24px; margin-bottom: 6px;
+  transition: margin-bottom var(--dur-ui) var(--ease-crisp);
+}
 .inspector-card.is-collapsed header { margin-bottom: 0; }
 .inspector-card h2 { display: flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; letter-spacing: -0.1px; white-space: nowrap; color: var(--text); }
 .inspector-card h2 svg { width: 14px; height: 14px; flex: none; color: var(--muted); }
 .inspector-card header .icon-button { width: 22px; height: 22px; }
 .inspector-card header .icon-button svg { width: 14px; height: 14px; }
 .section-toggle {
-  display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 0 6px 0 0;
-  border: 0; font-size: 12.5px; font-weight: 600; letter-spacing: -0.1px; color: var(--text);
+  display: inline-flex; align-items: center; justify-content: flex-start; gap: 6px;
+  flex: 1 1 auto; min-width: 0; min-height: 24px; padding: 0 4px 0 0;
+  border: 0; border-radius: 6px; font-size: 12.5px; font-weight: 600; letter-spacing: -0.1px;
+  color: var(--text); text-align: start; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: color var(--dur-fast) var(--ease-crisp);
 }
 .section-toggle:not(:disabled):hover,
 .section-toggle:not(:disabled):active { background: transparent; transform: none; }
+.section-toggle:not(:disabled):hover .pp-chevron { color: var(--text); }
 .section-toggle svg { width: 14px; height: 14px; flex: none; }
 .preview-index { color: var(--muted); font-size: 11px; }
 .live-preview {

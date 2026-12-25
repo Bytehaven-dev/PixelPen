@@ -28,6 +28,12 @@ const CHANGELOG_HEADING_RE = /^(#{1,6})\s+(?:[^\p{L}\p{N}]*\s*)?(?:changelog|更
 const DOWNLOADS_HEADING_RE = /^(#{1,6})\s+(?:[^\p{L}\p{N}]*\s*)?(?:downloads?|下载(?:说明)?)\b/iu;
 const ANY_HEADING_RE = /^(#{1,6})\s+/;
 
+export type ChangelogEntry = {
+  version: string;
+  title?: string;
+  body: string;
+};
+
 export type ChangelogBlock =
   | { kind: "heading"; text: string }
   | { kind: "bullet"; text: string }
@@ -37,6 +43,52 @@ export type InlineSpan =
   | { kind: "text"; text: string }
   | { kind: "strong"; text: string }
   | { kind: "code"; text: string };
+
+const VERSION_HEADING_RE = /^##\s+\[?v?([0-9]+(?:\.[0-9]+){1,3}(?:-[0-9A-Za-z.-]+)?)\]?(?:\s*[·\-–—:]\s*(.+))?$/i;
+
+/**
+ * Splits a CHANGELOG.md document into per-version entries (preserving file order).
+ */
+export function parseChangelogEntries(markdown: string): ChangelogEntry[] {
+  if (!markdown || !markdown.trim()) return [];
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const entries: ChangelogEntry[] = [];
+  const seen = new Set<string>();
+  let current: { version: string; title?: string; lines: string[] } | null = null;
+
+  const flush = () => {
+    if (!current) return;
+    const key = current.version.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      entries.push({
+        version: current.version,
+        ...(current.title ? { title: current.title } : {}),
+        body: current.lines.join("\n").trim(),
+      });
+    }
+    current = null;
+  };
+
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    const versionMatch = VERSION_HEADING_RE.exec(trimmed);
+    if (versionMatch) {
+      flush();
+      const title = versionMatch[2]?.trim();
+      current = { version: versionMatch[1], title: title || undefined, lines: [] };
+      continue;
+    }
+    const heading = ANY_HEADING_RE.exec(trimmed);
+    if (heading && heading[1].length <= 2) {
+      flush();
+      continue;
+    }
+    if (current) current.lines.push(raw);
+  }
+  flush();
+  return entries;
+}
 
 /**
  * Extracts only the Changelog section from release notes so in-app update dialogs

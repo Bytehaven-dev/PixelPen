@@ -479,7 +479,6 @@ function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueC
       <button type="button" className="section-toggle" aria-expanded={!collapsed} onClick={() => adjust({ hidePreview: !collapsed })}>
         <CollapseChevron open={!collapsed} size={14} />{label("实时预览", "Live preview")}
       </button>
-      <span className="spacer" />
       <IconButton
         icon={Wind}
         title={label("防滑步滚轴、实景衬底与 Tag 串联", "Scroll stage, game backdrop & tag queue")}
@@ -694,13 +693,13 @@ function PaletteCard(props: PanelProps & { openRamp: (button: HTMLButtonElement)
   return <section className={"inspector-card palette-card" + (props.layout.hidePalette ? " is-collapsed" : "")}>
     <header><button type="button" className="section-toggle" aria-expanded={!props.layout.hidePalette}
       onClick={() => props.adjust({ hidePalette: !props.layout.hidePalette })}>
-      <CollapseChevron open={!props.layout.hidePalette} size={14} />{label("调色板", "Palette")}</button><span className="spacer" />
+      <CollapseChevron open={!props.layout.hidePalette} size={14} />{label("调色板", "Palette")}</button>
       <IconButton icon={Sparkles} title={label("色阶工具", "Color ramps")} active={props.rampOpen}
         click={(e) => props.openRamp(e.currentTarget)} />
       <IconButton icon={Link2} title={label("联动改色", "Live recolor")} active={props.liveRecolor} click={() => props.setLiveRecolor(!props.liveRecolor)} />
       <IconButton icon={Plus} title={label("添加前景色到色板", "Add foreground to palette")} click={() => edit((doc) => appendUniqueColors(doc, [fg]))} />
       <IconButton icon={Ellipsis} title={label("调色板菜单", "Palette menu")} click={(event) => showMenu(event.currentTarget, menu())} /></header>
-    <div hidden={props.layout.hidePalette}>
+    <CollapsibleSection open={!props.layout.hidePalette}>
     <div className="palette-selectors">
       <VisualSelect size="xs" ariaLabel={label("调色板预设", "Palette preset")} value={preset?.id ?? ""}
         options={[
@@ -728,7 +727,7 @@ function PaletteCard(props: PanelProps & { openRamp: (button: HTMLButtonElement)
         <span style={{ backgroundColor: color }} />{base === normalizedSwatch(bg) && <i aria-hidden />}
       </button>;
     })}</div>
-    </div>
+    </CollapsibleSection>
     <input ref={source} type="file" hidden accept=".gpl,.hex,.pal,.png" onChange={(event) => {
       const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) void importPalette(file);
     }} />

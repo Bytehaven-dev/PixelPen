@@ -4,7 +4,6 @@
 .inspector .live-preview { height: var(--pp-preview-h, clamp(72px, 15vh, 142px)); }
 .inspector .preview-tools { min-width: 0; }
 .inspector .adjust-preview + .preview-tools { margin-top: 0; }
-.inspector .palette-card header { gap: 2px; }
 .inspector-colors { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .inspector-colors > * { flex: none; }
 .inspector .layers-card { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
@@ -68,10 +67,9 @@
   .shell .controls.is-horizontal:has(.move-count) { width: calc(100% - 16px); max-width: none; left: 8px; right: 8px; }
 }
 @container (max-width: 239px) {
-  .inspector .layers-card header .icon-button { width: 19px; }
+  .inspector .inspector-card header .icon-button { width: 19px; }
   .layers-card h2 svg, .layers-card .layer-pin { display: none; }
   .layers-card .layer-batch .icon-button { width: 19px; }
-  .inspector .palette-card header .icon-button { width: 19px; }
 }
 @media (max-height: 620px) {
   .inspector .live-card { max-height: max(42px, calc(100vh - 390px)); }
