@@ -720,7 +720,7 @@ export function CollapsibleSection({
   id?: string;
 }) {
   return (
-    <div id={id} className={`pp-collapse${open ? " is-open" : ""}${className ? " " + className : ""}`} aria-hidden={!open}>
+    <div id={id} className={`pp-collapse${open ? " is-open" : ""}${className ? " " + className : ""}`} aria-hidden={!open} inert={!open}>
       <div className="pp-collapse-inner">{children}</div>
     </div>
   );

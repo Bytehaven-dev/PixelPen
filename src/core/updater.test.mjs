@@ -7,6 +7,7 @@ import {
   friendlyUpdateError,
   INITIAL_DOWNLOAD_PROGRESS,
   parseChangelogBlocks,
+  parseChangelogEntries,
   parseInlineSpans,
   releaseTagUrl,
   shouldShowUpdateToast,
@@ -87,6 +88,31 @@ test("extractChangelogNotes keeps only the Changelog section and drops Downloads
   assert.equal(extracted, "- Added **macOS Apple Silicon** support\n- Fixed `latest.json` URLs");
   assert.equal(extractChangelogNotes("### 📦 Downloads\n- setup.exe"), "");
   assert.equal(extractChangelogNotes("- Standalone bullet"), "- Standalone bullet");
+});
+
+test("parseChangelogEntries splits CHANGELOG.md into deduplicated per-version entries", () => {
+  const md = [
+    "# PixelPen 更新日志",
+    "",
+    "## v1.5.0",
+    "",
+    "- 新增多帧素材库",
+    "",
+    "## [1.4.9] · 油漆桶与魔棒",
+    "- 支持实时预览",
+    "",
+    "## v1.4.9",
+    "- 重复版本应忽略",
+    "",
+    "## 附录",
+    "- 非版本段落应停止收集",
+  ].join("\r\n");
+
+  assert.deepEqual(parseChangelogEntries(md), [
+    { version: "1.5.0", body: "- 新增多帧素材库" },
+    { version: "1.4.9", title: "油漆桶与魔棒", body: "- 支持实时预览" },
+  ]);
+  assert.deepEqual(parseChangelogEntries(""), []);
 });
 
 test("parseChangelogBlocks and parseInlineSpans produce structured UI items", () => {

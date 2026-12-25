@@ -62,47 +62,14 @@
 .pp-ellipsis { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pp-error { color: var(--danger); }
 .pp-picker {
-  min-inline-size: 0;
   color: var(--text);
-  background: var(--raised);
-  border: 1px solid var(--border-subtle);
-  border-radius: 11px;
-  box-shadow: var(--shadow-card);
 }
-.pp-picker-head {
-  display: flex; align-items: center; min-width: 0; padding-inline-end: 6px; gap: 3px;
-}
-.pp-picker-head .pp-picker-heading { flex: 1; inline-size: auto; min-width: 0; white-space: nowrap; }
 .pp-picker-head .pp-seg { flex: none; }
-.pp-picker .pp-icon { border-radius: 5px; }
-.pp-picker .pp-icon[aria-pressed=true] { background: var(--accent-soft); color: var(--accent-text); }
-.pp-picker .pp-star[aria-pressed=true] svg { fill: currentColor; }
-.pp-picker-heading {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  inline-size: 100%;
-  min-block-size: 36px;
-  padding: 6px 9px;
-  border: 0;
-  border-radius: 10px;
-  color: var(--text);
-  font-size: 12.5px;
-  font-weight: 600;
-  letter-spacing: -0.1px;
-  text-align: start;
-  transition: background-color var(--dur-fast) var(--ease-crisp), color var(--dur-fast) var(--ease-crisp);
-}
-.pp-picker-heading:not(:disabled):active {
-  background: var(--active-fill);
-  transform: none;
-}
-.pp-picker-heading svg { inline-size: 14px; block-size: 14px; flex: none; }
+.pp-picker .pp-star[aria-pressed="true"] svg { fill: currentColor; }
 .pp-picker-body {
   display: grid;
   grid-template-rows: 63px; grid-auto-rows: auto;
   gap: 4px;
-  padding: 0 9px 9px;
 }
 .pp-picker-body[hidden] { display: none; }
 .pp-picker-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(94px, 1.25fr); gap: 7px; }
@@ -160,12 +127,14 @@
   min-block-size: 0;
   padding: 1px;
   border: 1px solid var(--rule);
-  border-radius: 3px;
+  border-radius: 4px;
   overflow: hidden;
   --tile: 8px;
+  transition: border-color var(--dur-fast) var(--ease-crisp), transform 90ms var(--ease-spring);
 }
-.pp-color-chip > span { border-radius: 1px; }
+.pp-color-chip > span { border-radius: 2px; }
 .pp-color-chip[aria-pressed="true"] { border-color: var(--accent); }
+.pp-color-chip:not(:disabled):active { transform: scale(0.94); }
 .pp-ramp, .pp-recent { display: grid; gap: 3px; }
 .pp-ramp { grid-template-columns: repeat(7, minmax(0, 1fr)) repeat(3, 21px); block-size: 19px; }
 .pp-recent {
@@ -178,20 +147,17 @@
 .pp-channels .pp-scrub { padding-inline: 3px; gap: 1px; border-radius: 5px; }
 .pp-channels .pp-scrub-label { font-size: 10px; }
 .pp-channels .pp-scrub-input { width: 0; min-width: 0; font-size: 11px; }
-@container (max-width: 230px) {
-  .pp-picker-head { gap: 1px; padding-inline-end: 2px; }
-  .pp-picker-head .pp-picker-heading { gap: 2px; padding-inline: 4px; }
+@container (max-width: 239px) {
   .pp-picker-head .pp-seg-btn { padding-inline: 4px; }
-  .pp-picker-head .pp-icon { inline-size: 20px; }
-  .pp-picker-body { padding-inline: 6px; }
   .pp-picker-controls { grid-template-columns: minmax(0, 1fr) 105px; }
   .pp-picker .pp-hex { padding-inline: 2px; }
   .pp-channels { grid-template-columns: 27px repeat(4, minmax(0, 1fr)); gap: 2px; }
   .pp-channels .pp-scrub { padding-inline: 2px; }
   .pp-channels .pp-scrub-input { font-size: 10px; }
 }
-.pp-ramp .pp-icon { inline-size: 21px; block-size: 19px; border: 1px solid var(--rule); }
-.pp-color-empty { min-inline-size: 0; border: 1px solid var(--rule); border-radius: 3px; background: var(--well); }
+.pp-ramp .pp-icon { inline-size: 21px; block-size: 19px; border: 1px solid var(--rule); border-radius: 4px; }
+.pp-ramp .pp-icon[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-text); }
+.pp-color-empty { min-inline-size: 0; border: 1px solid var(--rule); border-radius: 4px; background: var(--well); }
 
 .pp-panel-head { display: flex; justify-content: space-between; align-items: center; gap: 5px; min-inline-size: 0; }
 .pp-panel-head h2 { font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
@@ -765,15 +731,10 @@
   border-block-start: 1px solid var(--rule);
 }
 .pp-paper-doll {
-  min-inline-size: 0;
   min-block-size: 0;
-  background: var(--raised);
-  border: 1px solid var(--border-subtle);
-  border-radius: 11px;
-  box-shadow: var(--shadow-card);
 }
 .pp-motion { min-inline-size: 0; min-block-size: 0; background: var(--panel); }
-.pp-paper-body { display: grid; gap: 6px; padding: 0 9px 9px; }
+.pp-paper-body { display: grid; gap: 6px; }
 .pp-paper-body[hidden] { display: none; }
 .pp-muted { color: var(--muted); font-size: 11px; }
 .pp-slot-list { display: grid; gap: 3px; max-block-size: min(126px, 25dvh); overflow: hidden auto; }
@@ -804,38 +765,156 @@
 
 .pp-update-settings { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .pp-update-settings label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); }
+.dialog.pp-update-dialog {
+  inline-size: min(760px, calc(100dvw - 24px));
+}
+.dialog.pp-update-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  max-block-size: min(596px, calc(100dvh - 32px));
+  overflow: hidden;
+}
+.pp-update-dialog > .pp-panel-head,
+.pp-update-dialog > .pp-dialog-actions {
+  flex: none;
+}
 .pp-update-dialog .pp-dialog-actions button { display: inline-flex; align-items: center; gap: 5px; }
+.pp-update-layout {
+  display: grid;
+  grid-template-columns: minmax(210px, 240px) minmax(0, 1fr);
+  gap: 14px;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow: hidden;
+}
+.pp-update-main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-block-size: 0;
+  overflow: hidden;
+}
 .pp-update-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding: 5px 8px;
-  margin-block-end: 8px;
   background: var(--well);
   border: 1px solid var(--rule);
   border-radius: 5px;
   font-size: 12px;
   color: var(--muted);
+  flex: none;
 }
 .pp-update-meta strong { color: var(--text); font-family: var(--mono); }
 .pp-update-badge {
   padding: 1px 6px;
   border: 1px solid var(--rule);
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 10.5px;
+  line-height: 1.4;
   color: var(--text);
   background: var(--top);
+  flex: none;
 }
-.pp-update-body { display: grid; gap: 8px; min-block-size: 54px; }
-.pp-update-status { margin: 8px 0; font-size: 13px; color: var(--text); }
-.pp-update-version-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px; font-size: 13px; }
+.pp-update-badge.is-new {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+.pp-update-badge.is-current {
+  color: var(--muted);
+}
+.pp-update-body { display: grid; gap: 8px; flex: none; }
+.pp-update-status { margin: 2px 0; font-size: 12.5px; color: var(--text); }
+.pp-update-version-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px; font-size: 12.5px; }
+.pp-update-versions {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  margin-block-start: 2px;
+}
+.pp-update-section-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  flex: none;
+}
+.pp-update-version-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow: auto;
+  padding: 3px;
+  background: var(--well);
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+}
+.pp-update-version-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  inline-size: 100%;
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: start;
+  cursor: pointer;
+}
+.pp-update-version-item:hover {
+  background: var(--hover-fill);
+}
+.pp-update-version-item.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+.pp-update-version-item.is-active .pp-update-badge.is-current {
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+  background: transparent;
+}
+.pp-update-changelog {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-block-size: 0;
+  min-inline-size: 0;
+  overflow: hidden;
+}
+.pp-update-changelog-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  flex: none;
+}
+.pp-update-changelog-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-inline-size: 0;
+}
+.pp-update-changelog-title strong { font-size: 12.5px; color: var(--text); }
+.pp-update-changelog-date { margin-inline-start: auto; font-size: 11px; }
 .pp-update-notes {
   display: grid;
+  align-content: start;
   gap: 6px;
+  flex: 1 1 auto;
+  min-block-size: 160px;
   margin: 0;
   padding: 10px 12px;
-  max-block-size: min(210px, 38dvh);
   overflow: auto;
   overflow-wrap: anywhere;
   font-size: 12.5px;
@@ -853,7 +932,7 @@
   font: 11.5px var(--mono);
 }
 .pp-update-list { margin: 0; padding-inline-start: 18px; display: grid; gap: 4px; }
-.pp-update-subheading { margin: 2px 0 0; font-size: 12px; color: var(--muted); font-weight: 600; }
+.pp-update-subheading { margin: 4px 0 0; font-size: 12px; color: var(--muted); font-weight: 600; }
 .pp-update-paragraph, .pp-update-notes-empty { margin: 0; }
 .pp-update-notes-empty { color: var(--muted); }
 .pp-update-callout {
@@ -865,6 +944,22 @@
   border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--rule));
   border-radius: 5px;
 }
-.pp-update-progress { display: grid; gap: 6px; padding-block: 6px; font-size: 12px; }
+.pp-update-progress { display: grid; gap: 6px; padding-block: 4px; font-size: 12px; }
 .pp-progress-bar { inline-size: 100%; block-size: 8px; accent-color: var(--accent); }
-.pp-update-error { margin: 4px 0; font-size: 12px; overflow-wrap: anywhere; }
+.pp-update-error { margin: 2px 0; font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 680px) {
+  .pp-update-layout {
+    grid-template-columns: minmax(0, 1fr);
+    overflow: auto;
+  }
+  .pp-update-main,
+  .pp-update-changelog {
+    overflow: visible;
+  }
+  .pp-update-version-list {
+    max-block-size: 128px;
+  }
+  .pp-update-notes {
+    max-block-size: 260px;
+  }
+}

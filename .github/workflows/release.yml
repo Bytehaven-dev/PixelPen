@@ -413,7 +413,12 @@ jobs:
             const pubRes = await fetch(`https://api.github.com/repos/${repo}/releases/${releaseId}`, {
               method: "PATCH",
               headers: { ...headers, "Content-Type": "application/json" },
-              body: JSON.stringify({ draft: false, make_latest: "true" }),
+              body: JSON.stringify({
+                tag_name: process.env.APP_TAG,
+                name: `PixelPen ${process.env.APP_TAG}`,
+                draft: false,
+                make_latest: "true",
+              }),
             });
             if (!pubRes.ok) throw new Error(`Failed to publish release: ${pubRes.status} ${await pubRes.text()}`);
             const published = await pubRes.json();

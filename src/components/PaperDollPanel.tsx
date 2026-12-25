@@ -52,17 +52,19 @@ export function PaperDollPanel({
     onChange({ ...applyOutfitPreset(doc, currentPreset), action: "applyOutfit" });
   }
 
-  return <section className="pp-paper-doll" aria-label={title} onKeyDown={(event) => {
+  return <section className={"inspector-card pp-paper-doll" + (collapsed ? " is-collapsed" : "")} aria-label={title} onKeyDown={(event) => {
     if (event.key !== "Escape" || collapsed) return;
     event.preventDefault();
     event.stopPropagation();
     heading.current?.focus();
     onCollapsedChange(true);
   }}>
-    <button ref={heading} type="button" className="pp-picker-heading" aria-expanded={!collapsed} aria-controls={id}
-      onClick={() => onCollapsedChange(!collapsed)}>
-      <CollapseChevron open={!collapsed} size={14} />{title}
-    </button>
+    <header>
+      <button ref={heading} type="button" className="section-toggle" aria-expanded={!collapsed} aria-controls={id}
+        onClick={() => onCollapsedChange(!collapsed)}>
+        <CollapseChevron open={!collapsed} size={14} />{title}
+      </button>
+    </header>
     <CollapsibleSection id={id} open={!collapsed}>
       <div className="pp-paper-body">
       {!slots.length && <p className="pp-muted">{english ? "No equipment slots in this project" : "当前工程没有装备槽"}</p>}
