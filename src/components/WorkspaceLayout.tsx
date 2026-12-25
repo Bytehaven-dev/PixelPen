@@ -16,7 +16,7 @@ function clampSize(key: keyof typeof limits, value: number) {
   return Math.round(Math.max(min, Math.min(value, max)));
 }
 function defaults(): Layout {
-  return { width: 0, timeline: window.innerHeight < 690 ? 143 : 171, layers: 256, preview: 0,
+  return { width: 0, timeline: window.innerHeight < 690 ? 143 : 171, layers: 206, preview: 0,
     hidePreview: window.innerHeight < 650, hidePicker: false, hidePalette: false, pinned: true, maximize: false };
 }
 function loadLayout() {

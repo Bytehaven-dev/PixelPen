@@ -6,15 +6,13 @@
   overflow: hidden;
   font-size: 12px;
 }
-.pp-macro .pp-panel-head { flex: none; margin-block-end: 10px; }
-.pp-macro .pp-panel-head h2,
+.pp-macro .pp-panel-head { flex: none; }
 .macro-tools, .macro-name, .macro-search, .macro-step-row, .macro-subhead, .macro-group-title,
 .macro-color, .macro-frame, .macro-confirm-line, .macro-footer, .macro-footer .primary {
   display: flex;
   align-items: center;
   gap: 7px;
 }
-.pp-macro .pp-panel-head h2 svg { color: var(--accent-text); }
 .macro-layout {
   flex: 1;
   min-height: 0;
@@ -27,14 +25,15 @@
 .macro-editor { padding-left: 15px; }
 .macro-search {
   flex: none;
-  padding: 0 8px;
+  padding: 0 9px;
   height: 30px;
   background: var(--well);
   color: var(--muted);
   border: 1px solid var(--border-control);
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
+  transition: border-color var(--dur-fast) var(--ease-crisp), box-shadow var(--dur-fast) ease;
 }
-.macro-search:focus-within { border-color: var(--accent); }
+.macro-search:focus-within { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-soft-hover); }
 .pp-macro .macro-search input { flex: 1; min-width: 0; border: 0; padding: 0; box-shadow: none; background: none; font-size: 12px; }
 .macro-groups { flex: 1; overflow: hidden auto; padding-top: 4px; }
 .macro-group { margin: 10px 0 14px; }
@@ -51,7 +50,7 @@
   gap: 6px;
   margin: 1px 0;
   font-size: 12px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   text-align: left;
 }
 .macro-item span { flex: 1; }
@@ -72,7 +71,7 @@
 .macro-step-row > small, .macro-pack-summary b, .macro-item svg { color: var(--warning); }
 .macro-step-tools { display: flex; gap: 1px; }
 .macro-outline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 0 1px 38px; }
-.pp-macro .macro-outline select { width: auto; height: 25px; padding: 0 4px; font-size: 11.5px; }
+.pp-macro .macro-outline .pp-select { flex: none; }
 .macro-color { font: 11px var(--mono); gap: 5px; }
 .pp-macro .macro-color input { width: 22px; min-width: 0; height: 22px; padding: 0; border-radius: 5px; }
 .macro-color input::-webkit-color-swatch-wrapper { padding: 0; }
@@ -101,7 +100,7 @@
 .macro-preview .checker canvas { width: 100%; height: 100%; object-fit: contain; min-width: 0; min-height: 0; image-rendering: pixelated; }
 .macro-preview figcaption { text-align: center; margin-top: 4px; font-size: 11px; }
 .macro-frame { gap: 2px; font: 11px var(--mono); }
-.macro-footer { flex: none; padding-top: 10px; margin-top: 10px; border-top: 1px solid var(--rule); }
+.macro-footer { flex: none; margin-top: 10px; }
 .macro-status, .macro-confirm-line span { flex: 1; min-width: 0; overflow: auto; overflow-wrap: anywhere; max-height: 72px; color: var(--muted); font-size: 11.5px; }
 .macro-status[data-error="true"] { color: var(--danger); }
 .macro-confirm { width: 100%; }

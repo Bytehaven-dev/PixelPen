@@ -3502,6 +3502,7 @@ export function App() {
                 symmetry={editor.symmetry} onSymmetry={(symmetry) => patchEditor({ symmetry })}
                 guides={editor.guides} onGuides={(guides) => patchEditor({ guides })}
                 rightClickAction={resolveRightClickAction(settings.rightClickAction)}
+                controlBarDock={resolveControlBarPosition(settings.controlBarPosition)}
                 frameDiff={frameDiffData?.overlay ?? null}
                 tile={editor.tile} frameCache={frameCache} onion={editor.onionEnabled !== onionHeld ? editor.onion : null}
                 playing={playing} selection={selection} floating={floating} onPause={() => setPlaying(false)}
@@ -3633,7 +3634,7 @@ export function App() {
             onAutoSyncChange: (id, enabled) => editDocument((doc) => ({ ...doc, exportProfiles: doc.exportProfiles.map((profile) =>
               profile.id === id ? { ...profile, autoSyncOnSave: enabled } : profile) })),
           }}
-          tile={<><div className="grid-shape"><span>{label("网格形态", "Grid shape")}</span>
+          tile={<><section className="inspector-card"><div className="grid-shape"><h2><Grid3X3 aria-hidden="true" />{label("网格形态", "Grid shape")}</h2>
             <SegmentedControl size="xs" ariaLabel={label("网格形态", "Grid shape")} value={doc.tileConfig.gridKind ?? "orthogonal"}
               options={[
                 { value: "orthogonal", label: label("正交", "Ortho") },
@@ -3646,7 +3647,7 @@ export function App() {
                   gridW: iso && !doc.tileConfig.gridKind && doc.tileConfig.gridW === 16 ? 32 : doc.tileConfig.gridW } }),
                 tabId, label("网格形态", "Grid shape"));
               }} />
-          </div>
+          </div></section>
           <LazyTiles width={doc.width} height={doc.height} pixels={rendered.diffuse} tileConfig={doc.tileConfig}
             view={editor.tile} onViewChange={(tile) => patchEditor({ tile })}
             onTileConfigChange={(tileConfig) => editDocument((doc) => ({ ...doc, tileConfig }), tabId, label("瓦片网格设置", "Tile grid settings"))}

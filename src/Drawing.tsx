@@ -55,7 +55,7 @@ import { formatColor, packRgba, parseColor, unpackRgba } from "./core/palette/co
 import type { OnionSettings } from "./core/timeline/onion";
 import type { Color, FrameId, LayerId, MaterialChannel, PixelDocument, Pixels, Point, Rect, SelectionMask } from "./core/types";
 import type { Viewport } from "./core/workspace";
-import type { RightClickAction, ThemeChecker } from "./core/settings";
+import type { ControlBarPosition, RightClickAction, ThemeChecker } from "./core/settings";
 import { marquee, moveOutline, resizeBounds, selectionDelta, selectionMode } from "./core/selection/workflow";
 import type { SelectionOptions } from "./core/selection/workflow";
 import { isSelectionTool } from "./shortcuts";
@@ -117,6 +117,7 @@ type Props = {
   guides?: GuidesState;
   onGuides?: (next: GuidesState) => void;
   rightClickAction?: RightClickAction; picker: PickerOptions;
+  controlBarDock?: ControlBarPosition;
   frameDiff?: Pixels | null;
 };
 
@@ -269,12 +270,21 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   const [dragging, setDragging] = useState(false);
   const [polyline, setPolyline] = useState<Point[]>([]);
   const polygon = useRef<{ points: Point[]; previous: SelectionMask; mode: SelectionMode } | null>(null);
-  const gap = clamp(Math.round(Math.min(size.w - LEFT, size.h - TOP) * 0.11), 22, 64);
-  const limit = Math.min((size.w - LEFT - gap) / width, (size.h - TOP - gap) / height);
+  const dock = props.controlBarDock;
+  const safeTop = dock === "top" ? 56 : 0;
+  const safeBottom = dock === "bottom" ? 56 : 0;
+  const safeLeft = dock === "left" ? 168 : 0;
+  const safeRight = dock === "right" ? 168 : 0;
+  const availW = Math.max(40, size.w - LEFT - safeLeft - safeRight);
+  const availH = Math.max(40, size.h - TOP - safeTop - safeBottom);
+  const gap = clamp(Math.round(Math.min(availW, availH) * 0.11), 22, 64);
+  const limit = Math.min((availW - gap) / width, (availH - gap) / height);
   const zoom = viewport.zoom ?? (SCALES.filter((ratio) => ratio <= limit).at(-1) ?? SCALES[0]);
   const boardW = width * zoom, boardH = height * zoom;
-  const boardX = LEFT + Math.round((size.w - LEFT - boardW) / 2 + viewport.pan.x);
-  const boardY = TOP + Math.round((size.h - TOP - boardH) / 2 + viewport.pan.y);
+  const originX = LEFT + safeLeft + (availW - boardW) / 2;
+  const originY = TOP + safeTop + (availH - boardH) / 2;
+  const boardX = Math.round(originX + viewport.pan.x);
+  const boardY = Math.round(originY + viewport.pan.y);
   const materialEditing = Boolean(props.target?.channel);
   const lighting = Boolean(props.pbr?.previewLighting);
   const pixels = lighting ? props.lit ?? props.pixels : materialEditing ? props.material : props.pixels;
@@ -332,9 +342,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
 
   useLayoutEffect(() => { props.onZoom(zoom); }, [zoom, props.onZoom]);
 
-  function setZoom(ratio: number, anchor = { x: (size.w + LEFT) / 2, y: (size.h + TOP) / 2 }) {
-    const baseX = LEFT + (size.w - LEFT - width * ratio) / 2;
-    const baseY = TOP + (size.h - TOP - height * ratio) / 2;
+  function setZoom(ratio: number, anchor = { x: LEFT + safeLeft + availW / 2, y: TOP + safeTop + availH / 2 }) {
+    const baseX = LEFT + safeLeft + (availW - width * ratio) / 2;
+    const baseY = TOP + safeTop + (availH - height * ratio) / 2;
     props.onViewport({ zoom: ratio, pan: { x: anchor.x - (anchor.x - boardX) / zoom * ratio - baseX,
       y: anchor.y - (anchor.y - boardY) / zoom * ratio - baseY } });
   }

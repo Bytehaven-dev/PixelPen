@@ -245,7 +245,7 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
   }
 
   return <section className="inspector-card">
-    <header><h2>{uiLabel("瓦片集", "Tilesets")}</h2></header>
+    <header><h2><Grid2X2 aria-hidden="true" />{uiLabel("瓦片集", "Tilesets")}</h2></header>
     <div style={rows}>
       <div style={row}>
         <div style={{ flex: 1, minWidth: 0, display: "grid" }}>
