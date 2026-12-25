@@ -1002,6 +1002,25 @@ export function Inspector(props: PanelProps) {
   const openRamp = (button: HTMLButtonElement) => setRampTrigger((current) => current === button ? null : button);
   const rampAnchor = pickerTarget === "foreground" ? foregroundRamp : backgroundRamp;
   const [dollCollapsed, setDollCollapsed] = useState(false);
+  const colorsRef = useRef<HTMLDivElement>(null);
+  const [colorsMore, setColorsMore] = useState(false);
+  useEffect(() => {
+    const el = colorsRef.current;
+    if (!el || tab !== "paint") { setColorsMore(false); return; }
+    const check = () => setColorsMore(el.scrollHeight - el.scrollTop - el.clientHeight > 2);
+    const ro = new ResizeObserver(check);
+    const observeChildren = () => {
+      ro.disconnect();
+      ro.observe(el);
+      for (const child of el.children) ro.observe(child);
+      check();
+    };
+    const mo = new MutationObserver(observeChildren);
+    mo.observe(el, { childList: true });
+    observeChildren();
+    el.addEventListener("scroll", check, { passive: true });
+    return () => { mo.disconnect(); ro.disconnect(); el.removeEventListener("scroll", check); };
+  }, [tab, pinned, maximized, layout.hidePicker, layout.hidePalette, props.paintReady, doc.palette.length]);
   const tabs = [
     { value: "paint" as const, label: t("inspector.drawing"), icon: <Paintbrush size={12} /> },
     { value: "engine" as const, label: t("inspector.engine"), icon: <Gamepad2 size={12} /> },
@@ -1015,7 +1034,7 @@ export function Inspector(props: PanelProps) {
     <div className={"inspector-content" + (tab === "paint" && pinned ? " layers-pinned" : "")} role="tabpanel" id="inspector-panel">
       <div key={tab} className="inspector-pane">
       {tab === "paint" && <>
-        <div className="inspector-colors">
+        <div ref={colorsRef} className="inspector-colors" data-scroll-more={colorsMore || undefined}>
         {props.paintReady && <Suspense fallback={null}><LazyInlineColorPicker foreground={props.fg} background={props.bg} target={pickerTarget}
           collapsed={layout.hidePicker} recentColors={props.recentColors} onCollapsedChange={(hidePicker) => adjust({ hidePicker })} onTargetChange={setPickerTarget}
           anchor={rampAnchor} openRamp={openRamp}

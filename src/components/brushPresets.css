@@ -55,7 +55,7 @@
   flex: 1; height: 100%; padding: 0 3px; border: 0; background: none;
   color: var(--text); text-align: left; gap: 11px;
 }
-.brush-swatch { width: 90px; height: 30px; border-radius: 5px; image-rendering: pixelated; background: #1b2728; }
+.brush-swatch { width: 90px; height: 30px; border-radius: 5px; border: 1px solid var(--border-subtle); image-rendering: pixelated; background: #1b2728; }
 .brush-pick span { display: grid; min-width: 0; gap: 2px; }
 .brush-pick b, .brush-pick small { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
 .brush-pick b { font-size: 12px; font-weight: 500; }

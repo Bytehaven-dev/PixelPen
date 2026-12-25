@@ -2,7 +2,7 @@ import { ChevronDown, ChevronUp, CopyPlus, Trash2 } from "lucide-react";
 import type { MacroStep } from "../core/bridge";
 import { MAX_MACRO_STEPS } from "../core/macros";
 import type { MacroDraft, MacroDraftStep } from "../core/macros";
-import { ScrubNumber, ToggleSwitch } from "./ui/Controls";
+import { ScrubNumber, ToggleSwitch, VisualSelect } from "./ui/Controls";
 
 type Translate = (zh: string, en: string) => string;
 
@@ -11,27 +11,35 @@ function Parameters({ step, update, t }: { step: MacroStep; update: (step: Macro
     case "outline": {
       const hex = step.color.replace(/^#/, "");
       return <div className="macro-outline">
-        <select aria-label={t("描边模式", "Outline mode")} value={step.mode}
-          onChange={(event) => update({ ...step, mode: event.target.value === "solid" ? "solid" : "selOut" })}>
-          <option value="selOut">{t("自适应", "Sel-out")}</option><option value="solid">{t("纯色", "Solid")}</option>
-        </select>
+        <VisualSelect size="xs" ariaLabel={t("描边模式", "Outline mode")} value={step.mode}
+          options={[
+            { value: "selOut", label: t("自适应", "Sel-out") },
+            { value: "solid", label: t("纯色", "Solid") },
+          ]}
+          onChange={(mode) => update({ ...step, mode })} />
         {step.mode === "solid" && <label className="macro-color">
           <input type="color" aria-label={t("描边颜色", "Outline color")} value={"#" + hex.slice(0, 6)}
             onChange={(event) => update({ ...step, color: event.target.value + hex.slice(6) })} />
           {"#" + hex.toUpperCase()}
         </label>}
-        <select aria-label={t("描边厚度", "Thickness")} value={step.thickness}
-          onChange={(event) => update({ ...step, thickness: event.target.value === "1" ? 1 : 2 })}>
-          <option value={1}>1 px</option><option value={2}>2 px</option>
-        </select>
-        <select aria-label={t("描边位置", "Position")} value={step.inner ? "in" : "out"}
-          onChange={(event) => update({ ...step, inner: event.target.value === "in" })}>
-          <option value="out">{t("外侧", "Outer")}</option><option value="in">{t("内侧", "Inner")}</option>
-        </select>
-        <select aria-label={t("邻域", "Connectivity")} value={step.connectivity}
-          onChange={(event) => update({ ...step, connectivity: event.target.value === "4" ? 4 : 8 })}>
-          <option value={4}>{t("4 邻域", "4-way")}</option><option value={8}>{t("8 邻域", "8-way")}</option>
-        </select>
+        <VisualSelect size="xs" ariaLabel={t("描边厚度", "Thickness")} value={String(step.thickness)}
+          options={[
+            { value: "1", label: "1 px" },
+            { value: "2", label: "2 px" },
+          ]}
+          onChange={(val) => update({ ...step, thickness: val === "1" ? 1 : 2 })} />
+        <VisualSelect size="xs" ariaLabel={t("描边位置", "Position")} value={step.inner ? "in" : "out"}
+          options={[
+            { value: "out", label: t("外侧", "Outer") },
+            { value: "in", label: t("内侧", "Inner") },
+          ]}
+          onChange={(val) => update({ ...step, inner: val === "in" })} />
+        <VisualSelect size="xs" ariaLabel={t("邻域", "Connectivity")} value={String(step.connectivity)}
+          options={[
+            { value: "4", label: t("4 邻域", "4-way") },
+            { value: "8", label: t("8 邻域", "8-way") },
+          ]}
+          onChange={(val) => update({ ...step, connectivity: val === "4" ? 4 : 8 })} />
       </div>;
     }
     case "cleanup": return <ScrubNumber compact label={t("像素数 ≤", "Pixels ≤")} min={0} max={0xffffffff}

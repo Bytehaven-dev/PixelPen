@@ -10,7 +10,7 @@
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(220px, 39%) minmax(0, 1fr);
-  border-block: 1px solid var(--rule);
+  border-block-start: 1px solid var(--rule);
 }
 .save-browser, .save-detail {
   display: flex;
@@ -22,7 +22,7 @@
 }
 .save-browser { border-right: 1px solid var(--rule); padding-right: 12px; }
 .save-detail { padding-left: 16px; overflow-y: auto; }
-.save-title, .save-row, .save-pick, .save-versions, .save-frames, .save-tools, .save-footer {
+.save-title, .save-row, .save-pick, .save-versions, .save-frames, .save-tools {
   display: flex; align-items: center; gap: 7px;
 }
 .save-title { flex: none; justify-content: space-between; min-height: 26px; }
@@ -32,10 +32,9 @@
 }
 .save-manager .pp-button, .save-manager .primary { font-size: 12px; white-space: nowrap; }
 .save-rows { flex: 1; overflow-y: auto; overscroll-behavior: contain; }
-.save-row { min-height: 58px; padding: 3px 6px 3px 10px; border: 1px solid transparent; border-radius: 9px; margin-bottom: 3px; }
+.save-row { min-height: 58px; padding: 3px 6px 3px 10px; border: 1px solid transparent; border-radius: var(--radius-sm); margin-bottom: 3px; }
 .save-row:hover { background: var(--hover-fill); }
 .save-row[data-active="true"] { border-color: var(--accent-border); background: var(--accent-soft); }
-.save-row input[type="checkbox"] { flex: none; width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
 .save-row .save-pick { flex: 1; min-width: 0; background: none; border: none; text-align: left; padding: 3px; gap: 9px; }
 .save-row .save-pick:hover { background: none; }
 .save-pick .checker { flex: none; width: 38px; height: 38px; overflow: hidden; border-radius: 6px; }
@@ -59,7 +58,7 @@
 .save-tools { margin-top: auto; justify-content: flex-end; flex-wrap: wrap; }
 .save-confirm { margin-top: auto; }
 .save-confirm .save-tools { margin-top: 6px; }
-.save-footer { padding-top: 12px; }
+.save-footer { flex: none; }
 .save-footer span { font-size: 11.5px; color: var(--muted); margin-right: auto; }
 @media (max-height: 470px) {
   .save-layout { min-height: 300px; }

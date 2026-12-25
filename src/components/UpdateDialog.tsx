@@ -175,7 +175,7 @@ export function UpdateDialog({
       if (!locked) onClose();
     }}>
     <div className="pp-panel-head">
-      <h2 id={id + "-title"}>{t("update.title")}</h2>
+      <h2 id={id + "-title"}><RefreshCw size={16} aria-hidden="true" />{t("update.title")}</h2>
       <button type="button" className="pp-icon" aria-label={t("common.close")} title={t("common.close")}
         disabled={locked} onClick={onClose}>
         <X aria-hidden="true" />

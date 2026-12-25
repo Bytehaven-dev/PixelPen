@@ -7,21 +7,19 @@
 }
 .dialog.restore-session[open] { block-size: min(538px, calc(100dvh - 24px)); }
 .restore-center :is(.primary,.pp-button,.danger) { font-size: 12px; white-space: nowrap; }
-.restore-center :is(input[type=checkbox],input[type=range]) { accent-color: var(--accent); margin: 0; }
-.restore-center input[type=checkbox] { flex: none; width: 15px; height: 15px; }
 .restore-center input:not([type=checkbox],[type=range]) {
-  padding: 5px 9px; border: 1px solid var(--border-control); border-radius: 7px; height: 29px;
+  padding: 5px 9px; border: 1px solid var(--border-control); border-radius: var(--radius-sm); height: 30px;
   color: var(--text); background: var(--well); min-width: 0; flex: 1;
 }
 .restore-center input:focus-visible { outline: 2px solid var(--accent-border); outline-offset: 1px; }
-.point-create, .restore-heading, .restore-actions, .restore-frames, .restore-choices, .restore-pair {
+.point-create, .restore-heading, .restore-frames, .restore-choices, .restore-pair {
   display: flex; align-items: center; gap: 8px;
 }
 .point-create { padding-bottom: 13px; }
 .point-create b { max-width: 33%; font-weight: 560; }
 .restore-layout {
   display: grid; grid-template-columns: minmax(235px, 37%) minmax(0, 1fr);
-  flex: 1; min-height: 0; border-block: 1px solid var(--rule);
+  flex: 1; min-height: 0; border-block-start: 1px solid var(--rule);
 }
 .restore-list, .restore-detail {
   display: flex; min-width: 0; min-height: 0; flex-direction: column; padding-block: 13px; gap: 9px;
@@ -36,7 +34,7 @@
 .restore-heading small, .restore-path, .restore-total, .restore-frames span { font: 11.5px var(--mono); color: var(--muted); }
 .restore-total { padding-inline-start: 3px; }
 .point-search { position: relative; color: var(--muted); }
-.point-search svg { position: absolute; left: 9px; top: 7px; pointer-events: none; }
+.point-search svg { position: absolute; left: 9px; top: 8px; pointer-events: none; }
 .restore-center .point-search input[type=search] { width: 100%; padding-inline-start: 29px; }
 .restore-center b, .restore-path, .restore-rows span, .restore-rows small {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -89,7 +87,7 @@
 .restore-empty { align-items: center; margin-block: 8px; background: var(--well); border-radius: 9px; padding: 16px; }
 .restore-empty small { font-size: 11px; max-height: 90px; overflow-y: auto; }
 .restore-error { flex: none; color: var(--warning); margin-top: 5px; max-height: 62px; overflow-y: auto; }
-.restore-actions { padding-top: 12px; flex-wrap: wrap; }
+.restore-actions { flex: none; }
 .restore-actions > span, .restore-actions > strong { margin-right: auto; color: var(--muted); font-size: 12px; }
 .restore-actions > .restore-error { flex: 1; color: var(--warning); margin-top: 0; }
 @media (max-height: 480px) {

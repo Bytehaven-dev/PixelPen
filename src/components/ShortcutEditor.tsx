@@ -170,8 +170,8 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
       else onClose();
     }}>
     <div className="pp-panel-head">
-      <h2 id={id + "-title"} style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-        <SlidersHorizontal size={15} style={{ color: "var(--accent)" }} aria-hidden="true" />{title}
+      <h2 id={id + "-title"}>
+        <SlidersHorizontal size={16} aria-hidden="true" />{title}
       </h2>
       <button type="button" className="pp-icon" aria-label={closeLabel} data-tip={closeLabel} onClick={onClose}>
         <X aria-hidden="true" />

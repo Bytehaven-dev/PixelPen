@@ -1,7 +1,7 @@
 /* Separate the color tools and the layer tree so each keeps its own scroll position. */
 .shell .inspector { position: relative; container-type: inline-size; }
 .inspector .live-card { min-height: 0; max-height: max(104px, calc(100vh - 382px)); overflow: auto; }
-.inspector .live-preview { height: var(--pp-preview-h, clamp(72px, 15vh, 142px)); }
+.inspector .live-preview { height: var(--pp-preview-h, clamp(72px, 12.2vh, 112px)); }
 .inspector .preview-tools { min-width: 0; }
 .inspector .adjust-preview + .preview-tools { margin-top: 0; }
 .inspector-colors { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
@@ -16,6 +16,10 @@
   grid-template-rows: minmax(0, 1fr) 9px clamp(146px, var(--pp-layer-h), max(146px, 100% - 90px));
 }
 .layers-pinned .inspector-colors { overflow: hidden auto; min-height: 0; overscroll-behavior: contain; }
+.layers-pinned .inspector-colors[data-scroll-more="true"] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 20px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 20px), transparent 100%);
+}
 .layers-pinned .layers-card { overflow: hidden auto; }
 .layers-pinned .layer-list { min-height: 39px; max-height: none; flex: 1; overscroll-behavior: contain; }
 .shell .layers-maximized { grid-template-rows: minmax(0, 1fr); }

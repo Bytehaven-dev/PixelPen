@@ -181,6 +181,17 @@
 .pp-switch-track.is-on .pp-switch-thumb {
   transform: translateX(14px);
 }
+.inspector-card .pp-switch-track {
+  width: 30px;
+  height: 17px;
+}
+.inspector-card .pp-switch-thumb {
+  width: 13px;
+  height: 13px;
+}
+.inspector-card .pp-switch-track.is-on .pp-switch-thumb {
+  transform: translateX(13px);
+}
 .pp-switch-copy {
   display: grid;
   gap: 1px;
@@ -987,7 +998,7 @@
   gap: 5px;
   min-height: 25px;
   padding: 0 9px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-control);
   background: var(--raised-solid);
   color: var(--text);
@@ -1000,7 +1011,7 @@
 .pp-chip-btn {
   min-height: 24px;
   padding: 0 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--well);
   color: var(--text-soft);
   box-shadow: none;
