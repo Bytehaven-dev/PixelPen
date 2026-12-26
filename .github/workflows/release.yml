@@ -10,6 +10,13 @@ on:
         description: "Keep GitHub Release as draft after builds finish"
         type: boolean
         default: true
+      macos_runner:
+        description: "macOS build host (output stays Apple Silicon)"
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-latest
+        default: macos-26-intel
 
 permissions:
   contents: write
@@ -131,7 +138,7 @@ jobs:
             const patchRes = await fetch(`https://api.github.com/repos/${repo}/releases/${release.id}`, {
               method: "PATCH",
               headers: { ...headers, "Content-Type": "application/json" },
-              body: JSON.stringify({ name: `PixelPen ${tag}`, body, draft: true }),
+              body: JSON.stringify({ tag_name: tag, name: `PixelPen ${tag}`, body, draft: true }),
             });
             if (!patchRes.ok) throw new Error(`Failed to update release: ${patchRes.status}`);
             release = await patchRes.json();
@@ -167,7 +174,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             bundles: nsis
           - label: macos-arm64
-            platform: macos-latest
+            platform: ${{ inputs.macos_runner || 'macos-26-intel' }}
             target: aarch64-apple-darwin
             bundles: app,dmg
     runs-on: ${{ matrix.platform }}
@@ -192,7 +199,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-          key: ${{ matrix.label }}
+          key: ${{ matrix.label }}-${{ runner.arch }}
 
       - name: Install frontend dependencies
         run: npm ci
@@ -263,6 +270,20 @@ jobs:
             Invoke-RestMethod -Uri $uri -Headers $headers -Method Post -InFile $item.Path -ContentType $item.Type | Out-Null
             Write-Output "Uploaded $($item.Name)"
           }
+
+      - name: Verify Apple Silicon app and disk image
+        if: matrix.label == 'macos-arm64'
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          bundle="src-tauri/target/aarch64-apple-darwin/release/bundle"
+          app="$bundle/macos/PixelPen.app"
+          bin=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          test "$(lipo -archs "$app/Contents/MacOS/$bin")" = arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$APP_VERSION"
+          hdiutil verify "$bundle/dmg/PixelPen_${APP_VERSION}_aarch64.dmg"
 
       - name: Ensure macOS updater archive & signature are uploaded
         if: matrix.label == 'macos-arm64'
