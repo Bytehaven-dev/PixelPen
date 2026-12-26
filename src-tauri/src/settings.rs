@@ -215,6 +215,16 @@ fn write(path: &Path, mut settings: Settings) -> FileResult<()> {
     })
 }
 
+/// Match the native launch surface to the saved preference before showing the WebView.
+/// The normal settings load still reports I/O errors to the editor.
+pub(crate) fn startup_theme(app: &AppHandle) -> ThemeMode {
+    settings_path(app)
+        .ok()
+        .and_then(|path| read(&path).ok())
+        .map(|settings| settings.theme_mode)
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 pub(crate) async fn load_settings(app: AppHandle) -> Result<Settings, String> {
     let path = settings_path(&app)?;

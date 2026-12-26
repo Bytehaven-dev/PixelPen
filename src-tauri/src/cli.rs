@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::agent_ops::{self, AgentOp, CreateProjectSpec, ImageImportMode};
-use crate::agent_preview::{self, CheckerTheme, PreviewOptions};
+use crate::agent_preview::{self, CheckerTheme, PreviewOptions, PreviewView};
 use crate::exporters::bmfont::{export_bmfont, BmfontExportOptions};
 use crate::exporters::{ExportOptions, PaletteMode};
 use crate::importers::{aseprite, extension, read_limited};
@@ -18,20 +18,26 @@ use crate::schema::{
 };
 use crate::style_pipeline::{self, StylePipelineOptions};
 use crate::sync::{run_profile, run_profiles, sync_workspace, ExportResult};
-use crate::{lint, macro_runner};
+use crate::{lint, live_bridge, macro_runner};
 
 const USAGE: &str = "\
 Usage: PixelPen --cli new <out.pxp> --width <w> --height <h> [--name <name>] [--fps <fps>] [--frames <n>] [--palette <#hex,...>] [--layers <a,b>]
        PixelPen --cli import-image <in.png|gif|ase|aseprite> --out <out.pxp> [--mode auto|single|grid|smart-slice] [--cell-w <w> --cell-h <h>]
        PixelPen --cli apply-ops <project.pxp> --ops <ops.json|-> [--out <out.pxp>] [--dry-run]
-       PixelPen --cli render-preview <project.pxp> --out <preview.png> [--frame <idx> | --contact-sheet] [--scale <1-16>] [--grid] [--overlays] [--checker dark|light|none] [--columns <n>] [--base64]
+       PixelPen --cli render-preview <project.pxp> --out <preview.png> [--frame <idx> | --contact-sheet] [--scale <1-16>] [--grid] [--overlays] [--view color|grayscale|silhouette] [--checker dark|light|none] [--columns <n>] [--base64] [--ops <ops.json|->]
+       PixelPen --cli live-status
+       PixelPen --cli live-inspect [--request <args.json|->]
+       PixelPen --cli live-preview [--request <args.json|->] [--out <preview.png>]
+       PixelPen --cli live-apply-ops --request <args.json|->
+       PixelPen --cli live-stream [--tab-id <id> [--expected-revision <n>]] [--label <text>]
+         Stream an AgentOp JSON array on stdin, or individual objects followed by {\"action\":\"finish\"}.
        PixelPen --cli export <project.pxp> <selection>
        PixelPen --cli export-bmfont <project.pxp> --out <dir> --charset <chars> [--name <font>] [--monospace] [--spacing <px>] [--padding <px>]
        PixelPen --cli unify-assets <input_file_or_dir> --out <dir> [--size <px>] [--palette <#hex,...> | --palette-from <ref.pxp>] [--smart-slice] [--cleanup <n>] [--outline <#hex>] [--sel-out] [--trim <px>] [--no-png]
        PixelPen --cli batch-export <dir> [--all-profiles] [--changed-only]
        PixelPen --cli import-aseprite <in.aseprite> --out <out.pxp>
        PixelPen --cli validate <path> --rules <rules.json> [--fix]
-       PixelPen --cli inspect <project.pxp> [--deep] [--ascii-frame <idx>]
+       PixelPen --cli inspect <project.pxp> [--deep] [--ascii-frame <idx>] [--region <JSON>]
        PixelPen --cli run-macro <path> --macro <macro.json>
        PixelPen --cli schema
        PixelPen --mcp   (Start embedded stdio MCP Server for AI Agents)
@@ -63,6 +69,12 @@ Outputs are reported as JSON. Exit 0 indicates success, 1 export failure, and 2 
 enum Command {
     Help,
     Schema,
+    Stream(Value),
+    Live {
+        endpoint: &'static str,
+        request: Option<PathBuf>,
+        output: Option<PathBuf>,
+    },
     New {
         output: PathBuf,
         spec: CreateProjectSpec,
@@ -84,6 +96,7 @@ enum Command {
         output: Option<PathBuf>,
         options: PreviewOptions,
         include_base64: bool,
+        ops_source: Option<PathBuf>,
     },
     ExportBmfont {
         project: PathBuf,
@@ -116,6 +129,7 @@ enum Command {
         path: PathBuf,
         deep: bool,
         ascii_frame: Option<usize>,
+        region: Option<agent_preview::PixelRegion>,
     },
     Macro {
         path: PathBuf,
@@ -216,6 +230,33 @@ fn write_report(
 
 fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
     match command {
+        Command::Stream(request) => {
+            let result = live_bridge::stream::run(request, std::io::stdin().lock())?;
+            Ok((result, false))
+        }
+        Command::Live { endpoint, request, output } => {
+            let mut reply = if endpoint == "/status" {
+                live_bridge::client_get_status()?
+            } else {
+                let args = match request {
+                    Some(path) => serde_json::from_slice(&read_agent_json(&path)?)?,
+                    None => json!({}),
+                };
+                live_bridge::client_request(endpoint, &args)?
+            };
+            if let Some(path) = output {
+                use base64::Engine;
+                let png = reply.as_object_mut().and_then(|obj| obj.remove("pngBase64"))
+                    .ok_or("Missing live preview PNG")?;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(png.as_str().ok_or("Invalid PNG")?)?;
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&path, bytes)?;
+                reply["output"] = json!(path);
+            }
+            Ok((reply, false))
+        }
         Command::New { output, spec } => {
             let project = agent_ops::create_project(spec)?;
             if let Some(dir) = output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
@@ -267,13 +308,7 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             output,
             dry_run,
         } => {
-            let raw = if ops_source == "-" {
-                let mut buf = Vec::new();
-                std::io::stdin().take(16 * 1024 * 1024).read_to_end(&mut buf)?;
-                buf
-            } else {
-                read_limited(Path::new(&ops_source), 16 * 1024 * 1024)?
-            };
+            let raw = read_agent_json(Path::new(&ops_source))?;
             let ops = parse_ops_json(&raw)?;
             let mut project = open_project(&project_path)?;
             let report = agent_ops::apply_ops(&mut project, &ops, dry_run)?;
@@ -298,9 +333,14 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             output,
             options,
             include_base64,
+            ops_source,
         } => {
+            let ops = match ops_source {
+                Some(path) => parse_ops_json(&read_agent_json(&path)?)?,
+                None => Vec::new(),
+            };
             let project = open_project(&project_path)?;
-            let rendered = agent_preview::render_preview(&project, &options)?;
+            let (rendered, report) = agent_preview::preview_plan(&project, &options, &ops)?;
             if let Some(ref out_path) = output {
                 if let Some(dir) = out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
                     std::fs::create_dir_all(dir)?;
@@ -314,6 +354,8 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
                 "height": rendered.height,
                 "scale": rendered.scale,
                 "frames": rendered.frames,
+                "view": options.view,
+                "report": report,
                 "bytes": rendered.png_bytes.len()
             });
             if include_base64 || output.is_none() {
@@ -382,7 +424,11 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             path,
             deep,
             ascii_frame,
-        } => Ok((lint::inspect_with_options(&path, deep, ascii_frame)?, false)),
+            region,
+        } => {
+            let project = open_project(&path)?;
+            Ok((lint::inspect_project(&project, Some(&path), deep, ascii_frame, region.as_ref())?, false))
+        }
         Command::Macro { path, definition } => {
             let definition: MacroDef =
                 serde_json::from_slice(&read_limited(&definition, 1024 * 1024)?)?;
@@ -411,6 +457,24 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             unreachable!("export, schema, and help are handled by run")
         }
     }
+}
+
+fn read_agent_json(source: &Path) -> FileResult<Vec<u8>> {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let mut bytes = if source == Path::new("-") {
+        let mut buf = Vec::new();
+        std::io::stdin().take((LIMIT + 1) as u64).read_to_end(&mut buf)?;
+        if buf.len() > LIMIT {
+            return Err("JSON exceeds 16 MiB".into());
+        }
+        buf
+    } else {
+        read_limited(source, LIMIT as u64)?
+    };
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        bytes.drain(..3);
+    }
+    Ok(bytes)
 }
 
 fn parse_ops_json(raw: &[u8]) -> FileResult<Vec<AgentOp>> {
@@ -593,6 +657,54 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
             return Err("schema does not accept extra arguments.".into());
         }
         return Ok(Command::Schema);
+    }
+    if verb == "live-stream" {
+        let mut request = json!({});
+        let mut it = args.iter();
+        while let Some(flag) = it.next() {
+            if is_help(flag) { return Ok(Command::Help); }
+            let value = it.next().and_then(|v| v.to_str()).ok_or("Missing live-stream argument.")?;
+            match flag.to_str() {
+                Some("--tab-id") => request["tabId"] = json!(value),
+                Some("--expected-revision") => request["expectedRevision"] = json!(value.parse::<u64>()
+                    .map_err(|_| "Expected an unsigned integer revision.")?),
+                Some("--label") => request["label"] = json!(value),
+                _ => return Err(format!("Unexpected live-stream flag: {flag:?}")),
+            }
+        }
+        return Ok(Command::Stream(request));
+    }
+    let live = match verb.to_str() {
+        Some("live-status") => Some("/status"),
+        Some("live-inspect") => Some("/inspect"),
+        Some("live-preview") => Some("/preview"),
+        Some("live-apply-ops") => Some("/apply-ops"),
+        _ => None,
+    };
+    if let Some(endpoint) = live {
+        let mut request = None;
+        let mut output = None;
+        let mut it = args.iter();
+        while let Some(flag) = it.next() {
+            if is_help(flag) {
+                return Ok(Command::Help);
+            }
+            if flag == "--request" && endpoint != "/status" && request.is_none() {
+                request = Some(PathBuf::from(it.next().ok_or("Expected JSON file or - after --request.")?));
+            } else if flag == "--out" && endpoint == "/preview" && output.is_none() {
+                let path = PathBuf::from(it.next().ok_or("Expected .png path after --out.")?);
+                if !extension(&path, "png") {
+                    return Err("Expected .png output.".into());
+                }
+                output = Some(path);
+            } else {
+                return Err(format!("Unexpected {verb:?} flag: {flag:?}"));
+            }
+        }
+        if endpoint == "/apply-ops" && request.is_none() {
+            return Err("live-apply-ops requires --request <args.json|->.".into());
+        }
+        return Ok(Command::Live { endpoint, request, output });
     }
     let known = matches!(
         verb.to_str(),
@@ -793,6 +905,7 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
             let mut out = None;
             let mut options = PreviewOptions::default();
             let mut include_base64 = false;
+            let mut ops_source = None;
             let mut it = flags.iter();
             while let Some(flag) = it.next() {
                 let flag_str = flag.to_str().ok_or("CLI flag must be valid Unicode.")?;
@@ -826,6 +939,16 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                     "--grid" => options.grid = true,
                     "--overlays" => options.overlays = true,
                     "--base64" => include_base64 = true,
+                    "--ops" if ops_source.is_none() => {
+                        ops_source = Some(PathBuf::from(it.next().ok_or("Expected ops source.")?));
+                    }
+                    "--view" => {
+                        let v = it
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Expected color|grayscale|silhouette after --view.")?;
+                        options.view = enum_value::<PreviewView>("--view", v.to_string())?;
+                    }
                     "--checker" => {
                         let v = it
                             .next()
@@ -836,6 +959,9 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                     _ => return Err(format!("Unknown render-preview flag {flag_str:?}.")),
                 }
             }
+            if out.as_ref().is_some_and(|path| !extension(path, "png")) {
+                return Err("Expected .png output.".into());
+            }
             if out.is_none() && !include_base64 {
                 return Err("render-preview requires --out <preview.png> or --base64.".into());
             }
@@ -844,6 +970,7 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                 output: out,
                 options,
                 include_base64,
+                ops_source,
             }
         }
         Some("export-bmfont") => {
@@ -1051,10 +1178,14 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
             }
             let mut deep = false;
             let mut ascii_frame = None;
+            let mut region = None;
             let mut it = flags.iter();
             while let Some(flag) = it.next() {
                 if flag == "--deep" && !deep {
                     deep = true;
+                } else if flag == "--region" && region.is_none() {
+                    let raw = it.next().and_then(|s| s.to_str()).ok_or("Expected JSON after --region.")?;
+                    region = Some(serde_json::from_str(raw).map_err(|e| format!("Invalid region: {e}"))?);
                 } else if flag == "--ascii-frame" && ascii_frame.is_none() {
                     let v = it
                         .next()
@@ -1069,6 +1200,7 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                 path,
                 deep,
                 ascii_frame,
+                region,
             }
         }
         _ => unreachable!("the CLI verb was checked"),

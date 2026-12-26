@@ -4,6 +4,7 @@ use tauri::Manager;
 
 mod agent_ops;
 mod agent_preview;
+mod art_guide;
 mod atlas;
 mod blend;
 mod cli;
@@ -120,8 +121,11 @@ fn main() {
             live_bridge::watch_open_paths,
             live_bridge::mark_self_saved_path,
             live_bridge::complete_agent_op_request,
+            live_bridge::confirm_agent_op_request,
+            live_bridge::confirm_agent_stream,
             live_bridge::reject_agent_op_request,
             live_bridge::agent_connect_info,
+            live_bridge::agent_drawing_demo,
             live_bridge::export_skill_file,
             exporters::bmfont::export_bmfont_packet,
             style_pipeline::run_style_pipeline

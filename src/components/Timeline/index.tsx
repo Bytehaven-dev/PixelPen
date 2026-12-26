@@ -16,11 +16,11 @@ import type { FrameSelectModifiers } from "../../core/timeline/selection";
 import { FrameRuler } from "./FrameRuler";
 import type { PlaybackTag, PreviewLoop } from "../../core/timeline/playback";
 import { normalizeDurationMs } from "../../core/timeline/playback";
-import { label as uiLabel } from "../../ui";
+import { label as uiLabel, scrollToolbar } from "../../ui";
 import { AudioTrack } from "./AudioTrack";
 import { ContextMenu, DurationForm, InlineNumber, MarkerForm, OnionControls, TAG_COLOR, TagForm, TimelineIcon, TweenForm } from "./controls";
 import type { Menu, MenuItem } from "./controls";
-import { SegmentedControl, VisualSelect } from "../ui/Controls";
+import { CollapseChevron, SegmentedControl, VisualSelect } from "../ui/Controls";
 import type { VisualSelectOption } from "../ui/Controls";
 import { computeReorderShift, computeReorderSlot } from "../../core/uiControlMath";
 import "./timeline.css";
@@ -42,6 +42,8 @@ export type TimelineProps = {
   onionEnabled: boolean;
   onionSettings: OnionSettings;
   onionHoldKey: string;
+  collapsed: boolean;
+  onCollapseChange(collapsed: boolean): void;
   height?: number;
   onHeightChange?(height: number): void;
   onFrameRange?(ids: string[]): void;
@@ -133,7 +135,7 @@ function linkGaps(frames: PixelDocument["frames"]): Map<LayerId, { from: number;
 }
 
 export function Timeline(props: TimelineProps) {
-  const { doc, frameIndex, activeLayerId, playing, selectedTagId, onSelect, onPlayingChange, onSelectedTagChange } = props;
+  const { doc, frameIndex, activeLayerId, playing, collapsed, selectedTagId, onSelect, onPlayingChange, onSelectedTagChange } = props;
   const total = doc.frames.length;
   const [matrix, setMatrix] = useState(false);
   const [audioOpen, setAudioOpen] = useState(false);
@@ -213,25 +215,27 @@ export function Timeline(props: TimelineProps) {
   }, [frameIndex]);
 
   useLayoutEffect(() => {
+    if (collapsed) return;
     const scroll = scroller.current!;
     const measure = () => setViewport({ left: scroll.scrollLeft, width: scroll.clientWidth, top: scroll.scrollTop, height: scroll.clientHeight });
     const observer = new ResizeObserver(measure);
     observer.observe(scroll);
     measure();
     return () => observer.disconnect();
-  }, []);
+  }, [collapsed]);
 
   useLayoutEffect(() => {
+    if (collapsed) return;
     const scroll = scroller.current!;
     const left = frameIndex * column;
     if (left < scroll.scrollLeft) scroll.scrollLeft = left;
     else if (left + gutter + column > scroll.scrollLeft + scroll.clientWidth) {
       scroll.scrollLeft = left + gutter + column - scroll.clientWidth;
     }
-  }, [column, frameIndex, gutter]);
+  }, [column, frameIndex, gutter, collapsed]);
 
   useLayoutEffect(() => {
-    if (!matrix) return;
+    if (!matrix || collapsed) return;
     const row = doc.layers.findIndex((layer) => layer.id === activeLayerId);
     if (row < 0) return;
     const scroll = scroller.current!;
@@ -240,7 +244,7 @@ export function Timeline(props: TimelineProps) {
     else if (top + ROW_HEIGHT > scroll.scrollTop + scroll.clientHeight) {
       scroll.scrollTop = top + ROW_HEIGHT - scroll.clientHeight;
     }
-  }, [matrix, activeLayerId, rowOffset]);
+  }, [matrix, activeLayerId, rowOffset, collapsed]);
 
   useEffect(() => {
     if (matrix) return;
@@ -605,7 +609,7 @@ export function Timeline(props: TimelineProps) {
   }
 
   function keyboard(event: KeyboardEvent<HTMLElement>) {
-    if (menu || markerIndex !== null || tagEditor || durationEditor || tweenEditor || (event.target as Element).closest("input, select, textarea, [contenteditable]")) return;
+    if (event.defaultPrevented || collapsed || menu || markerIndex !== null || tagEditor || durationEditor || tweenEditor || (event.target as Element).closest("input, select, textarea, [contenteditable]")) return;
     if (event.key === "Escape" && (selectedFrameSet.size > 0 || cellSelection.size > 0)) {
       event.preventDefault();
       event.stopPropagation();
@@ -642,16 +646,17 @@ export function Timeline(props: TimelineProps) {
 
   const tagIndices = selectedFrames(frameIndex);
   const multiSelected = tagIndices.length > 1;
-  const rangeIds = useMemo(() => multiSelected ? tagIndices.flatMap((i) => doc.frames[i] ? [doc.frames[i].id] : []) : [],
-    [structure, matrix, selectedFrameSet, cellSelection, multiSelected]);
+  const rangeIds = useMemo(() => !collapsed && multiSelected ? tagIndices.flatMap((i) => doc.frames[i] ? [doc.frames[i].id] : []) : [],
+    [structure, matrix, selectedFrameSet, cellSelection, multiSelected, collapsed]);
   useLayoutEffect(() => { props.onFrameRange?.(rangeIds); }, [rangeIds, props.onFrameRange]);
   useLayoutEffect(() => () => props.onFrameRange?.([]), [props.onFrameRange]);
   const contiguousSelected = isContiguousFrames(tagIndices);
   const activeLayerObj = doc.layers.find(({ id }) => id === activeLayerId);
   const canBatchTween = contiguousSelected && activeLayerObj?.kind === "raster" && !activeLayerObj.locked;
 
-  return <section className="pp-timeline" data-dragging-frame={dragGhost ? "true" : undefined} aria-label={uiLabel("动画时间轴", "Animation timeline")} data-compact={column < 76} style={{ height: Math.max(height, (multiSelected ? 191 : 148) + (audioOpen ? 64 : 0)) }} onKeyDown={keyboard}>
-    <div className="pp-timeline-resize" data-resizing={resizing || undefined} role="separator" aria-label={uiLabel("调整时间轴高度", "Resize timeline height")} aria-orientation="horizontal"
+  const toggleTitle = collapsed ? uiLabel("展开时间轴", "Expand timeline") : uiLabel("收起时间轴", "Collapse timeline");
+  return <section className="pp-timeline" data-collapsed={collapsed || undefined} data-dragging-frame={dragGhost ? "true" : undefined} aria-label={uiLabel("动画时间轴", "Animation timeline")} data-compact={column < 76} style={{ height: collapsed ? undefined : Math.max(height, (multiSelected ? 191 : 148) + (audioOpen ? 64 : 0)) }} onKeyDown={keyboard}>
+    <div hidden={collapsed} className="pp-timeline-resize" data-resizing={resizing || undefined} role="separator" aria-label={uiLabel("调整时间轴高度", "Resize timeline height")} aria-orientation="horizontal"
       aria-valuemin={MIN_HEIGHT} aria-valuemax={MAX_HEIGHT} aria-valuenow={height} tabIndex={0}
       onPointerDown={(event) => {
         if (event.button !== 0) return;
@@ -673,8 +678,13 @@ export function Timeline(props: TimelineProps) {
         }
       }} />
 
-    <header className="pp-timeline-head">
-      <h2><Film />{uiLabel("时间轴", "Timeline")}</h2><span className="count">{uiLabel(`${total} 帧`, total === 1 ? "1 frame" : `${total} frames`)}</span>
+    <header className="pp-timeline-head" onWheel={scrollToolbar}>
+      <button type="button" className="section-toggle" aria-label={toggleTitle} data-tip={toggleTitle}
+        aria-expanded={!collapsed} aria-controls="timeline-frames" onClick={() => props.onCollapseChange(!collapsed)}>
+        <CollapseChevron open={!collapsed} /><span>{uiLabel("时间轴", "Timeline")}</span>
+      </button>
+      <span className="count">{collapsed ? `${frameIndex + 1} / ${total}` : uiLabel(`${total} 帧`, total === 1 ? "1 frame" : `${total} frames`)}</span>
+      {!collapsed && <>
       <SegmentedControl
         size="xs"
         ariaLabel={uiLabel("时间轴视图", "Timeline view")}
@@ -734,13 +744,14 @@ export function Timeline(props: TimelineProps) {
             onClick={() => { setSelectedFrameSet(new Set()); setCellSelection(new Set()); frameAnchor.current = frameIndex; }}><X aria-hidden="true" /></button>
         </div>
       )}
+      </>}
       <span className="spacer" />
-      <div className="pp-timeline-controls pp-timeline-zoom">
+      {!collapsed && <div className="pp-timeline-controls pp-timeline-zoom">
         <TimelineIcon title={uiLabel("缩小时间轴", "Zoom out timeline")} disabled={zoomIndex <= 0} action={() => props.onZoomChange(ZOOM_LEVELS[zoomIndex - 1])}><ZoomOut /></TimelineIcon>
         <button className="pp-zoom-reset" type="button" data-tip={uiLabel("重置时间轴缩放", "Reset timeline zoom")}
           onClick={() => props.onZoomChange(1)}>{Math.round(props.zoom * 100)}%</button>
         <TimelineIcon title={uiLabel("放大时间轴", "Zoom in timeline")} disabled={zoomIndex === ZOOM_LEVELS.length - 1} action={() => props.onZoomChange(ZOOM_LEVELS[zoomIndex + 1])}><ZoomIn /></TimelineIcon>
-      </div>
+      </div>}
       <div className="pp-transport">
         {props.dropped > 0 && <span className="pp-timeline-dropped" role="status" title={uiLabel("播放时钟跳过的帧数", "Frames skipped by playback clock")}>
           {uiLabel(`跳过 ${props.dropped} 帧`, `${props.dropped} skipped`)}
@@ -781,7 +792,7 @@ export function Timeline(props: TimelineProps) {
       {feedback && <span className="pp-timeline-feedback" role="status">{feedback}</span>}
     </header>
 
-    <div className="pp-timeline-scroll" ref={scroller} onScroll={(event) => {
+    <div id="timeline-frames" hidden={collapsed} className="pp-timeline-scroll" ref={scroller} onScroll={(event) => {
       const scroll = event.currentTarget;
       setViewport({ left: scroll.scrollLeft, width: scroll.clientWidth, top: scroll.scrollTop, height: scroll.clientHeight });
     }} onPointerMove={move} onPointerUp={(event) => end(event)} onPointerCancel={(event) => end(event, true)}
@@ -905,7 +916,7 @@ export function Timeline(props: TimelineProps) {
       </div>
     </div>
 
-    <AudioTrack expanded={audioOpen} frames={doc.frames} frameIndex={frameIndex} playing={playing} track={doc.audioTrack}
+    <AudioTrack expanded={audioOpen && !collapsed} frames={doc.frames} frameIndex={frameIndex} playing={playing} track={doc.audioTrack}
       projectPath={props.projectPath} gutter={gutter} column={column} viewport={viewport} onSelect={(index) => chooseFrame(index)}
       onTrackChange={(audioTrack) => edit((base) => ({ ...base, audioTrack }), audioTrack ? uiLabel("设置参考音轨", "Set reference audio") : uiLabel("移除参考音轨", "Remove reference audio"))} />
 

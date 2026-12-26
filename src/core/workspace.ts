@@ -20,6 +20,8 @@ export type DocTab = {
   /** Version of the PXP from which this tab was loaded or last saved. */
   diskVersion?: string;
   diskConflict?: boolean;
+  /** The last Agent edit saved as a local recovery copy only. */
+  agentRecoveryRevision?: number;
   savedRevision: number | null;
   savedPoint: symbol | null;
 };

@@ -6,7 +6,7 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agent_ops::format_rgba;
+use crate::agent_ops::{self, AgentOp, ApplyOpsReport, format_rgba};
 use crate::atlas::{parse_color, trim_rect, FrameRenderer};
 use crate::project_io::FileResult;
 use crate::schema::{BoxKind, Project};
@@ -20,9 +20,36 @@ pub enum CheckerTheme {
     None,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Inspection only. Project pixels, exact reads and visual diffs always use original RGBA.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreviewView {
+    #[default]
+    Color,
+    Grayscale,
+    Silhouette,
+}
+
+impl PreviewView {
+    fn pixel(self, rgba: [u8; 4], checker: CheckerTheme) -> [u8; 4] {
+        let [r, g, b, a] = rgba;
+        let value = match self {
+            Self::Color => return rgba,
+            // Match the editor's value check in src/core/fx/colorAdjust.ts.
+            Self::Grayscale => ((2126 * u32::from(r) + 7152 * u32::from(g)
+                + 722 * u32::from(b) + 5000) / 10000) as u8,
+            Self::Silhouette if checker == CheckerTheme::Dark => 255,
+            Self::Silhouette => 0,
+        };
+        [value, value, value, a]
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewOptions {
+    #[serde(default)]
+    pub view: PreviewView,
     #[serde(default)]
     pub frame: Option<usize>,
     #[serde(default)]
@@ -37,20 +64,6 @@ pub struct PreviewOptions {
     pub checker: CheckerTheme,
     #[serde(default)]
     pub columns: Option<u32>,
-}
-
-impl Default for PreviewOptions {
-    fn default() -> Self {
-        Self {
-            frame: None,
-            contact_sheet: false,
-            scale: None,
-            grid: false,
-            overlays: false,
-            checker: CheckerTheme::Dark,
-            columns: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,10 +82,114 @@ impl RenderedPreview {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewReport {
+    #[serde(flatten)]
+    operations: ApplyOpsReport,
+    visual_diff: Vec<Value>,
+}
+
+/// Compare actual composited pixels before scaling, grid, checker and overlays.
+fn visual_diff(frame: usize, before: &RgbaImage, after: &RgbaImage) -> Value {
+    let (mut left, mut top) = before.dimensions();
+    let (mut right, mut bottom, mut changed) = (0, 0, 0);
+    for ((x, y, a), b) in before.enumerate_pixels().zip(after.pixels()) {
+        if a == b || (a[3] == 0 && b[3] == 0) {
+            continue;
+        }
+        changed += 1;
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + 1);
+        bottom = bottom.max(y + 1);
+    }
+    let bbox = (changed > 0).then(|| crate::atlas::Rect {
+        x: left, y: top, w: right - left, h: bottom - top,
+    });
+    json!({"frame": frame, "changedPixels": changed, "bbox": bbox})
+}
+
+pub fn preview_plan(
+    project: &Project,
+    options: &PreviewOptions,
+    ops: &[AgentOp],
+) -> FileResult<(RenderedPreview, Option<PreviewReport>)> {
+    if ops.is_empty() {
+        return Ok((render_preview(project, options, None)?, None));
+    }
+    let (candidate, operations) = agent_ops::plan_ops(project, ops)?;
+    let mut report = PreviewReport { operations, visual_diff: Vec::new() };
+    let preview = render_preview(&candidate, options, Some((project, &mut report)))?;
+    Ok((preview, Some(report)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PixelRegion {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub frame: Option<usize>,
+    pub layer: Option<String>,
+}
+
+/// A bounded, lossless grid. Unlike the approximate full-frame ASCII overview,
+/// every symbol (including transparent black) can be fed straight to drawGrid.
+pub fn read_region(project: &Project, region: &PixelRegion) -> FileResult<Value> {
+    let m = &project.manifest;
+    let PixelRegion { x, y, w, h, .. } = *region;
+    if w == 0 || h == 0 || w.saturating_mul(h) > 4096
+        || x.saturating_add(w) > m.width || y.saturating_add(h) > m.height
+    {
+        return Err(format!("region 必须在 {}×{} 画布内，面积为 1..4096 像素。", m.width, m.height).into());
+    }
+    let frame = region.frame.unwrap_or(m.active_frame);
+    let source = m.frames.get(frame).ok_or("region.frame 越界。")?;
+    let layer = region.layer.as_deref()
+        .map(|id| agent_ops::resolve_raster_layer_id(project, Some(id)))
+        .transpose()?;
+    let merged;
+    let pixels: Option<&[u8]> = if let Some(id) = &layer {
+        source.cels.get(id).map(|cel| project.cel_store.get(cel)
+            .map(Vec::as_slice).ok_or("Cel 像素缺失。")).transpose()?
+    } else {
+        merged = FrameRenderer::new(project, None, None).diffuse(frame)?;
+        Some(merged.as_raw())
+    };
+    let mut symbols = ('0'..='9').chain('a'..='z').chain('A'..='Z').chain('\u{4e00}'..='\u{5dff}');
+    let mut colors = BTreeMap::new();
+    let mut legend = BTreeMap::new();
+    let mut rows = Vec::new();
+    for py in y..y + h {
+        let mut row = String::new();
+        for px in x..x + w {
+            let offset = ((py * m.width + px) * 4) as usize;
+            let mut rgba = [0; 4];
+            if let Some(data) = pixels {
+                rgba.copy_from_slice(data.get(offset..offset+4).ok_or("Cel 像素长度异常。")?);
+            }
+            row.push(*colors.entry(rgba).or_insert_with(|| {
+                let symbol = if rgba == [0; 4] { '.' } else { symbols.next().unwrap() };
+                legend.insert(symbol.to_string(), format_rgba(rgba));
+                symbol
+            }));
+        }
+        rows.push(row);
+    }
+    Ok(json!({"frame": frame, "layer": layer, "x": x, "y": y, "w": w, "h": h,
+              "rows": rows, "legend": legend}))
+}
+
 /// Renders a crisp, nearest-neighbor upscaled PNG preview (single frame or contact sheet)
 /// with optional pixel coordinate grid, ruler ticks, and Hitbox/Pivot/Socket visual overlays
 /// so multimodal AI agents can visually inspect exact pixel coordinates.
-pub fn render_preview(project: &Project, options: &PreviewOptions) -> FileResult<RenderedPreview> {
+fn render_preview(
+    project: &Project,
+    options: &PreviewOptions,
+    comparison: Option<(&Project, &mut PreviewReport)>,
+) -> FileResult<RenderedPreview> {
     let manifest = &project.manifest;
     let total_frames = manifest.frames.len();
     if total_frames == 0 {
@@ -96,6 +213,9 @@ pub fn render_preview(project: &Project, options: &PreviewOptions) -> FileResult
     };
     let scale = options.scale.unwrap_or(auto_scale).clamp(1, 16);
     let renderer = FrameRenderer::new(project, None, None);
+    let mut baseline = comparison.map(|(before, report)| {
+        (FrameRenderer::new(before, None, None), &before.manifest, report)
+    });
 
     let ruler = if options.grid && scale >= 4 { 14u32 } else { 0u32 };
     let cell_w = manifest.width * scale;
@@ -132,6 +252,17 @@ pub fn render_preview(project: &Project, options: &PreviewOptions) -> FileResult
 
     for (slot, &frame_idx) in frame_indices.iter().enumerate() {
         let diffuse = renderer.diffuse(frame_idx)?;
+        if let Some((original, old, report)) = &mut baseline {
+            let id = &manifest.frames[frame_idx].id;
+            let diff = if old.width != manifest.width || old.height != manifest.height {
+                json!({"frame":frame_idx, "changedPixels":null, "reason":"canvasResized"})
+            } else if let Some(i) = old.frames.iter().position(|f| f.id == *id) {
+                visual_diff(frame_idx, &original.diffuse(i)?, &diffuse)
+            } else {
+                json!({"frame":frame_idx, "changedPixels":null, "reason":"newFrame"})
+            };
+            report.visual_diff.push(diff);
+        }
         let col = (slot as u32) % cols;
         let row = (slot as u32) / cols;
         let origin_x = pad + col * (tile_w + pad) + ruler;
@@ -154,7 +285,7 @@ pub fn render_preview(project: &Project, options: &PreviewOptions) -> FileResult
         // Paint checkerboard + nearest-neighbor upscaled frame pixels
         for py in 0..manifest.height {
             for px in 0..manifest.width {
-                let src = diffuse.get_pixel(px, py).0;
+                let src = options.view.pixel(diffuse.get_pixel(px, py).0, options.checker);
                 let base = match options.checker {
                     CheckerTheme::Dark => {
                         if (px + py) % 2 == 0 {
@@ -303,14 +434,18 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
         .filter_map(|hex| parse_color(hex).ok())
         .collect();
 
-    let mut rendered = Vec::with_capacity(manifest.frames.len());
-    for i in 0..manifest.frames.len() {
-        rendered.push(renderer.diffuse(i)?);
+    if ascii_frame.is_some_and(|idx| idx >= manifest.frames.len()) {
+        return Err("asciiFrame 越界。".into());
     }
-
-    let mut frame_diagnostics = Vec::with_capacity(rendered.len());
-    for (idx, img) in rendered.iter().enumerate() {
-        let bbox = trim_rect(img);
+    let mut previous: Option<RgbaImage> = None;
+    let mut ascii = None;
+    let mut frame_diagnostics = Vec::with_capacity(manifest.frames.len());
+    for idx in 0..manifest.frames.len() {
+        let img = renderer.diffuse(idx)?;
+        if ascii_frame == Some(idx) {
+            ascii = Some(build_ascii_dump(&img, &manifest.palette));
+        }
+        let bbox = trim_rect(&img);
         let mut opaque_pixels = 0usize;
         let mut off_palette_pixels = 0usize;
         let mut color_counts: BTreeMap<[u8; 4], usize> = BTreeMap::new();
@@ -332,9 +467,8 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
             .map(|(rgba, count)| json!({"color": format_rgba(*rgba), "pixels": count}))
             .collect();
 
-        let stray_pixels = count_stray_1px_islands(img);
-        let diff_from_prev = if idx > 0 {
-            let prev = &rendered[idx - 1];
+        let stray_pixels = count_stray_1px_islands(&img);
+        let diff_from_prev = if let Some(prev) = &previous {
             Some(
                 img.pixels()
                     .zip(prev.pixels())
@@ -357,17 +491,8 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
             "diffPixelsFromPrev": diff_from_prev,
             "topColors": top_colors_json
         }));
+        previous = Some(img);
     }
-
-    let ascii = match ascii_frame {
-        Some(idx) => {
-            let img = rendered
-                .get(idx)
-                .ok_or_else(|| format!("asciiFrame {idx} 越界。"))?;
-            Some(build_ascii_dump(img, &manifest.palette))
-        }
-        None => None,
-    };
 
     Ok(json!({
         "palette": manifest.palette,

@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Download, History, Menu, Minimize2, Moon, PanelLeftOpen, Redo2, RefreshCw, Search, Sun, Undo2 } from "lucide-react";
+import { Cpu, Download, History, Menu, Minimize2, Moon, PanelLeftOpen, Redo2, RefreshCw, Search, Sun, Undo2 } from "lucide-react";
 import { t } from "../core/i18n";
 import {
   isInteractiveDragTarget,
@@ -25,7 +25,6 @@ export type TitleBarProps = {
   maximized: boolean;
   fullscreen: boolean;
   focusMode: boolean;
-  projectTitle: string;
   menus: ReadonlyArray<readonly [string, MenuItem[]]>;
   welcomeRef: RefObject<HTMLButtonElement | null>;
   onShowWelcome: (anchor: HTMLElement) => void;
@@ -54,6 +53,9 @@ export type TitleBarProps = {
   onToggleTheme: (anchor?: HTMLElement | null) => void;
   onOpenUpdate: () => void;
   onToggleHub: () => void;
+  onOpenAgent: () => void;
+  agentCount: number;
+  agentReadOnly: boolean;
   onSync: () => void;
   onExport: () => void;
   onMinimize: () => void;
@@ -61,7 +63,7 @@ export type TitleBarProps = {
   onClose: () => void;
 };
 
-/** Integrated 38px custom titlebar supporting Windows Win32 framing, Win11 Snap Layouts, and macOS Overlay. */
+/** Integrated custom titlebar supporting Windows Win32 framing, Win11 Snap Layouts, and macOS Overlay. */
 export function TitleBar(props: TitleBarProps) {
   const {
     runtime,
@@ -70,7 +72,6 @@ export function TitleBar(props: TitleBarProps) {
     maximized,
     fullscreen,
     focusMode,
-    projectTitle,
     menus,
     welcomeRef,
     overlayBlocked,
@@ -85,6 +86,10 @@ export function TitleBar(props: TitleBarProps) {
 
   const reserveTrafficLights = shouldReserveTrafficLightSpace(runtime, platform, fullscreen);
   const showWindowControls = shouldShowWindowControls(runtime, platform);
+  const agentTitle = props.agentCount
+    ? label(`Agent 正在 ${props.agentCount} 个标签作画`, `Agent drawing in ${props.agentCount} tab(s)`)
+    : props.agentReadOnly ? label("Agent 只读模式", "Agent is read-only")
+    : label("Agent 作画与连接设置", "Agent drawing and connection settings");
   const displayCommandShortcut = platform === "macos"
     ? props.commandShortcut.replace(/Ctrl\+/gi, "⌘")
     : props.commandShortcut;
@@ -263,7 +268,7 @@ export function TitleBar(props: TitleBarProps) {
           onClick={props.onOpenCommandPalette}
         >
           <Search size={13} aria-hidden="true" />
-          <span className="titlebar-command-label">{projectTitle || t("titlebar.commandHint")}</span>
+          <span className="titlebar-command-label">{t("titlebar.commandHint")}</span>
           {displayCommandShortcut && <kbd className="mono">{displayCommandShortcut}</kbd>}
         </button>
       </div>
@@ -272,7 +277,7 @@ export function TitleBar(props: TitleBarProps) {
         {focusMode && (
           <button
             type="button"
-            className="titlebar-focus-pill"
+            className="titlebar-focus-pill" aria-label={t("titlebar.exitFocus")}
             data-tip={props.shortcutTitle(t("titlebar.exitFocus"), "focus")}
             onClick={props.onExitFocus}
           >
@@ -337,6 +342,11 @@ export function TitleBar(props: TitleBarProps) {
           >
             <i aria-hidden />
           </IconButton>
+          {runtime && <button type="button" className="secondary agent-button" data-tip={agentTitle}
+            aria-label={agentTitle} aria-haspopup="dialog" data-active={props.agentCount > 0 || undefined}
+            onClick={props.onOpenAgent}>
+            <Cpu aria-hidden="true" /><span>Agent{props.agentCount ? ` · ${props.agentCount}` : ""}</span>
+          </button>}
           <button
             type="button"
             className="primary export-button"

@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Keyboard, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
+import { Keyboard, RefreshCw, SlidersHorizontal, X } from "lucide-react";
+import { SearchField } from "../ui";
 import { resolveControlBarPosition, resolveRightClickAction } from "../core/settings";
 import type { ControlBarPosition, RightClickAction, Settings, ThemeChecker, ThemeMode } from "../core/settings";
 import { resolveElementCenter } from "../core/themeTransition";
@@ -300,16 +301,9 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
       </div>
     </div>}
     {tab === "keys" && <div id={id + "-keys"} role="tabpanel" className="inspector-pane pp-preferences-pane">
-      <div className="pp-shortcut-search">
-        <Search size={13} aria-hidden="true" />
-        <input
-          type="text"
-          value={shortcutQuery}
-          placeholder={english ? "Filter commands or keys…" : "搜索命令或快捷键…"}
-          aria-label={english ? "Filter shortcuts" : "搜索快捷键"}
-          onChange={(event) => setShortcutQuery(event.currentTarget.value)}
-        />
-      </div>
+      <SearchField value={shortcutQuery} onChange={setShortcutQuery}
+        placeholder={english ? "Filter commands or keys…" : "搜索命令或快捷键…"}
+        ariaLabel={english ? "Filter shortcuts" : "搜索快捷键"} />
       <div className="pp-shortcut-list">
         {filteredGroups.map(([group, members], groupIndex) => <fieldset key={group} className="pp-fieldset">
           <legend>{group}</legend>

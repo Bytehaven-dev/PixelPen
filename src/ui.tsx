@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import type { MouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
-import { Check, ChevronRight, X } from "lucide-react";
+import type { KeyboardEventHandler, RefObject, WheelEvent, MouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import { Check, ChevronRight, Search, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { getLocale } from "./core/i18n";
 
@@ -25,6 +25,33 @@ type ButtonProps = {
 export function IconButton({ icon: Icon, title, click, active, disabled, className = "", tourId, children }: ButtonProps) {
   return <button type="button" className={"icon-button " + className} aria-label={title} data-tip={title} data-tour={tourId} onClick={click}
     aria-pressed={active} disabled={disabled}><Icon aria-hidden />{children}</button>;
+}
+
+export function SearchField({ value, onChange, placeholder, ariaLabel = placeholder, disabled,
+  inputRef, inputClass, autoFocus, onKeyDown, onClose }: {
+  value: string; onChange: (value: string) => void; placeholder: string; ariaLabel?: string;
+  disabled?: boolean; inputRef?: RefObject<HTMLInputElement | null>; inputClass?: string;
+  autoFocus?: boolean; onKeyDown?: KeyboardEventHandler<HTMLInputElement>; onClose?: () => void;
+}) {
+  const local = useRef<HTMLInputElement>(null);
+  const ref = inputRef ?? local;
+  return <div className="pp-search">
+    <Search size={14} aria-hidden />
+    <input ref={ref} type="search" className={inputClass} autoFocus={autoFocus}
+      value={value} disabled={disabled} aria-label={ariaLabel} placeholder={placeholder}
+      onChange={event => onChange(event.currentTarget.value)} onKeyDown={onKeyDown} />
+    {(value || onClose) && <IconButton icon={X} disabled={disabled}
+      title={onClose ? label("清除搜索", "Clear search") : label("清空搜索", "Clear search")}
+      click={onClose ?? (() => { onChange(""); ref.current?.focus(); })} />}
+  </div>;
+}
+
+export function scrollToolbar(event: WheelEvent<HTMLElement>) {
+  const row = event.currentTarget;
+  const target = event.target;
+  if (event.deltaX || event.ctrlKey || event.shiftKey || target instanceof HTMLInputElement && target === document.activeElement) return;
+  if (target instanceof Element && target.closest(".pp-select-popover, .pp-timeline-onion-settings")) return;
+  if (row.scrollWidth > row.clientWidth) row.scrollLeft += event.deltaY;
 }
 
 export type MenuItem = {
@@ -55,7 +82,7 @@ type SubmenuState = {
 };
 
 function MenuPane({
-  items, x, y, anchorLeft, anchorRect, align, focusFirst, onCloseAll, onCloseSelf, onRegisterBox,
+  items, x, y, anchorLeft, anchorRect, align, ariaLabel, focusFirst, onCloseAll, onCloseSelf, onRegisterBox,
 }: {
   items: MenuItem[];
   x: number;
@@ -63,6 +90,7 @@ function MenuPane({
   anchorLeft?: number;
   anchorRect?: { left: number; right: number; top: number; bottom: number };
   align?: "left" | "right";
+  ariaLabel?: string;
   focusFirst: boolean;
   onCloseAll: () => void;
   onCloseSelf: () => void;
@@ -113,7 +141,7 @@ function MenuPane({
     <div
       className={"popup" + (anchorLeft !== undefined ? " popup-sub" : "")}
       ref={box}
-      role="menu"
+      role="menu" aria-label={ariaLabel}
       tabIndex={-1}
       onMouseLeave={() => {
         if (!submenu) box.current?.focus({ preventScroll: true });
@@ -216,7 +244,7 @@ function MenuPane({
   </>;
 }
 
-export function Popup({ menu, close }: { menu: MenuState; close: () => void }) {
+export function Popup({ menu, close, ariaLabel }: { menu: MenuState; close: () => void; ariaLabel?: string }) {
   const boxes = useRef(new Set<HTMLDivElement>());
   const previousFocus = useRef<Element | null>(null);
 
@@ -249,6 +277,7 @@ export function Popup({ menu, close }: { menu: MenuState; close: () => void }) {
 
   return (
     <MenuPane
+      ariaLabel={ariaLabel}
       items={menu.items}
       x={menu.x}
       y={menu.y}
@@ -270,11 +299,15 @@ export function Dialog({ title, icon: TitleIcon, children, close, className = ""
   useLayoutEffect(() => {
     const element = dialog.current!;
     element.showModal();
+    // React runs autoFocus before a native dialog becomes focusable.
+    const field = element.querySelector<HTMLInputElement | HTMLTextAreaElement>("[data-initial-focus]");
+    field?.focus({ preventScroll: true });
+    field?.select();
     return () => element.close();
   }, []);
   return <dialog ref={dialog} className={"dialog " + className} aria-labelledby={titleId}
     onCancel={(event) => { event.preventDefault(); close(); }}>
-    {heading ? <div className="dialog-head"><h2 id={titleId}>{TitleIcon && <TitleIcon size={16} style={{ color: "var(--accent)" }} aria-hidden="true" />}{title}</h2>
+    {heading ? <div className="dialog-head"><h2 id={titleId}>{TitleIcon && <TitleIcon size={16} aria-hidden="true" />}{title}</h2>
       <IconButton icon={X} title={label("关闭对话框", "Close dialog")} click={close} /></div> : <span id={titleId} hidden>{title}</span>}
     {children}
   </dialog>;

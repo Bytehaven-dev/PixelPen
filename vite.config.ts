@@ -18,6 +18,10 @@ export default defineConfig({
               test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
             },
             {
+              name: "icons",
+              test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+            },
+            {
               name: "tauri-api",
               test: /[\\/]node_modules[\\/]@tauri-apps[\\/]/,
             },

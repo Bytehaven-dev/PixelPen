@@ -6,12 +6,7 @@
   font-size: 12px;
 }
 .dialog.restore-session[open] { block-size: min(538px, calc(100dvh - 24px)); }
-.restore-center :is(.primary,.pp-button,.danger) { font-size: 12px; white-space: nowrap; }
-.restore-center input:not([type=checkbox],[type=range]) {
-  padding: 5px 9px; border: 1px solid var(--border-control); border-radius: var(--radius-sm); height: 30px;
-  color: var(--text); background: var(--well); min-width: 0; flex: 1;
-}
-.restore-center input:focus-visible { outline: 2px solid var(--accent-border); outline-offset: 1px; }
+.restore-center input:not([type=checkbox],[type=range],[type=search]) { flex: 1; }
 .point-create, .restore-heading, .restore-frames, .restore-choices, .restore-pair {
   display: flex; align-items: center; gap: 8px;
 }
@@ -33,9 +28,6 @@
 .restore-detail .restore-heading b { font-size: 14px; }
 .restore-heading small, .restore-path, .restore-total, .restore-frames span { font: 11.5px var(--mono); color: var(--muted); }
 .restore-total { padding-inline-start: 3px; }
-.point-search { position: relative; color: var(--muted); }
-.point-search svg { position: absolute; left: 9px; top: 8px; pointer-events: none; }
-.restore-center .point-search input[type=search] { width: 100%; padding-inline-start: 29px; }
 .restore-center b, .restore-path, .restore-rows span, .restore-rows small {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -43,7 +35,7 @@
 .restore-rows { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .point-item, .recovery-project {
   display: flex; align-items: flex-start; width: 100%; padding: 9px 10px; gap: 9px;
-  text-align: start; border: 1px solid transparent; border-radius: 9px; margin-bottom: 4px;
+  text-align: start; border: 1px solid transparent; border-radius: var(--radius-sm); margin-bottom: 4px;
 }
 .point-item > svg { margin-block-start: 2px; flex: none; color: var(--muted); }
 .point-item > span, .recovery-project button {
@@ -73,7 +65,7 @@
 .restore-pair figure { flex: 1; min-width: 0; margin: 0; text-align: center; }
 .restore-art {
   height: clamp(104px, 26dvh, 212px); display: flex; align-items: center; justify-content: center;
-  overflow: hidden; border-radius: 9px; border: 1px solid var(--rule);
+  overflow: hidden; border-radius: var(--radius-sm); border: 1px solid var(--rule);
 }
 .restore-session .restore-art { height: clamp(94px, 24dvh, 182px); }
 .restore-art .frame-thumbnail { display: block; }
@@ -84,7 +76,7 @@
 .restore-frames input { width: 52%; min-width: 48px; }
 .restore-frames span { text-align: right; }
 .restore-hint, .restore-empty, .restore-error { font-size: 11.5px; line-height: 1.55; color: var(--muted); overflow-wrap: anywhere; }
-.restore-empty { align-items: center; margin-block: 8px; background: var(--well); border-radius: 9px; padding: 16px; }
+.restore-empty { align-items: center; margin-block: 8px; background: var(--well); border-radius: var(--radius-sm); padding: 16px; }
 .restore-empty small { font-size: 11px; max-height: 90px; overflow-y: auto; }
 .restore-error { flex: none; color: var(--warning); margin-top: 5px; max-height: 62px; overflow-y: auto; }
 .restore-actions { flex: none; }

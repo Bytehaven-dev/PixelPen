@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
-  ArrowDown, ArrowLeftRight, ArrowUp, Blend, Check, ChevronDown, ChevronRight, Circle, Crosshair, Ellipsis, Eraser,
+  ArrowDown, ArrowLeftRight, ArrowUp, Blend, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, Crosshair, Ellipsis, Eraser,
   Eye, EyeOff, Focus, Folder, FolderOpen, Gamepad2, Grid2X2, Hand, ImagePlus, Layers, Link2, Lock, LockOpen, Minus,
   PaintBucket, Paintbrush, Palette, Pause, PenTool, Pencil, Pipette, Play, Plus, Scan, Shuffle, Slash,
   Square, Sun, WandSparkles, Grip, Lasso, SlidersHorizontal, Image, Sparkles, Grid3X3,
@@ -14,6 +14,8 @@ import type { VisualSelectOption } from "./components/ui/Controls";
 import { BrushDotGlyph, DitherGlyph, ShapeModeGlyph } from "./components/ui/PixelGlyphs";
 import { Artwork, decodeLocalImage, downloadBlob, downloadPng } from "./Artwork";
 import type { ViewActions } from "./Drawing";
+import { useAgentFrame } from "./components/AgentDrawing";
+import type { AgentDrawing } from "./core/agentDrawing";
 import { SelectionControls } from "./components/SelectionControls";
 import type { SelectionControlsProps } from "./components/SelectionControls";
 import { BrushPresets } from "./components/BrushPresets";
@@ -22,7 +24,7 @@ import type { BrushSettings, BrushLibrary } from "./core/drawing/brushPresets";
 import { SCALES } from "./Drawing";
 import { familyModes, isSelectionTool, toolFamily, toolName, TOOLS } from "./shortcuts";
 import type { ShortcutId, Tool, ToolFamily } from "./shortcuts";
-import { IconButton, label, usePointerSort } from "./ui";
+import { IconButton, label, scrollToolbar, SearchField, usePointerSort } from "./ui";
 import type { MenuItem, OpenMenu } from "./ui";
 import type { AnnotationMode } from "./components/MetadataOverlay";
 import type { EnginePanelProps } from "./components/EnginePanel";
@@ -72,7 +74,8 @@ export function ToolRail({ tool, fg, bg, select, color, swap, disabled, shortcut
 }) {
   return <aside className="rail" aria-label={label("绘制工具", "Drawing tools")}>
     <div className="rail-tools">{(Object.keys(TOOLS) as ToolFamily[]).map((name) =>
-      <IconButton key={name} icon={icons[name]} className={"tool" + (familyModes(name).length > 1 ? " tool-family" : "")}
+      <IconButton key={name} icon={icons[name]} className={"tool" + (familyModes(name).length > 1 ? " tool-family" : "")
+        + (name === "line" || name === "move" ? " tool-group-start" : "")}
         title={[toolName(name), shortcut("tool." + name as ShortcutId)].filter(Boolean).join(" · ")}
         active={toolFamily(tool) === name} click={() => select(name)} disabled={disabled} />)}</div>
     <div className="rail-colors">
@@ -107,6 +110,56 @@ function ToolNumber({ label: text, value, min, max, change, prefix, unit, resetV
   label: string; value: number; min: number; max: number; change: (value: number) => void; prefix?: ReactNode; unit?: string; resetValue?: number;
 }) {
   return <ScrubNumber compact resetValue={resetValue} label={text} ariaLabel={text} prefix={prefix} unit={unit} value={value} min={min} max={max} onChange={change} />;
+}
+
+/** Show paging only if the fields exceed the space available without arrows. */
+function ToolFields({ vertical, children }: { vertical: boolean; children: ReactNode }) {
+  const row = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState({ overflow: false, start: true, end: true });
+  useLayoutEffect(() => {
+    const el = row.current!;
+    if (vertical) return;
+    const wrapper = el.parentElement!;
+    const measure = () => {
+      const overflow = el.scrollWidth > wrapper.clientWidth + 1;
+      const start = el.scrollLeft <= 1;
+      const end = el.scrollLeft + el.clientWidth >= el.scrollWidth - 1;
+      setEdges(prev => prev.overflow === overflow && prev.start === start && prev.end === end
+        ? prev : { overflow, start, end });
+    };
+    const observer = new ResizeObserver(measure);
+    const watch = () => {
+      observer.disconnect();
+      observer.observe(wrapper);
+      observer.observe(el);
+      for (const child of el.children) observer.observe(child);
+      measure();
+    };
+    const changes = new MutationObserver(watch);
+    changes.observe(el, { childList: true });
+    watch();
+    el.addEventListener("scroll", measure, { passive: true });
+    return () => {
+      observer.disconnect();
+      changes.disconnect();
+      el.removeEventListener("scroll", measure);
+    };
+  }, [vertical]);
+
+  const fields = <div ref={row} className="control-fields" onWheel={vertical ? undefined : scrollToolbar}>{children}</div>;
+  if (vertical) return fields;
+  function page(direction: number) {
+    const el = row.current!;
+    el.scrollBy({ left: direction * Math.max(1, Math.round(el.clientWidth * .8)),
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+  }
+  return <div className="control-pages">
+    {edges.overflow && <IconButton icon={ChevronLeft} title={label("上一组工具属性", "Previous tool options")}
+      disabled={edges.start} click={() => page(-1)} />}
+    {fields}
+    {edges.overflow && <IconButton icon={ChevronRight} title={label("下一组工具属性", "More tool options")}
+      disabled={edges.end} click={() => page(1)} />}
+  </div>;
 }
 
 export function ToolControls(props: ControlsProps) {
@@ -165,11 +218,7 @@ export function ToolControls(props: ControlsProps) {
             onChange={(next) => props.onTool(next as Tool)} />
         : vertical && <span className="controls-tool-title">{floating ? label("变换", "Transform") : toolName(tool)}</span>}
     </div>
-    <div className="control-fields" key={floating ? "transform" : tool} onWheel={(event) => {
-      const fields = event.currentTarget;
-      if (vertical || event.deltaX || event.target instanceof HTMLInputElement && document.activeElement === event.target) return;
-      if (fields.scrollWidth > fields.clientWidth) fields.scrollLeft += event.deltaY;
-    }}>
+    <ToolFields key={floating ? "transform" : tool} vertical={vertical}>
       {!floating && <>
       {tool === "picker" && <>
         <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("取色来源", "Sample source")} value={props.picker.source}
@@ -340,7 +389,7 @@ export function ToolControls(props: ControlsProps) {
       </>}
       {(selectTool || floating) && <SelectionControls {...props} vertical={vertical} rotation={brush.rotation}
         rotateWith={(rotation) => changeBrush({ rotation })} />}
-    </div>
+    </ToolFields>
     {floating && <div className="selection-confirm">
       <IconButton icon={X} title={keyTitle(label("取消变换", "Cancel transform"), "cancel")} click={() => props.transform("cancel")} />
       <IconButton icon={Check} title={keyTitle(label("确认变换", "Commit transform"), "enter")} click={() => props.transform("apply")} />
@@ -362,6 +411,7 @@ export function ToolControls(props: ControlsProps) {
 type EditDoc = (apply: (doc: PixelDocument) => PixelDocument, label?: string) => void;
 export type InspectorTab = "paint" | "engine" | "tile" | "light";
 type PanelProps = LayoutControls & {
+  agentJob?: AgentDrawing;
   selectedIds: LayerId[]; layerAction: (action: LayerAction, ids?: LayerId[]) => void;
   moveTool: () => void;
   frameCache?: import("./core/frameCache").FrameCache | null;
@@ -384,8 +434,8 @@ type PanelProps = LayoutControls & {
   tile: ReactNode; lighting: ReactNode;
 };
 
-function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueCheck, themeChecker, layout, adjust }: LayoutControls & Pick<PanelProps,
-  "doc" | "frame" | "pixels" | "variant" | "frameCache" | "blankPreview" | "valueCheck" | "themeChecker">) {
+function Preview({ agentJob, doc, frame, pixels, variant, frameCache, blankPreview, valueCheck, themeChecker, layout, adjust }: LayoutControls & Pick<PanelProps,
+  "agentJob" | "doc" | "frame" | "pixels" | "variant" | "frameCache" | "blankPreview" | "valueCheck" | "themeChecker">) {
   const collapsed = layout.hidePreview;
   const [size, setSize] = useState<number | "fit">("fit");
   const [background, setBackground] = useState<string | null>(null);
@@ -421,6 +471,10 @@ function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueC
   }, [timing, tagData, activeChainTagId, validChain.length]);
 
   useEffect(() => {
+    if (doc.frames.length < 2) setPlaying(false);
+  }, [doc.frames.length]);
+
+  useEffect(() => {
     if (!playing || collapsed) return;
     return startPlayback(plan, {
       onFrame: setIndex,
@@ -449,6 +503,7 @@ function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueC
   }, [playing, collapsed, scrollSpeed]);
 
   const displayed = playing ? Math.min(index, doc.frames.length - 1) : frame;
+  const liveInk = useAgentFrame(collapsed ? undefined : agentJob, doc, displayed, variant);
   const preview = useMemo(() => displayed === frame ? blankPreview ? null : pixels
     : Object.keys(doc.frames[displayed].cels).length ? frameCache?.pixels(displayed) ?? compositeFrame(doc, displayed, { forExport: true, variantId: variant }) : null,
     [doc, displayed, frame, pixels, variant, frameCache, blankPreview]);
@@ -485,13 +540,16 @@ function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueC
         active={stageToolsOpen || scrollSpeed !== 0 || useBackdrop || validChain.length > 0}
         click={() => setStageToolsOpen((v) => !v)}
       />
+      {!collapsed && doc.frames.length > 1 && <IconButton icon={playing ? Pause : Play}
+        title={playing ? label("暂停实时预览", "Pause live preview") : label("播放实时预览", "Play live preview")}
+        active={playing} click={() => setPlaying(!playing)} />}
       <span className="mono preview-index">{displayed + 1} / {doc.frames.length}</span>
     </header>
     <CollapsibleSection open={!collapsed}>
       <div className={"live-preview" + (useBackdrop ? " is-backdrop" : " checker " + previewBackground) + (size === "fit" ? " fit" : "")}
         style={previewStyle}>
         <div className="preview-art" style={size !== "fit" ? { width: doc.width * size, height: doc.height * size } : undefined}>
-          <Artwork width={doc.width} height={doc.height} pixels={preview} className={valueCheck ? "value-check-art" : undefined}
+          <Artwork width={doc.width} height={doc.height} pixels={liveInk?.pixels ?? preview} className={valueCheck ? "value-check-art" : undefined}
             label={label("播放预览图像", "Playback preview image")} />
         </div>
       </div>
@@ -521,16 +579,14 @@ function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueC
           <IconButton icon={ImagePlus} title={label("选择游戏实景背景图", "Choose game backdrop image")} click={() => backdropInputRef.current?.click()} />
         )}
       </div>
-      <div className="preview-tools">
+      {doc.tags.length > 0 && <div className="preview-tools">
         <VisualSelect size="xs" className="grow" ariaLabel={label("预览动画标签", "Preview animation tag")} value={tagData?.id ?? ""}
           options={[
             { value: "", label: label("全部帧", "All frames") },
             ...doc.tags.map(({ id, name }) => ({ value: id, label: name })),
           ]}
           onChange={(next) => { setTag(next); setTagChain([]); setChainCursor(0); }} />
-        <IconButton icon={playing ? Pause : Play} title={playing ? label("暂停实时预览", "Pause live preview") : label("播放实时预览", "Play live preview")} active={playing}
-          click={() => setPlaying(!playing)} disabled={doc.frames.length < 2} />
-      </div>
+      </div>}
       {stageToolsOpen && (
         <div className="pp-stage-panel">
           <div className="pp-stage-row">
@@ -580,7 +636,7 @@ function Preview({ doc, frame, pixels, variant, frameCache, blankPreview, valueC
                   <button
                     key={item.id}
                     type="button"
-                    className={"pp-chip-btn" + (activeChainTagId === item.id ? " is-active" : "")}
+                    className="pp-chip-btn" aria-pressed={activeChainTagId === item.id}
                     onClick={() => {
                       setTagChain((prev) => [...prev.slice(-7), item.id]);
                       if (!playing) setPlaying(true);
@@ -923,14 +979,13 @@ function LayersCard(props: PanelProps) {
         { text: label("拼合图像", "Flatten image"), action: () => edit((doc) => flattenAll(doc, label("拼合图像", "Flattened image"))) },
       ])} /></header>
     {search !== null && <div className="layer-search">
-      <input type="text" autoFocus aria-label={label("按名称搜索图层", "Find layer by name")} placeholder={label("搜索图层…", "Find layer…")}
-        value={search} onChange={(e) => setSearch(e.currentTarget.value)} onKeyDown={(e) => {
+      <SearchField autoFocus ariaLabel={label("按名称搜索图层", "Find layer by name")} placeholder={label("搜索图层…", "Find layer…")}
+        value={search} onChange={setSearch} onClose={() => setSearch(null)} onKeyDown={(e) => {
           if (e.nativeEvent.isComposing) return;
           if (e.key === "Escape") setSearch(null);
           const match = order.find((id) => doc.layers.some((node) => node.id === id && node.name.toLowerCase().includes(filter)));
           if (e.key === "Enter" && match) { selectLayer(match); setSearch(null); }
         }} />
-      <IconButton icon={X} title={label("清除搜索", "Clear search")} click={() => setSearch(null)} />
     </div>}
     {multi && <div className="layer-batch">
       <span>{selectedIds.length} {label("层", "layers")}</span>
@@ -1029,9 +1084,10 @@ export function Inspector(props: PanelProps) {
   ];
   return <aside className={"inspector" + (maximized ? " layers-maximized" : "")} aria-label={label("检查器", "Inspector")}>
     <LayoutHandle size="width" title={label("调整侧栏宽度", "Resize sidebar")} layout={layout} adjust={adjust} />
-    <Preview layout={layout} adjust={adjust} frameCache={props.frameCache} doc={doc} frame={frame} pixels={pixels} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
-    <SegmentedControl fullWidth size="sm" ariaLabel={label("检查器分页", "Inspector tabs")} value={tab} options={tabs} onChange={selectTab} />
-    <div className={"inspector-content" + (tab === "paint" && pinned ? " layers-pinned" : "")} role="tabpanel" id="inspector-panel">
+    <Preview agentJob={props.agentJob} layout={layout} adjust={adjust} frameCache={props.frameCache} doc={doc} frame={frame} pixels={pixels} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
+    <SegmentedControl className="inspector-tabs" fullWidth size="md" ariaLabel={label("检查器分页", "Inspector tabs")} value={tab} options={tabs} onChange={selectTab} />
+    <div className={"inspector-content" + (tab === "paint" && pinned ? " layers-pinned" : "")}
+      data-auto-layers={!maximized && !layout.layers || undefined} role="tabpanel" id="inspector-panel">
       <div key={tab} className="inspector-pane">
       {tab === "paint" && <>
         <div ref={colorsRef} className="inspector-colors" data-scroll-more={colorsMore || undefined}>

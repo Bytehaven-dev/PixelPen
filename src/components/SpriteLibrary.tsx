@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, FilePlus2, FlipHorizontal2, FlipVertical2, Grid2X2, Layers, Pencil, Plus, Search, Stamp, Trash2, X } from "lucide-react";
+import { Check, FilePlus2, FlipHorizontal2, FlipVertical2, Grid2X2, Layers, Pencil, Plus, Stamp, Trash2, X } from "lucide-react";
 import { Artwork } from "../Artwork";
 import { listSprites, readSprite, removeSprite, renameSprite, saveSprite, spriteInfo } from "../core/spriteLibrary";
 import type { SpriteInfo } from "../core/spriteLibrary";
 import { captureSprite, centered, checkPlacement, frameIndexes, insertSprite, spriteProject, spriteSequence } from "../core/sprites";
 import type { CaptureRange, Placement, Repeat, Sprite } from "../core/sprites";
 import type { PixelDocument, SelectionMask } from "../core/types";
-import { Dialog, label as t } from "../ui";
+import { Dialog, SearchField, label as t } from "../ui";
 import { ScrubNumber, SegmentedControl } from "./ui/Controls";
 import { SpritePreview } from "./SpritePreview";
 import "./spriteLibrary.css";
@@ -247,11 +247,9 @@ export default function SpriteLibrary(props: Props) {
           <button className="pp-button sl-push" disabled={blocked || !doc || loading} aria-pressed={creating}
             onClick={() => { create(true); setError(""); }}><Plus />{t("收藏素材", "Capture")}</button>
         </div>
-        <div className="sl-search"><Search size={14} />
-          <input className="sl-input" type="search" value={query} disabled={blocked || !items.length}
-            aria-label={t("搜索素材", "Search sprites")} placeholder={t("搜索素材或来源工程", "Search names or projects")}
-            onChange={event => { setQuery(event.target.value); create(false); setError(""); }} />
-        </div>
+        <SearchField value={query} disabled={blocked || !items.length}
+          ariaLabel={t("搜索素材", "Search sprites")} placeholder={t("搜索素材或来源工程", "Search names or projects")}
+          onChange={next => { setQuery(next); create(false); setError(""); }} />
         <div className="sl-list">
           {matches.map(item => <button key={item.id} className="sl-item" aria-pressed={id === item.id} disabled={blocked}
             onClick={() => { select(item.id); create(false); setError(""); }} title={item.name + " · " + item.project}>

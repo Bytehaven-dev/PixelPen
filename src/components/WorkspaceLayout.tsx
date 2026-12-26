@@ -7,7 +7,7 @@ import "./workspaceLayout.css";
 const KEY = "pixelpen.layout.v1";
 export type Layout = {
   width: number; timeline: number; layers: number; preview: number;
-  hidePreview: boolean; hidePicker: boolean; hidePalette: boolean; pinned: boolean; maximize: boolean;
+  collapseTimeline: boolean; hidePreview: boolean; hidePicker: boolean; hidePalette: boolean; pinned: boolean; maximize: boolean;
 };
 type LayoutSize = "width" | "layers" | "preview";
 const limits = { width: [216, 520], layers: [156, 760], preview: [48, 440], timeline: [132, 420] };
@@ -16,8 +16,10 @@ function clampSize(key: keyof typeof limits, value: number) {
   return Math.round(Math.max(min, Math.min(value, max)));
 }
 function defaults(): Layout {
-  return { width: 0, timeline: window.innerHeight < 690 ? 143 : 171, layers: 206, preview: 0,
-    hidePreview: window.innerHeight < 650, hidePicker: false, hidePalette: false, pinned: true, maximize: false };
+  // Zero uses intrinsic sizing until the user drags a divider.
+  return { width: 0, timeline: window.innerHeight < 690 ? 143 : 171,
+    layers: 0, preview: 0,
+    collapseTimeline: false, hidePreview: window.innerHeight < 650, hidePicker: false, hidePalette: false, pinned: true, maximize: false };
 }
 function loadLayout() {
   const base = defaults();
@@ -26,7 +28,7 @@ function loadLayout() {
     for (const key of ["width", "layers", "preview", "timeline"] as const) {
       if (Number.isFinite(saved?.[key]) && saved[key] > 0) base[key] = clampSize(key, saved[key]);
     }
-    for (const key of ["hidePreview", "hidePalette", "hidePicker", "pinned", "maximize"] as const) {
+    for (const key of ["collapseTimeline", "hidePreview", "hidePalette", "hidePicker", "pinned", "maximize"] as const) {
       if (typeof saved?.[key] === "boolean") base[key] = saved[key];
     }
   } catch { /* A restricted storage profile can still use the layout. */ }
@@ -46,7 +48,7 @@ export function useWorkspaceLayout() {
   }, [layout]);
   const style = {
     "--inspector-w": layout.width ? `clamp(212px, ${layout.width}px, min(520px, 100vw - var(--rail-w) - 300px))` : undefined,
-    "--pp-layer-h": layout.layers + "px",
+    "--pp-layer-h": layout.layers ? layout.layers + "px" : undefined,
     "--pp-preview-h": layout.preview ? `min(${layout.preview}px, 35vh)` : undefined,
   } as CSSProperties;
   return { layout, adjust, style };

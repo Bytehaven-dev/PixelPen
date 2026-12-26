@@ -213,7 +213,7 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
         </div>
 
         <div className="dialog-footer">
-          <button type="button" onClick={onClose}>{label("取消", "Cancel")}</button>
+          <button type="button" className="secondary" onClick={onClose}>{label("取消", "Cancel")}</button>
           <button type="submit" className="primary" disabled={busy}>
             <Download size={14} aria-hidden="true" />
             <span>{busy ? label("正在导出…", "Exporting…") : label("导出 .fnt + .png", "Export .fnt + .png")}</span>

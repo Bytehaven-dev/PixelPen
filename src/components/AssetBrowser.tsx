@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { Folder, FolderOpen, Image, LocateFixed, RefreshCw, Search, Star, Upload, X } from "lucide-react";
+import { Folder, FolderOpen, Image, LocateFixed, RefreshCw, Star, Upload } from "lucide-react";
+import { SearchField } from "../ui";
 import type { WorkspaceAsset, SyncChoice, BatchSyncReport } from "../core/bridge";
 import type { Locale } from "../core/settings";
 import { bookmarkKey, filterAssets, initialFilter, parentDirectory, pathKey, readStars } from "../core/projectAssets";
@@ -111,13 +112,7 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
       </div>
       {rootDir ? <>
         <div className="pp-hub-path" data-tip={rootDir}><Folder size={12} /><span className="pp-ellipsis">{rootDir}</span></div>
-        <div className="pp-hub-search-wrap">
-          <Search size={13} />
-          <input ref={search} type="text" className="pp-hub-search" value={query} placeholder={keyword}
-            aria-label={keyword} onChange={(e) => searchFor(e.currentTarget.value)} />
-          {query && <button type="button" className="pp-hub-search-clear" aria-label={t("清空搜索", "Clear search")}
-            onClick={() => { searchFor(""); search.current?.focus(); }}><X size={12} /></button>}
-        </div>
+        <SearchField inputRef={search} inputClass="pp-hub-search" value={query} placeholder={keyword} onChange={searchFor} />
         <div className="asset-filters">
           <VisualSelect size="xs" ariaLabel={t("资产类型", "File type")} value={filter.kind} onChange={(kind) => update({ kind })}
             options={[{ value: "all", label: t("全部类型", "All types") }, { value: "pxp", label: "PXP" },

@@ -1,0 +1,190 @@
+/* The shell, panels and all dialogs share these materials, controls and state colors. */
+:root {
+  font: 13px/1.44 -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  color: var(--text);
+  background: var(--bg-app);
+  color-scheme: dark;
+  font-synthesis: none;
+  --mono: "SF Mono", ui-monospace, "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+
+  --control-xs: 24px;
+  --control-sm: 28px;
+  --control-md: 32px;
+  --panel-gap: 6px;
+  --titlebar-h: 46px;
+  --docbar-h: 40px;
+  --controls-h: 44px;
+  --status-h: 26px;
+  --rail-w: 84px;
+  --inspector-w: clamp(288px, 22vw, 332px);
+  --radius-xs: 5px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+
+  --ease-crisp: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dur-fast: 100ms;
+  --dur-ui: 160ms;
+  --dur-overlay: 175ms;
+
+  /* Keep the stage achromatic for judging color. Blur is reserved for overlays. */
+  --bg-app: #222224;
+  --canvas-stage: #19191b;
+  --titlebar-bg: #303033;
+  --titlebar-unfocused: #29292c;
+  --top: #2c2c2f;
+  --panel: #29292c;
+  --raised: #343437;
+  --raised-solid: var(--raised);
+  --well: #ffffff12;
+  --well-hover: #ffffff20;
+  --hover-fill: #ffffff12;
+  --active-fill: #ffffff20;
+  --field-bg: #00000024;
+  --button-bg: #ffffff17;
+  --button-hover: #ffffff23;
+  --glass-bg: #38383bdc;
+  --popover-bg: #37373bed;
+  --dialog-bg: #2c2c2e;
+  --dialog-backdrop: #00000057;
+  --tooltip-bg: #424245f5;
+  --fieldset-bg: var(--raised);
+  --material-blur: blur(24px) saturate(145%);
+  --backdrop-blur: blur(4px);
+
+  --border-subtle: #ffffff15;
+  --border-control: #ffffff21;
+  --border-strong: #ffffff45;
+  --highlight-top: inset 0 1px 0 #ffffff14;
+  --rule: var(--border-subtle);
+  --shadow-card: 0 1px 2px #00000021;
+  --shadow-float: var(--highlight-top), 0 9px 28px #00000045, 0 2px 6px #00000024;
+  --shadow-dialog: var(--highlight-top), 0 24px 70px #00000059, 0 4px 14px #00000030;
+  --board-shadow: 0 0 0 1px #ffffff21, 0 12px 32px #00000040, 0 2px 6px #00000025;
+
+  --text: #f5f5f7;
+  --text-soft: #e2e2e7;
+  --muted: #bcbcc4;
+  --faint: #a2a2ac;
+  --icon-color: #d1d1d6;
+  --accent: #54aaff;
+  --accent-text: #9ed1ff;
+  --accent-fill: #0969d4;
+  --accent-hover: #0663c9;
+  --accent-active: #0056b3;
+  --accent-fg: #ffffff;
+  --accent-dark: color-mix(in srgb, var(--accent) 19%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
+  --accent-soft-hover: color-mix(in srgb, var(--accent) 23%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 44%, transparent);
+  --accent-ring: color-mix(in srgb, var(--accent) 35%, transparent);
+  --switch-on: var(--accent-fill);
+  --switch-off: #7878807a;
+  --seg-track: #00000029;
+  --seg-thumb-bg: #58585d;
+  --seg-thumb-border: #ffffff10;
+  --seg-thumb-shadow: 0 1px 3px #00000026, 0 0 1px #00000022;
+
+  --success: #64de89;
+  --danger: #ff867f;
+  --danger-soft: #ff453a30;
+  --danger-active: #ff453a50;
+  --warning: #ffb340;
+  --info: var(--accent-text);
+  --kbd-bg: var(--well);
+  --kbd-shadow: inset 0 -1px 0 #00000026;
+  --scrollbar-thumb: #ffffff38;
+  --scrollbar-thumb-hover: #ffffff57;
+  --scrollbar-thumb-active: #ffffff7a;
+  --ruler-bg: #232325;
+  --ruler-border: #ffffff15;
+  --ruler-major: #adadb5;
+  --ruler-minor: #57575d;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-app: #eeeef0;
+  --canvas-stage: #dedee1;
+  --titlebar-bg: #fafafb;
+  --titlebar-unfocused: #f4f4f6;
+  --top: #f6f6f8;
+  --panel: #f3f3f5;
+  --raised: #ffffff;
+  --well: #15151b0d;
+  --well-hover: #15151b17;
+  --hover-fill: #15151b0f;
+  --active-fill: #15151b1c;
+  --field-bg: #ffffffd9;
+  --button-bg: #ffffff;
+  --button-hover: #f5f5f7;
+  --glass-bg: #fafafad9;
+  --popover-bg: #fafafaf0;
+  --dialog-bg: #f6f6f8;
+  --dialog-backdrop: #17171b33;
+  --tooltip-bg: #fffffff5;
+
+  --border-subtle: #1c1c1e19;
+  --border-control: #1c1c1e2b;
+  --border-strong: #1c1c1e52;
+  --highlight-top: inset 0 1px 0 #ffffffd9;
+  --shadow-card: 0 1px 2px #0000000d;
+  --shadow-float: var(--highlight-top), 0 8px 26px #16161c17, 0 2px 6px #16161c0d;
+  --shadow-dialog: var(--highlight-top), 0 22px 64px #16161c2e, 0 3px 12px #16161c14;
+  --board-shadow: 0 0 0 1px #1c1c1e20, 0 12px 32px #16161c17, 0 2px 6px #16161c0f;
+
+  --text: #1d1d1f;
+  --text-soft: #353539;
+  --muted: #58585f;
+  --faint: #686870;
+  --icon-color: #48484d;
+  --accent: #0071e3;
+  --accent-text: #0053ae;
+  --accent-soft: color-mix(in srgb, var(--accent) 11%, transparent);
+  --accent-soft-hover: color-mix(in srgb, var(--accent) 16%, transparent);
+  --switch-off: #78788052;
+  --seg-track: #76768021;
+  --seg-thumb-bg: #fff;
+  --seg-thumb-border: #00000005;
+  --seg-thumb-shadow: 0 1px 3px #0000001c, 0 0 1px #0000001c;
+
+  --success: #16753b;
+  --danger: #bd2522;
+  --danger-soft: #dc262620;
+  --danger-active: #dc262637;
+  --warning: #985000;
+  --kbd-bg: #ffffffd9;
+  --kbd-shadow: inset 0 -1px 0 #1c1c1e12;
+  --scrollbar-thumb: #1c1c1e33;
+  --scrollbar-thumb-hover: #1c1c1e5c;
+  --scrollbar-thumb-active: #1c1c1e80;
+  --ruler-bg: #e9e9eb;
+  --ruler-border: #1c1c1e1a;
+  --ruler-major: #55555b;
+  --ruler-minor: #9e9ea6;
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root, :root[data-theme="light"] {
+    --glass-bg: var(--raised-solid);
+    --popover-bg: var(--raised-solid);
+    --tooltip-bg: var(--raised-solid);
+    --material-blur: none;
+    --backdrop-blur: none;
+  }
+}
+@media (prefers-contrast: more) {
+  :root, :root[data-theme="light"] {
+    --border-subtle: color-mix(in srgb, var(--text) 30%, transparent);
+    --border-control: color-mix(in srgb, var(--text) 45%, transparent);
+    --border-strong: color-mix(in srgb, var(--text) 65%, transparent);
+    --muted: var(--text-soft);
+    --faint: var(--text-soft);
+    --icon-color: var(--text);
+    --seg-thumb-border: var(--border-strong);
+  }
+}

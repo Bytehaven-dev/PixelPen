@@ -5,7 +5,7 @@
 .selection-numbers, .selection-confirm { display: flex; gap: 4px; align-items: center; }
 .selection-confirm { flex: none; }
 .controls .selection-confirm .icon-button { background: var(--well); border: 1px solid var(--border-control); }
-.controls .selection-confirm .icon-button:last-child { background: var(--accent); color: var(--accent-fg); }
+.controls .selection-confirm .icon-button:last-child { background: var(--accent-fill); color: var(--accent-fg); }
 .controls .selection-confirm .icon-button:hover { filter: brightness(1.15); }
 .controls .selection-numbers .pp-scrub { padding-inline: 4px; gap: 2px; }
 .controls .selection-numbers .pp-scrub-input { width: 38px; flex-basis: 38px; min-width: 0; }

@@ -1,6 +1,9 @@
 import { forwardRef, lazy, Suspense, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
-import { Sun } from "lucide-react";
+import { Pencil, Sun } from "lucide-react";
+import type { AgentDrawing } from "./core/agentDrawing";
+import { useAgentFrame } from "./components/AgentDrawing";
+import type { CompositeFrameOptions } from "./core/compositor";
 import { Artwork, onionArt } from "./Artwork";
 import type { ArtworkPatch } from "./Artwork";
 import type { MetadataOverlayProps } from "./components/MetadataOverlay";
@@ -86,6 +89,8 @@ export type ViewActions = {
 };
 
 type Props = {
+  agentJob?: AgentDrawing;
+  referenceImages?: CompositeFrameOptions["referenceImages"];
   doc: PixelDocument; frame: number; layer: number; target: PaintTarget | null;
   viewport: Viewport; onViewport: (view: Viewport) => void; onZoom: (zoom: number) => void;
   pixels: Pixels | null; patch?: ArtworkPatch; sample: Pixels; variantId: string | null;
@@ -287,8 +292,12 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   const boardY = Math.round(originY + viewport.pan.y);
   const materialEditing = Boolean(props.target?.channel);
   const lighting = Boolean(props.pbr?.previewLighting);
-  const pixels = lighting ? props.lit ?? props.pixels : materialEditing ? props.material : props.pixels;
-  const patch = lighting || materialEditing ? undefined : props.patch;
+  const job = props.agentJob;
+  const ink = useAgentFrame(job, doc, props.frame, props.variantId, props.referenceImages);
+  const agentTip = ink?.cursor;
+  const strokePixels = ink?.pixels;
+  const pixels = strokePixels ?? (lighting ? props.lit ?? props.pixels : materialEditing ? props.material : props.pixels);
+  const patch = lighting || materialEditing || strokePixels ? undefined : props.patch;
   const brushMask = useMemo(() => createBrushMask(brush.width, brush.shape), [brush.width, brush.shape]);
   const paintOptions: BrushOptions = { brush: brushMask, selection, symmetry,
     wrapX: tileConfig.wrapX, wrapY: tileConfig.wrapY, alphaLock: props.target?.alphaLock };
@@ -687,6 +696,8 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       setDragging(true);
       return;
     }
+    // Panning and switching tabs are safe. A manual stroke takes precedence on its own tab.
+    if (job && inside && tool !== "picker" && !event.altKey) job.cancel();
     if (tool === "metadata" && !modifier && (event.target as Element).closest("svg[aria-label]")) return;
     event.preventDefault();
     pane.current!.focus({ preventScroll: true });
@@ -1156,7 +1167,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   useLayoutEffect(() => {
     if (hover) props.onHover(hover, samplePreview);
   }, [hover, samplePreview, props.onHover]);
-  const showTip = !picking && props.target && hasBrush(tipTool) && !floating && !space && !playing && !dragging && !handleDrag;
+  const showTip = !job && !picking && props.target && hasBrush(tipTool) && !floating && !space && !playing && !dragging && !handleDrag;
   const paintOutline = useMemo(() => showTip && hover
     ? brushPath(width, height, hover, { brush: tipMask, selection, symmetry, wrapX: tileConfig.wrapX, wrapY: tileConfig.wrapY }, zoom)
     : "", [showTip, hover, width, height, tipMask, selection, symmetry, tileConfig.wrapX, tileConfig.wrapY, zoom]);
@@ -1298,6 +1309,10 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         {lighting && markers.map(({ i, lx, ly, color }) => <button key={i} type="button" className="light-marker"
           data-canvas-handle={"light:" + i} aria-label={i < 0 ? label("移动方向光", "Move directional light") : label("移动点光源 ", "Move point light ") + (i + 1)}
           tabIndex={-1} style={{ left: lx * zoom, top: ly * zoom, color: "rgb(" + color.join(",") + ")" }}><Sun size={17} /></button>)}
+        {agentTip && <span className="agent-tip" aria-hidden="true"
+          style={{ left: (agentTip.x + 0.5) * zoom, top: (agentTip.y + 0.5) * zoom }}>
+          <Pencil size={19} strokeWidth={2.2} />
+        </span>}
         {floating && clippedFloat && <Artwork className="floating-overflow" style={clippedFloat}
           width={floating.image.bounds.w} height={floating.image.bounds.h} pixels={floating.image.pixels} />}
         {floatStyle && <div className="floating-frame" style={floatStyle} data-canvas-handle="move"

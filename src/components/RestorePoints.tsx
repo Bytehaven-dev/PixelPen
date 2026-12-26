@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Bookmark, BookmarkPlus, Check, CopyPlus, History, Pencil, Search, Trash2, X } from "lucide-react";
+import { Bookmark, BookmarkPlus, Check, CopyPlus, History, Pencil, Trash2, X } from "lucide-react";
 import { createRestorePoint, deleteRestorePoint, listRestorePoints, renameRestorePoint } from "../core/bridge";
 import type { RestorePoint } from "../core/bridge";
 import { belongsToTab, filterPoints } from "../core/restorePoints";
 import type { PixelDocument } from "../core/types";
 import { basename } from "../native";
-import { Dialog, label as t } from "../ui";
+import { Dialog, SearchField, label as t } from "../ui";
 import { RestorePreview, restoreDate, restoreError, useRestorePreview } from "./RestorePreview";
 
 type Props = {
@@ -118,11 +118,8 @@ export default function RestorePoints({ doc, tabId, path, pending, onRecover, on
     </div>}
     <div className="restore-layout">
       <section className="restore-list">
-        <div className="point-search">
-          <Search size={14} />
-          <input type="search" aria-label={t("搜索还原点", "Search points")} placeholder={t("搜索名称或工程路径", "Search name or path")}
-            value={query} disabled={blocked} onChange={(e) => setQuery(e.target.value)} />
-        </div>
+        <SearchField ariaLabel={t("搜索还原点", "Search points")} placeholder={t("搜索名称或工程路径", "Search name or path")}
+          value={query} disabled={blocked} onChange={setQuery} />
         <div className="restore-heading">
           <b>{t("本机", "Local")} · {filtered.length}</b>
           {doc && <label><input type="checkbox" checked={local} disabled={blocked} onChange={(e) => setLocal(e.target.checked)} />{t("仅当前工程", "Current only")}</label>}

@@ -2,7 +2,6 @@
   display: flex; flex: 1 1 auto; flex-direction: column; gap: 8px;
   min-width: 0; min-height: 0; color: var(--text); font-size: 12px;
 }
-.asset-browser .pp-hub-search-wrap { flex: none; }
 .asset-browser .pp-hub-state { max-height: 70px; overflow: auto; }
 .asset-browser .pp-hub-actions .pp-button { white-space: nowrap; }
 .asset-browser .pp-hub-actions .pp-button svg { width: 14px; height: 14px; }
@@ -15,7 +14,7 @@
 .asset-count { font-size: 11px; color: var(--muted); padding-inline: 2px; }
 .asset-count button { padding: 2px 4px; font-size: 11px; color: var(--accent-text); }
 .asset-browser .pp-hub-list { flex: 1 1 0; scrollbar-gutter: stable; gap: 4px; min-height: 0; }
-.asset-rows > li { display: flex; flex: none; align-items: center; padding: 3px; gap: 3px; border-radius: 9px; }
+.asset-rows > li { display: flex; flex: none; align-items: center; padding: 3px; gap: 3px; border-radius: var(--radius-sm); }
 .asset-rows > li[data-selected] { background: var(--accent-soft); }
 .asset-rows > li:hover { box-shadow: inset 0 0 0 1px var(--border-control); }
 .asset-rows input[type="checkbox"], .asset-profile input[type="checkbox"] {
@@ -40,13 +39,13 @@
 .asset-scope > button { flex: 1; justify-content: center; min-width: 0; }
 .asset-review-heading strong { font-size: 13px; }
 .asset-summary {
-  display: grid; gap: 4px; border-radius: 9px; background: var(--well);
+  display: grid; gap: 4px; border-radius: var(--radius-sm); background: var(--well);
   border: 1px solid var(--border-subtle); padding: 9px 10px; color: var(--muted); font-size: 11px;
 }
 .asset-summary { overflow-wrap: anywhere; max-height: 155px; overflow-y: auto; }
 .asset-summary strong { font-size: 12px; color: var(--text); }
 .asset-report > li {
-  overflow-wrap: anywhere; padding: 9px 10px; border-radius: 9px; background: var(--well);
+  overflow-wrap: anywhere; padding: 9px 10px; border-radius: var(--radius-sm); background: var(--well);
   line-height: 1.45; border: 1px solid var(--border-subtle);
 }
 .asset-report-title svg { flex: none; }

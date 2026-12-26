@@ -65,7 +65,7 @@ export function StartupSplash({ version, ready, onFinish }: StartupSplashProps) 
     if (reduced) {
       timersRef.current.push(window.setTimeout(completeNow, 220));
     } else {
-      // Phase 1: Windows 11 Bloom & Fluent Ring boot (0ms -> 1150ms)
+      // Phase 1: Logo and progress ring (0ms -> 1150ms)
       // Phase 2: Logo surges forward toward the user with brief peak hangtime (1150ms -> 1720ms)
       timersRef.current.push(window.setTimeout(() => {
         if (finishedRef.current) return;
@@ -131,10 +131,7 @@ export function StartupSplash({ version, ready, onFinish }: StartupSplashProps) 
       onClick={completeNow}
       aria-label={label("正在启动 PixelPen", "Launching PixelPen")}
     >
-      <div className="pp-splash-backdrop" aria-hidden="true">
-        <span className="pp-splash-bloom is-primary" />
-        <span className="pp-splash-bloom is-secondary" />
-      </div>
+      <div className="pp-splash-backdrop" aria-hidden="true" />
 
       <div className="pp-splash-logo-stage" style={logoStyle}>
         <div className="pp-splash-glass" aria-hidden="true">

@@ -7,14 +7,17 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { Update } from "@tauri-apps/plugin-updater";
 import {
-  Activity, AlertTriangle, ArrowDownToLine, Blend, Brush, Circle, Bookmark, Clipboard, Clock, Columns2, Contrast, Copy, CornerDownRight, Cpu, Crop, Crosshair,
-  Download, Eraser, Eye, FileImage, FilePlus2, Film, FlipHorizontal2, FlipVertical2, Focus, Folder, FolderOpen,
+  Activity, AlertTriangle, ArrowDownToLine, Blend, Brush, Circle, Bookmark, Check, ChevronDown, Clipboard, Clock, Columns2, Contrast, Copy, CornerDownRight, Cpu, Crop, Crosshair,
+  Download, Ellipsis, Eraser, Eye, FileImage, FilePlus2, Film, FlipHorizontal2, FlipVertical2, Focus, Folder, FolderOpen,
   Gamepad2, GitCompareArrows, Grid2X2, Grid3X3, Grip, Hand, Image, Keyboard, Lasso, Layers, Maximize2, Merge, Moon, Move, Music,
-  PaintBucket, Palette, PanelLeftOpen, Pencil, PictureInPicture2, Pipette, Play, Plus, Redo2, RefreshCw, Repeat2, RotateCcw, RotateCw,
+  PaintBucket, Palette, PanelLeftOpen, PanelRight, Pencil, PictureInPicture2, Pin, Pipette, Play, Plus, SkipForward, Redo2, RefreshCw, Repeat2, RotateCcw, RotateCw,
   Ruler, Save, Scan, Scissors, Search, Settings as SettingsIcon, Slash, SlidersHorizontal, Sparkles, Square, Stamp, Sun, Tag, Trash2, Type, Undo2,
   Wand2, WandSparkles, X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { agentHandoff, DrawingActions, DrawingBadge, useAgentDrawings } from "./components/AgentDrawing";
+import { canSaveAgentProject, resolveAgentTarget, validateStream } from "./core/agentDrawing";
+import type { StreamDrawing, StreamSave } from "./core/agentDrawing";
 import { Drawing, usePbrPixels } from "./Drawing";
 import type { FloatingEdit, PaintTarget, StrokeDraft, ViewActions } from "./Drawing";
 import { changeToolBrush, initialBrush, readBrushLibrary } from "./core/drawing/brushPresets";
@@ -30,7 +33,7 @@ import type { OneOffExport, SelectionOperation } from "./Dialogs";
 import { applyRasterFilter } from "./core/fx/rasterJob";
 import { runRasterJob } from "./core/fx/rasterRunner";
 import type { FilterKind, OperationKind, OperationValues, RasterJob } from "./core/fx/rasterJob";
-import { Dialog, IconButton, label, Popup, templateOptions } from "./ui";
+import { Dialog, IconButton, label, Popup, scrollToolbar, templateOptions } from "./ui";
 import type { MenuItem, MenuState, OpenMenu, TemplateKind } from "./ui";
 import { TitleBar } from "./components/TitleBar";
 import { PanelBoundary } from "./components/PanelBoundary";
@@ -117,7 +120,7 @@ import type { ThemeOrigin } from "./core/themeTransition";
 import { setLocale, t } from "./core/i18n";
 import { checkForUpdate, downloadUpdate, friendlyUpdateError, INITIAL_DOWNLOAD_PROGRESS, installUpdateAndRestart, shouldShowUpdateToast } from "./core/updater";
 import type { UpdateDialogState } from "./core/updater";
-import { basename, chooseSave, readPixels, stem, writePixels } from "./native";
+import { basename, chooseSave, readPixels, stem, tabTitle, writePixels } from "./native";
 import { parentDirectory, pathKey } from "./core/projectAssets";
 
 const LazyHistory = lazy(() => import("./components/HistoryPanel").then(({ HistoryPanel }) => ({ default: HistoryPanel })));
@@ -189,7 +192,7 @@ type EditorView = {
 type SyncResult = { profileId: string; profileName: string; success: boolean; elapsedMs: number; files: string[]; error: string | null };
 type SyncState = { running: boolean; revisions: Record<string, number>; error?: string };
 type SyncOptions = { options?: OneOffExport };
-type CloseState = { closing: boolean; quitting: boolean };
+type CloseState = { closing: string | null; quitting: boolean };
 type ClipboardSource = { image: FloatingEdit['image']; selected: SelectionMask };
 type HubState = { root: string | null; assets: bridge.WorkspaceAsset[]; query: string;
   activity: "idle" | "scanning" | "syncing"; message?: string; error?: string };
@@ -478,6 +481,14 @@ export function App() {
   const [zoom, setZoom] = useState(1);
   const [space, setSpace] = useState(false);
   const [focus, setFocus] = useState(false);
+  // Keep the canvas usable on small windows without rewriting the user's saved layout.
+  const [sidebarOpen, setSidebarOpen] = useState(() => !window.matchMedia("(max-width: 680px)").matches);
+  useEffect(() => {
+    const narrow = window.matchMedia("(max-width: 680px)");
+    const resize = () => setSidebarOpen(!narrow.matches);
+    narrow.addEventListener("change", resize);
+    return () => narrow.removeEventListener("change", resize);
+  }, []);
   const [playing, setPlaying] = useState(false);
   const [onionHeld, setOnionHeld] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState<PaletteMode | false>(false);
@@ -487,7 +498,7 @@ export function App() {
   const [windowFullscreen, setWindowFullscreen] = useState(false);
   const layoutControls = useWorkspaceLayout();
   const { layout, adjust } = layoutControls;
-  const timelineHeight = layout.timeline;
+  const timelineHeight = layout.collapseTimeline ? 37 : layout.timeline;
   const cursorStatus = useRef<ShowCursor>(null);
   const updateHover = useCallback<ShowCursor>((point, sample) => {
     cursorStatus.current?.(point, sample);
@@ -551,7 +562,7 @@ export function App() {
   const welcomeButton = useRef<HTMLButtonElement>(null);
   const lastPath = useRef<string | null>(null);
   const fileQueues = useRef(new Map<string, Promise<unknown>>());
-  const closeState = useRef<CloseState>({ closing: false, quitting: false });
+  const closeState = useRef<CloseState>({ closing: null, quitting: false });
   const recoveryWrites = useRef(new Map<string, number>());
   const [closedTabs, setClosedTabs] = useState<SessionTab[]>([]);
   const [lastSession] = useState(() => {
@@ -560,6 +571,13 @@ export function App() {
   });
   const active = state.tabs.find(({ id }) => id === state.activeTabId);
   const tabId = active?.id ?? "";
+  const agent = useAgentDrawings(state.activeTabId, state.tabs, {
+    idle: job => keepAgentStream(job.target.id, job.streamId, job),
+    interrupted: retainAgentDraft,
+    error: error => tell(errorMessage(error), true),
+  });
+  const drawing = agent.drawings.get(tabId);
+  const savedStrokes = drawing?.kind === "stream" ? drawing.info.savedOpCount : 0;
   const doc = useMemo(() => active ? currentDoc(active) : null, [active?.doc, active?.activeFrame, active?.activeLayer]);
   const frame = active?.activeFrame ?? 0, layer = active?.activeLayer ?? 0;
   const editor = views[tabId];
@@ -655,9 +673,11 @@ export function App() {
   }, []);
 
   useLayoutEffect(() => {
+    // Keep the native launch color visible until the saved appearance is known.
+    if (!settingsLoaded) return;
     document.documentElement.dataset.theme = resolvedTheme;
     document.documentElement.style.colorScheme = resolvedTheme;
-  }, [resolvedTheme]);
+  }, [resolvedTheme, settingsLoaded]);
 
   function rememberPath(path: string) {
     void settingsReady.current.then(() => changeSettings(addRecentFile(settingsRef.current, path)));
@@ -681,6 +701,7 @@ export function App() {
   }
 
   function patchEditor(patch: Partial<EditorView>, id = tabId) {
+    if (patch.inspector && id === tabId) setSidebarOpen(true);
     setViews((previous) => previous[id] ? { ...previous, [id]: { ...previous[id], ...patch } } : previous);
   }
 
@@ -729,6 +750,7 @@ export function App() {
   }
 
   function historyStep(redo: boolean) {
+    if (drawing && !redo) { drawing.cancel(); return; }
     const transforming = !!floatRef.current;
     const cancelled = view.current?.cancel();
     setFloat(null);
@@ -920,7 +942,7 @@ export function App() {
     resetActiveTools();
     const existingNames = workspace.current.tabs
       .filter((item) => item.id !== id)
-      .map((item) => (item.path ? basename(item.path) : item.doc.name));
+      .map(tabTitle);
     const uniqueName = path ? doc.name : uniqueDocumentName(doc.name, existingNames);
     const finalDoc = uniqueName === doc.name ? doc : { ...doc, name: uniqueName };
     setViews((previous) => ({ ...previous, [id]: initialView(finalDoc) }));
@@ -1162,6 +1184,16 @@ export function App() {
     if (runtime) void bridge.clearRecoverySnapshot(id).catch(fail);
   }
 
+  async function saveTabRecovery(item: DocTab) {
+    recoveryWrites.current.set(item.id, item.revision);
+    try {
+      await bridge.saveRecoverySnapshot(item.id, currentDoc(item));
+    } catch (error) {
+      if (recoveryWrites.current.get(item.id) === item.revision) recoveryWrites.current.delete(item.id);
+      throw error;
+    }
+  }
+
   function flagConflict(id: string, path: string) {
     const item = tab(id);
     if (!item?.path || pathKey(item.path) !== pathKey(path)) return;
@@ -1174,8 +1206,27 @@ export function App() {
     showModal({ kind: "saves", focusId });
   }
 
+  // A manual save during a stream captures exactly what is on screen at the
+  // shortcut. The dialog must not block new strokes or change the target path.
+  async function saveDrawingCopy(item: DocTab, job: StreamDrawing): Promise<boolean> {
+    const name = (item.path ? stem(item.path) : item.doc.name) + label(" · 作画进度", " · Progress");
+    const path = await choose(() => chooseSave(name, PROJECT_EXTENSION, label("保存当前作画进度副本", "Save drawing progress as a copy"),
+      item.path ?? lastPath.current));
+    if (!path) return false;
+    if (workspace.current.tabs.some(other => other.path && pathKey(other.path) === pathKey(path))) {
+      throw new Error(label("请另选文件，避免覆盖正在编辑的工程。", "Choose a different file to avoid overwriting an open project."));
+    }
+    await bridge.saveProject(path, pointCopy(job.strokes.preview, ""));
+    rememberPath(path);
+    tell(label("已保存作画进度副本 · ", "Saved a copy of drawing progress · ") + basename(path));
+    return true;
+  }
+
   function saveDocument(id: string, as = false): Promise<boolean> {
-    return writeDocument(id, as).catch((error) => {
+    const item = tab(id);
+    const job = agent.current(id);
+    const save = item && job?.kind === "stream" && job.info.opCount ? saveDrawingCopy(item, job) : writeDocument(id, as);
+    return save.catch((error) => {
       if (error === bridge.FILE_CHANGED) openSaves(id);
       else fail(error);
       return false;
@@ -1187,6 +1238,11 @@ export function App() {
     return enqueueFile(id, async () => {
       const original = tab(id);
       if (!original || (batchRevision !== undefined && (!canBatchSave(original) || original.revision !== batchRevision))) return false;
+      const streaming = agent.current(id);
+      if (streaming?.kind === "stream" && streaming.info.opCount) {
+        throw new Error(label("草稿已实时保存。要立即写入工程，请先选择「保留已画部分并结束」。",
+          "Draft autosaved. Choose Keep current strokes and finish to save the project now."));
+      }
       const path = !as && original.path ? original.path
         : await choose(() => chooseSave(original.path ? stem(original.path) : original.doc.name, PROJECT_EXTENSION, label("保存工程", "Save project"), original.path ?? lastPath.current));
       const snapshot = tab(id);
@@ -1295,6 +1351,7 @@ export function App() {
       resetActiveTools();
       setFloat(null);
     }
+    agent.forget(id);
     diffBaselineRef.current.delete(id);
     updateWorkspace((previous) => closeTab(previous, id));
     setViews((previous) => {
@@ -1319,9 +1376,10 @@ export function App() {
 
   function requestClose(id = tabId) {
     if (!id || closeState.current.closing || closeState.current.quitting || nativeDialogRef.current || modal) return;
-    closeState.current.closing = true;
+    closeState.current.closing = id;
+    agent.interrupt(id);
     void protect(id).then((yes) => { if (yes) removeDocument(id); }).catch(fail)
-      .finally(() => { closeState.current.closing = false; });
+      .finally(() => { closeState.current.closing = null; });
   }
 
   function stepTab(step: -1 | 1) {
@@ -1332,16 +1390,46 @@ export function App() {
   function closeSavedNeighbors(id: string, rightOnly: boolean) {
     if (closeState.current.closing || closeState.current.quitting || nativeDialogRef.current || modal) return;
     settle();
-    const neighbors = cleanNeighbors(workspace.current.tabs, id, rightOnly, fileQueues.current);
+    const neighbors = cleanNeighbors(workspace.current.tabs, id, rightOnly, fileQueues.current).filter(item => !agent.current(item.id));
     if (neighbors.some((item) => item.id === workspace.current.activeTabId)) switchDocument(id);
     for (const item of neighbors) removeDocument(item.id);
     tell(label("已关闭保存完毕的工程 · ", "Closed saved projects · ") + neighbors.length);
   }
 
+  function projectList(): MenuItem[] {
+    return state.tabs.map(item => {
+      const job = agent.drawings.get(item.id);
+      const status = job ? label("作画中", "Drawing") : agent.unseen.has(item.id) ? label("已画好", "Drawn")
+        : agent.assigned === item.id ? label("已指定", "Assigned") : "";
+      return {
+        text: tabTitle(item) + (isTabDirty(item) ? " •" : "") + (status ? " · " + status : ""),
+        icon: job ? Pencil : agent.assigned === item.id ? Pin : FileImage, checked: item.id === tabId,
+        action: () => { if (item.id !== tabId) switchDocument(item.id); },
+      };
+    });
+  }
   function tabMenu(item: DocTab): MenuItem[] {
     const id = item.id;
-    const count = (right: boolean) => cleanNeighbors(state.tabs, id, right, fileQueues.current).length;
+    const count = (right: boolean) => cleanNeighbors(state.tabs, id, right, fileQueues.current).filter(item => !agent.current(item.id)).length;
+    const job = agent.drawings.get(id);
+    const agentOptions: MenuItem[] = runtime ? [
+      { text: agent.assigned === id ? label("取消指定作画标签", "Unassign Agent tab") : label("指定为 Agent 作画标签", "Assign tab to Agent"),
+        icon: Pin, action: () => agent.assign(agent.assigned === id ? null : id) },
+      { text: label("复制此标签的作画指令", "Copy drawing instructions"), icon: Copy, action: () => {
+        const current = tab(id);
+        if (current) void navigator.clipboard.writeText(agentHandoff(current, agentReadOnlyRef.current))
+          .then(() => tell(label("已复制作画指令 · ", "Copied instructions · ") + tabTitle(current))).catch(fail);
+      } },
+    ] : [];
+    if (job) agentOptions.push(
+      job.kind === "stream"
+        ? { text: label("保留已画部分并结束", "Keep current strokes and finish"), icon: Check, action: () => keepAgentStream(id, job.streamId) }
+        : { text: label("立即完成作画", "Finish drawing now"), icon: SkipForward, action: job.skip },
+      { text: label("取消本次作画", "Cancel drawing"), icon: Square, action: job.cancel },
+    );
+    if (agentOptions.length) agentOptions.push(null);
     return [
+      ...agentOptions,
       { text: t("common.save"), icon: Save, action: () => { void saveDocument(id); }, disabled: !runtime },
       { text: label("另存为…", "Save as…"), icon: Save, action: () => { void saveDocument(id, true); }, disabled: !runtime },
       { text: item.diskConflict ? label("核对磁盘版本…", "Review disk version…") : label("批量保存…", "Save multiple projects…"),
@@ -1359,6 +1447,7 @@ export function App() {
   function requestQuit() {
     if (closeState.current.closing || closeState.current.quitting || nativeDialogRef.current || modal) return;
     closeState.current.quitting = true;
+    agent.interruptAll();
     settle();
     void (async () => {
       const approved = new Map<string, number>();
@@ -1390,7 +1479,7 @@ export function App() {
           if (snapshot.path) await openFile(snapshot.path);
           else {
             const recovered = await bridge.loadRecoverySnapshot(id, versions[id] ?? snapshot.version ?? 0);
-            addDocument(recovered, null, true, id);
+            addDocument(id.startsWith("agent-") ? pointCopy(recovered, label(" · Agent 草稿", " · Agent draft")) : recovered, null, true, id);
             tell(label("已恢复为未保存副本 · ", "Recovered as an unsaved copy · ") + recovered.name);
           }
           const saved = lastSession.find(item => item.id === id);
@@ -1436,11 +1525,7 @@ export function App() {
     if (recoveryReady) rememberSession();
     for (const item of workspace.current.tabs) {
       if (!isTabDirty(item) || recoveryWrites.current.get(item.id) === item.revision) continue;
-      recoveryWrites.current.set(item.id, item.revision);
-      void bridge.saveRecoverySnapshot(item.id, currentDoc(item)).catch((error) => {
-        if (recoveryWrites.current.get(item.id) === item.revision) recoveryWrites.current.delete(item.id);
-        fail(error);
-      });
+      void saveTabRecovery(item).catch(fail);
     }
   }
 
@@ -1523,6 +1608,7 @@ export function App() {
     const info = installInfoRef.current ?? await ensureInstallInfo().catch(() => null);
     if (!update || !info?.canSelfUpdate || closeState.current.closing || closeState.current.quitting) return;
     closeState.current.quitting = true;
+    agent.interruptAll();
     settle();
     try {
       const approved = new Map<string, number>();
@@ -1594,63 +1680,210 @@ export function App() {
     });
   }
 
-  async function handleAgentOpRequest(payload: {
-    requestId: string;
-    path?: string | null;
-    tabId?: string | null;
-    dryRun: boolean;
-    label?: string | null;
-  }) {
-    const target = payload.tabId
-      ? workspace.current.tabs.find((item) => item.id === payload.tabId)
-      : payload.path
-        ? workspace.current.tabs.find((item) => item.path && pathKey(item.path) === pathKey(payload.path!))
-        : tab();
-    if (closeState.current.closing || closeState.current.quitting) {
-      void bridge.rejectAgentOpRequest(payload.requestId, label("正在关闭工程，请稍后重试。", "Closing project. Retry later.")).catch(() => {});
-      return;
+  const [agentReadOnly, setAgentReadOnly] = useState(false);
+  const agentReadOnlyRef = useRef(false);
+
+  function tryAgentDrawing() {
+    if (agentReadOnlyRef.current) return;
+    closeModal();
+    const id = crypto.randomUUID();
+    const name = label("星糖药水", "Starlight Potion");
+    addDocument(freshDocument(name, 32, 32), null, false, id);
+    void bridge.agentDrawingDemo(id, name).catch(error => {
+      if (!String(error).includes("CANCELLED")) fail(error);
+    });
+  }
+
+  function commitAgentDrawing(snapshot: DocTab, nextDoc: PixelDocument, name: string) {
+    const beforeDoc = currentDoc(snapshot);
+    const ok = editDocument(() => nextDoc, snapshot.id, name, () => {
+      diffBaselineRef.current.set(snapshot.id, {
+        width: beforeDoc.width,
+        height: beforeDoc.height,
+        pixels: compositeFrame(beforeDoc, snapshot.activeFrame, { forExport: true }),
+        label: label("AI 修改前", "Before AI edit"),
+      });
+    });
+    if (!ok) throw new Error("EDIT_REJECTED: The editor could not apply this operation.");
+    const revision = tab(snapshot.id)!.revision;
+    if (revision !== snapshot.revision) {
+      if (workspace.current.activeTabId === snapshot.id) {
+        tell(label("Agent 作画完成，可按 Ctrl+Z 撤销", "Agent finished drawing. Ctrl+Z to undo."));
+      } else {
+        agent.completed(snapshot.id);
+      }
     }
-    if (!target) {
-      void bridge.rejectAgentOpRequest(payload.requestId, label("找不到目标打开工程标签页。", "Target open project tab was not found.")).catch(() => {});
-      return;
+    return revision;
+  }
+
+  function retainAgentDraft(job: StreamDrawing) {
+    if (!job.info.opCount) return;
+    const item = tab(job.target.id);
+    const draft = { docId: job.recoveryId, name: job.strokes.preview.name,
+      sourcePath: item?.path ?? undefined, modifiedAtMs: Date.now() };
+    setRecoverySnapshots(old => [draft, ...old.filter(row => row.docId !== draft.docId)]);
+    tell(label("作画中断，已保留 Agent 草稿，可在「工程还原点」中恢复。",
+      "Drawing interrupted. Recover the Agent draft in Restore points."));
+  }
+
+  // Runs within the same per-tab file queue as every step. Do not queue another
+  // save here or trigger export profiles, native dialogs or focus changes.
+  async function finishAgentStream(snapshot: DocTab, job: StreamDrawing, idle = false) {
+    const { id, path, diskVersion } = snapshot;
+    const writeProject = canSaveAgentProject(snapshot, idle);
+    const revision = commitAgentDrawing(snapshot, job.strokes.preview, job.info.label);
+    job.retire();
+    const committed = tab(id)!;
+    let autosave: StreamSave = { kind: "none" };
+    if (revision !== snapshot.revision) {
+      let problem: string | undefined;
+      if (writeProject && path && diskVersion) {
+        const point = committed.history.point;
+        try {
+          const version = await bridge.saveProject(path, currentDoc(committed), diskVersion);
+          void bridge.markSelfSavedPath(path).catch(() => {});
+          updateWorkspace(state => markSaved(state, id, { revision, point, path, diskVersion: version }));
+          const latest = tab(id);
+          if (latest && !isTabDirty(latest)) clearRecovery(id);
+          autosave = { kind: "project" };
+        } catch (error) {
+          if (error === bridge.FILE_CHANGED) flagConflict(id, path);
+          problem = errorMessage(error);
+        }
+      }
+      if (autosave.kind !== "project") {
+        // Never remove the last durable copy before the handoff succeeds.
+        try {
+          if (tab(id)?.revision !== revision) throw new Error(label("保存时工程已变化", "Project changed while saving"));
+          await saveTabRecovery(committed);
+          patchTab(id, item => item.revision === revision ? { ...item, agentRecoveryRevision: revision } : item);
+          autosave = { kind: "recovery", recoveryId: id, error: problem };
+        } catch (error) {
+          retainAgentDraft(job);
+          autosave = { kind: "draft", recoveryId: job.recoveryId, error: errorMessage(error) };
+        }
+      }
+      if (autosave.error) {
+        tell(label("工程未写入，已保留恢复副本 · ", "Project not saved. Recovery copy retained · ") + autosave.error, true);
+      } else if (workspace.current.activeTabId === id) {
+        tell(idle ? label("作画已暂停，已保留进度，可撤销", "Idle drawing kept. You can undo it.")
+          : autosave.kind === "project" ? label("Agent 作画已保存，可按 Ctrl+Z 撤销", "Drawing saved. Ctrl+Z to undo.")
+            : label("已保存恢复副本，按 Ctrl+S 保存工程", "Recovery copy saved. Ctrl+S to save the project."));
+      }
     }
+    if (job.info.opCount && autosave.kind !== "draft") {
+      await bridge.clearRecoverySnapshot(job.recoveryId).catch(fail);
+    }
+    return { revision, autosave };
+  }
+
+  function keepAgentStream(id: string, streamId: string, idle?: StreamDrawing) {
+    void enqueueFile(id, async () => {
+      const item = tab(id);
+      const current = agent.current(id);
+      if (!item || (idle && current !== idle) || agentReadOnlyRef.current || closeState.current.quitting || closeState.current.closing === id) return;
+      const job = validateStream(current, streamId, item);
+      if (idle && !job.info.opCount) { job.retire(); return; }
+      await finishAgentStream(item, job, !!idle);
+    }).catch(fail);
+  }
+
+  async function handleAgentOpRequest(payload: bridge.AgentRequest) {
+    const { requestId, path, tabId, expectedRevision, readOnly, step, streamId } = payload;
+    // Resolve exactly once, before queuing. Focus and pin changes apply only to future requests.
+    const target = resolveAgentTarget(workspace.current.tabs, workspace.current.activeTabId, agent.assigned, payload, pathKey);
+    const matchesPath = (item: DocTab) => !path || (item.path && pathKey(item.path) === pathKey(path));
+    const checkWrite = (id: string) => {
+      if (readOnly) return;
+      if (agentReadOnlyRef.current) throw new Error("READ_ONLY: Live editing is disabled in the Agent hub.");
+      if (id === workspace.current.activeTabId) {
+        if (floatRef.current) throw new Error("BUSY: Finish the floating selection before applying edits.");
+        view.current?.settle();
+      }
+    };
+    const checkedTab = (id: string, revision?: number | null) => {
+      if (closeState.current.closing === id || closeState.current.quitting) throw new Error("BUSY: Closing project.");
+      if (Date.now() >= payload.expiresAtMs - 250) throw new Error("EXPIRED: Refresh with live_inspect before retrying.");
+      const item = tab(id);
+      if (!item || !matchesPath(item)) throw new Error("TARGET_MISMATCH: Verify the tabId and path in live_status.");
+      if (revision != null && item.revision !== revision) {
+        throw new Error('REVISION_CONFLICT: Expected ' + revision + ', got ' + item.revision + '. Refresh with live_inspect.');
+      }
+      return item;
+    };
     try {
+      if (!target) throw new Error(tabId && path ? "TARGET_MISMATCH: Verify the tabId and path in live_status."
+        : "TAB_NOT_FOUND: Check live_status for open documents.");
       await enqueueFile(target.id, async () => {
-        if (target.id === workspace.current.activeTabId) settle();
-        const snapshot = tab(target.id);
-        if (!snapshot) {
-          await bridge.rejectAgentOpRequest(payload.requestId, label("工程标签页已关闭。", "Project tab was closed."));
+        checkedTab(target.id, expectedRevision);
+        checkWrite(target.id);
+        const snapshot = checkedTab(target.id, expectedRevision);
+        const currentJob = agent.current(snapshot.id);
+        const previous = streamId ? validateStream(currentJob, streamId, snapshot, step?.seq) : undefined;
+        if (!readOnly && currentJob && !previous) throw new Error("BUSY: This tab is already drawing.");
+        const beforeDoc = previous?.strokes.preview ?? currentDoc(snapshot);
+        if (!readOnly && snapshot.id === workspace.current.activeTabId) setPlaying(false);
+        const checkSnapshot = () => {
+          checkWrite(snapshot.id);
+          const current = checkedTab(snapshot.id, snapshot.revision);
+          if (current.activeFrame !== snapshot.activeFrame || current.activeLayer !== snapshot.activeLayer) {
+            throw new Error("TARGET_CHANGED: Frame or layer changed. Refresh with live_inspect.");
+          }
+        };
+        if (step) {
+          const { action, count } = step;
+          const closing = action === "cancel" || action === "finish" || action === "interrupt";
+          let revision = snapshot.revision;
+          let autosave: StreamSave = { kind: "none" };
+          let job = previous;
+          if (closing) {
+            if (!job) throw new Error("CANCELLED: No matching stream.");
+            if (action === "finish") {
+              ({ revision, autosave } = await finishAgentStream(snapshot, job));
+            } else if (action === "interrupt") {
+              job.interrupt();
+              if (job.info.opCount) autosave = { kind: "draft", recoveryId: job.recoveryId };
+            } else {
+              const error = await job.cancel();
+              if (error) throw new Error("DRAFT_CLEAR_FAILED: " + error);
+              autosave = { kind: "discarded" };
+            }
+          } else {
+            const result = count ? await bridge.completeAgentOpRequest(payload, beforeDoc, snapshot, false) : null;
+            if (count && !result) return; // The rasterizer has already replied with an error.
+            checkSnapshot();
+            const name = previous?.info.label ?? (payload.label?.trim() || label("Agent 实时作画", "Agent live drawing"));
+            job = await agent.acceptStep(snapshot, name, previous, result?.candidate ?? beforeDoc, count, checkSnapshot, result?.strokes);
+            if (count) autosave = { kind: "draft", recoveryId: job.recoveryId };
+          }
+          await bridge.confirmAgentStream(requestId, {
+            action, streamId: job.streamId, tabId: snapshot.id, nextSeq: closing ? null : job.nextSeq,
+            opCount: job.info.opCount, previousRevision: snapshot.revision, revision, changed: revision !== snapshot.revision, autosave,
+          });
           return;
         }
-        const beforeDoc = currentDoc(snapshot);
-        if (!payload.dryRun) {
-          diffBaselineRef.current.set(snapshot.id, {
-            width: beforeDoc.width,
-            height: beforeDoc.height,
-            pixels: compositeFrame(beforeDoc, snapshot.activeFrame, { forExport: true }),
-            label: label("AI 修改前", "Before AI edit"),
-          });
+        const result = await bridge.completeAgentOpRequest(payload, beforeDoc, snapshot, agent.speed !== "instant");
+        if (!result) return;
+        const { candidate: nextDoc, strokes } = result;
+        checkSnapshot();
+        const playback = await agent.play(snapshot.id, payload, beforeDoc, nextDoc, strokes);
+        if (playback === "cancelled") {
+          if (workspace.current.activeTabId === snapshot.id) tell(label("已取消本次 Agent 作画", "Agent drawing cancelled"));
+          throw new Error("CANCELLED: Drawing cancelled. No changes applied. Do not retry.");
         }
-        const nextDoc = await bridge.completeAgentOpRequest(payload.requestId, beforeDoc);
-        if (!payload.dryRun) {
-          if (snapshot.id === workspace.current.activeTabId) settle();
-          if (tab(snapshot.id)?.revision !== snapshot.revision) {
-            tell(label("处理期间画布已更改，已保留手动编辑。", "The canvas changed during processing. Your edits were preserved."), true);
-            return;
-          }
-          if (!editDocument(() => nextDoc, snapshot.id, payload.label || label("AI Agent 编辑", "AI Agent edit"))) return;
-          tell(label("AI Agent 已实时更新画布（可 Ctrl+Z 撤销）", "AI Agent updated canvas live (Ctrl+Z to undo)"));
-        }
+        checkSnapshot();
+        const revision = commitAgentDrawing(snapshot, nextDoc, payload.label || label("AI Agent 编辑", "AI Agent edit"));
+        await bridge.confirmAgentOpRequest(requestId, revision, playback);
       });
     } catch (error) {
-      void bridge.rejectAgentOpRequest(payload.requestId, errorMessage(error)).catch(() => {});
+      void bridge.rejectAgentOpRequest(requestId, errorMessage(error)).catch(() => {});
     }
   }
 
   function handleExternalFileChange(payload: { path: string; modifiedMs: number }) {
     const match = workspace.current.tabs.find((item) => item.path && pathKey(item.path) === pathKey(payload.path));
     if (!match) return;
-    if (isTabDirty(match) || match.diskConflict) flagConflict(match.id, payload.path);
+    if (isTabDirty(match) || match.diskConflict || agent.current(match.id)) flagConflict(match.id, payload.path);
     else void reloadTabFromDisk(match.id, payload.path).catch((error) => {
       flagConflict(match.id, payload.path);
       fail(error);
@@ -1745,13 +1978,7 @@ export function App() {
         void lifecycle.current.openFile(path).catch(fail);
       }
     });
-    const agentOpSub = win.listen<{
-      requestId: string;
-      path?: string | null;
-      tabId?: string | null;
-      dryRun: boolean;
-      label?: string | null;
-    }>("pixelpen://agent-op-request", ({ payload }) => {
+    const agentOpSub = win.listen<bridge.AgentRequest>("pixelpen://agent-op-request", ({ payload }) => {
       if (!stopped && payload?.requestId) void lifecycle.current.handleAgentOpRequest(payload);
     });
     const externalChangeSub = win.listen<{ path: string; modifiedMs: number }>(
@@ -1779,7 +2006,10 @@ export function App() {
       scan = requestAnimationFrame(() => {
         void bridge.listRecoverySnapshots().then((snapshots) => {
           if (stopped) return;
-          const items = recoveryItems(snapshots, lastSession);
+          const items = recoveryItems(snapshots.filter(row => !workspace.current.tabs.some(item => {
+            const job = agent.current(item.id);
+            return job?.kind === "stream" && job.recoveryId === row.docId;
+          })), lastSession);
           if (!items.length) return;
           setRecoverySnapshots(items);
           setModal((current) => current ?? { kind: "recovery" });
@@ -1812,6 +2042,7 @@ export function App() {
     const summaries: bridge.LiveTabSummary[] = state.tabs.map((item) => ({
       id: item.id,
       name: item.doc.name,
+      tabTitle: tabTitle(item),
       path: item.path,
       width: item.doc.width,
       height: item.doc.height,
@@ -1820,11 +2051,14 @@ export function App() {
       activeFrame: item.activeFrame,
       activeLayer: item.activeLayer,
       dirty: isTabDirty(item),
+      revision: item.revision,
+      activeLayerId: item.doc.layers[item.activeLayer]?.id ?? "",
+      drawing: agent.drawings.get(item.id)?.info,
     }));
-    const summaryKey = JSON.stringify([state.activeTabId, summaries]);
+    const summaryKey = JSON.stringify([state.activeTabId, agent.assigned, summaries, agentReadOnly]);
     if (summaryKey !== publishedSession.current) {
       publishedSession.current = summaryKey;
-      void bridge.updateLiveSessionState(state.activeTabId, summaries).catch(() => { publishedSession.current = ""; });
+      void bridge.updateLiveSessionState(state.activeTabId, agent.assigned, summaries, agentReadOnly).catch(() => { publishedSession.current = ""; });
     }
     const openPaths = state.tabs.map((item) => item.path).filter((p): p is string => Boolean(p)).sort();
     const pathsKey = JSON.stringify(openPaths);
@@ -1832,7 +2066,7 @@ export function App() {
       watchedPaths.current = pathsKey;
       void bridge.watchOpenPaths(openPaths).catch(() => { watchedPaths.current = ""; });
     }
-  }, [state]);
+  }, [state, agentReadOnly, agent.assigned, agent.drawings]);
 
   useEffect(() => {
     if (!runtime || !settingsLoaded || !recoveryReady) return;
@@ -1900,6 +2134,7 @@ export function App() {
   }, [audioRequested, focus, tabId]);
 
   const dirty = active && isTabDirty(active);
+  const draftSaved = !!savedStrokes || (dirty && active.agentRecoveryRevision === active.revision);
   const windowTitle = formatWindowTitle(title, Boolean(active));
   useEffect(() => {
     if (runtime) void getCurrentWindow().setTitle(windowTitle).catch(fail);
@@ -2622,6 +2857,7 @@ export function App() {
 
   function showAudioTrack() {
     setFocus(false);
+    adjust({ collapseTimeline: false });
     setAudioRequested(true);
   }
 
@@ -2652,6 +2888,7 @@ export function App() {
   }
 
   function cancelInteraction() {
+    if (drawing) { drawing.cancel(); return; }
     if (view.current?.cancel()) return;
     if (floatRef.current) setFloat(null);
     else if (picked.ids.length > 1) patchEditor({ layerSelection: undefined });
@@ -2832,7 +3069,9 @@ export function App() {
     [label("视图", "View"), [
       { text: label("快速定位…", "Quick navigation…"), icon: Search, action: keys.quickNavigate, keys: shortcut("quickNavigate") },
       { text: label("工作区布局", "Workspace layout"), icon: Columns2,
-        children: layoutMenu(layoutControls, (inspector) => { setFocus(false); if (doc) patchEditor({ inspector }); }) }, null,
+        children: layoutMenu(layoutControls, (inspector) => { setFocus(false); setSidebarOpen(true); if (doc) patchEditor({ inspector }); }) },
+      { text: label("显示时间轴", "Show timeline"), icon: Film, checked: !focus && !layout.collapseTimeline, disabled: noDoc,
+        action: () => { setFocus(false); adjust({ collapseTimeline: !focus && !layout.collapseTimeline }); } }, null,
       { text: label("适应窗口", "Fit view"), icon: Focus, action: keys.fit, keys: shortcut("fit"), disabled: noDoc },
       { text: label("实际像素 100%", "Actual pixels 100%"), icon: Maximize2, action: keys.actual, keys: shortcut("actual"), disabled: noDoc },
       { text: label("像素网格", "Pixel grid"), icon: Grid3X3, action: keys.grid, keys: shortcut("grid"), checked: editor?.grid ?? false, disabled: noDoc },
@@ -2978,9 +3217,15 @@ export function App() {
   } | null>(null);
   const [tabDrop, setTabDrop] = useState<{ slot: number; x: number } | null>(null);
 
-  useEffect(() => {
-    strip.current?.querySelector(".doc-tab.current")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [tabId]);
+  useLayoutEffect(() => {
+    const tabs = strip.current;
+    if (!tabs) return;
+    const reveal = () => tabs.querySelector(".doc-tab.current")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(tabs);
+    return () => observer.disconnect();
+  }, [tabId, agent.assigned, agent.drawings.size, agent.unseen]);
 
   useEffect(() => () => {
     tabDragRef.current?.cleanup();
@@ -3275,7 +3520,7 @@ export function App() {
     const openPaths = new Set<string>();
     for (const item of state.tabs) {
       if (item.path) openPaths.add(pathKey(item.path));
-      const name = item.path ? basename(item.path) : item.doc.name;
+      const name = tabTitle(item);
       items.push({
         kind: "project", id: "tab:" + item.id, category: t("palette.category.tabs"),
         title: name, icon: FileImage, keywords: item.path ?? undefined,
@@ -3295,6 +3540,24 @@ export function App() {
   }, [paletteOpen, menus, noDoc, stamp, tool, state.tabs, tabId, groups, settings.locale, settings.recentFiles,
     doc, editor?.timelineTag, variant, frameCache, thumbnailSource]);
 
+  const viewOptions = [
+    { icon: FlipHorizontal2, quick: true, text: label("多轴对称", "Symmetry"), checked: Boolean(editor && editor.symmetry.mode !== "none"), children: symmetryMenu },
+    { icon: Ruler, text: label("标尺参考线（可从标尺边缘直接拖出）", "Ruler guides (drag from rulers)"),
+      checked: Boolean(editor?.guides.visible && editor.guides.items.length > 0), children: guidesMenu },
+    { icon: Grid3X3, quick: true, text: shortcutTitle(label("像素网格", "Pixel grid"), "grid"), checked: editor?.grid, action: keys.grid },
+    { icon: Grid2X2, text: shortcutTitle(label("瓦片网格", "Tile grid"), "tileGrid"), checked: doc?.tileConfig.showGrid, action: toggleTileGrid },
+    { icon: Repeat2, text: shortcutTitle(label("3×3 平铺", "3×3 tile wrap"), "wrap"),
+      checked: Boolean(doc?.tileConfig.wrapX || doc?.tileConfig.wrapY), action: toggleWrap },
+    { icon: GitCompareArrows, text: label("帧差异高亮检查（对比上一帧）", "Frame diff highlight (vs previous frame)"),
+      checked: Boolean(editor?.frameDiff), disabled: (doc?.frames.length ?? 0) < 2,
+      action: () => { if (editor) patchEditor({ frameDiff: !editor.frameDiff }); } },
+    { icon: PictureInPicture2, quick: true, text: label("悬浮参考图板", "Floating reference board"), checked: refBoardOpen,
+      disabled: false, action: () => setRefBoardOpen((open) => !open) },
+    { icon: Contrast, text: shortcutTitle(t("view.valueCheck"), "valueCheck"), checked: active?.valueCheck, action: keys.valueCheck },
+    { icon: Columns2, quick: true, text: shortcutTitle(t("view.split"), "split"), checked: active?.splitView.enabled, action: keys.split },
+    { icon: Sun, text: label("2D 光照预览", "2D lighting preview"), checked: Boolean(editor?.pbr?.previewLighting), action: toggleLight },
+  ].map(item => ({ ...item, disabled: item.disabled ?? noDoc }));
+
   const shellClassName = "shell"
     + (windowFocused ? "" : " is-unfocused")
     + (windowFullscreen ? " is-fullscreen" : "")
@@ -3309,7 +3572,6 @@ export function App() {
         maximized={windowMaximized}
         fullscreen={windowFullscreen}
         focusMode={focus}
-        projectTitle={active ? title : ""}
         menus={menus}
         welcomeRef={welcomeButton}
         onShowWelcome={showWelcome}
@@ -3342,13 +3604,15 @@ export function App() {
         onToggleTheme={(anchor) => toggleAppearance(anchor)}
         onOpenUpdate={openUpdateDialog}
         onToggleHub={keys.projectHub}
+        agentCount={agent.drawings.size} agentReadOnly={agentReadOnly}
+        onOpenAgent={() => showModal({ kind: "agentConnect" })}
         onSync={requestSync}
         onExport={keys.export}
         onMinimize={handleWindowMinimize}
         onToggleMaximize={handleWindowToggleMaximize}
         onClose={handleWindowClose}
       />
-      <div className={"workspace" + (focus || noDoc ? " focus-mode" : "")}>
+      <div className={"workspace" + (focus || noDoc || !sidebarOpen ? " focus-mode" : "")}>
         {hubMounted && <div
           className="hub-overlay"
           data-open={hubVisible ? "true" : "false"}
@@ -3404,11 +3668,11 @@ export function App() {
           color={(secondary) => showModal({ kind: "color", target: secondary ? "bg" : "fg" })} />
         <main className={"editor" + (focus ? " editor-focus" : "") + (noDoc ? " editor-empty" : "")}>
           <div className="docbar" data-dragging-tab={tabGhost ? "true" : undefined}>
-            <div className="doc-tabs" role="tablist" aria-label={label("工程标签", "Project tabs")} ref={strip}
+            <div className="doc-tabs" role="tablist" aria-label={label("工程标签", "Project tabs")} ref={strip} onWheel={scrollToolbar}
               data-sortable={state.tabs.length > 1 ? "true" : undefined} onClickCapture={guardTabClick}>
               {state.tabs.map((item, index) => {
                 const selected = item.id === tabId;
-                const title = item.path ? basename(item.path) : item.doc.name;
+                const title = tabTitle(item);
                 const isDraggedSource = tabGhost?.id === item.id;
                 const shiftX = tabGhost && !tabGhost.outside && tabDrop !== null
                   ? computeReorderShift(tabGhost.metrics, tabGhost.from, tabDrop.slot, index, 4)
@@ -3418,6 +3682,8 @@ export function App() {
                   : undefined;
                 return <div key={item.id} className={"doc-tab" + (selected ? " current" : "")}
                   style={tabStyle}
+                  data-agent-drawing={agent.drawings.has(item.id) || undefined}
+                  data-agent-assigned={agent.assigned === item.id || undefined}
                   data-dragging={isDraggedSource ? "true" : undefined}
                   data-shift={shiftX ? (shiftX < 0 ? "left" : "right") : undefined}
                   onPointerDown={(event) => { if (event.button === 1) event.preventDefault(); }}
@@ -3426,13 +3692,27 @@ export function App() {
                     showMenu({ x: event.clientX, y: event.clientY }, tabMenu(item));
                   }}
                   onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); requestClose(item.id); } }}>
-                  <button type="button" className="doc-name" role="tab" aria-selected={selected}
-                    data-tip={tabGhost ? undefined : (item.path ?? undefined)}
+                  <button type="button" className="doc-name" role="tab" aria-selected={selected} tabIndex={selected ? 0 : -1}
+                    data-tip={tabGhost ? undefined : (item.path ?? title)}
+                    onKeyDown={event => {
+                      if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+                      const count = state.tabs.length;
+                      const next = event.key === "Home" ? 0 : event.key === "End" ? count - 1
+                        : event.key === "ArrowLeft" ? (index + count - 1) % count
+                        : event.key === "ArrowRight" ? (index + 1) % count : -1;
+                      if (next < 0) return;
+                      event.preventDefault();
+                      if (next !== index) {
+                        switchDocument(state.tabs[next].id);
+                        strip.current?.querySelectorAll<HTMLButtonElement>(".doc-name")[next]?.focus({ preventScroll: true });
+                      }
+                    }}
                     onPointerDown={(event) => startTabDrag(event, item, index, title)}
                     onClick={() => switchDocument(item.id)}>
                     {item.diskConflict && <AlertTriangle size={13} className="doc-conflict" aria-label={label("磁盘版本已变化", "Changed on disk")} />}
                     {isTabDirty(item) && <i className="doc-dirty" aria-label={label("有未保存更改", "Unsaved changes")} />}
                     <span>{title}</span>
+                    <DrawingBadge job={agent.drawings.get(item.id)} assigned={agent.assigned === item.id} unseen={agent.unseen.has(item.id)} />
                   </button>
                   <IconButton icon={X} title={label("关闭 ", "Close ") + title} className="doc-close" click={() => requestClose(item.id)} />
                 </div>;
@@ -3460,27 +3740,23 @@ export function App() {
               </div>,
               document.body,
             )}
+            {state.tabs.length > 1 && <IconButton icon={ChevronDown} className="tab-list-button"
+              title={label("所有打开的工程", "All open projects")} click={event => showMenu(event.currentTarget, projectList())} />}
             <IconButton icon={Plus} title={shortcutTitle(label("新建标签", "New tab"), "new")} className="tab-add" click={keys.new} />
             <div className="canvas-actions">
-              {doc && <span className="mono doc-dimensions">{doc.width}×{doc.height}</span>}
-              <IconButton icon={FlipHorizontal2} title={label("多轴对称", "Symmetry")} active={Boolean(editor && editor.symmetry.mode !== "none")} disabled={noDoc}
-                click={(event) => showMenu(event.currentTarget, symmetryMenu)} />
-              <IconButton icon={Ruler} title={label("标尺参考线（可从标尺边缘直接拖出）", "Ruler guides (drag from rulers)")}
-                active={Boolean(editor?.guides.visible && editor.guides.items.length > 0)} disabled={noDoc}
-                click={(event) => showMenu(event.currentTarget, guidesMenu)} />
-              <IconButton icon={Grid3X3} title={shortcutTitle(label("像素网格", "Pixel grid"), "grid")} active={editor?.grid} click={keys.grid} disabled={noDoc} />
-              <IconButton icon={Grid2X2} title={shortcutTitle(label("瓦片网格", "Tile grid"), "tileGrid")} active={doc?.tileConfig.showGrid} click={toggleTileGrid} disabled={noDoc} />
-              <IconButton icon={Repeat2} title={shortcutTitle(label("3×3 平铺", "3×3 tile wrap"), "wrap")} active={Boolean(doc?.tileConfig.wrapX || doc?.tileConfig.wrapY)}
-                click={toggleWrap} disabled={noDoc} className="narrow-canvas-action" />
-              <IconButton icon={GitCompareArrows} title={label("帧差异高亮检查（对比上一帧）", "Frame diff highlight (vs previous frame)")}
-                active={Boolean(editor?.frameDiff)} disabled={noDoc || (doc?.frames.length ?? 0) < 2}
-                click={() => { if (editor) patchEditor({ frameDiff: !editor.frameDiff }); }} />
-              <IconButton icon={PictureInPicture2} title={label("悬浮参考图板", "Floating reference board")}
-                active={refBoardOpen} click={() => setRefBoardOpen((open) => !open)} />
-              <IconButton icon={Contrast} title={shortcutTitle(t("view.valueCheck"), "valueCheck")} active={active?.valueCheck} click={keys.valueCheck} disabled={noDoc} />
-              <IconButton icon={Columns2} title={shortcutTitle(t("view.split"), "split")} active={active?.splitView.enabled} click={keys.split} disabled={noDoc} />
-              <IconButton icon={Sun} title={label("2D 光照预览", "2D lighting preview")} active={Boolean(editor?.pbr?.previewLighting)}
-                click={toggleLight} disabled={noDoc} className="narrow-canvas-action" />
+              {drawing && <DrawingActions job={drawing} onKeep={() => {
+                if (drawing.kind === "stream") keepAgentStream(tabId, drawing.streamId);
+              }} />}
+              {doc && !drawing && <span className="mono doc-dimensions">{doc.width}×{doc.height}</span>}
+              <div className="canvas-action-list">
+                {viewOptions.filter(item => item.quick).map(({ text, icon, checked, disabled, children, action }) =>
+                  <IconButton key={text} icon={icon} title={text} active={checked} disabled={disabled}
+                    click={children ? event => showMenu(event.currentTarget, children) : action} />)}
+              </div>
+              <IconButton className="canvas-more" icon={Ellipsis} active={viewOptions.some(item => !item.quick && item.checked)} title={label("画布选项", "Canvas options")}
+                click={event => showMenu(event.currentTarget, viewOptions)} />
+              {!focus && !noDoc && <IconButton icon={PanelRight} title={label("显示或隐藏检查器", "Toggle inspector")}
+                active={sidebarOpen} click={() => setSidebarOpen(open => !open)} />}
               <IconButton icon={Focus} title={shortcutTitle(label("专注模式", "Focus mode"), "focus")} active={focus} click={keys.focus} />
             </div>
           </div>
@@ -3489,7 +3765,7 @@ export function App() {
               <div className={"drawing-layout" + (active.splitView.enabled ? " has-split" : "")}
                 style={{ "--split": (1 - active.splitView.ratio) * 100 + "%" } as CSSProperties}>
               <PanelBoundary key={"canvas-" + tabId} name={label("画布", "Canvas")} onError={() => setPlaying(false)}>
-              <Drawing key={"drawing-" + tabId} ref={view} doc={doc} frame={frame} layer={layer} target={target}
+              <Drawing key={"drawing-" + tabId} ref={view} agentJob={drawing} referenceImages={refImages} doc={doc} frame={frame} layer={layer} target={target}
                 viewport={active.viewport} onViewport={(viewport) => patchTab(tabId, (tab) => ({ ...tab, viewport }))}
                 onZoom={setZoom} pixels={displayPixels} patch={recolorPreview ? undefined : rendered.patch}
                 sample={rendered.diffuse} variantId={variant} picker={colorPrefs.picker}
@@ -3572,6 +3848,7 @@ export function App() {
               loop={previewLoop} onLoopChange={previewLoop => patchEditor({ previewLoop })}
               speed={editor.previewRate ?? 1} onSpeedChange={previewRate => patchEditor({ previewRate })}
               zoom={editor.timelineZoom ?? 1} onZoomChange={timelineZoom => patchEditor({ timelineZoom })}
+              collapsed={layout.collapseTimeline} onCollapseChange={(collapseTimeline) => adjust({ collapseTimeline })}
               dropped={droppedFrames}
               onOnionChange={(onionEnabled, onion) => patchEditor({ onionEnabled: onionEnabled !== onionHeld, onion })}
               renderThumbnail={(index) => <FrameThumbnail doc={rawDoc!} index={index} variantId={variant}
@@ -3585,9 +3862,9 @@ export function App() {
             {runtime && <button className="secondary" onClick={keys.open}>{t("document.open")}</button>}
           </div>}
         </main>
-        {!focus && doc && editor && active && <PanelBoundary key={"inspector-" + tabId} name={label("属性", "Inspector")} onError={() => setPlaying(false)}>
+        {!focus && sidebarOpen && doc && editor && active && <PanelBoundary key={"inspector-" + tabId} name={label("属性", "Inspector")} onError={() => setPlaying(false)}>
           <Inspector key={tabId} layout={layout} adjust={adjust} moveTool={() => pickTool("move")} doc={doc} frame={frame} layer={layer} pixels={rendered.diffuse}
-          blankPreview={rendered.diffuse === blank} frameCache={frameCache}
+          agentJob={drawing} blankPreview={rendered.diffuse === blank} frameCache={frameCache}
           valueCheck={active.valueCheck} themeChecker={settings.themeChecker} shortcut={shortcut}
           locale={settings.locale} paintReady={paintReady} recentColors={colorPrefs.recent}
           favorites={colorPrefs.favorites} favorite={(hex) => setColorPrefs((old) => ({ ...old, favorites: toggleFavorite(old.favorites, hex) }))}
@@ -3662,24 +3939,31 @@ export function App() {
             : <p role="status" className="panel-loading">{label("正在加载…", "Loading…")}</p>} />
         </PanelBoundary>}
       </div>
-      <footer className={"status" + (focus || noDoc ? " focus-mode" : "")}>
+      <footer className={"status" + (focus || noDoc || !sidebarOpen ? " focus-mode" : "")}>
         <div className="status-cell status-save">
           <span
-            className={"save-status" + (dirty ? " dirty" : "")}
-            data-tip={active?.path
+            className={"save-status" + (dirty && !draftSaved ? " dirty" : "")}
+            data-tip={savedStrokes ? label("Agent 草稿已保存到本地，Ctrl+S 可另存进度副本", "Agent draft saved locally. Ctrl+S saves a copy.")
+              : draftSaved ? label("已保留本地恢复副本，Ctrl+S 保存工程", "Recovery copy saved locally. Ctrl+S saves the project.") : active?.path
               ?? (dirty
                 ? label("有未保存的更改", "Unsaved changes")
                 : active
                   ? label("新建草稿 · 尚未保存到本地", "New draft · Not saved to disk yet")
                   : undefined)}
           >
-            <span className="status-label">{dirty ? label("未保存", "Unsaved")
+            <span className="status-label">{draftSaved ? label("已暂存", "Draft") : dirty ? label("未保存", "Unsaved")
               : active?.path ? label("已保存", "Saved") : active ? label("草稿", "Draft") : label("就绪", "Ready")}</span>
           </span>
         </div>
         <div className="status-cell status-main">
           <span className={"status-hint" + (notice?.error ? " field-error" : "")}
-            role="status" data-tip={notice?.text}>{notice?.text ?? (floating
+            role="status" data-tip={notice?.error ? notice.text : drawing?.info.label ?? notice?.text}>{notice?.error ? notice.text : drawing
+              ? (drawing.kind === "stream"
+                ? (savedStrokes ? label(`草稿已实时保存 · ${savedStrokes} 笔`, `Draft autosaved · ${savedStrokes} strokes`)
+                  : label("等待 Agent 落笔", "Waiting for strokes")) + label(" · 可切换标签 · Esc 丢弃", " · Switch tabs freely · Esc discards")
+                : drawing.info.label
+                  + label(" · 切换标签可继续作画 · Esc 取消", " · Drawing continues across tabs · Esc cancels"))
+              : notice?.text ?? (floating
               ? [shortcutTitle(label("落位", "Commit"), "enter"), shortcutTitle(t("common.cancel"), "cancel"),
                 label("Shift 锁轴或等比缩放 · Ctrl 拖边斜切 · Alt 暂停吸附", "Shift constrains · Ctrl + edge skews · Alt suspends snapping")].join(" · ")
               : editingOutline ? label("仅移选框 · 拖动或方向键微调 · Shift + 方向键移动 8 px", "Move outline only · Arrows nudge · Shift + arrows move 8 px")
@@ -3776,7 +4060,12 @@ export function App() {
         onOpenRelease={openReleaseLink} onClose={closeModal} />}
       {modal?.kind === "saves" && <SaveManager tabs={state.tabs} initialId={modal.focusId ?? tabId} locale={settings.locale}
         save={writeDocument} reload={reloadTabFromDisk} onClose={closeModal} />}
-      {modal?.kind === "agentConnect" && <LazyAgentConnect onClose={closeModal} />}
+      {modal?.kind === "agentConnect" && <LazyAgentConnect
+        drawings={agent.drawings} onReveal={id => { closeModal(); if (id !== tabId) switchDocument(id); }}
+        onClose={closeModal} onDemo={tryAgentDrawing} active={active} tabs={state.tabs} assigned={agent.assigned} onAssign={agent.assign}
+        speed={agent.speed} onChangeSpeed={agent.changeSpeed} readOnly={agentReadOnly}
+        onReadOnlyChange={(value) => { agentReadOnlyRef.current = value; setAgentReadOnly(value); if (value) agent.interruptAll(); }}
+      />}
       {modal?.kind === "bmfont" && doc && <LazyBmfont doc={doc} onClose={closeModal} onDone={(msg) => tell(msg)} />}
       {modal?.kind === "stylePipeline" && <LazyStylePipeline doc={doc} onClose={closeModal} onDone={(msg) => tell(msg)} />}
       {visualDiff && doc && visualDiff.width === doc.width && visualDiff.height === doc.height && (
@@ -3805,7 +4094,7 @@ export function App() {
       defaults={settings.defaultCanvas}
       initialName={uniqueDocumentName(
         t("document.untitled"),
-        state.tabs.map((item) => (item.path ? basename(item.path) : item.doc.name)),
+        state.tabs.map(tabTitle),
       )}
       chooseTemplate={createTemplate}
       cancel={closeModal}
@@ -3959,7 +4248,7 @@ function MotionPreviewContent({ preview, variant, cancel, apply }: {
   const pixels = useMemo(() => compositeFrame(doc, frameIndex, { forExport: true, variantId: variant }), [doc, frameIndex, variant]);
   return <div className="dialog-form">
     <div className="dialog-art checker checker-slate"><Artwork pixels={pixels} width={doc.width} height={doc.height} maxSide={256} /></div>
-    <div className="dialog-footer"><button type="button" onClick={cancel}>{label("返回", "Back")}</button>
+    <div className="dialog-footer"><button type="button" className="secondary" onClick={cancel}>{label("返回", "Back")}</button>
       <button type="button" className="primary" onClick={apply}>{label("应用", "Apply")}</button></div>
   </div>;
 }

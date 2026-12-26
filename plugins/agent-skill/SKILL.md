@@ -1,60 +1,58 @@
 ---
 name: pixelpen-studio
-description: Create, edit, visually inspect, lint/auto-fix, and export lossless pixel art & 2D game assets (.pxp) using PixelPen's embedded MCP server or headless CLI. Use whenever the user asks to generate, modify, slice, recolor, animate, validate, or export sprites, tilesets, hitboxes, sockets, or engine assets for Godot, Unity, Unreal, Tiled, LDtk, or Aseprite.
+description: 指导 PixelPen 和其他原生像素画的创作、精修与评图。依据原稿和同屏资产确定画风与头身，处理表情、发型、关节、披风、下摆和鞋型，控制用色、光影与选择性描边。也适用于动作、道具和场景。
 ---
 
-# PixelPen AI Agent Skill
+# 像素美术工坊
 
-PixelPen ships a single-binary lossless pixel-art authoring & game-asset pipeline with both an **embedded stdio MCP Server** (`PixelPen --mcp`) and a **headless JSON CLI** (`PixelPen --cli`).
+沿用用户指定的画风、原稿与同项目参照。先让剪影说清姿态，再用成组的明暗交代体积，最后用少量像素突出身份和材质。画人物时，先找承重点和衣服下面的关节。精修只动影响读图的部位，保留原来的脸、姿势与设计特征。
 
-## Recommended Authoring Loop
+## 先判断这次要改什么
 
-1. **Discover exact schemas first** (if unsure of any op field):
-   - MCP: `pixelpen_schema` (or resource `pixelpen://schema`)
-   - CLI: `PixelPen --cli schema`
-2. **Check if the user has PixelPen desktop open**:
-   - Call `pixelpen_live_status` to see the user's open tabs, active `.pxp` path, active frame, and canvas size.
-   - When modifying an open document in real time, prefer `pixelpen_live_apply_ops` so changes render live on the user's canvas and push cleanly onto their `Ctrl+Z` undo stack.
-3. **Create or Import `.pxp`**:
-   - From scratch: `pixelpen_create_project` (or `PixelPen --cli new hero.pxp --width 32 --height 32 --frames 4 --fps 8`)
-   - From AI-generated PNG / sprite sheet / GIF / Aseprite: `pixelpen_import_asset` with `mode: "smart-slice"` (auto-detects frame islands) or `mode: "grid"` (`cellW`, `cellH`).
-4. **Author Pixels with Palette ASCII Grids & Primitives**:
-   - Prefer `drawGrid` with a compact `legend` (`"."` → `null` transparent/skip, single characters → `"#rrggbb"` or `"@paletteIndex"`).
-   - Follow with structural/polish ops in the **same atomic transaction** (`ops: [...]`):
-     - `quantizeToPalette` — lock imported or drawn art strictly to the project palette
-     - `outline` (`mode: "solid" | "selOut"`) — crisp 1px/2px pixel outlines
-     - `dropShadow`, `cleanup`, `autoTrim`, `generateNormals`
-     - `setTags`, `setPivot`, `setSlice9`, `upsertBox` (`hitbox`/`hurtbox`/`collider`/`trigger`), `upsertSocket`
-   - Use `dryRun: true` before risky batch mutations.
-5. **Visually Verify Before Finishing**:
-   - Call `pixelpen_render_preview` with `grid: true`, `overlays: true` (and `contactSheet: true` for multi-frame animations).
-   - It returns an upscaled nearest-neighbor PNG directly as an MCP image block with pixel coordinate axis numbers and color-coded Hitbox/Pivot/Socket markers.
-   - Inspect the rendered PNG and patch exact `(x, y)` coordinates with `setPixels` or `drawGrid` if anything looks off.
-6. **Validate & Auto-Fix**:
-   - Call `pixelpen_validate` (`autoFix: true`) against project budgets (`maxCanvasSide`, `maxAtlasMemoryKb`, `enforcePaletteOnly`, `requiredTags`, `forbidOutOfBoundsHitbox`, `requireFreshSync`).
-7. **Export to Game Engine**:
-   - Call `pixelpen_export` or `pixelpen_batch_sync` targeting `godot-spriteframes`, `godot-tileset`, `godot-tilemap`, `unity-2d`, `unreal-paper2d`, `tiled-tsx`, `tiled-tmx`, `ldtk-json`, `aseprite-json`, `png-sheet`, `png-sequence`, `gif`, `apng`, or `webp`.
+- **新画**。按实际显示尺寸安排主体占格、留白和焦点。与同屏的人、门、武器比较尺度。没有风格样本时，用连贯大色块、克制的阴影和少量高反差点起稿。
+- **照底稿画**。先按同方向、同动作、同一帧、同一地面锚点对齐原生网格。优先使用指定素体。分清画布原点、项目锚点、承重脚接触处与投影底边。坐标不一致先核对偏移，保留项目锚点。分方向提供的底稿各自决定姿态。
+- **精修**。并排看原稿和目标尺寸，找出最影响识别的一处。先区分结构、遮挡、明度和边缘问题，再沿最短路径修正。局部委托保护其余轮廓、色板、帧和图层。只要求补光时，即使发现结构问题也只提示，不擅自改姿。遇到转向错位、宽袖遮挡或局部补光，有配套专题时优先参照《人物结构与局部精修》和《从轮廓到光照》。
+- **评图**。直接指出部位、可见证据、最小改法和复验结果。看不到的关节用推断说明。只有缩放截图时，避免报出未经核对的格数或色值。只评图就保留原件。
 
-## Minimal `drawGrid` Example
+## 先确定画风和比例
 
-```json
-[
-  {
-    "op": "drawGrid",
-    "frame": 0,
-    "x": 4,
-    "y": 4,
-    "legend": { ".": null, "#": "@0", "G": "#38b764", "H": "#a7f070", "W": "#ffffff" },
-    "rows": [
-      "..####..",
-      ".#GGGG#.",
-      "#GGHHGG#",
-      "#GWGGWG#",
-      "#GGGGGG#",
-      ".######."
-    ]
-  },
-  { "op": "setTags", "tags": [{ "name": "idle", "from": 0, "to": 0 }] },
-  { "op": "upsertBox", "kind": "hitbox", "name": "body", "fromFrame": 0, "toFrame": 0, "rect": { "x": 4, "y": 4, "w": 8, "h": 6 } }
-]
-```
+- **先看同屏参照**。找同一视角、用途和显示尺寸的角色，比较头身、脸部留白、服装剪裁、手脚大小、明暗分组和线条。立绘用来辨认身份，行走或战斗小人决定哪些细节能留下。精修继承原稿，指定换风格时才重定造型。
+- **把画法和服饰分开选**。日式像素表现可以画中式侠客。先按指定样本选头形、发束、眼睛、线色和亮暗块，再按人物身份安排衣领、袖型、腰线、下摆与鞋。画日式或中式角色时，别习惯性套用欧美奇幻的宽肩、厚靴、皮带和金属包边。没有样本时，选与题材、用途相符的一种处理，别把地域当作固定脸型或色板。需要比较造型时参照《角色画风与服装设计》。
+- **头身先于五官**。可选 2、3、3.5 或 3.5+ 头身，沿用指定比例或同向素体。用直立时颅顶到足底的身高除以目标头身数，得到颅顶到下巴的头高。排除头饰、发髻、投影和画布留白。3.5+ 按参照取具体值。俯视、屈膝和跳跃要回看站姿或同姿势素体。
+
+## 先定色板和边界
+
+- **整张画默认控制在 32 色以内**。用户指定的色板、色数和项目约定优先。各层共用一套色板，人物、道具、投影与特效一起算。先定占面积最大的主色和少量点缀色，用已有的暗色与亮色连接不同材质。够用就停，给精修留余量。
+- **精修优先调色块**。先挪动明暗交界、合并零碎亮点、压低次要部位反差。已有颜色确实分不开关键结构时再加色。原稿已超色数且只委托局部时，复用原色，保护范围外的像素。
+- **有选择地描边**。先决定哪些边能让主体、姿势或衣物一眼可读。画风需要、背景复杂时可用连贯外描边。披风压过袖背、手指握住提环等关键交叠可主动留线。其余交界用色块、转面和投影连接，避免把每个部件都圈起来。原大试着加回或拿掉一段，保留准确传达形状、遮挡或原画线感的线。
+
+## 人物先立住，再穿衣
+
+1. **姿态与支撑**。沿头、胸腔、骨盆画出动作线，用肩线和髋线表达转向、侧倾与反扭。静立时估计整体重量在地面的投影是否落在支撑范围内，单脚承重时看骨盆是否移向支撑腿。奔跑、腾空或倚靠要考虑速度和额外支点。
+2. **找关节中心**。分清角色自身左右和画面近远。逐侧连通肩、肘、腕、掌心或握点，再连髋、膝、踝、脚跟和前掌。肩甲外缘、袖口、腰带、裙角和靴尖都可能离关节很远。遮住的段也要能接回去，别在成图上留下关节标记。
+3. **核对弯折与透视**。参照同一人物的肢段长度和体积。朝镜头的肢段投影会缩短，用遮挡、端面与宽度交代纵深。肘决定袖子的转折，手腕连接掌根和前臂，膝盖朝向与足部受力要说得通。握物时沿握柄穿过掌心，前后手指分开遮挡。
+4. **表情服从用途**。先用头的俯仰、肩线、手势和重心传达情绪。常态小人优先留出脸颊、下巴和视线，眼裂随脸宽和转向收放。剧情或动作确需表情时，按原大能否辨认，选眼睑、眉角或口形中最有效的一处。保留原稿年龄和神态，避免为了塞进表情放大头和眼睛。
+5. **把头发分出前后**。从发旋或分缝决定流向。后发托住头形，侧发绕过耳颊，刘海在额头投影。用长短、叠压、缺口和成组亮带分开主发束，避免等厚发帽、逐绺黑线和满头白点。缩回原大再看总头宽。
+6. **先定款式和遮挡**。给关键衣物选定起点、外形、长度与落点。披风从肩颈挂到背后，留出能越过手臂或躯干辨认的布面与自由边。下摆跟腰胯走，先定长短、开衩和前后片，避开与披风同起同收。落笔前能分清哪一片随肩、哪一片随腰。袖褶顺肘腕的伸屈安排。
+7. **先画脚再套鞋**。从踝、跟和前掌定接地，再选鞋头、鞋底厚度与靴筒。按同向素体核对伸出脚尖的余量和小腿露出的长度。鞋过大时保住承重接触点，先收多出的鞋尖、厚底或外扩靴筒。
+
+## 道具先对称定形，再按光源精修
+
+常规道具先定中轴、宽高、握点和开口。正视时对齐两侧轮廓、厚度、孔位和配件，检查实心剪影和留空。斜视时按透视投出成对结构，保留设计中的偏心部件。结构确认后按主光分别画两侧转面、投影和反光，避免镜像复制明暗。最后才加少量磨损与装饰。
+
+## 明暗要能解释光从哪里来
+
+- **找主光**。从鼻下、发梢投影、肩顶和脚边落影交叉推断方向、光源高度与软硬。沿用原画的光照约定。线索不足时可暂用上方偏侧的主光，整个角色和同屏物体共用同一判断。
+- **归纳亮暗**。先把头、胸、骨盆、四肢各自概括为受光面和背光面。再区分固有色深浅。深发的亮面仍可深过白衣的暗面。缩成灰度看脸、手、衣服和背景能否分开，再决定哪里需要中间色。
+- **影子要有来源**。转面暗随颅骨、胸腔、前臂的曲面走。发束投到额头，下颌投到颈部，近袖投到衣身，影形要随承影面折转。领口、握柄和鞋底的接触暗短而集中。抬脚时脚底与地面影子要分开。
+- **控制反光与焦点**。通常让环境反光留在暗面组内。轮廓光只出现在确实受光的边缘。皮肤用简洁转面，发束用错开的成片亮带，布料用较宽的折面，金属靠窄亮边紧邻深反射带。最亮点和最强局部反差留给叙事焦点。
+- **抑制枕头状阴影**。若各处都沿轮廓等距变暗、中央变亮，先撤掉环形阴影，重新按面朝向铺一个贯通的背光块。若细节抢脸，先压低次要部位的反差，再考虑增加面部亮色。
+
+## 像素落点与收尾
+
+- 外轮廓看长短节奏，清掉无意尖刺、双边和碎色。细斜线可对角相连，眼神光、饰物和飞散粒子可以独立存在。
+- 转向时追踪惯用手、衣襟、披挂和配件属于身体哪一侧，分别检查近远肢体与受光。动作先看接触、受力、换重心和离地，跟踪脚底、握点及关节轨迹，再处理头发、衣摆的滞后。静止方向与动作变体分开判断。
+- 场景用同一透视、尺度和光向，降低远景反差，给角色与路径留出明度空间。瓦片跨边看接缝，大面积看重复。特效让形状、亮度和消散方向一起变化。
+- **途中复看**。大形完成看单色剪影，铺完亮暗看灰度，细化后回到原色和实际大小。透明精灵换深浅底，放大核对眼、手、支撑脚和斜线，再缩回去判断。背景不透明时单看整幅剪影无法判断人物，改看主体边界或独立人物层。
+- **交付前核色**。铺色后和精修后都核对整帧合成图的实际用色。按可见像素的不同 RGBA 计数，忽略全透明和预览底。色板槽位数不能代替实测。超出预算先查近色、半透明叠色和零碎高光，合并后在原大复查。即使色数达标，仍要看主色是否统一、焦点是否清楚。
+- **精修停手条件**。同尺度对照前后。人物符合目标画风和头身，姿态与神态可读，发束、披风和衣摆能分清，鞋与承重脚相称，必要的线仍在。道具结构和光向成立，保护区未变，就停止加笔。只报告实际核对过的色数和画面。

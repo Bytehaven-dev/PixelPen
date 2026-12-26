@@ -1,14 +1,14 @@
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Layers, Settings2 } from "lucide-react";
+import { Film, Layers, Settings2 } from "lucide-react";
 import { t } from "../../core/i18n";
 import type { AnimationDirection, Layer } from "../../core/types";
 import { ONION_PRESETS } from "../../core/timeline/onion";
 import type { OnionSettings } from "../../core/timeline/onion";
 import type { TagDraft, TweenEasing } from "../../core/timeline/ops";
-import { label as uiLabel } from "../../ui";
+import { Dialog, Popup, label as uiLabel } from "../../ui";
 import { ColorChipInput, FillSlider, ScrubNumber, SegmentedControl, ToggleSwitch } from "../ui/Controls";
 
 export function TimelineIcon({ title, action, children, disabled, pressed, audioToggle }: {
@@ -46,66 +46,29 @@ export function InlineNumber({ value, label, suffix, min, max, onCommit }: {
 export type MenuItem = { label: string; run(): void; disabled?: boolean };
 export type Menu = { x: number; y: number; items: MenuItem[] };
 export function ContextMenu({ menu, dismiss }: { menu: Menu; dismiss(): void }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const popup = ref.current!;
-    popup.style.left = Math.max(4, Math.min(menu.x, window.innerWidth - popup.offsetWidth - 4)) + "px";
-    popup.style.top = Math.max(4, Math.min(menu.y, window.innerHeight - popup.offsetHeight - 4)) + "px";
-    popup.focus({ preventScroll: true });
-  }, [menu]);
-
+  const popup = useMemo(() => ({
+    x: menu.x, y: menu.y,
+    items: menu.items.map(({ label, run, disabled }) => ({ text: label, action: run, disabled })),
+  }), [menu]);
   useEffect(() => {
-    function outside(event: PointerEvent) {
-      if (!ref.current?.contains(event.target as Node)) dismiss();
-    }
-    document.addEventListener("pointerdown", outside, true);
     window.addEventListener("blur", dismiss);
-    return () => {
-      document.removeEventListener("pointerdown", outside, true);
-      window.removeEventListener("blur", dismiss);
-    };
+    return () => window.removeEventListener("blur", dismiss);
   }, [dismiss]);
-
-  return createPortal(<div ref={ref} role="menu" tabIndex={-1} aria-label={uiLabel("时间轴操作", "Timeline actions")} className="pp-timeline-context"
-    onMouseLeave={() => ref.current?.focus({ preventScroll: true })}
-    onContextMenu={(event) => event.preventDefault()} onKeyDown={(event) => {
-      if (event.key === "Escape") { event.stopPropagation(); dismiss(); }
-      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-      event.stopPropagation();
-      event.preventDefault();
-      const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
-      if (!buttons.length) return;
-      const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
-      const next = index < 0 ? (event.key === "ArrowUp" ? buttons.length - 1 : 0)
-        : (index + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
-      buttons[next]?.focus({ preventScroll: true });
-    }}>
-    {menu.items.map((item) => <button key={item.label} type="button" role="menuitem" disabled={item.disabled}
-      onMouseEnter={(event) => { if (!item.disabled) event.currentTarget.focus({ preventScroll: true }); }}
-      onClick={() => { dismiss(); item.run(); }}>{item.label}</button>)}
-  </div>, document.body);
+  return createPortal(<Popup menu={popup} close={dismiss} ariaLabel={uiLabel("时间轴操作", "Timeline actions")} />, document.body);
 }
 
 function TimelineDialog({ title, submit, close, children }: {
   title: string; submit(event: FormEvent<HTMLFormElement>): void; close(): void; children: ReactNode;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    if (ref.current && !ref.current.open) ref.current.showModal();
-  }, []);
-  return createPortal(<dialog ref={ref} className="pp-timeline-dialog" aria-label={title} onCancel={(event) => {
-    event.preventDefault();
-    close();
-  }} onKeyDown={(event) => event.stopPropagation()}>
-    <form onSubmit={submit}>
-      <h2>{title}</h2>
+  return createPortal(<Dialog title={title} icon={Film} close={close} className="pp-timeline-dialog">
+    <form className="dialog-form" onSubmit={submit} onKeyDown={event => event.stopPropagation()}>
       {children}
-      <div className="pp-timeline-dialog-actions">
+      <div className="dialog-footer">
         <button type="button" className="secondary" onClick={close}>{t("common.cancel")}</button>
         <button type="submit" className="primary">{t("common.confirm")}</button>
       </div>
     </form>
-  </dialog>, document.body);
+  </Dialog>, document.body);
 }
 
 export function MarkerForm({ index, initial, apply, close }: {
@@ -115,7 +78,7 @@ export function MarkerForm({ index, initial, apply, close }: {
   return <TimelineDialog title={uiLabel(`第 ${index + 1} 帧标记`, `Marker on frame ${index + 1}`)}
     close={close} submit={event => { event.preventDefault(); apply(note); }}>
     <label>{uiLabel("备注", "Note")}
-      <input autoFocus maxLength={160} placeholder={uiLabel("留空仅添加标记", "Leave blank for a flag only")}
+      <input data-initial-focus maxLength={160} placeholder={uiLabel("留空仅添加标记", "Leave blank for a flag only")}
         value={note} onChange={event => setNote(event.target.value)} />
     </label>
     {initial !== undefined && <button type="button" className="secondary" onClick={() => apply(undefined)}>
@@ -149,7 +112,7 @@ export function TagForm({ tag, frameCount, apply, close }: {
     });
   }
   return <TimelineDialog title={tag.id ? uiLabel("编辑动画 Tag", "Edit animation tag") : uiLabel("新建动画 Tag", "New animation tag")} submit={submit} close={close}>
-    <label>{uiLabel("名称", "Name")}<input name="name" required value={name} autoFocus onChange={(event) => setName(event.currentTarget.value)} /></label>
+    <label>{uiLabel("名称", "Name")}<input name="name" required value={name} data-initial-focus onChange={(event) => setName(event.currentTarget.value)} /></label>
     <div className="pp-timeline-field-row">
       <ScrubNumber label={uiLabel("起始帧", "Start frame")} ariaLabel={uiLabel("起始帧", "Start frame")} value={from} min={1} max={frameCount} onChange={setFrom} />
       <ScrubNumber label={uiLabel("结束帧", "End frame")} ariaLabel={uiLabel("结束帧", "End frame")} value={to} min={1} max={frameCount} onChange={setTo} />
@@ -251,16 +214,20 @@ export function OnionControls({ enabled, settings, change, layers, activeLayerId
       anchor.dataset.below = String(below > above);
       anchor.style.setProperty("--ghost-room", Math.max(100, above, below) + "px");
       const left = Math.min(window.innerWidth - 332, rect.left);
-      anchor.style.setProperty("--ghost-left", (Math.max(8, left) - rect.left) + "px");
+      anchor.style.setProperty("--ghost-left", Math.max(8, left) + "px");
+      anchor.style.setProperty("--ghost-edge", (below > above ? rect.bottom : window.innerHeight - rect.top) + 6 + "px");
     };
     const observer = new ResizeObserver(fit);
     observer.observe(anchor.closest(".pp-timeline")!);
-    observer.observe(anchor.closest(".pp-timeline-head")!);
+    const header = anchor.closest(".pp-timeline-head")!;
+    observer.observe(header);
+    header.addEventListener("scroll", fit);
     anchor.addEventListener("toggle", fit);
     window.addEventListener("resize", fit);
     document.addEventListener("pointerdown", outside, true);
     return () => {
       observer.disconnect();
+      header.removeEventListener("scroll", fit);
       anchor.removeEventListener("toggle", fit);
       window.removeEventListener("resize", fit);
       document.removeEventListener("pointerdown", outside, true);

@@ -1,0 +1,199 @@
+{
+  "label": "星糖药水",
+  "durationMs": 8000,
+  "ops": [
+    {
+      "op": "drawEllipse",
+      "cx": 15,
+      "cy": 27,
+      "rx": 11,
+      "ry": 2,
+      "color": "#17182e80"
+    },
+    {
+      "op": "drawGrid",
+      "x": 6,
+      "y": 3,
+      "legend": {
+        "K": "#191935",
+        "W": "#fff7df",
+        "A": "#ffcb76",
+        "B": "#e98947",
+        "D": "#a34c40",
+        "F": "#6b3356",
+        "H": "#d4fbf3",
+        "S": "#7cbfd6",
+        "L": "#5074ad",
+        "V": "#323d72"
+      },
+      "rows": [
+        ".......KKKKKK.......",
+        "......KWAABBBK......",
+        "......KABBBBDK......",
+        ".......KDDDFK.......",
+        ".....KKKKKKKKKK.....",
+        ".....KWHHSSSSLK.....",
+        ".....KSLLLLLLVK.....",
+        "......KKKKKKKK......",
+        ".......KHSVLK.......",
+        "......KWHSSLLK......",
+        "....KKWHSSSSLLKK....",
+        "...KWHSSSSSSSLLVK...",
+        "..KWHSSSSSSSSSLLVK..",
+        "..KHSSSSSSSSSSSLLK..",
+        ".KWHSSSSSSSSSSSLLVK.",
+        ".KHSSSSSSSSSSSSLLVK.",
+        ".KHSSSSSSSSSSSSLLVK.",
+        ".KSSSSSSSSSSSSSLLVK.",
+        ".KSSSSSSSSSSSSLLLVK.",
+        "..KSSSSSSSSSSSLLVK..",
+        "..KLSSSSSSSSSLLVVK..",
+        "...KVLLSSSSLLLVVK...",
+        "....KKVLLLLLVVKK....",
+        "......KKKKKKKK......"
+      ]
+    },
+    {
+      "op": "drawGrid",
+      "x": 9,
+      "y": 16,
+      "legend": {
+        "M": "#d5ffda",
+        "G": "#65efcc",
+        "T": "#1bc6b3",
+        "P": "#0e909e",
+        "N": "#19608a",
+        "V": "#233d78"
+      },
+      "rows": [
+        "........GGMM..",
+        "GMMG..GGGTTTG.",
+        "GTTTGGGTTTTTPP",
+        "GTTTTTTTTTTTPP",
+        "GTTTTTTTTTTPNN",
+        "PTTTTTTTTTPPNN",
+        ".PTTTTTTTPPNN.",
+        ".NPPPTPPPPNNV.",
+        "..VNNPPNNNVV..",
+        "....VVVVVV...."
+      ]
+    },
+    {
+      "op": "drawGrid",
+      "x": 12,
+      "y": 17,
+      "legend": {
+        "A": "#ffd979",
+        "W": "#ffffdf",
+        "D": "#ff975a"
+      },
+      "rows": [
+        "...A...",
+        "...W...",
+        "..AWA..",
+        "AWWWWWA",
+        "..DWA..",
+        "...A...",
+        "...D..."
+      ]
+    },
+    {
+      "op": "drawLine",
+      "x0": 10,
+      "y0": 15,
+      "x1": 12,
+      "y1": 13,
+      "color": "#ffffff"
+    },
+    {
+      "op": "drawLine",
+      "x0": 8,
+      "y0": 17,
+      "x1": 8,
+      "y1": 19,
+      "color": "#ffffff"
+    },
+    {
+      "op": "drawLine",
+      "x0": 18,
+      "y0": 24,
+      "x1": 20,
+      "y1": 23,
+      "color": "#63ffd3"
+    },
+    {
+      "op": "drawGrid",
+      "x": 22,
+      "y": 6,
+      "legend": {
+        "Y": "#ffcb66",
+        "W": "#fffbd9"
+      },
+      "rows": [
+        "..Y..",
+        "..W..",
+        "YWWWY",
+        "..W..",
+        "..Y.."
+      ]
+    },
+    {
+      "op": "drawGrid",
+      "x": 4,
+      "y": 10,
+      "legend": {
+        "W": "#ffde85"
+      },
+      "rows": [
+        ".W.",
+        "WWW",
+        ".W."
+      ]
+    },
+    {
+      "op": "setPixels",
+      "pixels": [
+        {
+          "x": 11,
+          "y": 18,
+          "color": "#e3ffdc"
+        },
+        {
+          "x": 12,
+          "y": 21,
+          "color": "#69f4ba"
+        },
+        {
+          "x": 20,
+          "y": 18,
+          "color": "#d5ffda"
+        },
+        {
+          "x": 22,
+          "y": 16,
+          "color": "#fcffe5"
+        },
+        {
+          "x": 27,
+          "y": 14,
+          "color": "#ffd778"
+        },
+        {
+          "x": 8,
+          "y": 6,
+          "color": "#e3ffdc"
+        },
+        {
+          "x": 4,
+          "y": 21,
+          "color": "#65efcc"
+        },
+        {
+          "x": 26,
+          "y": 24,
+          "color": "#ffbb62"
+        }
+      ]
+    }
+  ]
+}

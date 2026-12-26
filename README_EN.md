@@ -170,6 +170,10 @@ Production-ready companion plugins are included in this repository under the MIT
 <a id="cli"></a>
 ## Headless CLI & Automation
 
+Right-click a project tab and choose “Assign tab to Agent”. Send drawing instructions as they are generated with `pixelpen_live_stream`, or pipe model text deltas directly into `PixelPen --cli live-stream`. Progress stays on that tab while you work in another project. Open Help → AI Agent & MCP Hub to try drawing in a new tab or copy client settings and canvas context. Agents can inspect unsaved art, simulate edits on a copy and submit undoable edits with a revision check. Use `pixelpen_art_guide` for [pixel art direction](plugins/agent-skill/SKILL.md), including character proportions, expression, joint placement and lighting. The `style` topic covers pixel rendering, costume, cape and hem silhouettes, and shoe scale. Check selective outlines in silhouette, grayscale and native-size color.
+
+Each live drawing step saves a layered local draft before acknowledgement. Recover it after a crash from Recover workspace, or press Ctrl+S during drawing to save a separate copy. On finish, PixelPen updates a saved project only if it has no other unsaved edits and the file on disk is unchanged. Otherwise it keeps a recovery copy. Idle streams keep their progress. Esc discards the current drawing.
+
 `PixelPen.exe` includes a full `--cli` mode that emits structured JSON and deterministic exit codes (`0` success, `1` execution error, `2` invalid arguments) for CI/CD and build scripts:
 
 ```powershell

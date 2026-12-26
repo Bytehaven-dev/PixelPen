@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
+use base64::Engine;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -735,13 +736,34 @@ pub fn apply_ops(
     ops: &[AgentOp],
     dry_run: bool,
 ) -> FileResult<ApplyOpsReport> {
+    let (working, mut report) = plan_ops(project, ops)?;
+    if !dry_run {
+        *project = working;
+        report.dry_run = false;
+    }
+    Ok(report)
+}
+
+pub fn plan_ops(project: &Project, ops: &[AgentOp]) -> FileResult<(Project, ApplyOpsReport)> {
+    plan_with_strokes(project, ops, &mut StrokeTrace::default())
+}
+
+pub fn plan_with_strokes(
+    project: &Project,
+    ops: &[AgentOp],
+    trace: &mut StrokeTrace,
+) -> FileResult<(Project, ApplyOpsReport)> {
     let mut working = project.clone();
     let mut pixels_modified = 0usize;
     let mut summary = Vec::with_capacity(ops.len());
     let mut serial = working.cel_store.len() + working.manifest.frames.len() + 1;
 
     for (index, op) in ops.iter().enumerate() {
-        let note = apply_one(&mut working, op, &mut serial, &mut pixels_modified)
+        if matches!(op, AgentOp::ResizeCanvas { .. } | AgentOp::AutoTrim { .. }) {
+            // A new coordinate system invalidates previous stroke positions.
+            trace.enabled = false;
+        }
+        let note = apply_one(&mut working, op, &mut serial, &mut pixels_modified, trace)
             .map_err(|err| format!("Op #{index} 执行失败：{err}"))?;
         summary.push(note);
     }
@@ -751,7 +773,7 @@ pub fn apply_ops(
 
     let report = ApplyOpsReport {
         applied: ops.len(),
-        dry_run,
+        dry_run: true,
         width: working.manifest.width,
         height: working.manifest.height,
         frame_count: working.manifest.frames.len(),
@@ -761,10 +783,7 @@ pub fn apply_ops(
         summary,
     };
 
-    if !dry_run {
-        *project = working;
-    }
-    Ok(report)
+    Ok((working, report))
 }
 
 fn apply_one(
@@ -772,6 +791,7 @@ fn apply_one(
     op: &AgentOp,
     serial: &mut usize,
     pixels_modified: &mut usize,
+    trace: &mut StrokeTrace,
 ) -> FileResult<String> {
     match op {
         AgentOp::SetPalette { colors, append } => {
@@ -1169,6 +1189,7 @@ fn apply_one(
                 legend_rgba.insert(ch, mapped);
             }
             let cel_id = ensure_writable_cel(project, *frame, layer.as_deref(), serial)?;
+            trace.bind(&cel_id);
             let buf = project
                 .cel_store
                 .get_mut(&cel_id)
@@ -1207,7 +1228,7 @@ fn apply_one(
                         .into());
                     };
                     if let Some(rgba) = rgba_opt {
-                        put_pixel(buf, width as u32, px as u32, py as u32, rgba);
+                        trace.put_pixel(buf, width as u32, px as u32, py as u32, rgba);
                         count += 1;
                     }
                 }
@@ -1223,6 +1244,7 @@ fn apply_one(
             let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
             let palette = project.manifest.palette.clone();
             let cel_id = ensure_writable_cel(project, *frame, layer.as_deref(), serial)?;
+            trace.bind(&cel_id);
             let buf = project
                 .cel_store
                 .get_mut(&cel_id)
@@ -1231,7 +1253,7 @@ fn apply_one(
             for pt in pixels {
                 if pt.x >= 0 && pt.x < width && pt.y >= 0 && pt.y < height {
                     let rgba = resolve_color(&pt.color, &palette)?;
-                    put_pixel(buf, width as u32, pt.x as u32, pt.y as u32, rgba);
+                    trace.put_pixel(buf, width as u32, pt.x as u32, pt.y as u32, rgba);
                     count += 1;
                 }
             }
@@ -1251,12 +1273,13 @@ fn apply_one(
             let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
             let rgba = resolve_color(color, &project.manifest.palette)?;
             let cel_id = ensure_writable_cel(project, *frame, layer.as_deref(), serial)?;
+            trace.bind(&cel_id);
             let buf = project
                 .cel_store
                 .get_mut(&cel_id)
                 .ok_or("找不到目标 Cel 像素。")?;
             let thick = (*thickness).clamp(1, 32) as i32;
-            let count = draw_line(buf, width, height, *x0, *y0, *x1, *y1, thick, rgba);
+            let count = draw_line(trace, buf, width, height, *x0, *y0, *x1, *y1, thick, rgba);
             *pixels_modified += count;
             Ok(format!("drawLine -> {count} pixels"))
         }
@@ -1273,6 +1296,7 @@ fn apply_one(
             let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
             let rgba = resolve_color(color, &project.manifest.palette)?;
             let cel_id = ensure_writable_cel(project, *frame, layer.as_deref(), serial)?;
+            trace.bind(&cel_id);
             let buf = project
                 .cel_store
                 .get_mut(&cel_id)
@@ -1288,7 +1312,7 @@ fn apply_one(
                     let px = *x + dx;
                     let py = *y + dy;
                     if px >= 0 && px < width && py >= 0 && py < height {
-                        put_pixel(buf, width as u32, px as u32, py as u32, rgba);
+                        trace.put_pixel(buf, width as u32, px as u32, py as u32, rgba);
                         count += 1;
                     }
                 }
@@ -1309,11 +1333,12 @@ fn apply_one(
             let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
             let rgba = resolve_color(color, &project.manifest.palette)?;
             let cel_id = ensure_writable_cel(project, *frame, layer.as_deref(), serial)?;
+            trace.bind(&cel_id);
             let buf = project
                 .cel_store
                 .get_mut(&cel_id)
                 .ok_or("找不到目标 Cel 像素。")?;
-            let count = draw_ellipse(buf, width, height, *cx, *cy, *rx as i32, *ry as i32, *fill, rgba);
+            let count = draw_ellipse(trace, buf, width, height, *cx, *cy, *rx as i32, *ry as i32, *fill, rgba);
             *pixels_modified += count;
             Ok(format!("drawEllipse -> {count} pixels"))
         }
@@ -1330,11 +1355,12 @@ fn apply_one(
             }
             let rgba = resolve_color(color, &project.manifest.palette)?;
             let cel_id = ensure_writable_cel(project, *frame, layer.as_deref(), serial)?;
+            trace.bind(&cel_id);
             let buf = project
                 .cel_store
                 .get_mut(&cel_id)
                 .ok_or("找不到目标 Cel 像素。")?;
-            let count = flood_fill(buf, width as u32, height as u32, *x as u32, *y as u32, rgba);
+            let count = flood_fill(trace, buf, width as u32, height as u32, *x as u32, *y as u32, rgba);
             *pixels_modified += count;
             Ok(format!("floodFill -> {count} pixels"))
         }
@@ -1348,6 +1374,7 @@ fn apply_one(
         } => {
             let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
             let cel_id = ensure_writable_cel(project, *frame, layer.as_deref(), serial)?;
+            trace.bind(&cel_id);
             let buf = project
                 .cel_store
                 .get_mut(&cel_id)
@@ -1358,7 +1385,7 @@ fn apply_one(
                     let px = *x + dx;
                     let py = *y + dy;
                     if px >= 0 && px < width && py >= 0 && py < height {
-                        put_pixel(buf, width as u32, px as u32, py as u32, [0, 0, 0, 0]);
+                        trace.put_pixel(buf, width as u32, px as u32, py as u32, [0, 0, 0, 0]);
                         count += 1;
                     }
                 }
@@ -1443,6 +1470,7 @@ fn apply_one(
                 project,
                 dst_layer.as_deref().or(src_layer.as_deref()),
             )?;
+            check_layer_writable(project, &dst_lid)?;
             let src_cel_id = project
                 .manifest
                 .frames
@@ -1832,13 +1860,17 @@ fn find_layer_index(project: &Project, query: &str) -> FileResult<usize> {
     if let Some(idx) = project.manifest.layers.iter().position(|l| l.id == query) {
         return Ok(idx);
     }
-    if let Some(idx) = project.manifest.layers.iter().position(|l| l.name == query) {
+    let mut matches = project.manifest.layers.iter().enumerate().filter(|(_, l)| l.name == query);
+    if let Some((idx, _)) = matches.next() {
+        if matches.next().is_some() {
+            return Err(format!("图层名称 {query:?} 不唯一，请指定图层 ID。").into());
+        }
         return Ok(idx);
     }
     Err(format!("找不到图层 {query:?}。").into())
 }
 
-fn resolve_raster_layer_id(project: &Project, layer: Option<&str>) -> FileResult<String> {
+pub(crate) fn resolve_raster_layer_id(project: &Project, layer: Option<&str>) -> FileResult<String> {
     if let Some(q) = layer {
         let idx = find_layer_index(project, q)?;
         let l = &project.manifest.layers[idx];
@@ -1871,6 +1903,14 @@ fn cel_reference_count(project: &Project, cel_id: &str) -> usize {
         .count()
 }
 
+fn check_layer_writable(project: &Project, layer_id: &str) -> FileResult<()> {
+    let layer = &project.manifest.layers[find_layer_index(project, layer_id)?];
+    if layer.locked {
+        return Err(format!("图层 {:?} 已锁定。", layer.name).into());
+    }
+    Ok(())
+}
+
 fn ensure_writable_cel(
     project: &mut Project,
     frame_opt: Option<usize>,
@@ -1886,6 +1926,7 @@ fn ensure_writable_cel(
         .into());
     }
     let layer_id = resolve_raster_layer_id(project, layer_opt)?;
+    check_layer_writable(project, &layer_id)?;
     let existing = project.manifest.frames[frame_idx]
         .cels
         .get(&layer_id)
@@ -1983,12 +2024,83 @@ fn collect_target_cels(
     Ok(ids.into_iter().collect())
 }
 
-fn put_pixel(buf: &mut [u8], width: u32, x: u32, y: u32, rgba: [u8; 4]) {
-    let offset = ((y * width + x) * 4) as usize;
-    buf[offset..offset + 4].copy_from_slice(&rgba);
+/// Only a desktop write requests a trace. Record the actual rasterizer's write order,
+/// including overwrites and erasures, without copying a full frame per brush step.
+#[derive(Default)]
+pub struct StrokeTrace {
+    enabled: bool,
+    tip_only: bool,
+    last_cel: String,
+    last_point: Option<(u32, u32)>,
+    slots: BTreeMap<String, u32>,
+    slot: u32,
+    bytes: Vec<u8>,
 }
 
+impl StrokeTrace {
+    pub fn new(enabled: bool) -> Self {
+        Self { enabled, ..Self::default() }
+    }
+
+    // A streaming update is already in drawing order. Only return its pen position.
+    pub fn tip_only() -> Self {
+        Self { tip_only: true, ..Self::default() }
+    }
+
+    fn bind(&mut self, cel_id: &str) {
+        if self.tip_only {
+            self.last_cel = cel_id.to_owned();
+            self.last_point = None;
+            return;
+        }
+        if !self.enabled {
+            return;
+        }
+        let next = self.slots.len() as u32;
+        self.slot = *self.slots.entry(cel_id.to_owned()).or_insert(next);
+        if self.slot >= 4096 {
+            self.enabled = false;
+        }
+    }
+
+    fn put_pixel(&mut self, buf: &mut [u8], width: u32, x: u32, y: u32, rgba: [u8; 4]) {
+        let index = y * width + x;
+        let offset = index as usize * 4;
+        let pixel = &mut buf[offset..offset + 4];
+        if self.tip_only {
+            self.last_point = Some((x, y));
+        } else if self.enabled && *pixel != rgba {
+            // 12-bit cel slot + 20-bit pixel offset (MAX_SIDE = 1024), followed by RGBA.
+            // A very large batch still commits normally without a partial trace.
+            if self.bytes.len() >= 4 * 1024 * 1024 || index >= 1 << 20 {
+                self.enabled = false;
+            } else {
+                self.bytes.extend_from_slice(&(self.slot << 20 | index).to_le_bytes());
+                self.bytes.extend_from_slice(&rgba);
+            }
+        }
+        pixel.copy_from_slice(&rgba);
+    }
+
+    pub fn packet_metadata(self) -> Option<String> {
+        if self.tip_only {
+            return self.last_point.map(|(x,y)| json!({"cel":self.last_cel,"x":x,"y":y}).to_string());
+        }
+        if !self.enabled || self.bytes.is_empty() {
+            return None;
+        }
+        let mut ids = vec![String::new(); self.slots.len()];
+        for (id, index) in self.slots {
+            ids[index as usize] = id;
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(self.bytes);
+        Some(json!({"cels": ids, "data": data}).to_string())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_line(
+    trace: &mut StrokeTrace,
     buf: &mut [u8],
     width: i32,
     height: i32,
@@ -2012,7 +2124,7 @@ fn draw_line(
                 let px = x0 + ox - half;
                 let py = y0 + oy - half;
                 if px >= 0 && px < width && py >= 0 && py < height {
-                    put_pixel(buf, width as u32, px as u32, py as u32, rgba);
+                    trace.put_pixel(buf, width as u32, px as u32, py as u32, rgba);
                     count += 1;
                 }
             }
@@ -2035,6 +2147,7 @@ fn draw_line(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_ellipse(
+    trace: &mut StrokeTrace,
     buf: &mut [u8],
     width: i32,
     height: i32,
@@ -2047,7 +2160,7 @@ fn draw_ellipse(
 ) -> usize {
     if rx == 0 && ry == 0 {
         if cx >= 0 && cx < width && cy >= 0 && cy < height {
-            put_pixel(buf, width as u32, cx as u32, cy as u32, rgba);
+            trace.put_pixel(buf, width as u32, cx as u32, cy as u32, rgba);
             return 1;
         }
         return 0;
@@ -2080,7 +2193,7 @@ fn draw_ellipse(
                     continue;
                 }
             }
-            put_pixel(buf, width as u32, px as u32, py as u32, rgba);
+            trace.put_pixel(buf, width as u32, px as u32, py as u32, rgba);
             count += 1;
         }
     }
@@ -2088,6 +2201,7 @@ fn draw_ellipse(
 }
 
 fn flood_fill(
+    trace: &mut StrokeTrace,
     buf: &mut [u8],
     width: u32,
     height: u32,
@@ -2111,7 +2225,7 @@ fn flood_fill(
     visited[(sy * width + sx) as usize] = true;
     let mut count = 0usize;
     while let Some((x, y)) = queue.pop_front() {
-        put_pixel(buf, width, x, y, replacement);
+        trace.put_pixel(buf, width, x, y, replacement);
         count += 1;
         for (nx, ny) in [
             (x.wrapping_sub(1), y),
@@ -2300,8 +2414,13 @@ pub fn schema_json() -> Value {
             "new <out.pxp> --width <w> --height <h> [--name <name>] [--fps <fps>] [--frames <n>] [--palette <#hex,...>]",
             "import-image <in.png|gif|ase|aseprite> --out <out.pxp> [--mode auto|single|grid|smart-slice] [--cell-w <w> --cell-h <h>]",
             "apply-ops <project.pxp> --ops <ops.json|-> [--out <out.pxp>] [--dry-run]",
-            "render-preview <project.pxp> --out <preview.png> [--frame <idx> | --contact-sheet] [--scale <1-16>] [--grid] [--overlays] [--checker dark|light|none]",
-            "inspect <project.pxp> [--deep] [--ascii-frame <idx>]",
+            "render-preview <project.pxp> --out <preview.png> [--frame <idx> | --contact-sheet] [--scale <1-16>] [--grid] [--overlays] [--view color|grayscale|silhouette] [--checker dark|light|none] [--ops <ops.json|->]",
+            "live-status",
+            "live-inspect [--request <args.json|->]",
+            "live-preview [--request <args.json|->] [--out <preview.png>]",
+            "live-apply-ops --request <args.json|->",
+            "live-stream [--tab-id <id> [--expected-revision <n>]] [--label <name>]  (stdin: streamed JSON array or individual operations + finish)",
+            "inspect <project.pxp> [--deep] [--ascii-frame <idx>] [--region <JSON>]",
             "validate <path> --rules <rules.json> [--fix]",
             "export <project.pxp> (--all-profiles | --profile <name> | --target <target> --out <dir>)",
             "batch-export <dir> [--all-profiles] [--changed-only]",
@@ -2309,6 +2428,22 @@ pub fn schema_json() -> Value {
             "schema"
         ],
         "mcpEntrypoint": "PixelPen --mcp",
+        "live": {
+            "target": "tabId from live-status or live-inspect. Use expectedRevision with tabId to reject stale edits.",
+            "stream": {
+                "tool": "pixelpen_live_stream",
+                "begin": "Use tabId, expectedRevision, optional label and first ops. Returns tabId, streamId and nextSeq.",
+                "append": "Send tabId, streamId, seq=nextSeq, ops immediately. Inspect with tabId and streamId. Visible before finish.",
+                "finish": "Use tabId, streamId and seq=nextSeq to commit as one undo step.",
+                "autosave": "Each nonempty step saves a local draft before acknowledgement. Only finish with autosave.kind=project writes the original. Otherwise check autosave.kind and autosave.error. Idle expiry keeps partial work.",
+                "cancel": "Use tabId and streamId to discard the draft. Stop after CANCELLED.",
+                "allowedOps": ["drawGrid","setPixels","drawLine","drawRect","drawEllipse","floodFill","clearRect"],
+                "maxOpsPerStep": 256, "idleSeconds": 180
+            },
+            "inspect": {"tabId?":"string","streamId?":"string","expectedRevision?":"integer","deep?":"boolean","asciiFrame?":"index","region?":"{x,y,w,h,frame?,layer?}, 1..4096 pixels, omit layer for composite"},
+            "preview": {"tabId?":"string","streamId?":"string","expectedRevision?":"integer","ops?":"AgentOp[] simulated only","view?":"color (default) | grayscale | silhouette","options":"frame, contactSheet, scale, grid, overlays, checker, columns"},
+            "apply": {"tabId?":"string","expectedRevision?":"integer","ops":"AgentOp[]","dryRun?":"boolean","label?":"string","durationMs?":"0..12000, 0 for instant, omit for desktop speed"}
+        },
         "exportTargets": [
             "godot-spriteframes", "godot-tileset", "godot-tilemap",
             "unity-2d", "unreal-paper2d", "aseprite-json",

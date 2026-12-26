@@ -30,14 +30,13 @@
 .save-title b, .save-caption b, .save-caption small, .save-footer span {
   display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.save-manager .pp-button, .save-manager .primary { font-size: 12px; white-space: nowrap; }
 .save-rows { flex: 1; overflow-y: auto; overscroll-behavior: contain; }
 .save-row { min-height: 58px; padding: 3px 6px 3px 10px; border: 1px solid transparent; border-radius: var(--radius-sm); margin-bottom: 3px; }
 .save-row:hover { background: var(--hover-fill); }
 .save-row[data-active="true"] { border-color: var(--accent-border); background: var(--accent-soft); }
 .save-row .save-pick { flex: 1; min-width: 0; background: none; border: none; text-align: left; padding: 3px; gap: 9px; }
 .save-row .save-pick:hover { background: none; }
-.save-pick .checker { flex: none; width: 38px; height: 38px; overflow: hidden; border-radius: 6px; }
+.save-pick .checker { flex: none; width: 38px; height: 38px; overflow: hidden; border-radius: var(--radius-sm); }
 .save-pick svg { flex: none; color: var(--accent-text); }
 .save-caption { flex: 1; min-width: 0; }
 .save-caption b { font-size: 12.5px; font-weight: 550; }
@@ -46,8 +45,8 @@
 .save-path { color: var(--muted); font: 11.5px var(--mono); word-break: break-all; max-height: 48px; overflow: auto; flex: none; }
 .save-versions { align-items: stretch; justify-content: center; gap: 12px; padding-top: 4px; }
 .save-versions figure, .save-unavailable { flex: 1; margin: 0; min-width: 0; text-align: center; }
-.save-unavailable { display: grid; place-items: center; padding: 8px; background: var(--well); border-radius: 8px; overflow-wrap: anywhere; }
-.save-art { height: clamp(90px, 21dvh, 168px); border-radius: 8px; overflow: hidden; }
+.save-unavailable { display: grid; place-items: center; padding: 8px; background: var(--well); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+.save-art { height: clamp(90px, 21dvh, 168px); border-radius: var(--radius-sm); overflow: hidden; }
 .save-manager .frame-thumbnail { display: block; }
 .save-manager .frame-thumbnail canvas { display: block; width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; }
 .save-versions figcaption { margin: 5px 0 2px; }

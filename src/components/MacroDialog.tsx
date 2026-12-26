@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { ArrowRight, ChevronLeft, ChevronRight, CircleOff, Download, Eye, Folder, Package, Play, Plus, Power, Save, Search, Trash2, Upload, X } from "lucide-react";
+import { ArrowRight, ChevronLeft, ChevronRight, CircleOff, Download, Eye, Folder, Package, Play, Plus, Power, Save, Trash2, Upload, X } from "lucide-react";
+import { SearchField } from "../ui";
 import { Artwork, FrameThumbnail } from "../Artwork";
 import { runMacro } from "../core/bridge";
 import type { MacroDef } from "../core/bridge";
@@ -242,11 +243,7 @@ export function MacroDialog({
     </div>
     <div className="macro-layout" inert={busy || !!prompt}>
       <aside className="macro-library">
-        <label className="macro-search">
-          <Search size={14} />
-          <input type="search" placeholder={t("搜索动作或扩展包", "Search actions and packs")}
-            value={query} onChange={(event) => setQuery(event.target.value)} />
-        </label>
+        <SearchField value={query} onChange={setQuery} placeholder={t("搜索动作或扩展包", "Search actions and packs")} />
         <div className="macro-groups">
           {search && ![...groups, ...library.packs].some((group) => group.actions.some((action) => (group.name + " " + action.name).toLowerCase().includes(search))) && <small>{t("没有匹配的动作", "No matching actions")}</small>}
           {list(groups[0].name, library.saved)}

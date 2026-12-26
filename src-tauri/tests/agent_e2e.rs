@@ -411,10 +411,47 @@ fn mcp_stdio_real_child_process_protocol_round_trip() {
             "params": { "uri": "pixelpen://guide" }
         }),
     );
-    assert!(guide["result"]["contents"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("PixelPen"));
+    let guide_text = guide["result"]["contents"][0]["text"].as_str().unwrap();
+    assert_eq!(guide_text, include_str!("../../plugins/agent-skill/SKILL.md"));
+
+    let catalog = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({"jsonrpc":"2.0", "id":20, "method":"tools/list"}),
+    );
+    let tools = catalog["result"]["tools"].as_array().unwrap();
+    let art = tools.iter().find(|tool| tool["name"] == "pixelpen_art_guide").unwrap();
+    assert_eq!(art["annotations"]["readOnlyHint"], true);
+    let topics = art["inputSchema"]["properties"]["topic"]["enum"].as_array().unwrap();
+    assert!(topics.contains(&json!("style")));
+    for (i, topic) in topics.iter().enumerate() {
+        let reply = rpc(
+            &mut stdin, &mut stdout,
+            json!({"jsonrpc":"2.0", "id":100+i, "method":"tools/call",
+                "params":{"name":"pixelpen_art_guide","arguments":{"topic":topic}}}),
+        );
+        assert_eq!(reply["result"]["isError"], false);
+        let doc: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(doc["topic"], *topic);
+        assert!(!doc["guide"].as_str().unwrap().is_empty());
+        if topic == "overview" {
+            assert_eq!(doc["guide"], guide_text);
+        } else if topic == "style" {
+            assert_eq!(doc["guide"], include_str!("../../plugins/agent-skill/references/style-costume.md"));
+        }
+    }
+    for name in ["pixelpen_render_preview", "pixelpen_live_preview"] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        let view = &tool["inputSchema"]["properties"]["view"];
+        assert_eq!(view["default"], "color");
+        assert_eq!(view["enum"], json!(["color", "grayscale", "silhouette"]));
+    }
+    for name in ["pixelpen_live_inspect", "pixelpen_live_preview", "pixelpen_live_apply_ops", "pixelpen_live_stream"] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        let fields = &tool["inputSchema"]["properties"];
+        assert_eq!(fields["expectedRevision"]["type"], "integer");
+        assert_eq!(fields["tabId"]["type"], "string");
+    }
 
     let create = rpc(
         &mut stdin,
@@ -430,6 +467,28 @@ fn mcp_stdio_real_child_process_protocol_round_trip() {
         }),
     );
     assert_eq!(create["result"]["isError"], false);
+
+    let original = fs::read(&pxp).unwrap();
+    let mut simulate = |ops: Value| {
+        let response = rpc(
+            &mut stdin,
+            &mut stdout,
+            json!({"jsonrpc":"2.0", "id":21, "method":"tools/call",
+                "params":{"name":"pixelpen_render_preview",
+                          "arguments":{"path":pxp,"ops":ops,"contactSheet":true}}}),
+        );
+        let text = &response["result"]["content"][0]["text"];
+        serde_json::from_str::<Value>(text.as_str().unwrap()).unwrap()
+    };
+    let grid = json!({"op":"drawGrid","x":2,"y":3,"rows":["aa","a."],"legend":{"a":"#22ccaa"}});
+    let preview = simulate(json!([grid, grid, {"op":"addFrame"}]));
+    assert_eq!(preview["report"]["dryRun"], true);
+    assert_eq!(preview["report"]["visualDiff"][0],
+        json!({"frame":0,"changedPixels":3,"bbox":{"x":2,"y":3,"w":2,"h":2}}));
+    assert_eq!(preview["report"]["visualDiff"][1]["reason"], "newFrame");
+    let locked = simulate(json!([{"op":"updateLayer","layer":"layer-1","locked":true},grid]));
+    assert_eq!(locked["ok"], false);
+    assert_eq!(fs::read(&pxp).unwrap(), original);
 
     let edit = rpc(
         &mut stdin,

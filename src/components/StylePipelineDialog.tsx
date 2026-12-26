@@ -259,7 +259,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
         </div>
 
         <div className="dialog-footer">
-          <button type="button" onClick={onClose}>{label("关闭", "Close")}</button>
+          <button type="button" className="secondary" onClick={onClose}>{label("关闭", "Close")}</button>
           <button type="submit" className="primary" disabled={running}>
             <Play size={13} aria-hidden="true" />
             <span>{running ? label("正在批量处理…", "Processing…") : label("开始批量统一风格", "Run style pipeline")}</span>

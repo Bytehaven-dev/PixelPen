@@ -46,7 +46,7 @@ const anchorNames: readonly (readonly [string, string])[] = [
 const anchorIcons = [ArrowUpLeft, ArrowUp, ArrowUpRight, ArrowLeft, CircleDot, ArrowRight, ArrowDownLeft, ArrowDown, ArrowDownRight];
 
 function FormFooter({ cancel, label: submit = label("应用", "Apply"), disabled }: Buttons & { label?: string; disabled?: boolean }) {
-  return <div className="dialog-footer"><button type="button" onClick={cancel}>{t("common.cancel")}</button>
+  return <div className="dialog-footer"><button type="button" className="secondary" onClick={cancel}>{t("common.cancel")}</button>
     <button type="submit" className="primary" disabled={disabled}>{submit}</button></div>;
 }
 
@@ -95,7 +95,7 @@ export function SizeDialog({ doc, defaults, initialName, chooseTemplate, cancel,
       event.preventDefault();
       apply(w, h, name.trim() || t("document.untitled"), { x: anchor % 3, y: Math.floor(anchor / 3) });
     }}>
-      {!doc && <label>{label("工程名称", "Project name")}<input autoFocus value={name} maxLength={128} onChange={(e) => setName(e.currentTarget.value)} /></label>}
+      {!doc && <label>{label("工程名称", "Project name")}<input data-initial-focus value={name} maxLength={128} onChange={(e) => setName(e.currentTarget.value)} /></label>}
       <div className="pp-size-hero">
         <div className="pp-size-left">
           <span className="pp-section-caption">{label("画布尺寸", "Canvas dimensions")}</span>
@@ -150,7 +150,7 @@ export function TextDialog({ title, label, value, cancel, apply, allowEmpty = fa
   return <Dialog title={title} close={cancel}><form className="dialog-form" onSubmit={(event) => {
     event.preventDefault();
     if (allowEmpty || text.trim()) apply(text.trim());
-  }}><label>{label}<input autoFocus value={text} maxLength={allowEmpty ? 1024 : 128} required={!allowEmpty}
+  }}><label>{label}<input data-initial-focus value={text} maxLength={allowEmpty ? 1024 : 128} required={!allowEmpty}
     onChange={(event) => setText(event.currentTarget.value)} /></label>
     <FormFooter cancel={cancel} disabled={!allowEmpty && !text.trim()} /></form></Dialog>;
 }
@@ -342,7 +342,7 @@ export function ExportDialog({ doc, path, frame, slotItems, cancel, saveProfile,
           </div>
           <label>{label("输出目录", "Output folder")}<span className="inline-field"><input required value={profile.outputDir}
             placeholder={path ? label("输入绝对路径或相对工程目录", "Enter an absolute or project-relative path") : label("选择绝对目录", "Choose an absolute folder")}
-            onChange={(e) => patch({ outputDir: e.currentTarget.value })} /><button type="button" onClick={() => void browse()}>
+            onChange={(e) => patch({ outputDir: e.currentTarget.value })} /><button className="secondary" type="button" onClick={() => void browse()}>
               <FolderOpen size={13} aria-hidden="true" /> {label("浏览", "Browse")}</button></span></label>
           {!path && profile.outputDir && !absolute && <p className="field-error">{label("请为未保存的工程选择绝对目录。", "Choose an absolute path for an unsaved project.")}</p>}
           <div className="dialog-form" style={{ gap: 6 }}>
@@ -420,11 +420,11 @@ export function ExportDialog({ doc, path, frame, slotItems, cancel, saveProfile,
           {p.layerSplit === "bySlotItem" && !doc.layers.some(({ groupMode }) => groupMode === "slot") &&
             <p className="field-error">{label("工程需要装备槽图层组。", "This export needs a slot group.")}</p>}
           <div className="export-profile-actions">
-            {saved && <button type="button" onClick={() => { deleteProfile(profile.id); setProfile(defaultProfile(path)); setStatus(undefined); }}>{label("删除预设", "Delete profile")}</button>}
-            <button type="button" disabled={!canRun} onClick={() => {
+            {saved && <button className="secondary" type="button" onClick={() => { deleteProfile(profile.id); setProfile(defaultProfile(path)); setStatus(undefined); }}>{label("删除预设", "Delete profile")}</button>}
+            <button className="secondary" type="button" disabled={!canRun} onClick={() => {
               saveProfile(cleaned()); setStatus({ text: label("已更新工程预设。保存工程即可写入文件。", "Profile updated. Save the project to write it to disk."), error: false });
             }}>{label("保存预设", "Save profile")}</button>
-            <button type="button" disabled={!canRun} onClick={() => void execute(true)}>{label("测试同步", "Test sync")}</button>
+            <button className="secondary" type="button" disabled={!canRun} onClick={() => void execute(true)}>{label("测试同步", "Test sync")}</button>
           </div>
         </fieldset>
         {status && <output className={status.error ? "export-result field-error" : "export-result"} role={status.error ? "alert" : "status"}>{status.text}</output>}
@@ -493,7 +493,7 @@ export function ExportDialog({ doc, path, frame, slotItems, cancel, saveProfile,
         )}
       </aside>
       </div>
-      <div className="dialog-footer"><button type="button" onClick={cancel}>{label("关闭", "Close")}</button>
+      <div className="dialog-footer"><button type="button" className="secondary" onClick={cancel}>{label("关闭", "Close")}</button>
         <button type="submit" className="primary" disabled={!canRun || busy || choosing}>{busy ? label("正在导出…", "Exporting…") : label("立即导出", "Export now")}</button></div>
     </form>
   </Dialog>;
@@ -937,7 +937,7 @@ export function ConfirmDialog({ title, cancel, answer }: Buttons & { title: stri
   return <Dialog title={label("保存更改？", "Save changes?")} close={cancel}>
     <p className="confirm-message">{label(`“${title}” 有未保存的更改。`, `"${title}" has unsaved changes.`)}</p>
     <div className="dialog-footer">
-      <button type="button" onClick={cancel}>{label("取消", "Cancel")}</button>
+      <button type="button" className="secondary" onClick={cancel}>{label("取消", "Cancel")}</button>
       <button type="button" className="danger" onClick={() => answer(false)}>{label("放弃更改", "Discard changes")}</button>
       <button type="button" autoFocus className="primary" onClick={() => answer(true)}>{label("保存", "Save")}</button>
     </div>
@@ -1060,7 +1060,7 @@ export function ColorDialog({
         onChange={(event) => updateColor({ hue: +event.currentTarget.value })} /></label>
     <div className="picker-color-row">
       <div className="picker-swatch checker checker-slate" aria-hidden><span style={{ background: currentColor }} /></div>
-      <label>{label("十六进制色值", "Hex color")}<input autoFocus className="mono" maxLength={9} spellCheck={false} placeholder="#RRGGBB" value={input}
+      <label>{label("十六进制色值", "Hex color")}<input data-initial-focus className="mono" maxLength={9} spellCheck={false} placeholder="#RRGGBB" value={input}
         aria-invalid={canonical === null} onChange={(event) => {
           const next = event.currentTarget.value;
           setInput(next);
@@ -1104,7 +1104,7 @@ export function ColorDialog({
         )}
       </div>
     )}
-    <div className="dialog-footer"><button type="button" onClick={cancel}>{label("取消", "Cancel")}</button>
+    <div className="dialog-footer"><button type="button" className="secondary" onClick={cancel}>{label("取消", "Cancel")}</button>
       <button type="submit" className="primary" disabled={!canonical}>{submitLabel}</button></div>
   </form></Dialog>;
 }
@@ -1150,9 +1150,9 @@ export function LiveFxDialog({ initial, cancel, apply }: Buttons & {
             <input type="color" aria-label={label("特效颜色", "Effect color")} value={effect.color.slice(0, 7)}
               onChange={(event) => change(index, { ...effect, color: event.currentTarget.value })} />
             <span className="spacer" />
-            <button type="button" disabled={!index} onClick={() => move(index, -1)} aria-label={label("上移", "Move up")}>↑</button>
-            <button type="button" disabled={index === list.length - 1} onClick={() => move(index, 1)} aria-label={label("下移", "Move down")}>↓</button>
-            <button type="button" onClick={() => setList((current) => current.filter(({ id }) => id !== effect.id))}>
+            <button className="secondary" type="button" disabled={!index} onClick={() => move(index, -1)} aria-label={label("上移", "Move up")}>↑</button>
+            <button className="secondary" type="button" disabled={index === list.length - 1} onClick={() => move(index, 1)} aria-label={label("下移", "Move down")}>↓</button>
+            <button className="secondary" type="button" onClick={() => setList((current) => current.filter(({ id }) => id !== effect.id))}>
               {label("移除", "Remove")}
             </button>
           </div>
@@ -1181,7 +1181,7 @@ export function LiveFxDialog({ initial, cancel, apply }: Buttons & {
         </fieldset>)}
       </div>
       <div className="inline-field">{liveFxKinds.map((kind) =>
-        <button type="button" key={kind} onClick={() => setList((current) => [...current, newLiveFx(kind)])}>+ {liveFxName(kind)}</button>)}</div>
+        <button className="secondary" type="button" key={kind} onClick={() => setList((current) => [...current, newLiveFx(kind)])}>+ {liveFxName(kind)}</button>)}</div>
       <FormFooter cancel={cancel} />
     </form>
   </Dialog>;
@@ -1271,7 +1271,7 @@ export function BrushDialog({ brushes, captured, cancel, save, pick, remove }: B
         <button type="button" onClick={() => remove(brush.id)}>{label("移除", "Remove")}</button>
       </li>)}</ul>}
       {captured && <label>{label("新印章名称", "New stamp name")}
-        <input autoFocus value={name} maxLength={128} onChange={(event) => setName(event.currentTarget.value)} /></label>}
+        <input data-initial-focus value={name} maxLength={128} onChange={(event) => setName(event.currentTarget.value)} /></label>}
       <FormFooter cancel={cancel} label={label("保存到工程", "Save to project")}
         disabled={!captured || !name.trim() || brushes.length >= MAX_CUSTOM_BRUSHES} />
     </form>
@@ -1404,7 +1404,7 @@ export function PixelTextDialog({ fg, bg, cancel, apply }: Buttons & {
   }, [text, font, size, spacing, align, fg, bg, outline, shadow]);
   return <Dialog title={label("像素文字", "Pixel text")} icon={Type} close={cancel}>
     <form className="dialog-form" onSubmit={(event) => { event.preventDefault(); if (preview.raster) apply(preview.raster); }}>
-      <label>{label("文字", "Text")}<textarea autoFocus rows={3} maxLength={256} value={text} onChange={(event) => setText(event.currentTarget.value)} /></label>
+      <label>{label("文字", "Text")}<textarea data-initial-focus rows={3} maxLength={256} value={text} onChange={(event) => setText(event.currentTarget.value)} /></label>
       <div className="two-fields">
         <Options label={label("字体", "Font")} value={font} options={[
           ["mini5x7", "Mini 5×7"], ["arcade8x8", "Arcade 8×8"], ["system", label("系统点阵", "System CJK")],

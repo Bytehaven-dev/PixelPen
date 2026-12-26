@@ -146,14 +146,28 @@ pub fn top_resize_hit_test(
 }
 
 pub fn setup(app: &tauri::App) {
-    use tauri::Manager;
+    use crate::settings::{self, ThemeMode};
+    use tauri::{Manager, Theme, window::Color};
 
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
 
+    // Keep the native window and WebView the same color as --bg-app from the first frame.
+    let light = match settings::startup_theme(app.handle()) {
+        ThemeMode::Light => true,
+        ThemeMode::Dark => false,
+        ThemeMode::System => matches!(window.theme(), Ok(Theme::Light)),
+    };
+    let background = if light {
+        Color(0xee, 0xee, 0xf0, 255)
+    } else {
+        Color(0x22, 0x22, 0x24, 255)
+    };
+    let _ = window.set_background_color(Some(background));
+
     #[cfg(target_os = "windows")]
-    win32::setup_main_window(&window);
+    win32::setup_main_window(&window, light);
 
     let _ = window.show();
 }
@@ -494,16 +508,17 @@ mod win32 {
         sync_top_strip(parent, data.strip_hwnd);
     }
 
-    pub fn setup_main_window(window: &tauri::WebviewWindow) {
+    pub fn setup_main_window(window: &tauri::WebviewWindow, light: bool) {
         let Ok(handle) = window.hwnd() else {
             return;
         };
         let hwnd = handle.0 as HWND;
         let win11 = is_windows_11();
 
-        let dark_mode = 1u32;
-        let caption_color = 0x0020_1914u32;
-        let text_color = 0x00ea_eee8u32;
+        let dark_mode = u32::from(!light);
+        // DWM uses BGR, unlike CSS.
+        let caption_color = if light { 0x00fb_fafa } else { 0x0033_3030 };
+        let text_color = if light { 0x001f_1d1d } else { 0x00f7_f5f5 };
         unsafe {
             for (attribute, value) in [
                 (DWMWA_USE_IMMERSIVE_DARK_MODE as u32, dark_mode),

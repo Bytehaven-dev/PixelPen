@@ -9,7 +9,7 @@ use crate::agent_preview::{self, PreviewOptions};
 use crate::exporters::bmfont::{export_bmfont, BmfontExportOptions};
 use crate::exporters::ExportOptions;
 use crate::lint::{self, Rules};
-use crate::live_bridge;
+use crate::{art_guide, live_bridge};
 use crate::macro_runner;
 use crate::project_io::{open_project, write_project, FileResult};
 use crate::schema::{
@@ -19,20 +19,6 @@ use crate::style_pipeline::{self, StylePipelineOptions};
 use crate::sync::{run_profile, run_profiles, sync_workspace};
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
-
-const AGENT_GUIDE_MD: &str = r#"# PixelPen AI Agent Workflow Guide
-
-PixelPen provides a lossless `.pxp` pixel-art & game-asset authoring engine directly over MCP.
-
-## Recommended Loop
-1. **Create or Import**: Call `pixelpen_create_project` (or `pixelpen_import_asset` with `mode: "smart-slice"` / `"grid"` for AI-generated sprite sheets).
-2. **Author with Palette Grids & Primitives**: Call `pixelpen_apply_ops` (or `pixelpen_live_apply_ops` when the user has PixelPen desktop open so edits appear live with `Ctrl+Z` undo!).
-   - Prefer `drawGrid` with a clean `legend` (`.` = skip/transparent, single characters mapped to `#rrggbb` or `@paletteIndex`).
-   - Use `outline`, `dropShadow`, `cleanup`, `quantizeToPalette`, `setTags`, `upsertBox`, `upsertSocket`, and `setPivot` to finish production metadata.
-3. **Visually Verify**: Call `pixelpen_render_preview` with `grid: true, overlays: true` (and `contactSheet: true` for animations). It returns a native `image/png` directly so you can inspect exact `(x, y)` coordinates and fix mistakes in one pass.
-4. **Validate & Auto-Fix**: Call `pixelpen_validate` with `autoFix: true` to quantize off-palette pixels, clamp out-of-bounds hitboxes, and verify sync freshness.
-5. **Export to Engine**: Call `pixelpen_export` or `pixelpen_batch_sync` targeting Godot 4, Unity 2D, Unreal Paper2D, Tiled, LDtk, Aseprite JSON, PNG Sheet, GIF, APNG, or WebP.
-"#;
 
 /// Starts the embedded JSON-RPC 2.0 stdio MCP Server (`PixelPen --mcp`).
 /// stdout is reserved exclusively for newline-delimited JSON-RPC messages; logs go to stderr.
@@ -140,7 +126,26 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
                     "name": "pixelpen",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "PixelPen headless pixel-art studio & game-asset pipeline. Use pixelpen_schema to inspect all AgentOp drawing primitives, pixelpen_apply_ops / pixelpen_live_apply_ops to edit sprites, and pixelpen_render_preview to visually inspect rendered PNG output."
+                "instructions": concat!(
+                    "For drawing or refinement, follow the user's style and scope. Use pixelpen_art_guide ",
+                    "for art direction. Default to at most 32 visible colors per composite frame unless the brief or palette dictates otherwise. ",
+                    "Share ramps. Keep useful outlines and overlap lines without boxing in each part. ",
+                    "For characters read character, style and light. Match the reference proportions (2, 3, 3.5 or more heads tall). ",
+                    "Distinguish rendering style from costume. Fit Japanese or Chinese briefs to their references. ",
+                    "Design cape, hem and footwear before shading. Separate shoulder and waist drape. Size shoes to the feet. ",
+                    "Align pose, pivot and support. Trace shoulder-elbow-wrist and hip-knee-ankle. ",
+                    "Check head, eyes and layered hair. Convey mood through pose first, adding facial cues when readable and needed. ",
+                    "For props use materials. Block in symmetric construction where appropriate, then shade each side under the same light. ",
+                    "For open or unsaved art check pixelpen_live_status and pixelpen_live_inspect. Respect readOnly. ",
+                    "Pin the requested tabId, else session.agentTabId, else the original active tab. Never change focus. ",
+                    "Start pixelpen_live_stream immediately with tabId and expectedRevision. Append strokes as generated, ",
+                    "never replay a precomputed drawing. Inspect drafts via pixelpen_live_preview with tabId and streamId, ",
+                    "using view silhouette for pose, grayscale for values and color at scale 1 before finish. ",
+                    "Check actual draft colors with pixelpen_live_inspect(tabId, streamId, deep=true) via project.frameDiagnostics[].uniqueColors. ",
+                    "Only report saving to the original file when finish returns autosave.kind=project. ",
+                    "Stop on CANCELLED. Reinspect on conflict. Reserve pixelpen_live_apply_ops for structure or explicit batches. ",
+                    "For files use pixelpen_inspect, pixelpen_render_preview and pixelpen_apply_ops. See pixelpen_schema."
+                )
             }))
         }
         "ping" => Ok(json!({})),
@@ -166,8 +171,8 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
                 },
                 {
                     "uri": "pixelpen://guide",
-                    "name": "PixelPen AI Agent Workflow Guide",
-                    "description": "Best practices for palette ASCII grids, visual preview loops, validation, and engine export.",
+                    "name": "PixelPen Pixel Art Workshop",
+                    "description": "Pixel art direction. For detailed guidance use pixelpen_art_guide with topic character, style, light or materials.",
                     "mimeType": "text/markdown"
                 }
             ]
@@ -186,7 +191,7 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
                     "contents": [{
                         "uri": uri,
                         "mimeType": "text/markdown",
-                        "text": AGENT_GUIDE_MD
+                        "text": art_guide::SKILL
                     }]
                 })),
                 _ => Err((-32602, format!("Unknown resource URI: {uri:?}"))),
@@ -233,6 +238,13 @@ fn tool_err(message: impl Into<String>) -> Value {
 fn dispatch_tool(name: &str, args: Value) -> Value {
     let outcome: FileResult<Value> = match name {
         "pixelpen_schema" => Ok(tool_ok_json(&agent_ops::schema_json())),
+        "pixelpen_art_guide" => {
+            let topic = args.get("topic").map_or(Some("overview"), Value::as_str);
+            let Some((name, text)) = art_guide::TOPICS.iter().find(|(key, _)| Some(*key) == topic) else {
+                return tool_err("Unknown art topic. Choose one of the advertised topic values.");
+            };
+            Ok(tool_ok_json(&json!({"topic":name, "guide":text})))
+        }
         "pixelpen_create_project" => handle_create_project(args),
         "pixelpen_import_asset" => handle_import_asset(args),
         "pixelpen_inspect" => handle_inspect(args),
@@ -245,7 +257,19 @@ fn dispatch_tool(name: &str, args: Value) -> Value {
         "pixelpen_unify_assets" => handle_unify_assets(args),
         "pixelpen_batch_sync" => handle_batch_sync(args),
         "pixelpen_live_status" => live_bridge::client_get_status().map(|v| tool_ok_json(&v)),
-        "pixelpen_live_apply_ops" => handle_live_apply_ops(args),
+        "pixelpen_live_inspect" => live_bridge::client_request("/inspect", &args).map(|v| tool_ok_json(&v)),
+        "pixelpen_live_stream" => live_bridge::client_request("/stream", &args).map(|mut reply| {
+            if args["action"] == "begin" && reply["streamId"].is_string() {
+                reply["artDirection"] = json!(art_guide::DRAWING_CUE);
+            }
+            tool_ok_json(&reply)
+        }),
+        "pixelpen_live_apply_ops" => live_bridge::client_request("/apply-ops", &args).map(|v| tool_ok_json(&v)),
+        "pixelpen_live_preview" => live_bridge::client_request("/preview", &args).and_then(|mut v| {
+            let png = v.as_object_mut().and_then(|obj| obj.remove("pngBase64"))
+                .filter(Value::is_string).ok_or("Missing live preview PNG")?;
+            image_result(v, png)
+        }),
         _ => return tool_err(format!("Unknown PixelPen MCP tool: {name:?}")),
     };
     match outcome {
@@ -335,9 +359,11 @@ fn handle_inspect(args: Value) -> FileResult<Value> {
         deep: bool,
         #[serde(default)]
         ascii_frame: Option<usize>,
+        region: Option<agent_preview::PixelRegion>,
     }
     let parsed: Args = serde_json::from_value(args)?;
-    let info = lint::inspect_with_options(&parsed.path, parsed.deep, parsed.ascii_frame)?;
+    let project = open_project(&parsed.path)?;
+    let info = lint::inspect_project(&project, Some(&parsed.path), parsed.deep, parsed.ascii_frame, parsed.region.as_ref())?;
     Ok(tool_ok_json(&info))
 }
 
@@ -376,13 +402,18 @@ fn handle_render_preview(args: Value) -> FileResult<Value> {
         path: PathBuf,
         #[serde(default)]
         output_path: Option<PathBuf>,
+        #[serde(default)]
+        ops: Vec<AgentOp>,
         #[serde(flatten)]
         options: PreviewOptions,
     }
     let parsed: Args = serde_json::from_value(args)?;
     let project = open_project(&parsed.path)?;
-    let rendered = agent_preview::render_preview(&project, &parsed.options)?;
+    let (rendered, report) = agent_preview::preview_plan(&project, &parsed.options, &parsed.ops)?;
     if let Some(ref out_path) = parsed.output_path {
+        if !out_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
+            return Err("outputPath must end in .png".into());
+        }
         if let Some(dir) = out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
@@ -395,13 +426,18 @@ fn handle_render_preview(args: Value) -> FileResult<Value> {
         "height": rendered.height,
         "scale": rendered.scale,
         "frames": rendered.frames,
-        "bytes": rendered.png_bytes.len()
+        "view": parsed.options.view,
+        "bytes": rendered.png_bytes.len(),
+        "report": report
     });
-    // Return BOTH structured metadata AND native MCP image content so multimodal models see the pixels directly.
+    image_result(summary, Value::String(rendered.png_base64()))
+}
+
+fn image_result(summary: Value, png: Value) -> FileResult<Value> {
     Ok(json!({
         "content": [
             { "type": "text", "text": serde_json::to_string_pretty(&summary)? },
-            { "type": "image", "data": rendered.png_base64(), "mimeType": "image/png" }
+            { "type": "image", "data": png, "mimeType": "image/png" }
         ],
         "isError": false
     }))
@@ -601,33 +637,59 @@ fn handle_batch_sync(args: Value) -> FileResult<Value> {
     Ok(tool_ok_json(&serde_json::to_value(report)?))
 }
 
-fn handle_live_apply_ops(args: Value) -> FileResult<Value> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        ops: Vec<AgentOp>,
-        #[serde(default)]
-        path: Option<String>,
-        #[serde(default)]
-        tab_id: Option<String>,
-        #[serde(default)]
-        dry_run: bool,
-        #[serde(default)]
-        label: Option<String>,
-    }
-    let parsed: Args = serde_json::from_value(args)?;
-    let resp = live_bridge::client_apply_ops(
-        parsed.path,
-        parsed.tab_id,
-        &parsed.ops,
-        parsed.dry_run,
-        parsed.label,
-    )?;
-    Ok(tool_ok_json(&resp))
-}
-
 fn tool_definitions() -> Value {
+    let region = json!({
+        "type":"object", "additionalProperties":false, "required":["x","y","w","h"],
+        "description":"Exact region of up to 4096 pixels. Specify a raster layer ID for raw RGBA, otherwise composite. Returns drawGrid-compatible rows and legend.",
+        "properties":{
+            "x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},
+            "w":{"type":"integer","minimum":1},"h":{"type":"integer","minimum":1},
+            "frame":{"type":"integer","minimum":0},"layer":{"type":"string"}
+        }
+    });
+    let preview = json!({
+        "view": { "type":"string", "enum":["color", "grayscale", "silhouette"], "default":"color",
+            "description":"Preview only. Check value groups in grayscale or the composite alpha silhouette for pose. Use a transparent subject for silhouette. No effect on pixels or visualDiff." },
+        "frame": { "type": "integer", "minimum": 0 },
+        "contactSheet": { "type": "boolean", "default": false },
+        "scale": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "grid": { "type": "boolean", "default": false },
+        "overlays": { "type": "boolean", "default": false },
+        "checker": { "type": "string", "enum": ["dark", "light", "none"], "default": "dark" },
+        "columns": { "type": "integer", "minimum": 1 },
+        "ops": { "type":"array", "items":{"type":"object"}, "description":"Optional AgentOp batch to simulate on a copy before rendering. Never committed." }
+    });
+    let inspect = json!({
+        "deep": { "type": "boolean", "default": false },
+        "asciiFrame": { "type": "integer", "minimum": 0 },
+        "region": region
+    });
+    let disk = |mut props: Value| {
+        props["path"] = json!({"type":"string"});
+        json!({"type":"object","required":["path"],"properties":props})
+    };
+    let live = |mut props: Value, required: &[&str]| {
+        props["tabId"] = json!({"type":"string","description":"Tab ID from live_status or live_inspect. Omit both tabId and path for session.agentTabId if assigned, otherwise the active tab."});
+        props["path"] = json!({"type":"string","description":"Path of an open tab."});
+        props["expectedRevision"] = json!({"type":"integer","minimum":0,"description":"Requires tabId. Reject if the inspected document has changed."});
+        json!({"type":"object","additionalProperties":false,"required":required,"properties":props})
+    };
+    let with_draft = |mut props: Value| {
+        props["streamId"] = json!({"type":"string","description":"Read an in-progress drawing using streamId and tabId from begin. Omit for committed pixels."});
+        props
+    };
+    let mut disk_preview = preview.clone();
+    disk_preview["outputPath"] = json!({"type":"string","description":"Optional .png path."});
     json!([
+        {
+            "name": "pixelpen_art_guide",
+            "description": "Read PixelPen art direction for drawing, critique or targeted refinement. Use character for proportions, expression, hair and joints. Use style for Japanese and Chinese pixel art directions, cape and hem silhouettes and shoe scale. Use light for the default 32-color budget, shadows and selective outlines, materials for prop symmetry and shading. Works offline without a document.",
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+            "inputSchema": { "type":"object", "additionalProperties": false, "properties": {
+                "topic": { "type":"string", "default":"overview",
+                    "enum": art_guide::TOPICS.iter().map(|(key, _)| *key).collect::<Vec<_>>() }
+            }}
+        },
         {
             "name": "pixelpen_schema",
             "description": "Return PixelPen's complete machine-readable JSON Schema (all 30+ AgentOp pixel/layer/frame/metadata/FX mutations, Lint rules, Macro steps, and export targets).",
@@ -668,16 +730,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pixelpen_inspect",
-            "description": "Inspect a .pxp project's structure (layers, frames, tags, export profiles, memory). Set deep=true for per-frame bboxes, color stats, stray 1px counts, and frame diffs; pass asciiFrame to get a compact ASCII palette map.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": { "type": "string" },
-                    "deep": { "type": "boolean", "default": false },
-                    "asciiFrame": { "type": "integer", "minimum": 0 }
-                }
-            }
+            "description": "Inspect a saved .pxp project including layers, active frame, palette and pivot. Use region for exact pixels, deep for frame diagnostics.",
+            "inputSchema": disk(inspect.clone())
         },
         {
             "name": "pixelpen_apply_ops",
@@ -695,22 +749,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pixelpen_render_preview",
-            "description": "Render a crisp nearest-neighbor upscaled PNG preview (single frame or contact sheet) with optional pixel coordinate grid, axis numbers, and Hitbox/Pivot/Socket overlays. Returns a native image/png directly for visual verification.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": { "type": "string" },
-                    "outputPath": { "type": "string", "description": "Optional path to also save the rendered PNG." },
-                    "frame": { "type": "integer", "minimum": 0 },
-                    "contactSheet": { "type": "boolean", "default": false },
-                    "scale": { "type": "integer", "minimum": 1, "maximum": 16 },
-                    "grid": { "type": "boolean", "default": false },
-                    "overlays": { "type": "boolean", "default": false },
-                    "checker": { "type": "string", "enum": ["dark", "light", "none"], "default": "dark" },
-                    "columns": { "type": "integer", "minimum": 1 }
-                }
-            }
+            "description": "Render a saved project or simulate candidate ops on a copy. Returns a nearest-neighbor PNG with optional grid, overlays or contact sheet.",
+            "inputSchema": disk(disk_preview)
         },
         {
             "name": "pixelpen_validate",
@@ -826,23 +866,40 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pixelpen_live_status",
-            "description": "Query the currently running PixelPen desktop GUI window (active tab, open file paths, active frame/layer, dirty flags) over the authenticated local live bridge.",
+            "description": "Query the currently running PixelPen desktop GUI window (active tab, open file paths, assigned agentTabId, drawing progress, active frame/layer, dirty flags) over the authenticated local live bridge.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
+            "name": "pixelpen_live_inspect",
+            "description": "Read an open tab including unsaved edits. Returns tabId, revision, project structure and optional exact pixels. Use project.activeLayerId and explicit frame for edits. For draft color counts supply tabId, streamId and deep=true. Read project.frameDiagnostics[].uniqueColors (distinct visible RGBA values after compositing).",
+            "inputSchema": live(with_draft(inspect), &[])
+        },
+        {
+            "name": "pixelpen_live_preview",
+            "description": "See unsaved art or a stream draft as PNG. Use view silhouette for pose, grayscale for light and color at scale 1 for the final check. Optionally simulate ops without editing, saving or creating history.",
+            "inputSchema": live(with_draft(preview), &[])
+        },
+        {
+            "name": "pixelpen_live_stream",
+            "description": "Default for drawing and refinement. Follow the brief and pixelpen_art_guide. Begin with tabId and expectedRevision, optionally one stroke. Append small groups as generated. Keep returned tabId and streamId, seq=nextSeq on append/finish. Inspect via pixelpen_live_preview with both IDs. Each accepted group saves a recovery draft. Finish commits ONE undo step and saves a clean versioned project if safe. Check autosave.kind (project, recovery, draft, none, discarded) and autosave.error. Only project means the original file was written. Cancel discards the draft. Never restart after CANCELLED. After 3 idle minutes partial work is kept in the tab with recovery.",
+            "inputSchema": live(json!({
+                "action": { "type":"string", "enum":["begin","append","finish","cancel"] },
+                "label": { "type":"string", "description":"Optional title at begin only." },
+                "streamId": { "type":"string", "description":"Required after begin." },
+                "seq": { "type":"integer", "minimum":1, "description":"Required on append/finish. Copy the preceding nextSeq." },
+                "ops": { "type":"array", "minItems":1, "maxItems":256, "items":{"type":"object"},
+                    "description":"Optional for begin, required for append. drawLine, drawGrid, setPixels, drawRect, drawEllipse, floodFill or clearRect." }
+            }), &["action"])
+        },
+        {
             "name": "pixelpen_live_apply_ops",
-            "description": "Apply AgentOp mutations directly into an open tab in the running PixelPen desktop GUI so the user sees changes live and can undo them with Ctrl+Z.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["ops"],
-                "properties": {
-                    "ops": { "type": "array", "items": { "type": "object" } },
-                    "path": { "type": "string", "description": "Optional open .pxp file path (defaults to currently active tab)." },
-                    "tabId": { "type": "string", "description": "Optional tab ID from pixelpen_live_status." },
-                    "dryRun": { "type": "boolean", "default": false },
-                    "label": { "type": "string", "description": "Undo history entry label shown to the user." }
-                }
-            }
+            "description": "Submit a complete batch, optionally with timed playback. For real-time drawing during generation choose pixelpen_live_stream. Use the assigned session.agentTabId when applicable. Pin tabId and expectedRevision from live_inspect. Returns playback, changed and confirmed revision. Never retry a cancelled batch automatically.",
+            "inputSchema": live(json!({
+                "ops": { "type": "array", "minItems":1, "items": { "type": "object" } },
+                "dryRun": { "type": "boolean", "default": false },
+                "durationMs": { "type": "integer", "minimum": 0, "maximum": 12000, "description": "Optional stroke playback time in milliseconds. Omit for desktop speed, 0 for immediate. No effect on dry runs." },
+                "label": { "type": "string", "description": "Drawing task and undo history label." }
+            }), &["ops"])
         }
     ])
 }

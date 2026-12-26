@@ -194,22 +194,39 @@ pub fn inspect_with_options(
     ascii_frame: Option<usize>,
 ) -> FileResult<Value> {
     let project = open_project(path)?;
+    inspect_project(&project, Some(path), deep, ascii_frame, None)
+}
+
+pub fn inspect_project(
+    project: &Project,
+    path: Option<&Path>,
+    deep: bool,
+    ascii_frame: Option<usize>,
+    region: Option<&agent_preview::PixelRegion>,
+) -> FileResult<Value> {
     let manifest = &project.manifest;
     let layout = manifest.validated_buffers()?;
     let memory_bytes = layout.byte_len();
     let mut base = json!({
-        "path": path.to_string_lossy(), "version": manifest.version, "name": manifest.name,
+        "path": path.map(Path::to_string_lossy), "version": manifest.version, "name": manifest.name,
+        "activeFrame":manifest.active_frame, "activeLayer":manifest.active_layer,
+        "activeLayerId":manifest.layers.get(manifest.active_layer).map(|l| &l.id),
+        "palette":manifest.palette, "pivot":manifest.metadata.pivot,
+        "framePivots": manifest.metadata.frame_pivots,
         "width":manifest.width, "height":manifest.height, "fps": manifest.fps,
         "frames":manifest.frames.iter().map(|frame| json!({"id":frame.id,"durationMs":frame.duration_ms,"celCount":frame.cels.len()})).collect::<Vec<_>>(),
         "frameCount":manifest.frames.len(),
-        "layers":manifest.layers.iter().map(|layer| json!({"id":layer.id,"name":layer.name,"kind":layer.kind,"parentId":layer.parent_id})).collect::<Vec<_>>(),
+        "layers":manifest.layers.iter().map(|layer| json!({"id":layer.id,"name":layer.name,"kind":layer.kind,"parentId":layer.parent_id,"visible":layer.visible,"locked":layer.locked,"alphaLock":layer.alpha_lock,"opacity":layer.opacity,"blendMode":layer.blend_mode})).collect::<Vec<_>>(),
         "tags":manifest.tags, "exportProfiles":manifest.export_profiles,
         "memory": {"totalBytes":memory_bytes,"celBytes":layout.cels.values().map(|(size,_)| size.bytes()).sum::<usize>(),
             "tilemapBytes":layout.tilemaps.values().map(|tilemap| tilemap.size.bytes()).sum::<usize>(),
             "tilePixelBytes":layout.tile_pixels.values().map(|size|size.bytes()).sum::<usize>()},
     });
+    if let Some(region) = region {
+        base["region"] = agent_preview::read_region(project, region)?;
+    }
     if deep || ascii_frame.is_some() {
-        let extra = agent_preview::inspect_deep(&project, ascii_frame)?;
+        let extra = agent_preview::inspect_deep(project, ascii_frame)?;
         if let (Some(dst), Some(src)) = (base.as_object_mut(), extra.as_object()) {
             for (k, v) in src {
                 if k == "asciiDump" && v.is_null() {

@@ -64,7 +64,8 @@ export default function RecoveryDialog({ snapshots, cancel, resolve }: Props) {
             })} />
           <button disabled={blocked} aria-pressed={item?.docId === row.docId} onClick={() => setFocus(row.docId)}>
             <b>{title(row, i)}</b>
-            <span>{row.path ? t("已保存的工程", "Saved project") : t("自动快照", "Autosave") + " · " + recoveryVersions(row).length}</span>
+            <span>{row.path ? t("已保存的工程", "Saved project") : (row.docId.startsWith("agent-")
+              ? t("Agent 作画草稿", "Agent draft") : t("自动快照", "Autosave")) + " · " + recoveryVersions(row).length}</span>
             <small title={row.path}>{row.path || restoreDate(row.modifiedAtMs)}</small>
           </button>
         </div>)}</div>

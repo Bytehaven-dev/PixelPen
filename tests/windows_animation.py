@@ -166,7 +166,9 @@ def test_controls(page):
 
 def test_matrix(page):
     page.set_default_timeout(8000)
-    page.locator(".pp-frame-ruler").wait_for()
+    # The startup document can render its ruler while the mixed project is still opening.
+    expect(page.locator(CANVAS)).to_have_attribute("width", "512", timeout=8000)
+    expect(page.locator(".pp-frame-ruler")).to_have_attribute("aria-valuemax", "64")
     page.locator(".pp-timeline-head").get_by_text("矩阵", exact=True).click()
     rows = page.locator(".pp-timeline-cel-row")
     rows.first.wait_for()

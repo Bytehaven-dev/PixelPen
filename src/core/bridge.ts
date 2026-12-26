@@ -1,3 +1,4 @@
+import type { DrawingInfo, DrawingOutcome, StreamSave, StreamStep } from "./agentDrawing";
 import { invoke } from "@tauri-apps/api/core";
 import {
   getMaterialMaps, materialMapsFromNormalMap, withMaterialMaps, MATERIAL_CHANNELS, MAX_CUSTOM_BRUSHES,
@@ -386,6 +387,7 @@ export function clearRecoverySnapshot(docId: DocId): Promise<void> {
 export type LiveTabSummary = {
   id: string;
   name: string;
+  tabTitle: string;
   path: string | null;
   width: number;
   height: number;
@@ -394,10 +396,26 @@ export type LiveTabSummary = {
   activeFrame: number;
   activeLayer: number;
   dirty: boolean;
+  revision: number;
+  activeLayerId: string;
+  drawing?: DrawingInfo;
 };
 
-export const updateLiveSessionState = (activeTabId: string | null, tabs: LiveTabSummary[]): Promise<void> =>
-  invoke<void>("update_live_session_state", { activeTabId, tabs });
+export type AgentRequest = {
+  requestId: string;
+  streamId?: string | null;
+  step?: StreamStep | null;
+  path?: string | null;
+  tabId?: string | null;
+  expectedRevision?: number | null;
+  durationMs?: number | null;
+  expiresAtMs: number;
+  readOnly: boolean;
+  label?: string | null;
+};
+
+export const updateLiveSessionState = (activeTabId: string | null, agentTabId: string | null, tabs: LiveTabSummary[], readOnly: boolean): Promise<void> =>
+  invoke<void>("update_live_session_state", { activeTabId, agentTabId, tabs, readOnly });
 
 export const watchOpenPaths = (paths: string[]): Promise<void> =>
   invoke<void>("watch_open_paths", { paths });
@@ -405,10 +423,24 @@ export const watchOpenPaths = (paths: string[]): Promise<void> =>
 export const markSelfSavedPath = (path: string): Promise<void> =>
   invoke<void>("mark_self_saved_path", { path });
 
-export async function completeAgentOpRequest(requestId: string, doc: PixelDocument): Promise<DecodedPixelDocument> {
-  const response = await invoke<ArrayBuffer>("complete_agent_op_request", encodeProjectPacket(doc, requestId));
-  return decodeProjectPacket(response).doc;
+export async function completeAgentOpRequest(
+  request: AgentRequest, doc: PixelDocument, snapshot: { id: string; path: string | null; revision: number }, animate: boolean,
+) {
+  const { id: tabId, path, revision } = snapshot;
+  const header = JSON.stringify({ requestId: request.requestId, tabId, path, revision, animate });
+  const response = await invoke<ArrayBuffer>("complete_agent_op_request", encodeProjectPacket(doc, header));
+  if (request.readOnly || !response.byteLength) return null;
+  const { doc: candidate, destination: strokes } = decodeProjectPacket(response);
+  return { candidate, strokes };
 }
+
+export const confirmAgentOpRequest = (requestId: string, revision: number, playback: DrawingOutcome | "instant"): Promise<void> =>
+  invoke<void>("confirm_agent_op_request", { requestId, revision, playback });
+
+export const confirmAgentStream = (requestId: string, reply: {
+  action: StreamStep["action"]; streamId: string; tabId: string; nextSeq: number | null; opCount: number;
+  previousRevision: number; revision: number; changed: boolean; autosave: StreamSave;
+}): Promise<void> => invoke<void>("confirm_agent_stream", { requestId, reply: { ...reply, ok: true } });
 
 export const rejectAgentOpRequest = (requestId: string, error: string): Promise<void> =>
   invoke<void>("reject_agent_op_request", { requestId, error });
@@ -422,6 +454,9 @@ export type AgentConnectInfo = {
   platform: string;
   skillMarkdown: string;
 };
+
+export const agentDrawingDemo = (tabId: string, label: string): Promise<void> =>
+  invoke<void>("agent_drawing_demo", { tabId, label });
 
 export const agentConnectInfo = (): Promise<AgentConnectInfo> =>
   invoke<AgentConnectInfo>("agent_connect_info");

@@ -39,16 +39,11 @@ export type EnginePanelProps = {
   onAutoSyncChange?(profileId: string, enabled: boolean): void;
 };
 
-const fieldStyle: CSSProperties = {
-  width: "100%", minWidth: 0, height: 25, border: "1px solid var(--rule)",
-  background: "var(--well)", color: "var(--text)", borderRadius: 4, padding: "0 5px",
-};
 const stack: CSSProperties = { display: "grid", gap: 6 };
 const row: CSSProperties = { display: "flex", alignItems: "center", gap: 4, minWidth: 0 };
 const fieldRow: CSSProperties = { display: "grid", gridAutoColumns: "minmax(0, 1fr)", gridAutoFlow: "column", gap: 5 };
 const entry: CSSProperties = { ...stack, padding: 5, border: "1px solid var(--rule)", borderRadius: 5 };
 const quiet: CSSProperties = { fontSize: 11, color: "var(--muted)" };
-const smallButton: CSSProperties = { ...quiet, borderColor: "var(--rule)", minHeight: 24, padding: "1px 5px" };
 type Commit = (raw: string) => boolean | number | void;
 
 function Field({ label, value, commit, numeric = false, hint = true }: {
@@ -61,8 +56,7 @@ function Field({ label, value, commit, numeric = false, hint = true }: {
   useEffect(() => { setDraft(model); setInvalid(false); }, [model]);
   return <label style={{ display: "block", flex: "1 1 0", minWidth: 0, ...quiet }}>
     {hint && label}
-    <input type={numeric ? "number" : "text"} step={numeric ? "any" : undefined} className="mono"
-      style={invalid ? { ...fieldStyle, borderColor: BOX_COLORS.hitbox } : fieldStyle}
+    <input type={numeric ? "number" : "text"} step={numeric ? "any" : undefined} className="mono panel-field"
       aria-label={label} aria-invalid={invalid || undefined} title={invalid ? uiLabel("请输入有效值", "Enter a valid value") : label} value={draft}
       onChange={(event) => { setDraft(event.currentTarget.value); setInvalid(false); }}
       onBlur={() => {
@@ -237,7 +231,7 @@ function AttachmentBinding({ attachment, asset, projectPath, change }: {
   const patch = (fields: Partial<AttachmentDraft>) => { if (attachment) change({ ...attachment, ...fields }); };
   return <div style={{ ...stack, paddingTop: 3, borderTop: "1px solid var(--rule)" }}>
     <div style={row}>
-      <button type="button" className="secondary" style={smallButton} onClick={() => void chooseFile()}
+      <button type="button" className="pp-panel-btn" onClick={() => void chooseFile()}
         aria-label={uiLabel("选择挂点预览附件", "Choose socket preview attachment")} disabled={loading}>
         <Paperclip />{loading ? uiLabel("读取中", "Loading") : attachment ? uiLabel("更换附件", "Replace attachment") : uiLabel("绑定附件", "Attach preview")}
       </button>
@@ -425,7 +419,7 @@ export function EnginePanel(props: EnginePanelProps) {
           const change = (patch: Partial<Omit<MetadataBox, "id">>) => edit(updateBox(meta, box.id, patch), uiLabel("编辑判定框", "Edit box"));
           return <div key={box.id} style={{ ...entry, borderColor: selectedId === box.id ? BOX_COLORS[box.kind] : "var(--rule)" }}>
             <div style={row}>
-              <button type="button" data-tip={uiLabel("在画布中选中", "Select on canvas")} style={{ ...smallButton, color: BOX_COLORS[box.kind] }}
+              <button type="button" data-tip={uiLabel("在画布中选中", "Select on canvas")} className="pp-panel-btn" style={{ color: BOX_COLORS[box.kind] }}
                 onClick={() => onSelectAnnotation?.(box.id)} disabled={!onSelectAnnotation}>{boxKindLabel(box.kind)}</button>
               <Field label={uiLabel("判定框名称", "Box name")} hint={false} value={box.name} commit={nameChange((name) => change({ name }))} />
               {toggleHidden(box.id, box.name)}

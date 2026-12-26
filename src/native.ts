@@ -4,8 +4,10 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { getLocale, t } from "./core/i18n";
 import { PROJECT_EXTENSION } from "./core/types";
 import type { Pixels } from "./model";
+import type { DocTab } from "./core/workspace";
 
 export const basename = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
+export const tabTitle = (item: DocTab) => item.path ? basename(item.path) : item.doc.name;
 export const stem = (path: string) => basename(path).replace(/\.[^.]+$/, "");
 
 export async function chooseSave(name: string, extension: string, title: string, previousPath: string | null) {
