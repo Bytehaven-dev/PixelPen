@@ -12,19 +12,26 @@ export type TemplateKind = "sprite" | "autotile" | "dungeon" | "ui";
 export function templateOptions(): ReadonlyArray<readonly [TemplateKind, string]> {
   return [
     ["sprite", label("32×32 角色精灵", "32×32 Character sprite")],
-    ["autotile", label("16×16 · 47 格自动瓦片", "16×16 · 47-tile autotile")],
+    ["autotile", label("16×16 · 47格自动瓦片", "16×16 · 47-tile autotile")],
     ["dungeon", label("16×16 地下城瓦片地图", "16×16 Dungeon tilemap")],
     ["ui", label("64×64 UI 九宫格", "64×64 UI nine-slice")],
   ];
 }
+export const templateDescriptions: Record<TemplateKind, readonly [string, string]> = {
+  sprite: ["32×32 · 角色单帧起步", "32×32 · Character starter"],
+  autotile: ["16×16 · Blob 47 地形", "16×16 · Blob47 terrain"],
+  dungeon: ["192×128 · 含地板瓦片与大桌", "192×128 · Floor tiles and tables"],
+  ui: ["64×64 · 预设九宫格边距", "64×64 · Nine-slice margins"],
+};
 
 type ButtonProps = {
   icon: LucideIcon; title: string; click: (event: MouseEvent<HTMLButtonElement>) => void;
   active?: boolean; disabled?: boolean; className?: string; tourId?: string; children?: ReactNode;
+  onContextMenu?: (event: MouseEvent<HTMLButtonElement>) => void;
 };
-export function IconButton({ icon: Icon, title, click, active, disabled, className = "", tourId, children }: ButtonProps) {
+export function IconButton({ icon: Icon, title, click, active, disabled, className = "", tourId, children, onContextMenu }: ButtonProps) {
   return <button type="button" className={"icon-button " + className} aria-label={title} data-tip={title} data-tour={tourId} onClick={click}
-    aria-pressed={active} disabled={disabled}><Icon aria-hidden />{children}</button>;
+    onContextMenu={onContextMenu} aria-pressed={active} disabled={disabled}><Icon aria-hidden />{children}</button>;
 }
 
 export function SearchField({ value, onChange, placeholder, ariaLabel = placeholder, disabled,
@@ -69,8 +76,13 @@ export type MenuState = {
   items: MenuItem[];
   anchorRect?: { left: number; right: number; top: number; bottom: number };
   align?: "left" | "right";
+  source?: "titlebar" | "control";
 };
-export type OpenMenu = (anchor: HTMLElement | { x: number; y: number }, items: MenuItem[]) => void;
+export type OpenMenu = (
+  anchor: HTMLElement | { x: number; y: number },
+  items: MenuItem[],
+  source?: "titlebar" | "control",
+) => void;
 
 type SubmenuState = {
   index: number;

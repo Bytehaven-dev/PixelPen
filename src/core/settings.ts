@@ -10,6 +10,8 @@ export type Settings = {
   locale: Locale;
   /** Most recent first. */
   recentFiles: RecentFile[];
+  /** Last active drawing tool. Kept as a string so settings remain independent from the tool registry. */
+  lastTool: string;
   /** Whole seconds. Zero disables scheduled recovery snapshots. */
   recoveryIntervalSec: number;
   customKeymap: Record<string, string>;
@@ -29,6 +31,7 @@ export function defaultSettings(): Settings {
   return {
     locale: "zh-CN",
     recentFiles: [],
+    lastTool: "pencil",
     recoveryIntervalSec: 30,
     customKeymap: {},
     defaultCanvas: { width: 32, height: 32, fps: 8 },

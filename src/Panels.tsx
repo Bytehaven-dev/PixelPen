@@ -68,16 +68,26 @@ const annotationNames: Record<AnnotationMode, readonly [string, string]> = {
   collider: ["碰撞框", "Collider"], trigger: ["触发区", "Trigger"], socket: ["挂点", "Socket"],
 };
 
-export function ToolRail({ tool, fg, bg, select, color, swap, disabled, shortcut }: {
+export function ToolRail({ tool, fg, bg, select, color, swap, disabled, shortcut, showMenu }: {
   tool: Tool; fg: string; bg: string; select: (tool: Tool) => void; color: (secondary: boolean) => void; swap: () => void; disabled: boolean;
-  shortcut: (id: ShortcutId) => string;
+  shortcut: (id: ShortcutId) => string; showMenu: OpenMenu;
 }) {
   return <aside className="rail" aria-label={label("绘制工具", "Drawing tools")}>
     <div className="rail-tools">{(Object.keys(TOOLS) as ToolFamily[]).map((name) =>
       <IconButton key={name} icon={icons[name]} className={"tool" + (familyModes(name).length > 1 ? " tool-family" : "")
         + (name === "line" || name === "move" ? " tool-group-start" : "")}
         title={[toolName(name), shortcut("tool." + name as ShortcutId)].filter(Boolean).join(" · ")}
-        active={toolFamily(tool) === name} click={() => select(name)} disabled={disabled} />)}</div>
+        active={toolFamily(tool) === name} click={() => select(name)} disabled={disabled}
+        onContextMenu={(event) => {
+          const modes = familyModes(name);
+          if (disabled || modes.length < 2) return;
+          event.preventDefault();
+          event.stopPropagation();
+          showMenu({ x: event.clientX, y: event.clientY }, modes.map((mode) => ({
+            text: toolName(mode), icon: icons[toolFamily(mode)], checked: tool === mode,
+            keys: shortcut("tool." + mode as ShortcutId), action: () => select(mode),
+          })));
+        }} />)}</div>
     <div className="rail-colors">
       <div className="color-pair">
         <button className="back checker checker-slate" type="button" aria-label={label("编辑背景色", "Edit background color")}

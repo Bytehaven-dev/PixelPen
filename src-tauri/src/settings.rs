@@ -94,11 +94,17 @@ fn enabled_by_default() -> bool {
     true
 }
 
+fn default_last_tool() -> String {
+    "pencil".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub locale: Locale,
     pub recent_files: Vec<RecentFile>,
+    #[serde(default = "default_last_tool")]
+    pub last_tool: String,
     /// Zero disables periodic snapshots.
     pub recovery_interval_sec: u32,
     pub custom_keymap: BTreeMap<String, String>,
@@ -123,6 +129,7 @@ impl Default for Settings {
         Self {
             locale: Locale::default(),
             recent_files: Vec::new(),
+            last_tool: default_last_tool(),
             recovery_interval_sec: 30,
             custom_keymap: BTreeMap::new(),
             default_canvas: DefaultCanvas::default(),
@@ -263,6 +270,7 @@ mod tests {
         let path = dir.path().join("PixelPen").join("settings.json");
         let mut settings = Settings {
             locale: Locale::EnUs,
+            last_tool: "line".into(),
             theme_checker: ThemeChecker::Dark,
             theme_mode: ThemeMode::Light,
             control_bar_position: ControlBarPosition::Right,

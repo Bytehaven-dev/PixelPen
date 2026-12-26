@@ -64,7 +64,8 @@
   --shadow-card: 0 1px 2px #00000021;
   --shadow-float: var(--highlight-top), 0 9px 28px #00000045, 0 2px 6px #00000024;
   --shadow-dialog: var(--highlight-top), 0 24px 70px #00000059, 0 4px 14px #00000030;
-  --board-shadow: 0 0 0 1px #ffffff21, 0 12px 32px #00000040, 0 2px 6px #00000025;
+  --board-outline: #ffffff21;
+  --board-shadow: 0 8px 20px #00000032;
 
   --text: #f5f5f7;
   --text-soft: #e2e2e7;
@@ -135,7 +136,8 @@
   --shadow-card: 0 1px 2px #0000000d;
   --shadow-float: var(--highlight-top), 0 8px 26px #16161c17, 0 2px 6px #16161c0d;
   --shadow-dialog: var(--highlight-top), 0 22px 64px #16161c2e, 0 3px 12px #16161c14;
-  --board-shadow: 0 0 0 1px #1c1c1e20, 0 12px 32px #16161c17, 0 2px 6px #16161c0f;
+  --board-outline: #1c1c1e20;
+  --board-shadow: 0 8px 20px #16161c14;
 
   --text: #1d1d1f;
   --text-soft: #353539;

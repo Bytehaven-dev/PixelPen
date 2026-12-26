@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronRight, Copy, Cpu, Download, Play, Wifi, WifiOff } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronRight, Copy, Cpu, Download, Play, RefreshCw, Square, Wifi, WifiOff } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import * as bridge from "../core/bridge";
@@ -20,6 +20,7 @@ export type AgentConnectDialogProps = {
   onDemo: () => void;
   drawings: ReadonlyMap<string, AgentDrawing>;
   onReveal: (id: string) => void;
+  onStop: (id: string) => void;
   active?: DocTab;
   tabs: readonly DocTab[];
   assigned: string | null;
@@ -38,15 +39,21 @@ function dirname(fullPath: string): string {
 }
 
 export function AgentConnectDialog({
-  onClose, onDemo, active, tabs, drawings, onReveal, assigned, onAssign, speed, onChangeSpeed, readOnly, onReadOnlyChange,
+  onClose, onDemo, active, tabs, drawings, onReveal, onStop, assigned, onAssign, speed, onChangeSpeed, readOnly, onReadOnlyChange,
 }: AgentConnectDialogProps) {
   const [info, setInfo] = useState<AgentConnectInfo | null>(null);
   const [tab, setTab] = useState<ClientTab>("codex");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [checkedAt, setCheckedAt] = useState<number | null>(null);
+  const checkingRef = useRef(false);
   const runtime = isTauri();
 
-  useEffect(() => {
+  const refreshInfo = useCallback(async (silent = false) => {
+    if (checkingRef.current) return;
+    checkingRef.current = true;
+    setChecking(true);
     if (!runtime) {
       setInfo({
         executablePath: "PixelPen.exe",
@@ -57,10 +64,30 @@ export function AgentConnectDialog({
         platform: "windows",
         skillMarkdown: artGuide,
       });
+      setCheckedAt(Date.now());
+      checkingRef.current = false;
+      setChecking(false);
       return;
     }
-    void bridge.agentConnectInfo().then(setInfo).catch((err) => setStatusMsg(String(err)));
+    try {
+      const next = await bridge.agentConnectInfo();
+      setInfo(next);
+      setCheckedAt(Date.now());
+      if (!silent) setStatusMsg(null);
+    } catch (err) {
+      if (!silent) setStatusMsg(String(err));
+    } finally {
+      checkingRef.current = false;
+      setChecking(false);
+    }
   }, [runtime]);
+
+  useEffect(() => {
+    void refreshInfo();
+    if (!runtime) return;
+    const timer = window.setInterval(() => void refreshInfo(true), 5000);
+    return () => window.clearInterval(timer);
+  }, [refreshInfo, runtime]);
 
   const exePath = info?.executablePath ?? "PixelPen.exe";
   const exeJson = exePath.replace(/\\/g, "/");
@@ -149,19 +176,42 @@ export function AgentConnectDialog({
                   : runtime ? label("无法连接本地服务", "Desktop bridge unavailable")
                   : label("浏览器模式 · 实时作画请使用桌面版", "Browser mode · Live drawing requires the desktop app")}
               </div>
-              {info?.liveBridgeActive && <button type="button" className="secondary" onClick={onDemo} disabled={readOnly}
-                data-tip={label("在 32×32 新草稿中模拟逐条发送绘图指令，不会修改当前工程", "Try live drawing in a new 32×32 draft. Existing projects stay unchanged.")}>
-                <Play aria-hidden />{label("在新标签试画", "Try in new tab")}
-              </button>}
+              <div className="pp-agent-status-actions">
+                {info?.liveBridgeActive && <button type="button" className="secondary" onClick={onDemo} disabled={readOnly}
+                  data-tip={label("在 32×32 新草稿中模拟逐条发送绘图指令，不会修改当前工程", "Try live drawing in a new 32×32 draft. Existing projects stay unchanged.")}>
+                  <Play aria-hidden />{label("在新标签试画", "Try in new tab")}
+                </button>}
+                <button type="button" className={"icon-button pp-agent-refresh" + (checking ? " is-spinning" : "")}
+                  onClick={() => void refreshInfo()} disabled={checking}
+                  aria-label={label("刷新 Agent 连接状态", "Refresh Agent connection status")}
+                  data-tip={label("刷新连接状态", "Refresh connection status")}>
+                  <RefreshCw size={14} aria-hidden />
+                </button>
+              </div>
             </div>
             {info?.liveBridgeActive && <>
               {drawings.size > 0 && <div className="pp-agent-jobs">
-                {tabs.map(item => drawings.has(item.id) && <button type="button" key={item.id}
-                  data-tip={label("查看作画标签", "View drawing tab")} onClick={() => onReveal(item.id)}>
-                  <span>{tabTitle(item)}</span>
-                  <DrawingBadge job={drawings.get(item.id)} assigned={false} unseen={false} />
-                  <ChevronRight size={14} aria-hidden />
-                </button>)}
+                {tabs.map(item => {
+                  const job = drawings.get(item.id);
+                  if (!job) return null;
+                  return <div className="pp-agent-job" key={item.id}>
+                    <button type="button" className="pp-agent-job-open"
+                      data-tip={label("查看作画标签", "View drawing tab")} onClick={() => onReveal(item.id)}>
+                      <span>{tabTitle(item)}</span>
+                      <DrawingBadge job={job} assigned={false} unseen={false} />
+                      <ChevronRight size={14} aria-hidden />
+                    </button>
+                    <button type="button" className="icon-button pp-agent-job-stop" onClick={() => onStop(item.id)}
+                      aria-label={job.kind === "stream"
+                        ? label("停止任务并保留已画草稿", "Stop and keep the current draft")
+                        : label("取消此 Agent 作画任务", "Cancel this Agent drawing job")}
+                      data-tip={job.kind === "stream"
+                        ? label("停止任务并保留已画草稿", "Stop and keep the current draft")
+                        : label("取消任务并保留原图", "Cancel and keep the original")}>
+                      <Square size={13} aria-hidden />
+                    </button>
+                  </div>;
+                })}
               </div>}
               <div className="pp-agent-target-row">
                 <span>{label("作画标签", "Drawing tab")}</span>
@@ -224,7 +274,12 @@ export function AgentConnectDialog({
 
           <details className="pp-agent-advanced">
             <summary>{label("终端与连接信息", "Terminal and connection details")}</summary>
-            {info?.liveBridgeActive && <p className="mono">127.0.0.1:{info.liveBridgePort}</p>}
+            {info && <div className="pp-agent-runtime mono">
+              <span>{info.liveBridgeActive ? `127.0.0.1:${info.liveBridgePort}` : label("本地桥接未启动", "Live bridge inactive")}</span>
+              <span>v{info.version}</span>
+              {checkedAt && <span>{label("检查于", "Checked")} {new Date(checkedAt).toLocaleTimeString()}</span>}
+            </div>}
+            {info && <p className="mono pp-agent-session-path">{info.sessionFilePath}</p>}
             <div className="pp-agent-section-head">
               <span>{label("将命令行工具添加到 PATH", "Add PixelPen CLI to PATH")}</span>
               <button type="button" className="pp-panel-btn" onClick={() => void copyText("path", pathCommand)}>

@@ -29,6 +29,7 @@ export type TitleBarProps = {
   welcomeRef: RefObject<HTMLButtonElement | null>;
   onShowWelcome: (anchor: HTMLElement) => void;
   onShowMenu: OpenMenu;
+  onHoverMenu: (anchor: HTMLElement, items: MenuItem[]) => void;
   onOpenCommandPalette: () => void;
   onExitFocus: () => void;
   canUndo: boolean;
@@ -250,7 +251,8 @@ export function TitleBar(props: TitleBarProps) {
                 key={text}
                 type="button"
                 aria-haspopup="menu"
-                onClick={(event) => props.onShowMenu(event.currentTarget, items)}
+                onClick={(event) => props.onShowMenu(event.currentTarget, items, "titlebar")}
+                onMouseEnter={(event) => props.onHoverMenu(event.currentTarget, items)}
               >
                 {text}
               </button>

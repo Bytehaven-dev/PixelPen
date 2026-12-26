@@ -41,6 +41,7 @@ import { readSession, restoreView, SESSION_KEY, sessionTab, sessionTabs } from "
 import type { SessionTab } from "./core/session";
 import { pointCopy, recoveryItems, sessionWithPending } from "./core/restorePoints";
 import { StartupSplash } from "./components/StartupSplash";
+import { ProjectHome } from "./components/ProjectHome";
 import type { UiCommandPaletteItem } from "./components/CommandPalette";
 import { navigationItems } from "./core/navigation";
 import type { Destination, PaletteMode } from "./core/navigation";
@@ -51,7 +52,7 @@ import type { DragItemMetric } from "./core/uiControlMath";
 import { detectDesktopPlatform, formatWindowTitle } from "./core/windowState";
 import { Artwork, decodeLocalImage, FrameThumbnail, frameThumbnailSource } from "./Artwork";
 import type { ArtworkPatch } from "./Artwork";
-import { allTools, familyModes, installShortcuts, isSelectionTool, mergeShortcuts, shortcutCommands, shortcutLabel, toolFamily, toolName, toolSearchKeywords } from "./shortcuts";
+import { allTools, familyModes, installShortcuts, isSelectionTool, mergeShortcuts, resolveTool, shortcutCommands, shortcutLabel, toolFamily, toolName, toolSearchKeywords } from "./shortcuts";
 import type { ShortcutActions, ShortcutId, Tool } from "./shortcuts";
 import type { PbrLightingView, TileLightView } from "./components/TileLightPanel";
 import type { AnnotationMode } from "./components/MetadataOverlay";
@@ -253,11 +254,6 @@ function initialView(doc: PixelDocument): EditorView {
     hidden: new Set(), annotationId: null, timelineTag: null, onionEnabled: false, onion: { ...DEFAULT_ONION_SETTINGS } };
 }
 
-function starterWorkspace() {
-  const { width, height, fps } = defaultSettings().defaultCanvas;
-  return openTab(createWorkspace(), { id: crypto.randomUUID(), doc: freshDocument(t("document.untitled"), width, height, fps) });
-}
-
 function currentDoc(tab: DocTab): PixelDocument {
   const { doc, activeFrame, activeLayer } = tab;
   return doc.activeFrame === activeFrame && doc.activeLayer === activeLayer ? doc : { ...doc, activeFrame, activeLayer };
@@ -418,9 +414,8 @@ async function imageReference(path: string): Promise<RgbaImage> {
 }
 
 export function App() {
-  const [state, setState] = useState(starterWorkspace);
+  const [state, setState] = useState(createWorkspace);
   const workspace = useRef(state);
-  const starterId = useRef(state.activeTabId);
   const [settings, setSettings] = useState(defaultSettings);
   const [systemPrefersLight, setSystemPrefersLight] = useState(() =>
     typeof window !== "undefined" && typeof window.matchMedia === "function"
@@ -882,7 +877,7 @@ export function App() {
   }
 
   const closeMenu = useCallback(() => setMenu(null), []);
-  const showMenu: OpenMenu = (anchor, items) => {
+  const showMenu: OpenMenu = (anchor, items, source = "control") => {
     if (anchor instanceof HTMLElement) {
       const rect = anchor.getBoundingClientRect();
       const align = anchor.closest('.controls[data-dock="right"]') ? "right" : undefined;
@@ -892,8 +887,12 @@ export function App() {
         anchorRect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
         align,
         items,
+        source,
       });
-    } else setMenu({ ...anchor, items });
+    } else setMenu({ ...anchor, items, source });
+  };
+  const hoverMenu: OpenMenu = (anchor, items) => {
+    if (menu?.source === "titlebar") showMenu(anchor, items, "titlebar");
   };
   function showModal(next: Modal) {
     settle();
@@ -966,6 +965,9 @@ export function App() {
   function pickTool(next: Tool) {
     if (next !== tool) settle();
     setTool(next);
+    if (settingsLoaded && settingsRef.current.lastTool !== next) {
+      changeSettings({ ...settingsRef.current, lastTool: next });
+    }
     view.current?.focus();
   }
 
@@ -1493,8 +1495,6 @@ export function App() {
       } catch (error) { errors.push([snapshot.name, errorMessage(error)].filter(Boolean).join(" · ")); }
     }
     if (activeId && tab(activeId)) switchDocument(activeId);
-    const starter = tab(starterId.current);
-    if (starter && !starter.revision && !starter.path && workspace.current.tabs.length > 1) removeDocument(starter.id);
     if (!errors.length) setModal(null);
     return errors;
   }
@@ -1910,7 +1910,9 @@ export function App() {
     let stopped = false;
     function useStartupSettings(next: Settings) {
       if (stopped) return;
+      next = { ...next, lastTool: resolveTool(next.lastTool) };
       publishSettings(next);
+      setTool(resolveTool(next.lastTool));
       if (runtime && next.autoCheckUpdates && !startupUpdateScheduledRef.current) {
         startupUpdateScheduledRef.current = true;
         startupUpdateTimerRef.current = window.setTimeout(() => {
@@ -1918,14 +1920,6 @@ export function App() {
           if (!stopped) void lifecycle.current.runUpdateCheck(true);
         }, 4000);
       }
-      const initial = tab(starterId.current);
-      if (!initial || initial.revision || initial.path) return;
-      const { width, height, fps } = next.defaultCanvas;
-      const name = t("document.untitled");
-      if (initial.doc.width === width && initial.doc.height === height && initial.doc.fps === fps && initial.doc.name === name) return;
-      const doc = freshDocument(name, width, height, fps);
-      patchTab(initial.id, (tab) => ({ ...tab, doc }));
-      setViews((previous) => ({ ...previous, [initial.id]: initialView(doc) }));
     }
     if (!runtime) {
       try {
@@ -1996,10 +1990,6 @@ export function App() {
     void bridge.launchPath().then(async (path) => {
       if (stopped || !path) return;
       await lifecycle.current.openFile(path);
-      const first = tab(starterId.current);
-      if (first && first.revision === 0 && workspace.current.activeTabId !== first.id) {
-        removeDocument(first.id);
-      }
     }).catch((error) => { if (!stopped) fail(error); });
     let scan = 0;
     const paint = requestAnimationFrame(() => {
@@ -2910,7 +2900,7 @@ export function App() {
     blocked: () => Boolean(menu || modal || macro || historyAnchor || paletteOpen || nativeDialogRef.current || splashOpen || tourOpen),
     available: (id) => !id.startsWith("tile") || id === "tileGrid" || doc?.layers[layer].kind === "tilemap",
     floating: () => Boolean(floatRef.current), moving: () => (tool === "move" || editingOutline) && !!doc,
-    tool, restoreAfterErase: (previous) => setTool((old) => old === "eraser" ? previous : old),
+    tool, restoreAfterErase: (previous) => { if (tool === "eraser") pickTool(previous); },
     selectTool: (next) => {
       if (next === toolFamily(next) && next === toolFamily(tool)) {
         const modes = familyModes(next).filter((id) => id !== "stamp" || stamp);
@@ -3557,7 +3547,6 @@ export function App() {
     { icon: Columns2, quick: true, text: shortcutTitle(t("view.split"), "split"), checked: active?.splitView.enabled, action: keys.split },
     { icon: Sun, text: label("2D 光照预览", "2D lighting preview"), checked: Boolean(editor?.pbr?.previewLighting), action: toggleLight },
   ].map(item => ({ ...item, disabled: item.disabled ?? noDoc }));
-
   const shellClassName = "shell"
     + (windowFocused ? "" : " is-unfocused")
     + (windowFullscreen ? " is-fullscreen" : "")
@@ -3576,6 +3565,7 @@ export function App() {
         welcomeRef={welcomeButton}
         onShowWelcome={showWelcome}
         onShowMenu={showMenu}
+        onHoverMenu={hoverMenu}
         onOpenCommandPalette={keys.commandPalette}
         onExitFocus={() => setFocus(false)}
         canUndo={Boolean(active?.history.undoDepth)}
@@ -3645,7 +3635,7 @@ export function App() {
                   const jumpInCurrent = () => {
                     if (violation.frame !== undefined) changeCell(violation.frame, violation.layerId);
                     if (violation.hitboxId) {
-                      setTool("metadata");
+                      pickTool("metadata");
                       patchEditor({ annotationId: violation.hitboxId, annotationsVisible: true });
                     }
                     setHubOpen(false);
@@ -3664,7 +3654,7 @@ export function App() {
           </div>
         </div>}
         <ToolRail tool={tool} fg={materialColor ? formatColor(packRgba(...materialColor)) : fg} bg={bg}
-          select={keys.selectTool} swap={swapColors} disabled={noDoc} shortcut={shortcut}
+          select={keys.selectTool} swap={swapColors} disabled={noDoc} shortcut={shortcut} showMenu={showMenu}
           color={(secondary) => showModal({ kind: "color", target: secondary ? "bg" : "fg" })} />
         <main className={"editor" + (focus ? " editor-focus" : "") + (noDoc ? " editor-empty" : "")}>
           <div className="docbar" data-dragging-tab={tabGhost ? "true" : undefined}>
@@ -3857,10 +3847,14 @@ export function App() {
               </Suspense>
               </PanelBoundary>
             </div>}
-          </> : <div className="empty-workspace">
-            <button className="primary" onClick={keys.new}>{t("document.new")}</button>
-            {runtime && <button className="secondary" onClick={keys.open}>{t("document.open")}</button>}
-          </div>}
+          </> : <ProjectHome
+            recentFiles={settings.recentFiles}
+            runtime={runtime}
+            onNew={() => keys.new()}
+            onOpen={() => keys.open()}
+            onOpenRecent={(path) => { void openFile(path).catch(fail); }}
+            onTemplate={createTemplate}
+          />}
         </main>
         {!focus && sidebarOpen && doc && editor && active && <PanelBoundary key={"inspector-" + tabId} name={label("属性", "Inspector")} onError={() => setPlaying(false)}>
           <Inspector key={tabId} layout={layout} adjust={adjust} moveTool={() => pickTool("move")} doc={doc} frame={frame} layer={layer} pixels={rendered.diffuse}
@@ -4061,7 +4055,7 @@ export function App() {
       {modal?.kind === "saves" && <SaveManager tabs={state.tabs} initialId={modal.focusId ?? tabId} locale={settings.locale}
         save={writeDocument} reload={reloadTabFromDisk} onClose={closeModal} />}
       {modal?.kind === "agentConnect" && <LazyAgentConnect
-        drawings={agent.drawings} onReveal={id => { closeModal(); if (id !== tabId) switchDocument(id); }}
+        drawings={agent.drawings} onReveal={id => { closeModal(); if (id !== tabId) switchDocument(id); }} onStop={id => agent.interrupt(id)}
         onClose={closeModal} onDemo={tryAgentDrawing} active={active} tabs={state.tabs} assigned={agent.assigned} onAssign={agent.assign}
         speed={agent.speed} onChangeSpeed={agent.changeSpeed} readOnly={agentReadOnly}
         onReadOnlyChange={(value) => { agentReadOnlyRef.current = value; setAgentReadOnly(value); if (value) agent.interruptAll(); }}

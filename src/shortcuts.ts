@@ -44,6 +44,10 @@ export function allTools(): Tool[] {
   return [...(Object.keys(TOOLS) as ToolFamily[]), ...(Object.keys(subtools) as (keyof typeof subtools)[])];
 }
 
+export function resolveTool(value: unknown): Tool {
+  return typeof value === "string" && allTools().includes(value as Tool) ? value as Tool : "pencil";
+}
+
 export function toolSearchKeywords(tool: Tool): string {
   const labels = tool in subtools ? subtools[tool as keyof typeof subtools] : TOOLS[tool as ToolFamily];
   return `${labels[0]} ${labels[2]} ${tool}`;

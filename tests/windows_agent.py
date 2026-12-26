@@ -480,7 +480,7 @@ def check_streams(page, exe, env, call, tab, screenshots):
     expect(agent_entry).to_have_attribute("aria-label", "Agent 正在 2 个标签作画")
     a.click()
     agent_entry.click()
-    jobs = page.locator(".pp-agent-jobs button")
+    jobs = page.locator(".pp-agent-job-open")
     expect(jobs).to_have_count(2)
     expect(page.locator(".doc-tab.current")).to_contain_text("agent demo")
     jobs.filter(has_text="星糖药水").click()

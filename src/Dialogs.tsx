@@ -13,9 +13,8 @@ import {
   ColorChipInput, FillSlider, ScrubNumber, SegmentedControl, ToggleChip, ToggleSwitch, VisualSelect,
 } from "./components/ui/Controls";
 import type { VisualSelectOption } from "./components/ui/Controls";
-import {
-  AspectPreview, NeighborGlyph, OutlinePlacementGlyph, PackingLayoutGlyph, TemplateGlyph,
-} from "./components/ui/PixelGlyphs";
+import { AspectPreview, NeighborGlyph, OutlinePlacementGlyph, PackingLayoutGlyph } from "./components/ui/PixelGlyphs";
+import { TemplateCard } from "./components/ui/TemplateCard";
 import { Artwork, decodeLocalImage } from "./Artwork";
 import { clamp, normalizeColor, rgba, colorHex } from "./model";
 import { shortcutCommands, shortcutLabel } from "./shortcuts";
@@ -49,13 +48,6 @@ function FormFooter({ cancel, label: submit = label("应用", "Apply"), disabled
   return <div className="dialog-footer"><button type="button" className="secondary" onClick={cancel}>{t("common.cancel")}</button>
     <button type="submit" className="primary" disabled={disabled}>{submit}</button></div>;
 }
-
-const templateSpecs: Record<TemplateKind, readonly [string, string]> = {
-  sprite: ["32×32 · 角色单帧起步", "32×32 · Character starter"],
-  autotile: ["16×16 · Blob 47 地形", "16×16 · Blob47 terrain"],
-  dungeon: ["192×128 · 含地板瓦片集", "192×128 · Tileset included"],
-  ui: ["64×64 · 预设九宫格边距", "64×64 · Nine-slice margins"],
-};
 
 export function SizeDialog({ doc, defaults, initialName, chooseTemplate, cancel, apply }: Buttons & {
   doc?: Pick<PixelDocument, "width" | "height">;
@@ -128,13 +120,7 @@ export function SizeDialog({ doc, defaults, initialName, chooseTemplate, cancel,
         <span className="pp-section-caption">{label("从游戏模板快速开始", "Start from a game template")}</span>
         <div className="pp-template-grid" aria-label={label("游戏模板", "Game templates")}>
           {templateOptions().map(([kind, titleText]) => (
-            <button key={kind} type="button" className="pp-template-card" onClick={() => chooseTemplate(kind)}>
-              <span className="pp-template-icon"><TemplateGlyph kind={kind} /></span>
-              <span className="pp-template-copy">
-                <strong>{titleText.replace(/^\d+×\d+\s*·?\s*/, "")}</strong>
-                <small>{label(...templateSpecs[kind])}</small>
-              </span>
-            </button>
+            <TemplateCard key={kind} kind={kind} title={titleText} onSelect={() => chooseTemplate(kind)} />
           ))}
         </div>
       </>}
