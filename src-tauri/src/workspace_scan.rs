@@ -14,24 +14,35 @@ use crate::{
         media,
         tilemap::{layer_display, ordered_layers, sample_tile},
     },
-    importers::{aseprite, extension, open_png},
-    project_io::{open_project, run_file, FileResult},
+    importers::{aseprite, extension, gif, open_png},
+    project_io::{FileResult, open_project, run_file},
     schema::{
-        LayerKind, Project, WorkspaceAsset, WorkspaceAssetKind, WorkspaceSyncStatus,
-        MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, TILE_INDEX_MASK,
+        LayerKind, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, Project, TILE_INDEX_MASK,
+        WorkspaceAsset, WorkspaceAssetKind, WorkspaceSyncStatus,
     },
     sync::workspace_profiles,
 };
 
 const THUMB_SIDE: u32 = 32;
+const RECENT_SIDE: u32 = 128;
 const CACHE_ENTRIES: usize = 128;
-static THUMBNAILS: LazyLock<Mutex<VecDeque<Thumbnail>>> =
+static THUMBNAILS: LazyLock<Mutex<VecDeque<CachedThumbnail>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
 
-struct Thumbnail {
+struct CachedThumbnail {
     path: PathBuf,
     modified: SystemTime,
     length: u64,
+    side: u32,
+    thumbnail: ProjectThumbnail,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectThumbnail {
+    width: u32,
+    height: u32,
+    frame_count: usize,
     png: Vec<u8>,
 }
 
@@ -155,7 +166,9 @@ fn summarize(asset: &AssetPath, summary: &mut WorkspaceAsset) -> FileResult<()> 
         summary.height = Some(image.height());
         summary.frame_count = Some(1);
         summary.tag_count = Some(0);
-        summary.thumbnail_png = Some(thumbnail(asset, || Ok(fit(image)))?);
+        summary.thumbnail_png = Some(workspace_thumbnail(asset, || {
+            image_thumbnail(image, THUMB_SIDE)
+        })?);
         return Ok(());
     }
     let project = match asset.kind {
@@ -177,81 +190,159 @@ fn summarize(asset: &AssetPath, summary: &mut WorkspaceAsset) -> FileResult<()> 
             };
         }
     }
-    summary.thumbnail_png = Some(thumbnail(asset, || {
-        if u64::from(manifest.width) * u64::from(manifest.height) <= 4 * 1024 * 1024
-            && manifest.width <= 4096
-            && manifest.height <= 4096
-        {
-            Ok(fit(FrameRenderer::new(&project, None, None).diffuse(0)?))
-        } else {
-            Ok(sample_large_map(&project))
-        }
+    summary.thumbnail_png = Some(workspace_thumbnail(asset, || {
+        project_thumbnail(&project, 0, THUMB_SIDE)
     })?);
     Ok(())
 }
 
-fn thumbnail(
+fn image_thumbnail(image: RgbaImage, side: u32) -> FileResult<ProjectThumbnail> {
+    let (width, height) = image.dimensions();
+    let mut png = Vec::new();
+    media::write_png(&mut png, &fit(image, side))?;
+    Ok(ProjectThumbnail {
+        width,
+        height,
+        frame_count: 1,
+        png,
+    })
+}
+
+fn project_thumbnail(project: &Project, frame: usize, side: u32) -> FileResult<ProjectThumbnail> {
+    let manifest = &project.manifest;
+    let image = if u64::from(manifest.width) * u64::from(manifest.height) <= 4 * 1024 * 1024
+        && manifest.width <= 4096
+        && manifest.height <= 4096
+    {
+        fit(
+            FrameRenderer::new(project, None, None).diffuse(frame)?,
+            side,
+        )
+    } else {
+        sample_large_map(project, frame, side)
+    };
+    let mut png = Vec::new();
+    media::write_png(&mut png, &image)?;
+    Ok(ProjectThumbnail {
+        width: manifest.width,
+        height: manifest.height,
+        frame_count: manifest.frames.len(),
+        png,
+    })
+}
+
+fn workspace_thumbnail(
     asset: &AssetPath,
-    render: impl FnOnce() -> FileResult<RgbaImage>,
+    render: impl FnOnce() -> FileResult<ProjectThumbnail>,
 ) -> FileResult<Vec<u8>> {
+    Ok(cached_thumbnail(
+        &asset.path,
+        asset.modified,
+        asset.length,
+        THUMB_SIDE,
+        render,
+    )?
+    .png)
+}
+
+fn recent_thumbnail(path: &Path) -> FileResult<ProjectThumbnail> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err("无法预览该文件。".into());
+    }
+    // Look up the cache before decoding. The home screen needs no workspace scan or sync checks.
+    cached_thumbnail(
+        path,
+        metadata.modified()?,
+        metadata.len(),
+        RECENT_SIDE,
+        || {
+            if extension(path, "png") {
+                return image_thumbnail(open_png(path, MAX_UNIQUE_CEL_PIXELS as u64)?, RECENT_SIDE);
+            }
+            let project = if extension(path, "gif") {
+                gif::import(path)?
+            } else if extension(path, "aseprite") || extension(path, "ase") {
+                aseprite::import(path)?
+            } else {
+                open_project(path)?
+            };
+            project_thumbnail(&project, project.manifest.active_frame, RECENT_SIDE)
+        },
+    )
+}
+
+#[tauri::command]
+pub(crate) async fn recent_project_thumbnail(path: PathBuf) -> Result<ProjectThumbnail, String> {
+    run_file(move || recent_thumbnail(&path)).await
+}
+
+fn cached_thumbnail(
+    path: &Path,
+    modified: SystemTime,
+    length: u64,
+    side: u32,
+    render: impl FnOnce() -> FileResult<ProjectThumbnail>,
+) -> FileResult<ProjectThumbnail> {
     {
         let mut cache = THUMBNAILS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(index) = cache.iter().position(|item| {
-            item.path == asset.path
-                && item.modified == asset.modified
-                && item.length == asset.length
+            item.path == path
+                && item.modified == modified
+                && item.length == length
+                && item.side == side
         }) {
             let item = cache
                 .remove(index)
                 .expect("cache index came from the locked list");
-            let png = item.png.clone();
+            let thumbnail = item.thumbnail.clone();
             cache.push_back(item);
-            return Ok(png);
+            return Ok(thumbnail);
         }
     }
-    let mut png = Vec::new();
-    media::write_png(&mut png, &render()?)?;
+    let thumbnail = render()?;
     let mut cache = THUMBNAILS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.retain(|item| item.path != asset.path);
+    cache.retain(|item| item.path != path || item.side != side);
     if cache.len() >= CACHE_ENTRIES {
         cache.pop_front();
     }
-    cache.push_back(Thumbnail {
-        path: asset.path.clone(),
-        modified: asset.modified,
-        length: asset.length,
-        png: png.clone(),
+    cache.push_back(CachedThumbnail {
+        path: path.to_owned(),
+        modified,
+        length,
+        side,
+        thumbnail: thumbnail.clone(),
     });
-    Ok(png)
+    Ok(thumbnail)
 }
 
-fn fit_size(w: u32, h: u32) -> (u32, u32) {
+fn fit_size(w: u32, h: u32, side: u32) -> (u32, u32) {
     let longest = w.max(h);
-    if longest <= THUMB_SIDE {
+    if longest <= side {
         (w, h)
     } else {
         (
-            (u64::from(w) * u64::from(THUMB_SIDE) / u64::from(longest)).max(1) as u32,
-            (u64::from(h) * u64::from(THUMB_SIDE) / u64::from(longest)).max(1) as u32,
+            (u64::from(w) * u64::from(side) / u64::from(longest)).max(1) as u32,
+            (u64::from(h) * u64::from(side) / u64::from(longest)).max(1) as u32,
         )
     }
 }
 
-fn fit(image: RgbaImage) -> RgbaImage {
-    let (w, h) = fit_size(image.width(), image.height());
+fn fit(image: RgbaImage, side: u32) -> RgbaImage {
+    let (w, h) = fit_size(image.width(), image.height(), side);
     if image.dimensions() == (w, h) {
         return image;
     }
     image::imageops::resize(&image, w, h, image::imageops::FilterType::Nearest)
 }
 
-fn sample_large_map(project: &Project) -> RgbaImage {
+fn sample_large_map(project: &Project, frame: usize, side: u32) -> RgbaImage {
     let manifest = &project.manifest;
-    let (w, h) = fit_size(manifest.width, manifest.height);
+    let (w, h) = fit_size(manifest.width, manifest.height, side);
     let mut thumb = RgbaImage::new(w, h);
     for layer in ordered_layers(&manifest.layers)
         .into_iter()
@@ -266,7 +357,7 @@ fn sample_large_map(project: &Project) -> RgbaImage {
             .as_deref()
             .and_then(|id| manifest.tilesets.iter().find(|set| set.id == id))
             .zip(
-                manifest.frames[0]
+                manifest.frames[frame]
                     .cels
                     .get(&layer.id)
                     .and_then(|id| project.tilemap_store.get(id)),
@@ -310,4 +401,59 @@ fn sample_large_map(project: &Project) -> RgbaImage {
 #[tauri::command]
 pub async fn scan_workspace(root_dir: PathBuf) -> Result<Vec<WorkspaceAsset>, String> {
     run_file(move || Ok(scan(&root_dir)?)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project_io::{read_project, write_project};
+    use std::io::Cursor;
+
+    #[test]
+    fn recent_preview_uses_saved_frame_without_changing_workspace_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("多帧.pxp");
+        let mut project = read_project(Cursor::new(include_bytes!("../assets/fox.pxp"))).unwrap();
+        project.manifest.active_frame = 2;
+        write_project(&path, &project).unwrap();
+        let original = fs::read(&path).unwrap();
+        let workspace = scan(dir.path()).unwrap();
+        let thumbnail = recent_thumbnail(&path).unwrap();
+        assert_eq!(thumbnail.frame_count, project.manifest.frames.len());
+        let renderer = FrameRenderer::new(&project, None, None);
+        assert_eq!(
+            image::load_from_memory(&thumbnail.png)
+                .unwrap()
+                .into_rgba8(),
+            fit(renderer.diffuse(2).unwrap(), RECENT_SIDE)
+        );
+        assert_eq!(
+            image::load_from_memory(workspace[0].thumbnail_png.as_ref().unwrap())
+                .unwrap()
+                .into_rgba8(),
+            fit(renderer.diffuse(0).unwrap(), THUMB_SIDE)
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn recent_preview_preserves_aspect_and_drops_stale_or_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sheet.png");
+        let image = RgbaImage::from_pixel(320, 80, Rgba([18, 32, 127, 125]));
+        image.save(&path).unwrap();
+        let preview = recent_thumbnail(&path).unwrap();
+        assert_eq!(
+            (preview.width, preview.height, preview.frame_count),
+            (320, 80, 1)
+        );
+        let scaled = image::load_from_memory(&preview.png).unwrap().into_rgba8();
+        assert_eq!(scaled.dimensions(), (128, 32));
+        assert_eq!(scaled.get_pixel(0, 0), image.get_pixel(0, 0));
+        assert_eq!(recent_thumbnail(&path).unwrap().png, preview.png);
+        fs::write(&path, b"bad png").unwrap();
+        assert!(recent_thumbnail(&path).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(recent_thumbnail(&path).is_err());
+    }
 }

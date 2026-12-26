@@ -41,7 +41,6 @@ import { readSession, restoreView, SESSION_KEY, sessionTab, sessionTabs } from "
 import type { SessionTab } from "./core/session";
 import { pointCopy, recoveryItems, sessionWithPending } from "./core/restorePoints";
 import { StartupSplash } from "./components/StartupSplash";
-import { ProjectHome } from "./components/ProjectHome";
 import type { UiCommandPaletteItem } from "./components/CommandPalette";
 import { navigationItems } from "./core/navigation";
 import type { Destination, PaletteMode } from "./core/navigation";
@@ -128,6 +127,7 @@ const LazyHistory = lazy(() => import("./components/HistoryPanel").then(({ Histo
 const LazyCommandPalette = lazy(() => import("./components/CommandPalette"));
 const LazySplitViewport = lazy(() => import("./components/SplitViewport").then(({ SplitViewport }) => ({ default: SplitViewport })));
 const LazyProjectHub = lazy(() => import("./components/ProjectHubDrawer"));
+const ProjectHome = lazy(() => import("./components/ProjectHome"));
 const LazyShortcutEditor = lazy(() => import("./components/ShortcutEditor"));
 const LazyUpdateDialog = lazy(() => import("./components/UpdateDialog"));
 const LazyUpdateToast = lazy(() => import("./components/UpdateToast"));
@@ -3847,14 +3847,15 @@ export function App() {
               </Suspense>
               </PanelBoundary>
             </div>}
-          </> : <ProjectHome
+          </> : <Suspense fallback={null}><ProjectHome
             recentFiles={settings.recentFiles}
             runtime={runtime}
+            shortcut={shortcut}
             onNew={() => keys.new()}
             onOpen={() => keys.open()}
             onOpenRecent={(path) => { void openFile(path).catch(fail); }}
             onTemplate={createTemplate}
-          />}
+          /></Suspense>}
         </main>
         {!focus && sidebarOpen && doc && editor && active && <PanelBoundary key={"inspector-" + tabId} name={label("属性", "Inspector")} onError={() => setPlaying(false)}>
           <Inspector key={tabId} layout={layout} adjust={adjust} moveTool={() => pickTool("move")} doc={doc} frame={frame} layer={layer} pixels={rendered.diffuse}

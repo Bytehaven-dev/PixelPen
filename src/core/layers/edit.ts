@@ -1,5 +1,5 @@
 import { MAX_LAYERS, MAX_UNIQUE_CEL_PIXELS, referencedCelIds } from "../types";
-import type { Frame, Layer, LayerId, PixelDocument, ReferenceImage } from "../types";
+import type { Layer, LayerId, PixelDocument, ReferenceImage } from "../types";
 import { assignSlotVisibility, groupLayersByParent, layerAncestors } from "./tree";
 
 export type LayerPlacement = {

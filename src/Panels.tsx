@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import {
   ArrowDown, ArrowLeftRight, ArrowUp, Blend, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, Crosshair, Ellipsis, Eraser,
   Eye, EyeOff, Focus, Folder, FolderOpen, Gamepad2, Grid2X2, Hand, ImagePlus, Layers, Link2, Lock, LockOpen, Minus,
-  PaintBucket, Paintbrush, Palette, Pause, PenTool, Pencil, Pipette, Play, Plus, Scan, Shuffle, Slash,
+  PaintBucket, Paintbrush, Pause, PenTool, Pencil, Pipette, Play, Plus, Scan, Shuffle, Slash,
   Square, Sun, WandSparkles, Grip, Lasso, SlidersHorizontal, Image, Sparkles, Grid3X3,
   CornerDownRight, Shirt, X, Wind, ListVideo, Move, Group, Ungroup, Copy, Trash2, Search, Maximize2, Minimize2, Pin,
 } from "lucide-react";

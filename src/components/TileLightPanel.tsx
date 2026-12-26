@@ -4,7 +4,7 @@ import { Flame, Grid2X2, Layers3, Moon, Sliders, Sun, Zap } from "lucide-react";
 import { isLayerEffectivelyLocked } from "../core/layers/tree";
 import { FLAT_NORMAL_COLOR, normalRgbToHex } from "../core/normal/encoding";
 import { DEFAULT_NORMAL_GENERATION, generateNormalMap } from "../core/normal/generator";
-import type { NormalGenerationOptions, NormalProfile } from "../core/normal/generator";
+import type { NormalGenerationOptions } from "../core/normal/generator";
 import type { PointLightOptions } from "../core/normal/lighting";
 import {
   extractEmissionByColors, generateAllFramesNormal, generateFrameNormal, materialChannelEnabled, readMaterialFrame,
@@ -21,7 +21,7 @@ import { convertRasterLayerToTilemap, extractTerrainTilesetFromAtlas } from "../
 import { addTilesetAsset } from "../core/tiles/tilesetOps";
 import type { TileGridPlacement } from "../core/tiles/wrap";
 import { MAX_SIDE } from "../core/types";
-import type { AutoTileMode, PixelDocument, Pixels, TileConfig } from "../core/types";
+import type { PixelDocument, Pixels, TileConfig } from "../core/types";
 import { label as uiLabel } from "../ui";
 import { AutoTileSandbox } from "./AutoTileSandbox";
 import { NormalBallPicker } from "./NormalBallPicker";

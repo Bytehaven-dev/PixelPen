@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { Folder, FolderOpen, Image, LocateFixed, RefreshCw, Star, Upload } from "lucide-react";
 import { SearchField } from "../ui";
@@ -7,6 +7,7 @@ import type { Locale } from "../core/settings";
 import { bookmarkKey, filterAssets, initialFilter, parentDirectory, pathKey, readStars } from "../core/projectAssets";
 import type { AssetFilter } from "../core/projectAssets";
 import { SyncReview } from "./SyncReview";
+import { AssetThumbnail } from "./AssetThumbnail";
 import { VisualSelect } from "./ui/Controls";
 import "./assetBrowser.css";
 
@@ -27,17 +28,6 @@ export type AssetBrowserProps = {
   onOpenProject: (path: string) => void;
   locale?: Locale;
 };
-
-function AssetThumbnail({ png }: { png: number[] }) {
-  const ref = useRef<HTMLImageElement>(null);
-  useEffect(() => {
-    const image = ref.current!;
-    const url = URL.createObjectURL(new Blob([Uint8Array.from(png)], { type: "image/png" }));
-    image.src = url;
-    return () => URL.revokeObjectURL(url);
-  }, [png]);
-  return <img ref={ref} width={34} height={34} alt="" loading="lazy" decoding="async" />;
-}
 
 const PAGE = 60;
 

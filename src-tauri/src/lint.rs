@@ -183,20 +183,6 @@ pub fn validate_and_fix(
     Ok((findings, applied_fixes))
 }
 
-#[allow(dead_code)]
-pub fn inspect(path: &Path) -> FileResult<Value> {
-    inspect_with_options(path, false, None)
-}
-
-pub fn inspect_with_options(
-    path: &Path,
-    deep: bool,
-    ascii_frame: Option<usize>,
-) -> FileResult<Value> {
-    let project = open_project(path)?;
-    inspect_project(&project, Some(path), deep, ascii_frame, None)
-}
-
 pub fn inspect_project(
     project: &Project,
     path: Option<&Path>,

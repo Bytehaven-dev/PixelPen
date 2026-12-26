@@ -1000,15 +1000,6 @@ impl ProjectManifest {
         self
     }
 
-    pub(crate) fn validated_cels(&self) -> Result<BTreeMap<&str, CelLocation>, &'static str> {
-        Ok(self
-            .validated_buffers()?
-            .cels
-            .into_iter()
-            .map(|(id, (_, location))| (id, location))
-            .collect())
-    }
-
     pub(crate) fn validated_buffers(&self) -> Result<BufferLayout<'_>, &'static str> {
         if self.format != PROJECT_FORMAT || self.version != PROJECT_VERSION {
             return Err("无法识别此工程版本。");

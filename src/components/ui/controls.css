@@ -969,6 +969,7 @@
   gap: 6px;
   padding: 5px 9px;
   max-width: min(280px, calc(100vw - 16px));
+  overflow-wrap: anywhere;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-control);
   background: var(--tooltip-bg);

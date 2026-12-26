@@ -108,6 +108,7 @@ fn main() {
             importers::import_smart_sheet,
             importers::read_binary_file,
             workspace_scan::scan_workspace,
+            workspace_scan::recent_project_thumbnail,
             lint::validate_workspace,
             sync::batch_sync_workspace,
             macro_runner::run_macro,

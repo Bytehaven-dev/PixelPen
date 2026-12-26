@@ -310,6 +310,10 @@ export async function importSmartSheet(path: string, options: SmartSheetOptions)
 export const scanWorkspace = (rootDir: string): Promise<WorkspaceAsset[]> =>
   invoke<WorkspaceAsset[]>("scan_workspace", { rootDir });
 
+export type ProjectThumbnail = { width: number; height: number; frameCount: number; png: number[] };
+export const recentProjectThumbnail = (path: string) =>
+  invoke<ProjectThumbnail>("recent_project_thumbnail", { path });
+
 export const validateWorkspace = (path: string, rules: import("./lint").LintRules): Promise<import("./lint").FileLintFindings[]> =>
   invoke<import("./lint").FileLintFindings[]>("validate_workspace", { path, rules });
 
