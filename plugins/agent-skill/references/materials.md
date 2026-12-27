@@ -59,3 +59,7 @@
 ## 一套材质的小型交付
 
 先给可平铺基础件，再按用途附端头、边角和稀有变体。旁边列明格宽、节距、光向与共享边。用 3×3 查看接缝，再用更大画面查看重复斑块。重复单元边界不一定与图集单格等大。自循环纹理要看整面拼接，带开口的管件和角砖要在真实邻接组合里看。
+
+---
+
+© 2026 PixelPen contributors · [原文](https://github.com/Bytehaven-dev/PixelPen/blob/main/plugins/agent-skill/references/materials.md) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)

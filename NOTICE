@@ -1,0 +1,69 @@
+PixelPen
+Copyright (c) 2026 PixelPen contributors
+SPDX-License-Identifier: GPL-3.0-only
+
+PixelPen, including its desktop editor, CLI, drawing engine, Agent integration
+and MCP server, is free software.
+You can redistribute it and/or modify it under the terms of the GNU General
+Public License as published by the Free Software Foundation, version 3 only.
+It is distributed WITHOUT ANY WARRANTY, including the implied warranties of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE, to the extent permitted
+by law. See LICENSE for the full terms.
+
+The Godot and Unity plugins have separate MIT licenses in
+plugins/godot/addons/pixelpen_runtime/LICENSE.md and
+plugins/unity/com.pixelpen.importer/LICENSE.md. Third-party components
+remain subject to their respective licenses.
+
+The following materials by PixelPen contributors (copyright 2026) have
+separate licenses, including when distributed with the application.
+
+Agent art guide (CC-BY-SA-4.0)
+  plugins/agent-skill/SKILL.md and plugins/agent-skill/references/*.md
+  https://github.com/Bytehaven-dev/PixelPen/tree/main/plugins/agent-skill
+  https://creativecommons.org/licenses/by-sa/4.0/
+  Full terms in LICENSES/CC-BY-SA-4.0.txt.
+
+Official samples (CC-BY-4.0)
+  Forest Courier project and art        src-tauri/assets/fox.pxp
+  Starlight Potion drawing and data     examples/live-drawing.json
+  Sprite Tools action presets           examples/sprite-tools.pxpack.json
+  https://github.com/Bytehaven-dev/PixelPen/blob/main/examples/LICENSE.md
+  https://creativecommons.org/licenses/by/4.0/
+  Full terms in LICENSES/CC-BY-4.0.txt.
+
+When sharing these materials, retain credit, source and license links and
+indicate changes. Share adaptations of the guide under CC BY-SA 4.0 or a
+compatible license allowed by its terms. Following the guide or applying
+a preset to original art does not impose these terms on that art.
+
+Using PixelPen to create or export your own artwork does not place it under
+the GPL. PixelPen imposes no royalty, attribution or source disclosure
+requirement on commercial use of your original work. Rights in incorporated
+third-party material and software are governed by their own terms.
+
+Earlier PixelPen releases through v1.6.1 were published under MIT. The
+following notice is preserved for material incorporated from those versions.
+It does not offer the current application as a whole under MIT.
+
+MIT License
+
+Copyright (c) 2026 PixelPen contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

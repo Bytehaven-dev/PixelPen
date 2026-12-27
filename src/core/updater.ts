@@ -23,7 +23,7 @@ export const INITIAL_DOWNLOAD_PROGRESS: DownloadProgress = {
   finished: false,
 };
 
-const OFFICIAL_RELEASES_BASE = "https://github.com/Bytehaven-dev/PixelPen/releases";
+export const OFFICIAL_RELEASES_BASE = "https://github.com/Bytehaven-dev/PixelPen/releases";
 const CHANGELOG_HEADING_RE = /^(#{1,6})\s+(?:[^\p{L}\p{N}]*\s*)?(?:changelog|更新日志)\b/iu;
 const DOWNLOADS_HEADING_RE = /^(#{1,6})\s+(?:[^\p{L}\p{N}]*\s*)?(?:downloads?|下载(?:说明)?)\b/iu;
 const ANY_HEADING_RE = /^(#{1,6})\s+/;

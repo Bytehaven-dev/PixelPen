@@ -2,6 +2,10 @@
   "format": "pixelpen.actions.v1",
   "id": "pixelpen.sprite-tools",
   "name": "精灵加工坊",
+  "copyright": "Copyright (c) 2026 PixelPen contributors",
+  "license": "CC-BY-4.0",
+  "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+  "source": "https://github.com/Bytehaven-dev/PixelPen/blob/main/examples/sprite-tools.pxpack.json",
   "version": "1.0.0",
   "description": "为游戏道具添加轮廓、清理透明边距，或为精灵生成法线。不会写入导出目录。",
   "actions": [

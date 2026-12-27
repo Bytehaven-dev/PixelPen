@@ -56,3 +56,7 @@
 **树**。把树冠的簇群方法迁到更宽的外形。树干分根脚、中段、向外分叉的冠下支撑。顶端受树冠遮蔽先压暗，树皮用断续的斜向或螺旋短段解释圆柱转向，上沿加更细的亮笔，下端用缺口和草遮住部分树根。拼回树冠时检查树枝去向，根脚和树冠各自有遮挡次序。游戏里可把树根当落点，把树冠单独排序或淡出。
 
 **相似轮廓的区分**。云看大弧与柔和底影，灌木看短簇遮挡和实心暗底，烟看洞与散开的碎块。在灰度下也应能区分。
+
+---
+
+© 2026 PixelPen contributors · [原文](https://github.com/Bytehaven-dev/PixelPen/blob/main/plugins/agent-skill/references/nature.md) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)

@@ -93,3 +93,7 @@
 - **局部抗锯齿 AA** 处理清线后仍扎眼的高反差台阶。仅在长短边衔接处试 1–2 格已有过渡色。亮芯外沿、球体暗弧都能试。若像多了一条平行描边，撤掉大部分。可换底精灵优先处理内缘，外缘别烤进某一张底图的颜色。
 - **抖动** 用两色交错改变单位面积的混合观感。先排稀疏点，再加到相间棋格，最后反转稀疏度。它适合粗布、砂面或受限色板的宽过渡，单格窄边更适合直接挑色。镜头或身体移动时检查是否在闪。
 - 纹理先画一大两小三处，留一整面安静区。缩回 1×，关掉细节层。若材质更清楚了，就只恢复能说明磨损位置、体积或故事的部分。
+
+---
+
+© 2026 PixelPen contributors · [原文](https://github.com/Bytehaven-dev/PixelPen/blob/main/plugins/agent-skill/references/form-light.md) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)

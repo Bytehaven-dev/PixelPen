@@ -59,6 +59,8 @@ PixelPen 在单二进制底层内置了面向 AI Agent 的三层能力，无需�
 
 连接中心复制或导出的 SKILL.md 和 `pixelpen://guide` 提供同一份绘画指导。只支持工具调用的客户端可以用 `pixelpen_art_guide` 按需读取专题。默认 `overview` 返回主指导。
 
+主指导和专题文档采用 [CC BY-SA 4.0](../plugins/agent-skill/LICENSE.md)，内置试画《星糖药水》采用 [CC BY 4.0](../examples/LICENSE.md)。使用指导创作的原创作品可自由商用。分享指导文档本身或使用示例原画时，请按各自的许可保留署名和来源。
+
 | 专题 | 适合解决的问题 |
 | --- | --- |
 | `character` | 用站姿或同向素体校准 2、3、3.5 或 3.5+ 头身。检查眼睛、发束、关节和支撑，按实际显示尺寸与情节决定表情 |

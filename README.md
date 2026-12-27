@@ -12,14 +12,14 @@
 [![Rust](https://img.shields.io/badge/Rust-2024-f97316?style=flat-square&labelColor=181e26)](https://www.rust-lang.org/)
 [![Vite](https://img.shields.io/badge/Vite-8%20%28Rolldown%29-646cff?style=flat-square&labelColor=181e26)](https://vite.dev/)
 [![React](https://img.shields.io/badge/React-19%20%2B%20TS%207-61dafb?style=flat-square&labelColor=181e26)](https://react.dev/)
-[![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square&labelColor=181e26)](LICENSE)
+[![主程序 GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-22c55e?style=flat-square&labelColor=181e26)](#licensing)
 
 [![Godot](https://img.shields.io/badge/Godot-4.3%2B-478cbf?style=flat-square&logo=godotengine&logoColor=white)](plugins/godot/addons/pixelpen_runtime/README.md)
 [![Unity](https://img.shields.io/badge/Unity-2022.3%20%2F%206-222c37?style=flat-square&logo=unity&logoColor=white)](plugins/unity/com.pixelpen.importer/README.md)
 
 **简体中文** · [English](README_EN.md)
 
-[核心特性](#features) · [架构概览](#architecture) · [导入与导出管线](#pipeline) · [引擎插件](#plugins) · [CLI 自动化](#cli) · [快捷键](#shortcuts) · [从源码构建](#build)
+[核心特性](#features) · [架构概览](#architecture) · [导入与导出管线](#pipeline) · [引擎插件](#plugins) · [CLI 自动化](#cli) · [快捷键](#shortcuts) · [从源码构建](#build) · [作品商用与开源协议](#licensing)
 
 </div>
 
@@ -158,7 +158,7 @@ flowchart LR
 <a id="plugins"></a>
 ## 配套游戏引擎插件
 
-仓库内置可直接用于生产环境的官方配套插件，均采用 MIT 协议开源：
+Godot 和 Unity 两个引擎插件均采用 MIT 许可证，可用于闭源商业游戏。分发插件或其实质性部分时，请保留插件随附的版权声明和许可全文。
 
 | 引擎 | 插件目录 | 兼容版本 | 主要能力 |
 | --- | --- | --- | --- |
@@ -318,16 +318,35 @@ PixelPen/
 │   ├── src/                # 工程读写、混合模式、图集打包、导入/导出器、CLI、Lint 与宏引擎
 │   ├── assets/             # 内置开场示例工程 fox.pxp（林间邮差）
 │   └── tests/              # 原生 CLI 与多引擎导出集成测试
-├── plugins/                # 官方配套游戏引擎插件源码
+├── examples/               # 试画数据、动作预设与官方示例授权
+├── plugins/                # 绘画指导和游戏引擎插件
+│   ├── agent-skill/        # Agent 绘画指导与专题文档
 │   ├── godot/              # Godot 4.3+ Runtime 插件
 │   └── unity/              # Unity 2D Importer UPM 插件
 ├── tests/                  # 跨端像素一致性测试、共用 fixtures 与性能基准脚本
 ├── public/                 # 前端静态资源与图标
-└── LICENSE                 # MIT 开源协议
+├── BRANDING.md             # PixelPen 名称和标志使用规范
+├── LICENSES/               # 两份 Creative Commons 许可全文
+├── NOTICE                  # 分模块授权与历史 MIT 声明
+└── LICENSE                 # 主程序 GNU GPL 第 3 版
 ```
 
 ---
 
-## 开源协议
+<a id="licensing"></a>
+## 作品商用与开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+**用 PixelPen 创作的原创作品可以自由商用。** 个人和团队都可以接商稿、卖素材包，或把角色、动画、地图、图集等用在闭源付费游戏里。你保留对作品享有的权利。PixelPen 不收取授权费或版税，不要求署名，也不要求公开作品、`.pxp` 工程或游戏源码。
+
+仅使用编辑器、CLI 或 Agent 创作和导出，不会使作品适用 GPL。作品中使用的他人素材、字体、代码或第三方 AI 服务仍适用各自的授权和条款。使用 PixelPen 本身不会授予这些权利。
+
+| 分发的内容 | 适用条款 |
+| --- | --- |
+| 主程序，包括编辑器、绘图与动画算法、CLI、Agent 和 MCP 实现 | [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。可以商用、修改和收费分发。对外分发修改版时须按 GPL 第 3 版授权受其覆盖的整体，保留声明并标明改动和日期。分发二进制文件时须按第 6 条向接收者提供对应源码或获取途径。 |
+| [Agent 绘画指导与专题文档](plugins/agent-skill/LICENSE.md) | [CC BY-SA 4.0](LICENSES/CC-BY-SA-4.0.txt)。分享文档须署名、附来源和许可链接并标明修改，分享改编版时须按相同或兼容许可授权改编部分。 |
+| [官方示例素材与署名示例](examples/LICENSE.md)，包括《林间邮差》《星糖药水》和《精灵加工坊》预设 | [CC BY 4.0](LICENSES/CC-BY-4.0.txt)。允许商用和改编，分享时须署名、附来源和许可链接并标明修改。无须按相同许可发布改编版。 |
+| [Godot 插件](plugins/godot/addons/pixelpen_runtime/LICENSE.md) 和 [Unity 插件](plugins/unity/com.pixelpen.importer/LICENSE.md) | 各自使用 MIT 许可证。可以随闭源游戏分发，保留相应的版权和许可声明即可。 |
+
+例如，让 Agent 参考指导画一个原创角色，或用预设给自己的角色描边，都无须署名 PixelPen。把《林间邮差》的动画改色后放进游戏发行，则应在鸣谢或随附文档中注明来源、许可和改动。
+
+官方构建的对应源码见[各版本发布页](https://github.com/Bytehaven-dev/PixelPen/releases)。已按 MIT 发布的旧版本（截至 v1.6.1）继续按原许可使用。详见[版权与历史许可声明](NOTICE)及 [PixelPen 品牌使用规范](BRANDING.md)。

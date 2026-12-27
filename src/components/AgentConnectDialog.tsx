@@ -178,7 +178,7 @@ export function AgentConnectDialog({
               </div>
               <div className="pp-agent-status-actions">
                 {info?.liveBridgeActive && <button type="button" className="secondary" onClick={onDemo} disabled={readOnly}
-                  data-tip={label("在 32×32 新草稿中模拟逐条发送绘图指令，不会修改当前工程", "Try live drawing in a new 32×32 draft. Existing projects stay unchanged.")}>
+                  data-tip={label("在 32×32 新草稿中试画《星糖药水》（CC BY 4.0），不会修改当前工程", "Try Starlight Potion (CC BY 4.0) in a new 32×32 draft. Existing projects stay unchanged.")}>
                   <Play aria-hidden />{label("在新标签试画", "Try in new tab")}
                 </button>}
                 <button type="button" className={"icon-button pp-agent-refresh" + (checking ? " is-spinning" : "")}
@@ -296,6 +296,7 @@ export function AgentConnectDialog({
           <button
             type="button"
             className="secondary"
+            data-tip={label("复制绘画指导及署名（CC BY-SA 4.0）", "Copy the art guide with attribution (CC BY-SA 4.0)")}
             onClick={() => info && void copyText("skill", info.skillMarkdown)}
           >
             {copiedKey === "skill" ? <Check size={14} /> : <Copy size={14} />}

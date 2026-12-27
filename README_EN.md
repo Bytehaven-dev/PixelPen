@@ -12,14 +12,14 @@
 [![Rust](https://img.shields.io/badge/Rust-2024-f97316?style=flat-square&labelColor=181e26)](https://www.rust-lang.org/)
 [![Vite](https://img.shields.io/badge/Vite-8%20%28Rolldown%29-646cff?style=flat-square&labelColor=181e26)](https://vite.dev/)
 [![React](https://img.shields.io/badge/React-19%20%2B%20TS%207-61dafb?style=flat-square&labelColor=181e26)](https://react.dev/)
-[![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square&labelColor=181e26)](LICENSE)
+[![Application GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-22c55e?style=flat-square&labelColor=181e26)](#licensing)
 
 [![Godot](https://img.shields.io/badge/Godot-4.3%2B-478cbf?style=flat-square&logo=godotengine&logoColor=white)](plugins/godot/addons/pixelpen_runtime/README.md)
 [![Unity](https://img.shields.io/badge/Unity-2022.3%20%2F%206-222c37?style=flat-square&logo=unity&logoColor=white)](plugins/unity/com.pixelpen.importer/README.md)
 
 [简体中文](README.md) · **English**
 
-[Highlights](#highlights) · [Architecture](#architecture) · [Import & Export](#pipeline) · [Engine Plugins](#plugins) · [Headless CLI](#cli) · [Shortcuts](#shortcuts) · [Build from Source](#build)
+[Highlights](#highlights) · [Architecture](#architecture) · [Import & Export](#pipeline) · [Engine Plugins](#plugins) · [Headless CLI](#cli) · [Shortcuts](#shortcuts) · [Build from Source](#build) · [Artwork & licensing](#licensing)
 
 </div>
 
@@ -158,7 +158,7 @@ The native Rust atlas packer supports **trimming, frame deduplication, edge extr
 <a id="plugins"></a>
 ## Official Engine Plugins
 
-Production-ready companion plugins are included in this repository under the MIT License:
+The Godot and Unity plugins are MIT-licensed and can be used in proprietary commercial games. Keep the included copyright and permission notices when distributing either plugin or substantial portions of it.
 
 | Engine | Location | Compatibility | Capabilities |
 | --- | --- | --- | --- |
@@ -316,16 +316,35 @@ PixelPen/
 │   ├── src/                # Project I/O, blend modes, atlas packer, importers/exporters, CLI, lint & macros
 │   ├── assets/             # Built-in sample project fox.pxp (Forest Courier)
 │   └── tests/              # Native CLI and multi-engine exporter E2E tests
-├── plugins/                # Official game engine plugins
+├── examples/               # Demo drawing, action presets and sample licensing
+├── plugins/                # Art guide and game engine plugins
+│   ├── agent-skill/        # Agent art guide and topic references
 │   ├── godot/              # Godot 4.3+ Runtime addon
 │   └── unity/              # Unity 2D Importer UPM package
 ├── tests/                  # Cross-runtime blend parity checks, shared fixtures & benchmarks
 ├── public/                 # Static frontend assets & app icon
-└── LICENSE                 # MIT License
+├── BRANDING.md             # PixelPen name and logo guidelines
+├── LICENSES/               # Creative Commons license texts
+├── NOTICE                  # Component licenses and historical MIT notice
+└── LICENSE                 # GNU GPL version 3 for the application
 ```
 
 ---
 
-## License
+<a id="licensing"></a>
+## Artwork and licensing
 
-Licensed under the [MIT License](LICENSE).
+**You can use your original PixelPen artwork commercially.** Individuals and studios can take commissions, sell asset packs or ship sprites, animations, maps and atlases in paid, closed-source games. You retain your rights in your work. PixelPen requires no royalties, licensing fees, credit or disclosure of your artwork, `.pxp` files or game source code.
+
+Creating or exporting work with the editor, CLI or an Agent does not by itself put the output under the GPL. Third-party assets, fonts, code and AI services remain subject to their own terms. PixelPen grants no rights to them.
+
+| What you distribute | Terms |
+| --- | --- |
+| Application, including the editor, drawing and animation algorithms, CLI, Agent integration and MCP server | [GNU GPL version 3 only](LICENSE) (`GPL-3.0-only`). Commercial use, modification and resale are allowed. When distributing a modified version, license the covered work as a whole under GPLv3, preserve notices and identify the changes and dates. When distributing binaries, provide recipients with corresponding source or access to it as specified in section 6. |
+| [Agent art guide and topic references](plugins/agent-skill/LICENSE.md) | [CC BY-SA 4.0](LICENSES/CC-BY-SA-4.0.txt). When sharing, give credit, link to the source and license, and indicate changes. License shared adaptations under the same or a permitted compatible license. |
+| [Official samples and attribution examples](examples/LICENSE.md) covering Forest Courier, Starlight Potion and Sprite Tools presets | [CC BY 4.0](LICENSES/CC-BY-4.0.txt). Commercial use and adaptation are allowed. When sharing, give credit, link to the source and license, and indicate changes. ShareAlike is not required. |
+| [Godot plugin](plugins/godot/addons/pixelpen_runtime/LICENSE.md) and [Unity plugin](plugins/unity/com.pixelpen.importer/LICENSE.md) | Each has its own MIT license. You can ship either with a proprietary game. Include the applicable copyright and permission notices. |
+
+For example, using the guide to draw an original character with an Agent or applying an outline preset to your own sprite requires no PixelPen credit. If you ship a recolored Forest Courier animation, include attribution, links and a description of your changes in the credits or accompanying documentation.
+
+Find the corresponding source for official builds on the [release pages](https://github.com/Bytehaven-dev/PixelPen/releases). Earlier releases through v1.6.1 remain available under their original MIT license. See the [copyright and historical license notice](NOTICE) and [PixelPen brand guidelines](BRANDING.md).

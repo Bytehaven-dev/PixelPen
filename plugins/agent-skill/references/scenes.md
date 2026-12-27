@@ -62,3 +62,7 @@ HUD 上方少量电量、下方短提示说明停电。最亮的两处服务于�
 - 消息给主次操作和返回路径。取消后焦点回到来源项。测试一个长地名、一串大数字和两行中文。
 - 设置值变化要立刻可见。按键提示、滑块与按钮不能全靠颜色区分。九宫格用于可变宽面板时，四角固定，边只沿一轴重复或伸缩，中心单独处理。
 - 验收时先关闭装饰，只看选中项、代价与后果。静态稿可交状态对照和切换关系，运行中的焦点移动、点击与持久化需另测。
+
+---
+
+© 2026 PixelPen contributors · [原文](https://github.com/Bytehaven-dev/PixelPen/blob/main/plugins/agent-skill/references/scenes.md) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)

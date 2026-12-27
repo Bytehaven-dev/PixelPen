@@ -46,3 +46,7 @@
 1. 看剪影，能否读出朝向、手势、重量和衣物的主要落点？看不清时先改外形或空隙。
 2. 看灰度，能否从肩背追到披风自由边、从腰胯追到下摆、从跟追到鞋尖？相交处该留线就留，别把近臂、披风和衣身糊成一个色块。
 3. 回到 1× 原色，在深浅底或实际场景里看。先读到人物的身份和动作，再见饰物。换方向或动作时保持衣物起点、鞋型、线色和表情强度一致。
+
+---
+
+© 2026 PixelPen contributors · [原文](https://github.com/Bytehaven-dev/PixelPen/blob/main/plugins/agent-skill/references/style-costume.md) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)

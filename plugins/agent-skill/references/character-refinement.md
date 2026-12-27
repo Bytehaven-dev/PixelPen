@@ -100,3 +100,7 @@
 2. 同色布料的两段是否因转面而换值？灰度里额发、眼、下颌是否还能分辨？比较留线与减线后的效果。保留能说明姿态、遮挡和画风的边，清理把袖口、肩甲与腰带逐件圈起来的重复内线。
 3. 回到原色和真实大小，比较目标头身、加发前后的头肩比例与脸颊留白，确认表情符合使用场景。换底再看手、脚、披风和衣摆，按目标线感补足必要的外轮廓。
 4. 相邻方向和动作帧按地面锚点排齐，比较实际支撑脚、关节弧线、握点和近远关系。只改一帧时核对其余帧未被联动修改。没有相邻帧就只判断当前姿态。
+
+---
+
+© 2026 PixelPen contributors · [原文](https://github.com/Bytehaven-dev/PixelPen/blob/main/plugins/agent-skill/references/character-refinement.md) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)

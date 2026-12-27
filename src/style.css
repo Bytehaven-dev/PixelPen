@@ -1492,6 +1492,16 @@ button.titlebar-version-pill.has-update:not(:disabled):hover {
   border-top: 1px solid var(--rule); padding-top: 14px;
 }
 .dialog-footer { justify-content: flex-end; margin-top: 2px; }
+.license-dialog[open] { display: flex; flex-direction: column; width: min(660px, calc(100vw - 24px)); }
+.license-body { overflow: auto; padding: 0 10px 12px 0; font-size: 13px; line-height: 1.65; user-select: text; }
+.license-body h3 { font-size: 14px; color: var(--accent-text); }
+.license-body p { margin: 4px 0 8px; }
+.license-body small { display: block; margin-bottom: 10px; color: var(--muted); font-size: 12px; }
+.license-body summary { padding: 5px 0; cursor: pointer; font-weight: 600; }
+.license-body pre {
+  margin: 4px 0 8px; padding: 12px; border-radius: var(--radius-sm); background: var(--well);
+  font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
 :is(.dialog-footer, .pp-dialog-actions, .macro-footer, .save-footer, .restore-actions, .sl-actions) button:not(.pp-icon, .icon-button) {
   min-height: var(--control-md); min-width: 72px; padding: 3px 14px; white-space: nowrap; font-size: 13px;
 }

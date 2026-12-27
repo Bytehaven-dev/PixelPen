@@ -74,6 +74,8 @@ jobs:
           import { extractVersionChangelog } from "./scripts/release-manifest.mjs";
 
           const repo = process.env.GITHUB_REPOSITORY;
+          const source = `https://github.com/${repo}`;
+          const commit = process.env.GITHUB_SHA;
           const token = process.env.GITHUB_TOKEN;
           const version = process.env.APP_VERSION;
           const tag = process.env.APP_TAG;
@@ -127,6 +129,12 @@ jobs:
             "",
             "#### Engine Plugins",
             `- **\`PixelPen-${version}-Engine-Plugins.zip\`** — Godot 4.3+ & Unity 2D 官方插件包 / Official engine plugins`,
+            "",
+            "### 源码与授权 / Source and licensing",
+            `- [本构建对应源码 / Corresponding source (ZIP)](${source}/archive/${commit}.zip) · [GPL-3.0-only](${source}/blob/${commit}/LICENSE) · [版权声明 / Notices](${source}/blob/${commit}/NOTICE)`,
+            `- [Godot (MIT)](${source}/blob/${commit}/plugins/godot/addons/pixelpen_runtime/LICENSE.md) · [Unity (MIT)](${source}/blob/${commit}/plugins/unity/com.pixelpen.importer/LICENSE.md)`,
+            `- [绘画指导 / Art guide (CC BY-SA 4.0)](${source}/blob/${commit}/plugins/agent-skill/LICENSE.md) · [官方示例 / Samples (CC BY 4.0)](${source}/blob/${commit}/examples/LICENSE.md)`,
+            `- [原创作品可自由商用](${source}/blob/${commit}/README.md#licensing) · [Commercial use of your artwork](${source}/blob/${commit}/README_EN.md#licensing) · [品牌规范 / Brand guidelines](${source}/blob/${commit}/BRANDING.md)`,
           ].join("\n");
 
           const listRes = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=30`, { headers });
@@ -213,6 +221,7 @@ jobs:
       - name: Build & upload signed Tauri bundles (${{ matrix.label }})
         uses: tauri-apps/tauri-action@v1
         env:
+          VITE_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

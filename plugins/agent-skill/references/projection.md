@@ -49,3 +49,7 @@
 - 文带含留白共 18 步，放相距 (36,18) 的相同副本，窗口比周期长时增加副本。帧 k 同时移动所有副本 `−(k mod 18)U`，仅显示窗口内的字，固定外框与遮罩。导出 k=0…17，下一帧接回初态。
 - 用洋葱皮看最上和最下笔是否一直贴着基线。若有半格跳动，先改位移向量，再检查裁切。字刚从左边消失时，右侧应已有对应入场部分。
 - 位移稳定后再加停留或亮度变化。可在停稳后短暂降亮，保留可读的静态版本。两套计时独立时按共同周期回环，取各层周期的最小公倍数。
+
+---
+
+© 2026 PixelPen contributors · [原文](https://github.com/Bytehaven-dev/PixelPen/blob/main/plugins/agent-skill/references/projection.md) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)

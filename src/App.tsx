@@ -8,7 +8,7 @@ import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { Update } from "@tauri-apps/plugin-updater";
 import {
   Activity, AlertTriangle, ArrowDownToLine, Blend, Brush, Circle, Bookmark, Check, ChevronDown, Clipboard, Clock, Columns2, Contrast, Copy, CornerDownRight, Cpu, Crop, Crosshair,
-  Download, Ellipsis, Eraser, Eye, FileImage, FilePlus2, Film, FlipHorizontal2, FlipVertical2, Focus, Folder, FolderOpen,
+  Download, Ellipsis, Eraser, Eye, FileImage, FilePlus2, FileText, Film, FlipHorizontal2, FlipVertical2, Focus, Folder, FolderOpen,
   Gamepad2, GitCompareArrows, Grid2X2, Grid3X3, Grip, Hand, Image, Keyboard, Lasso, Layers, Maximize2, Merge, Moon, Move, Music,
   PaintBucket, Palette, PanelLeftOpen, PanelRight, Pencil, PictureInPicture2, Pin, Pipette, Play, Plus, SkipForward, Redo2, RefreshCw, Repeat2, RotateCcw, RotateCw,
   Ruler, Save, Scan, Scissors, Search, Settings as SettingsIcon, Slash, SlidersHorizontal, Sparkles, Square, Stamp, Sun, Tag, Trash2, Type, Undo2,
@@ -130,6 +130,7 @@ const LazyProjectHub = lazy(() => import("./components/ProjectHubDrawer"));
 const ProjectHome = lazy(() => import("./components/ProjectHome"));
 const LazyShortcutEditor = lazy(() => import("./components/ShortcutEditor"));
 const LazyUpdateDialog = lazy(() => import("./components/UpdateDialog"));
+const LazyLicenseDialog = lazy(() => import("./components/LicenseDialog"));
 const LazyUpdateToast = lazy(() => import("./components/UpdateToast"));
 const SaveManager = lazy(() => import("./components/SaveManager"));
 const LazyMacro = lazy(() => import("./components/MacroDialog"));
@@ -164,7 +165,7 @@ const SizeDialog = lazy(() => loadDialogs().then(({ SizeDialog }) => ({ default:
 const TextDialog = lazy(() => loadDialogs().then(({ TextDialog }) => ({ default: TextDialog })));
 
 type Answer = "save" | "discard" | "cancel";
-type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" | "update" | "motion" | "batch" | "pixelate" | "pixelText" | "brushes" | "agentConnect" | "bmfont" | "stylePipeline" }
+type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" | "update" | "license" | "motion" | "batch" | "pixelate" | "pixelText" | "brushes" | "agentConnect" | "bmfont" | "stylePipeline" }
   | { kind: "sprites"; capture: boolean }
   | { kind: "saves"; focusId?: string }
   | { kind: "export"; slotItems?: boolean }
@@ -3124,6 +3125,7 @@ export function App() {
       { text: label("AI Agent 与 MCP 连接中心…", "AI Agent & MCP Hub…"), icon: Cpu, action: () => showModal({ kind: "agentConnect" }) },
       { text: label("新手引导与功能导览", "Interactive feature tour"), icon: Sparkles, action: openTour },
       null,
+      { text: label("作品商用与开源协议", "Artwork and licensing"), icon: FileText, action: () => showModal({ kind: "license" }) },
       {
         text: updateState.kind === "available"
           ? `${t("update.check")} (v${updateState.version})`
@@ -4050,6 +4052,7 @@ export function App() {
       {modal?.kind === "settings" && <LazyShortcutEditor settings={settings} commands={shortcutCommands()} onClose={closeModal}
         onCheckUpdates={() => { setModal(null); void runUpdateCheck(false); }}
         onSettingsChange={(next, options) => changeSettings({ ...next, recentFiles: settingsRef.current.recentFiles }, options)} />}
+      {modal?.kind === "license" && <LazyLicenseDialog onOpenRelease={openReleaseLink} onClose={closeModal} />}
       {modal?.kind === "update" && <LazyUpdateDialog locale={settings.locale} installInfo={installInfo} state={updateState}
         onCheck={() => void runUpdateCheck(false)} onInstall={() => void installPendingUpdate()}
         onOpenRelease={openReleaseLink} onClose={closeModal} />}

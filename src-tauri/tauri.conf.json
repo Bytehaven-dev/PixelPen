@@ -36,6 +36,7 @@
   },
   "bundle": {
     "active": true,
+    "copyright": "Copyright (c) 2026 PixelPen contributors",
     "targets": "nsis",
     "createUpdaterArtifacts": false,
     "icon": [

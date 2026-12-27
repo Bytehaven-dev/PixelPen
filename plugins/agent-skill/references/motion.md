@@ -65,3 +65,7 @@
 - 超长周期优先保留可平铺分层，在引擎中按镜头位移累计、最终呈现时统一取整。变时长预烘动画按经过的时间算偏移，别让慢帧拖慢背景。跳缝先查单层边界，再查周期和首尾重复，最后查采样和取整。
 
 看运动至少跨两轮，暂停检查最拉伸帧、接触帧、回环处和切方向瞬间。静态图集可查布局，实际速度要看时长与播放。
+
+---
+
+© 2026 PixelPen contributors · [原文](https://github.com/Bytehaven-dev/PixelPen/blob/main/plugins/agent-skill/references/motion.md) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
