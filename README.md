@@ -19,15 +19,37 @@
 
 **简体中文** · [English](README_EN.md)
 
-[核心特性](#features) · [架构概览](#architecture) · [导入与导出管线](#pipeline) · [引擎插件](#plugins) · [CLI 自动化](#cli) · [快捷键](#shortcuts) · [从源码构建](#build) · [作品商用与开源协议](#licensing)
+[示例工程](#samples) · [核心特性](#features) · [架构概览](#architecture) · [导入与导出管线](#pipeline) · [引擎插件](#plugins) · [CLI 自动化](#cli) · [快捷键](#shortcuts) · [从源码构建](#build) · [作品商用与开源协议](#licensing)
 
 </div>
 
 ---
 
-**PixelPen** 是一款基于 **Tauri 2 + Rust + React 19** 构建的轻量级离线像素创作桌面软件。它将像素绘制、帧动画、瓦片地图、2D PBR 法线/发光材质、游戏战斗元数据（锚点、九宫格、判定框、挂点、帧事件）、纸娃娃换装系统以及多引擎一键导出整合进同一套工作流——画完按下 `Ctrl+S`，即可直接同步到 Godot、Unity 等游戏工程中。
+**PixelPen** 是一款基于 **Tauri 2 + Rust + React 19** 构建的轻量级离线像素创作桌面软件。它将像素绘制、帧动画、瓦片地图、2D PBR 法线/发光材质、游戏战斗元数据（锚点、九宫格、判定框、挂点、帧事件）、纸娃娃换装系统以及多引擎一键导出整合进同一套工作流——画完按下 `Ctrl+S`，即可直接同步到 Godot、Unity 等游戏工程中。界面支持简体中文和英文。
 
-软件内置开场示例工程 **「林间邮差」**（`fox.pxp`，包含多图层与六帧动画），并支持 **简体中文 / English** 双语界面切换。
+<a id="samples"></a>
+## 示例工程
+
+想试试画瓦片、做角色动画，或者看 Agent 怎么画出一瓶药水？点击下方动图或作品名，下载 `.pxp` 工程，拖进 PixelPen 就能接着画。
+
+在 1.6.2 的欢迎页也可以直接打开示例副本。已有最近项目时，点右上方的「示例工程」切换，鼠标悬停即可预览动画。
+
+<table>
+  <tr>
+    <td align="center" width="50%"><a href="src-tauri/assets/harbor.pxp"><img src="docs/samples/harbor.gif" width="400" alt="潮汐灯塔，落日下的海面波光、迎风旗帜与帆船" /></a></td>
+    <td align="center" width="25%"><a href="src-tauri/assets/fox.pxp"><img src="docs/samples/fox.gif" width="160" alt="林间邮差，六帧狐狸角色动画" /></a></td>
+    <td align="center" width="25%"><a href="src-tauri/assets/potion.pxp"><img src="docs/samples/potion.gif" width="144" alt="星糖药水，从瓶身轮廓到药液和高光的作画过程" /></a></td>
+  </tr>
+  <tr>
+    <td valign="top"><b><a href="src-tauri/assets/harbor.pxp">潮汐灯塔</a></b> · 160 × 96 · 8 帧<br/>选中「潮汐瓦片」编辑 16 × 16 海面图块，开关「粼粼波光」观察水面明暗。</td>
+    <td valign="top"><b><a href="src-tauri/assets/fox.pxp">林间邮差</a></b> · 48 × 48 · 6 帧<br/>播放动画，再单独显示「围巾与邮包」图层，观察它们怎样跟着小狐狸摆动。</td>
+    <td valign="top"><b><a href="src-tauri/assets/potion.pxp">星糖药水</a></b> · 32 × 32<br/>桌面版可在新标签逐笔试画，无需外部模型。下载的是完成稿。</td>
+  </tr>
+</table>
+
+打开《潮汐灯塔》，在「视图 → 作品检查与用色分析」里切到灰度，看看灯塔和远山能不能分开。点选一种颜色，再选「在画布中定位」，就能找到它用在了哪里。试画完《星糖药水》，还可以从「视图 → Agent 作画前后对比」拖动分隔线查看变化。
+
+示例及预览 © 2026 PixelPen contributors，采用 [CC BY 4.0](examples/LICENSE.md)。[试画数据](examples/live-drawing.json)也可单独查看。你自己的原创作品可自由商用。
 
 ---
 
@@ -171,6 +193,8 @@ Godot 和 Unity 两个引擎插件均采用 MIT 许可证，可用于闭源商�
 ## 无头 CLI 与自动化管线
 
 右键工程标签，选择「指定为 Agent 作画标签」。Agent 可通过 `pixelpen_live_stream` 边生成边画，也可以把模型的文本增量直接写入 `PixelPen --cli live-stream`。切换到其他工程时，原标签会继续显示作画进度，完成后可一次撤销。打开「帮助 → AI Agent 与 MCP 连接中心」可在新标签试画，或复制客户端配置和画布上下文。Agent 可读取未保存的画布，在副本上预览绘制结果，再按版本提交可撤销的编辑。通过 `pixelpen_art_guide` 读取[像素美术工坊](plugins/agent-skill/SKILL.md)的角色结构、画风与服装、光影指导。按同屏参照选择头身与表情，检查披风、下摆和鞋型，用剪影和灰度预览判断哪些边需要保留。参见 [Agent 接入指南](docs/ai-agent-integration.md)。
+
+在连接中心选择「导出完整技能包」，可以离线查看主指导、八篇专题和[安装说明](plugins/agent-skill/INSTALL.md)。支持技能的客户端可直接加载解压后的 `pixelpen-studio` 文件夹。
 
 流式作画每段都先将分层草稿保存到本地，异常退出后可从「恢复上次工作区」找回。作画中按 Ctrl+S 可另存进度副本。正常结束时，已保存且没有其他修改或磁盘冲突的工程会自动写回原文件，其余保留恢复副本。闲置超时会保留进度，主动按 Esc 会丢弃本次作画。
 
@@ -316,7 +340,7 @@ PixelPen/
 │   └── core/               # 绘制、选区、图层、动画、瓦片、法线/PBR、调色板、历史与国际化
 ├── src-tauri/              # Tauri 2 + Rust 原生桌面层与核心管线
 │   ├── src/                # 工程读写、混合模式、图集打包、导入/导出器、CLI、Lint 与宏引擎
-│   ├── assets/             # 内置开场示例工程 fox.pxp（林间邮差）
+│   ├── assets/             # 潮汐灯塔、林间邮差、星糖药水工程
 │   └── tests/              # 原生 CLI 与多引擎导出集成测试
 ├── examples/               # 试画数据、动作预设与官方示例授权
 ├── plugins/                # 绘画指导和游戏引擎插件
@@ -344,7 +368,7 @@ PixelPen/
 | --- | --- |
 | 主程序，包括编辑器、绘图与动画算法、CLI、Agent 和 MCP 实现 | [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。可以商用、修改和收费分发。对外分发修改版时须按 GPL 第 3 版授权受其覆盖的整体，保留声明并标明改动和日期。分发二进制文件时须按第 6 条向接收者提供对应源码或获取途径。 |
 | [Agent 绘画指导与专题文档](plugins/agent-skill/LICENSE.md) | [CC BY-SA 4.0](LICENSES/CC-BY-SA-4.0.txt)。分享文档须署名、附来源和许可链接并标明修改，分享改编版时须按相同或兼容许可授权改编部分。 |
-| [官方示例素材与署名示例](examples/LICENSE.md)，包括《林间邮差》《星糖药水》和《精灵加工坊》预设 | [CC BY 4.0](LICENSES/CC-BY-4.0.txt)。允许商用和改编，分享时须署名、附来源和许可链接并标明修改。无须按相同许可发布改编版。 |
+| [官方示例素材与署名示例](examples/LICENSE.md)，包括《潮汐灯塔》《林间邮差》《星糖药水》和《精灵加工坊》预设 | [CC BY 4.0](LICENSES/CC-BY-4.0.txt)。允许商用和改编，分享时须署名、附来源和许可链接并标明修改。无须按相同许可发布改编版。 |
 | [Godot 插件](plugins/godot/addons/pixelpen_runtime/LICENSE.md) 和 [Unity 插件](plugins/unity/com.pixelpen.importer/LICENSE.md) | 各自使用 MIT 许可证。可以随闭源游戏分发，保留相应的版权和许可声明即可。 |
 
 例如，让 Agent 参考指导画一个原创角色，或用预设给自己的角色描边，都无须署名 PixelPen。把《林间邮差》的动画改色后放进游戏发行，则应在鸣谢或随附文档中注明来源、许可和改动。

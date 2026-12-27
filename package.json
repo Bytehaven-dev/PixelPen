@@ -1,6 +1,6 @@
 {
   "name": "pixelpen",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "private": true,
   "license": "GPL-3.0-only",
   "type": "module",
@@ -22,6 +22,7 @@
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
+    "fflate": "^0.8.4",
     "lucide-react": "^1.89.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

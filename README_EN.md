@@ -19,15 +19,37 @@
 
 [简体中文](README.md) · **English**
 
-[Highlights](#highlights) · [Architecture](#architecture) · [Import & Export](#pipeline) · [Engine Plugins](#plugins) · [Headless CLI](#cli) · [Shortcuts](#shortcuts) · [Build from Source](#build) · [Artwork & licensing](#licensing)
+[Samples](#samples) · [Highlights](#highlights) · [Architecture](#architecture) · [Import & Export](#pipeline) · [Engine Plugins](#plugins) · [Headless CLI](#cli) · [Shortcuts](#shortcuts) · [Build from Source](#build) · [Artwork & licensing](#licensing)
 
 </div>
 
 ---
 
-**PixelPen** is a lightweight, offline-first pixel art desktop studio built with **Tauri 2 + Rust + React 19**. It unifies pixel drawing, frame animation, tilemap authoring, 2D PBR lighting maps, game-engine metadata (pivots, 9-slice, hitboxes, sockets, frame events), paper-doll outfit rigging, and multi-engine export into one cohesive workflow—hit `Ctrl+S` to paint and auto-sync assets straight into Godot, Unity, and more.
+**PixelPen** is a lightweight, offline-first pixel art desktop studio built with **Tauri 2 + Rust + React 19**. It unifies pixel drawing, frame animation, tilemap authoring, 2D PBR lighting maps, game-engine metadata (pivots, 9-slice, hitboxes, sockets, frame events), paper-doll outfit rigging, and multi-engine export into one cohesive workflow—hit `Ctrl+S` to paint and auto-sync assets straight into Godot, Unity, and more. The interface supports Simplified Chinese and English.
 
-It ships with the built-in sample project **Forest Courier** (`fox.pxp`, multi-layer 6-frame animation) and supports **English / Simplified Chinese** UI switching.
+<a id="samples"></a>
+## Sample projects
+
+Try painting ocean tiles, animating a character or watching an Agent draw a potion. Click a preview or title below, download the `.pxp` project and drop it into PixelPen to edit it.
+
+In 1.6.2, you can also open an editable copy from the welcome screen. If recent projects are shown, choose **Samples** in the top right. Hover over a project to preview the animation.
+
+<table>
+  <tr>
+    <td align="center" width="50%"><a href="src-tauri/assets/harbor.pxp"><img src="docs/samples/harbor.gif" width="400" alt="Tidewatch at sunset with a moving pennant, waves and a sailboat" /></a></td>
+    <td align="center" width="25%"><a href="src-tauri/assets/fox.pxp"><img src="docs/samples/fox.gif" width="160" alt="Forest Courier fox animation with six frames" /></a></td>
+    <td align="center" width="25%"><a href="src-tauri/assets/potion.pxp"><img src="docs/samples/potion.gif" width="144" alt="Starlight Potion drawing steps from outline to highlights" /></a></td>
+  </tr>
+  <tr>
+    <td valign="top"><b><a href="src-tauri/assets/harbor.pxp">Tidewatch</a></b> · 160 × 96 · 8 frames<br/>Edit the 16 × 16 ocean tiles and toggle the wave layer to see how reflected light changes the scene.</td>
+    <td valign="top"><b><a href="src-tauri/assets/fox.pxp">Forest Courier</a></b> · 48 × 48 · 6 frames<br/>Play the timeline. Inspect the fox, shadow and scarf layers separately.</td>
+    <td valign="top"><b><a href="src-tauri/assets/potion.pxp">Starlight Potion</a></b> · 32 × 32<br/>Watch the desktop demo draw this item without an external model. The download is the finished sprite.</td>
+  </tr>
+</table>
+
+Open Tidewatch and choose **View → Artwork inspection and color usage**. Switch to grayscale to see how the lighthouse stands out against the distant hills. Pick a color and choose **Locate on canvas** to find it. After the Starlight Potion demo, open **View → Compare Agent edits** and drag the divider to compare the two images.
+
+Samples and previews © 2026 PixelPen contributors, [CC BY 4.0](examples/LICENSE.md). The [drawing data](examples/live-drawing.json) is also available. Your own original artwork is free to use commercially.
 
 ---
 
@@ -172,6 +194,8 @@ The Godot and Unity plugins are MIT-licensed and can be used in proprietary comm
 
 Right-click a project tab and choose “Assign tab to Agent”. Send drawing instructions as they are generated with `pixelpen_live_stream`, or pipe model text deltas directly into `PixelPen --cli live-stream`. Progress stays on that tab while you work in another project. Open Help → AI Agent & MCP Hub to try drawing in a new tab or copy client settings and canvas context. Agents can inspect unsaved art, simulate edits on a copy and submit undoable edits with a revision check. Use `pixelpen_art_guide` for [pixel art direction](plugins/agent-skill/SKILL.md), including character proportions, expression, joint placement and lighting. The `style` topic covers pixel rendering, costume, cape and hem silhouettes, and shoe scale. Check selective outlines in silhouette, grayscale and native-size color.
 
+Choose **Export skill ZIP** in the hub to take the art guide, eight topic references and [installation instructions](plugins/agent-skill/INSTALL.md) offline. Extract the `pixelpen-studio` folder and install it in a client that supports skills.
+
 Each live drawing step saves a layered local draft before acknowledgement. Recover it after a crash from Recover workspace, or press Ctrl+S during drawing to save a separate copy. On finish, PixelPen updates a saved project only if it has no other unsaved edits and the file on disk is unchanged. Otherwise it keeps a recovery copy. Idle streams keep their progress. Esc discards the current drawing.
 
 `PixelPen.exe` includes a full `--cli` mode that emits structured JSON and deterministic exit codes (`0` success, `1` execution error, `2` invalid arguments) for CI/CD and build scripts:
@@ -314,7 +338,7 @@ PixelPen/
 │   └── core/               # Drawing, selection, layers, motion, tiles, normal/PBR, palettes, i18n
 ├── src-tauri/              # Tauri 2 + Rust native desktop backend & pipeline engine
 │   ├── src/                # Project I/O, blend modes, atlas packer, importers/exporters, CLI, lint & macros
-│   ├── assets/             # Built-in sample project fox.pxp (Forest Courier)
+│   ├── assets/             # Tidewatch, Forest Courier and Starlight Potion projects
 │   └── tests/              # Native CLI and multi-engine exporter E2E tests
 ├── examples/               # Demo drawing, action presets and sample licensing
 ├── plugins/                # Art guide and game engine plugins
@@ -342,7 +366,7 @@ Creating or exporting work with the editor, CLI or an Agent does not by itself p
 | --- | --- |
 | Application, including the editor, drawing and animation algorithms, CLI, Agent integration and MCP server | [GNU GPL version 3 only](LICENSE) (`GPL-3.0-only`). Commercial use, modification and resale are allowed. When distributing a modified version, license the covered work as a whole under GPLv3, preserve notices and identify the changes and dates. When distributing binaries, provide recipients with corresponding source or access to it as specified in section 6. |
 | [Agent art guide and topic references](plugins/agent-skill/LICENSE.md) | [CC BY-SA 4.0](LICENSES/CC-BY-SA-4.0.txt). When sharing, give credit, link to the source and license, and indicate changes. License shared adaptations under the same or a permitted compatible license. |
-| [Official samples and attribution examples](examples/LICENSE.md) covering Forest Courier, Starlight Potion and Sprite Tools presets | [CC BY 4.0](LICENSES/CC-BY-4.0.txt). Commercial use and adaptation are allowed. When sharing, give credit, link to the source and license, and indicate changes. ShareAlike is not required. |
+| [Official samples and attribution examples](examples/LICENSE.md) covering Tidewatch, Forest Courier, Starlight Potion and Sprite Tools presets | [CC BY 4.0](LICENSES/CC-BY-4.0.txt). Commercial use and adaptation are allowed. When sharing, give credit, link to the source and license, and indicate changes. ShareAlike is not required. |
 | [Godot plugin](plugins/godot/addons/pixelpen_runtime/LICENSE.md) and [Unity plugin](plugins/unity/com.pixelpen.importer/LICENSE.md) | Each has its own MIT license. You can ship either with a proprietary game. Include the applicable copyright and permission notices. |
 
 For example, using the guide to draw an original character with an Agent or applying an outline preset to your own sprite requires no PixelPen credit. If you ship a recolored Forest Courier animation, include attribution, links and a description of your changes in the credits or accompanying documentation.

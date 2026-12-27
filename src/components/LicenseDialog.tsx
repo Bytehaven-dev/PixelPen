@@ -3,6 +3,7 @@ import gpl from "../../LICENSE?raw";
 import artGuideLicense from "../../LICENSES/CC-BY-SA-4.0.txt?raw";
 import sampleLicense from "../../LICENSES/CC-BY-4.0.txt?raw";
 import notice from "../../NOTICE?raw";
+import fflateLicense from "../../LICENSES/fflate-MIT.txt?raw";
 import { OFFICIAL_RELEASES_BASE, releaseTagUrl } from "../core/updater";
 import { Dialog, label } from "../ui";
 
@@ -30,8 +31,8 @@ export default function LicenseDialog({ onOpenRelease, onClose }: {
         "The Agent art guide and topics use CC BY-SA 4.0. Share adaptations under the same or a compatible license. Following the guide does not require credit or publication of your original art.",
       )}</p>
       <p>{label(
-        "《林间邮差》《星糖药水》和《精灵加工坊》预设采用 CC BY 4.0，可商用和改编。分享指导或示例时，请署名 PixelPen contributors，附来源和许可链接并标明修改。",
-        "Forest Courier, Starlight Potion and Sprite Tools presets use CC BY 4.0. Commercial use and adaptation are allowed. When sharing guides or samples, credit PixelPen contributors, link to the source and license, and indicate changes.",
+        "《潮汐灯塔》《林间邮差》《星糖药水》和《精灵加工坊》预设采用 CC BY 4.0，可商用和改编。分享指导或示例时，请署名 PixelPen contributors，附来源和许可链接并标明修改。",
+        "Tidewatch, Forest Courier, Starlight Potion and Sprite Tools presets use CC BY 4.0. Commercial use and adaptation are allowed. When sharing guides or samples, credit PixelPen contributors, link to the source and license, and indicate changes.",
       )}</p>
       <h3>{label("软件与插件", "Software and plugins")}</h3>
       <p>{label(
@@ -58,6 +59,10 @@ export default function LicenseDialog({ onOpenRelease, onClose }: {
       <details>
         <summary>{label("官方示例 · CC BY 4.0 全文", "Official samples · CC BY 4.0 full text")}</summary>
         <pre lang="en">{sampleLicense}</pre>
+      </details>
+      <details>
+        <summary>fflate · MIT</summary>
+        <pre lang="en">{fflateLicense}</pre>
       </details>
     </div>
     <div className="dialog-footer">

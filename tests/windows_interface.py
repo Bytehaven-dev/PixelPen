@@ -37,6 +37,11 @@ def check_startup(page, settings_file):
 def check_editor(page):
     page.set_default_timeout(8000)
     page.set_viewport_size({"width": 1320, "height": 807})
+    # Startup now shows the sample gallery. Open a one-frame project for the editor checks.
+    expect(page.locator(".sample-card")).to_have_count(3)
+    page.locator(".project-home-action.primary").click()
+    page.get_by_label("工程名称", exact=True).fill("界面测试")
+    page.keyboard.press("Enter")
     expect(page.locator(".palette-grid .swatch")).to_have_count(24)
     page.get_by_role("button", name="添加空白帧").click()
     expect(page.get_by_role("button", name="播放实时预览")).to_be_visible()

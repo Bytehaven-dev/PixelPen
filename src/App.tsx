@@ -60,7 +60,7 @@ import type { MacroLibrary } from "./core/macros";
 import type { MotionPreview, MotionTracking } from "./components/MotionPanel";
 import type { TilemapPaletteView } from "./components/TilemapPalette";
 import * as bridge from "./core/bridge";
-import type { InstallInfo, RecoverySnapshot } from "./core/bridge";
+import type { InstallInfo, RecoverySnapshot, SampleKind } from "./core/bridge";
 import { adjacentTab, canBatchSave, cleanNeighbors, createWorkspace, openTab, closeTab, switchTab, reorderTab, uniqueDocumentName, markDirty, markSaved, isTabDirty, setTabSnapshot, setTabView } from "./core/workspace";
 import type { DocTab, SplitView, WorkspaceState } from "./core/workspace";
 import { applyCommand, captureCelPatch } from "./core/history";
@@ -112,8 +112,9 @@ import { getFrameStartTimes } from "./core/motion/audioSync";
 import { getPbrBrushColor, materialChannelEnabled, readMaterialFrame, writeMaterialCel } from "./core/pbr/materialOps";
 import { captureCustomBrush } from "./core/drawing/customBrush";
 import type { CapturedCustomBrush } from "./core/drawing/customBrush";
-import { addRecentFile, defaultSettings, resolveControlBarPosition, resolveRightClickAction, resolveThemeMode } from "./core/settings";
-import type { RightClickAction, Settings } from "./core/settings";
+import { addRecentFile, changeRecentFile, defaultSettings, normalizeRecentFiles, resolveControlBarPosition, resolveRightClickAction, resolveThemeMode } from "./core/settings";
+import type { RecentFile, RightClickAction, Settings } from "./core/settings";
+import type { AgentReview } from "./core/agentCompare";
 import { lintDocument } from "./core/lint";
 import { resolveElementCenter, runThemeTransition } from "./core/themeTransition";
 import type { ThemeOrigin } from "./core/themeTransition";
@@ -143,6 +144,8 @@ const LazyAgentConnect = lazy(() => import("./components/AgentConnectDialog"));
 const LazyBmfont = lazy(() => import("./components/BmfontDialog"));
 const LazyStylePipeline = lazy(() => import("./components/StylePipelineDialog"));
 const LazyVisualDiff = lazy(() => import("./components/VisualDiffOverlay"));
+const LazyAgentCompare = lazy(() => import("./components/VisualDiffOverlay").then(module => ({ default: module.AgentCompare })));
+const LazyArtCheck = lazy(() => import("./components/ArtCheckDialog"));
 const LazyTimeline = lazy(() => import("./components/Timeline").then(({ Timeline }) => ({ default: Timeline })));
 const loadDialogs = () => import("./Dialogs");
 const BatchDialog = lazy(() => loadDialogs().then(({ BatchDialog }) => ({ default: BatchDialog })));
@@ -165,7 +168,7 @@ const SizeDialog = lazy(() => loadDialogs().then(({ SizeDialog }) => ({ default:
 const TextDialog = lazy(() => loadDialogs().then(({ TextDialog }) => ({ default: TextDialog })));
 
 type Answer = "save" | "discard" | "cancel";
-type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" | "update" | "license" | "motion" | "batch" | "pixelate" | "pixelText" | "brushes" | "agentConnect" | "bmfont" | "stylePipeline" }
+type Modal = { kind: "new" | "resize" | "keys" | "dither" | "ramp" | "settings" | "update" | "license" | "motion" | "batch" | "pixelate" | "pixelText" | "brushes" | "agentConnect" | "bmfont" | "stylePipeline" | "artCheck" | "agentCompare" }
   | { kind: "sprites"; capture: boolean }
   | { kind: "saves"; focusId?: string }
   | { kind: "export"; slotItems?: boolean }
@@ -434,7 +437,8 @@ export function App() {
   const [updateState, setUpdateState] = useState<UpdateDialogState>({ kind: "idle" });
   const [showConflicts, setShowConflicts] = useState(true);
   const conflicts = state.tabs.filter((item) => item.diskConflict);
-  const diffBaselineRef = useRef<Map<string, { width: number; height: number; pixels: Pixels; label: string }>>(new Map());
+  const agentReviews = useRef(new Map<string, AgentReview>());
+  const diffBaselineRef = useRef<Map<string, { width: number; height: number; pixels: Pixels; label: string; frameId?: string }>>(new Map());
   const [visualDiff, setVisualDiff] = useState<{ beforeLabel: string; beforePixels: Pixels; width: number; height: number } | null>(null);
   const updateStateRef = useRef<UpdateDialogState>(updateState);
   updateStateRef.current = updateState;
@@ -573,6 +577,7 @@ export function App() {
     error: error => tell(errorMessage(error), true),
   });
   const drawing = agent.drawings.get(tabId);
+  const lastAgentEdit = agentReviews.current.get(tabId);
   const savedStrokes = drawing?.kind === "stream" ? drawing.info.savedOpCount : 0;
   const doc = useMemo(() => active ? currentDoc(active) : null, [active?.doc, active?.activeFrame, active?.activeLayer]);
   const frame = active?.activeFrame ?? 0, layer = active?.activeLayer ?? 0;
@@ -1271,6 +1276,7 @@ export function App() {
         width: doc.width,
         height: doc.height,
         pixels: compositeFrame(doc, snapshot.activeFrame, { forExport: true }),
+        frameId: doc.frames[snapshot.activeFrame].id,
         label: label("上次保存", "Last saved"),
       });
       if (runtime) void bridge.markSelfSavedPath(path).catch(() => {});
@@ -1287,22 +1293,27 @@ export function App() {
     });
   }
 
-  async function openFile(path: string) {
+  async function openFile(path: string, relocatedFrom?: string) {
+    const remember = () => {
+      if (!relocatedFrom) return rememberPath(path);
+      const next = changeRecentFile(settingsRef.current, relocatedFrom, { relocatedTo: path });
+      changeSettings(addRecentFile(next, path));
+    };
     const compare = pathKey(path);
     const isOpen = () => workspace.current.tabs.find(({ path }) => path && pathKey(path) === compare);
     const existing = isOpen();
-    if (existing) { switchDocument(existing.id); rememberPath(path); return; }
+    if (existing) { switchDocument(existing.id); remember(); return; }
     const aseprite = /\.ase(?:prite)?$/i.test(path);
     const gif = /\.gif$/i.test(path);
     const { doc, diskVersion } = aseprite || gif
       ? { doc: await (aseprite ? bridge.importAseprite(path) : bridge.importGif(path)), diskVersion: undefined }
       : await bridge.openProjectFile(path);
     const opened = isOpen();
-    if (opened) { switchDocument(opened.id); return; }
+    if (opened) { switchDocument(opened.id); remember(); return; }
     const imported = aseprite || gif || /\.png$/i.test(path);
     lastPath.current = path;
     addDocument(doc, imported ? null : path, imported, undefined, diskVersion);
-    rememberPath(path);
+    remember();
     if (imported) tell(label("已导入为可编辑工程 · ", "Imported as an editable project · ") + basename(path));
   }
 
@@ -1318,6 +1329,24 @@ export function App() {
         }
         if (errors.length) tell(errors.join(" / "), true);
       }).catch(fail);
+  }
+
+  function showRecentActions(anchor: Parameters<OpenMenu>[0], { path, pinned }: RecentFile) {
+    showMenu(anchor, [
+      { text: pinned ? label("取消固定", "Unpin") : label("固定到顶部", "Pin to top"), icon: Pin,
+        action: () => changeSettings(changeRecentFile(settingsRef.current, path, "pin")) },
+      { text: label("在文件夹中显示", "Show in folder"), icon: Folder, disabled: !runtime,
+        action: () => { void bridge.revealProjectFile(path).catch(fail); } },
+      { text: label("重新定位并打开…", "Relocate and open…"), icon: FolderOpen, disabled: !runtime,
+        action: () => {
+          void choose(() => open({ multiple: false, title: label("重新定位 · ", "Locate ") + basename(path),
+            filters: [{ name: "PixelPen", extensions: OPEN_EXTENSIONS }] }))
+            .then(next => next ? openFile(next, path) : undefined).catch(fail);
+        } },
+      null,
+      { text: label("从最近项目移除", "Remove from recent projects"), icon: X,
+        action: () => changeSettings(changeRecentFile(settingsRef.current, path, "remove")) },
+    ]);
   }
 
   async function protect(id: string) {
@@ -1355,6 +1384,7 @@ export function App() {
       setFloat(null);
     }
     agent.forget(id);
+    agentReviews.current.delete(id);
     diffBaselineRef.current.delete(id);
     updateWorkspace((previous) => closeTab(previous, id));
     setViews((previous) => {
@@ -1674,6 +1704,8 @@ export function App() {
       }
       const after = tab(targetTabId);
       if (after) {
+        agentReviews.current.delete(targetTabId);
+        diffBaselineRef.current.delete(targetTabId);
         updateWorkspace((previous) => markSaved(previous, targetTabId, { revision: after.revision, path, diskVersion }));
         clearRecovery(targetTabId);
       }
@@ -1697,10 +1729,13 @@ export function App() {
 
   function commitAgentDrawing(snapshot: DocTab, nextDoc: PixelDocument, name: string) {
     const beforeDoc = currentDoc(snapshot);
-    const ok = editDocument(() => nextDoc, snapshot.id, name, () => {
+    const ok = editDocument(() => nextDoc, snapshot.id, name, after => {
+      const initialId = beforeDoc.frames[snapshot.activeFrame].id;
+      agentReviews.current.set(snapshot.id, { before: beforeDoc, after, name, initialId });
       diffBaselineRef.current.set(snapshot.id, {
         width: beforeDoc.width,
         height: beforeDoc.height,
+        frameId: initialId,
         pixels: compositeFrame(beforeDoc, snapshot.activeFrame, { forExport: true }),
         label: label("AI 修改前", "Before AI edit"),
       });
@@ -1911,7 +1946,7 @@ export function App() {
     let stopped = false;
     function useStartupSettings(next: Settings) {
       if (stopped) return;
-      next = { ...next, lastTool: resolveTool(next.lastTool) };
+      next = { ...next, recentFiles: normalizeRecentFiles(next.recentFiles), lastTool: resolveTool(next.lastTool) };
       publishSettings(next);
       setTool(resolveTool(next.lastTool));
       if (runtime && next.autoCheckUpdates && !startupUpdateScheduledRef.current) {
@@ -2798,6 +2833,18 @@ export function App() {
     view.current?.focus();
   }
 
+  async function openSample(kind: SampleKind) {
+    if (kind === "potion" && runtime && !agentReadOnlyRef.current) {
+      tryAgentDrawing();
+      return;
+    }
+    const sample = runtime
+      ? await bridge.exampleProject(kind)
+      : await (await import("./core/webSamples")).readSample(kind);
+    addDocument(pointCopy(sample, ""), null, true);
+    tell(label("已打开示例副本 · 保存时请选择新位置", "Sample copy opened · Choose a new location to save"));
+  }
+
   function createTemplate(kind: TemplateKind) {
     const name = templateOptions().find(([id]) => id === kind)![1];
     let doc = freshDocument(name, kind === "dungeon" ? 192 : kind === "ui" ? 64 : 32, kind === "dungeon" ? 128 : kind === "ui" ? 64 : 32);
@@ -3069,6 +3116,7 @@ export function App() {
       { text: label("瓦片网格", "Tile grid"), icon: Grid2X2, action: toggleTileGrid, keys: shortcut("tileGrid"), checked: doc?.tileConfig.showGrid ?? false, disabled: noDoc },
       { text: label("3×3 平铺", "3×3 tile wrap"), icon: Repeat2, action: toggleWrap, keys: shortcut("wrap"),
         checked: Boolean(doc?.tileConfig.wrapX || doc?.tileConfig.wrapY), disabled: noDoc },
+      { text: label("作品检查与用色分析…", "Artwork inspection and color usage…"), icon: Scan, action: () => showModal({ kind: "artCheck" }), disabled: noDoc },
       { text: t("view.valueCheck"), icon: Contrast, action: keys.valueCheck, keys: shortcut("valueCheck"), checked: active?.valueCheck, disabled: noDoc },
       { text: t("view.split"), icon: Columns2, action: keys.split, keys: shortcut("split"), checked: active?.splitView.enabled, disabled: noDoc },
       { text: label("2D 光照预览", "2D lighting preview"), icon: Sun, action: toggleLight, checked: Boolean(editor?.pbr?.previewLighting), disabled: noDoc },
@@ -3082,11 +3130,13 @@ export function App() {
         checked: editor?.guides.visible ?? false, disabled: noDoc },
       { text: label("帧差异高亮检查", "Frame diff highlight"), icon: GitCompareArrows, action: () => { if (editor) patchEditor({ frameDiff: !editor.frameDiff }); },
         checked: editor?.frameDiff ?? false, disabled: noDoc || (doc?.frames.length ?? 0) < 2 },
+      { text: label("Agent 作画前后对比…", "Compare Agent edits…"), icon: Sparkles, action: () => showModal({ kind: "agentCompare" }), disabled: !lastAgentEdit },
       { text: label("卷帘视觉对比…", "Visual diff wipe compare…"), icon: Columns2, action: () => {
         if (!active || !doc) return;
         const snap = active.historySnapshots.find((s) => s && s.width === doc.width && s.height === doc.height);
         const base = diffBaselineRef.current.get(active.id);
-        const matchBase = base && base.width === doc.width && base.height === doc.height ? base : null;
+        const matchBase = base && (!base.frameId || base.frameId === doc.frames[frame].id)
+          && base.width === doc.width && base.height === doc.height ? base : null;
         const prevFramePixels = frame > 0 ? compositeFrame(doc, frame - 1, { forExport: true, variantId: variant }) : null;
         if (matchBase) {
           setVisualDiff({ beforeLabel: matchBase.label, beforePixels: matchBase.pixels, width: doc.width, height: doc.height });
@@ -3533,6 +3583,8 @@ export function App() {
     doc, editor?.timelineTag, variant, frameCache, thumbnailSource]);
 
   const viewOptions = [
+    { icon: Sparkles, quick: !!lastAgentEdit, text: label("Agent 作画前后对比", "Compare Agent edits"), disabled: !lastAgentEdit, action: () => showModal({ kind: "agentCompare" }) },
+    { icon: Scan, quick: true, text: label("作品检查与用色分析", "Artwork inspection and color usage"), checked: modal?.kind === "artCheck", action: () => showModal({ kind: "artCheck" }) },
     { icon: FlipHorizontal2, quick: true, text: label("多轴对称", "Symmetry"), checked: Boolean(editor && editor.symmetry.mode !== "none"), children: symmetryMenu },
     { icon: Ruler, text: label("标尺参考线（可从标尺边缘直接拖出）", "Ruler guides (drag from rulers)"),
       checked: Boolean(editor?.guides.visible && editor.guides.items.length > 0), children: guidesMenu },
@@ -3856,6 +3908,10 @@ export function App() {
             onNew={() => keys.new()}
             onOpen={() => keys.open()}
             onOpenRecent={(path) => { void openFile(path).catch(fail); }}
+            onRecentActions={showRecentActions}
+            onSample={openSample}
+            onError={fail}
+            liveDemo={runtime && !agentReadOnly}
             onTemplate={createTemplate}
           /></Suspense>}
         </main>
@@ -4052,6 +4108,17 @@ export function App() {
       {modal?.kind === "settings" && <LazyShortcutEditor settings={settings} commands={shortcutCommands()} onClose={closeModal}
         onCheckUpdates={() => { setModal(null); void runUpdateCheck(false); }}
         onSettingsChange={(next, options) => changeSettings({ ...next, recentFiles: settingsRef.current.recentFiles }, options)} />}
+      {modal?.kind === "agentCompare" && lastAgentEdit && <LazyAgentCompare key={tabId} review={lastAgentEdit} variant={variant} onClose={closeModal} />}
+      {modal?.kind === "artCheck" && doc && active && <LazyArtCheck key={tabId} doc={doc} initialFrame={frame} variant={variant} onClose={closeModal}
+        onLocate={(index, point) => {
+          closeModal();
+          changeCell(index);
+          const zoom = Math.max(active.viewport.zoom ?? 0, 16);
+          patchTab(tabId, item => ({ ...item, viewport: { zoom, pan: {
+            x: (doc.width / 2 - point.x - 0.5) * zoom, y: (doc.height / 2 - point.y - 0.5) * zoom,
+          } } }));
+          tell(`X ${point.x} · Y ${point.y}`);
+        }} />}
       {modal?.kind === "license" && <LazyLicenseDialog onOpenRelease={openReleaseLink} onClose={closeModal} />}
       {modal?.kind === "update" && <LazyUpdateDialog locale={settings.locale} installInfo={installInfo} state={updateState}
         onCheck={() => void runUpdateCheck(false)} onInstall={() => void installPendingUpdate()}

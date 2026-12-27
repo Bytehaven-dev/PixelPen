@@ -136,11 +136,22 @@ export function AgentConnectDialog({
     }
   }
 
-  async function exportSkill() {
+  async function exportSkill(bundle = false) {
     if (!info) return;
     setStatusMsg(null);
     try {
-      if (runtime) {
+      if (bundle) {
+        const filename = "pixelpen-studio.zip";
+        if (runtime) {
+          const path = await save({ defaultPath: filename, filters: [{ name: "ZIP", extensions: ["zip"] }] });
+          if (!path) return;
+          await bridge.exportSkillArchive(path);
+        } else {
+          const { skillArchive } = await import("../core/skillArchive");
+          downloadBlob(skillArchive(), filename);
+        }
+        setStatusMsg(label("已导出完整技能包，解压后查看 INSTALL.md", "Skill package exported. Extract it and see INSTALL.md."));
+      } else if (runtime) {
         const chosen = await save({
           defaultPath: "SKILL.md",
           filters: [{ name: "Markdown", extensions: ["md"] }],
@@ -305,6 +316,10 @@ export function AgentConnectDialog({
           <button type="button" className="secondary" onClick={() => void exportSkill()}>
             <Download size={14} />
             <span>{label("导出 SKILL.md", "Export SKILL.md")}</span>
+          </button>
+          <button type="button" className="secondary" onClick={() => void exportSkill(true)}
+            data-tip={label("ZIP 包含主指导、八篇专题、安装说明及许可", "ZIP with the guide, eight topics, installation instructions and license")}>
+            <Download size={14} />{label("导出完整技能包", "Export skill ZIP")}
           </button>
           <span className="spacer" />
           <button type="button" className="primary" onClick={onClose}>{label("完成", "Done")}</button>

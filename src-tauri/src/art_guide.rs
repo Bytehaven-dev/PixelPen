@@ -2,41 +2,76 @@
 //! Keep protocol instructions in the host so the guide also works on its own.
 pub const SKILL: &str = include_str!("../../plugins/agent-skill/SKILL.md");
 
-pub const TOPICS: &[(&str, &str)] = &[
-    ("overview", SKILL),
-    (
-        "character",
-        include_str!("../../plugins/agent-skill/references/character-refinement.md"),
-    ),
-    (
-        "style",
-        include_str!("../../plugins/agent-skill/references/style-costume.md"),
-    ),
-    (
-        "light",
-        include_str!("../../plugins/agent-skill/references/form-light.md"),
-    ),
-    (
-        "motion",
-        include_str!("../../plugins/agent-skill/references/motion.md"),
-    ),
-    (
-        "materials",
-        include_str!("../../plugins/agent-skill/references/materials.md"),
-    ),
-    (
-        "nature",
-        include_str!("../../plugins/agent-skill/references/nature.md"),
-    ),
-    (
-        "projection",
-        include_str!("../../plugins/agent-skill/references/projection.md"),
-    ),
-    (
-        "scenes",
-        include_str!("../../plugins/agent-skill/references/scenes.md"),
-    ),
-];
+// Keep the MCP catalog and the offline package in lockstep.
+macro_rules! guides {
+    ($($topic:literal => $file:literal),+ $(,)?) => {
+        pub const TOPICS: &[(&str, &str)] = &[
+            ("overview", SKILL),
+            $(($topic, include_str!(concat!("../../plugins/agent-skill/references/", $file)))),+
+        ];
+        const REFERENCES: &[&str] = &[$(concat!("references/", $file)),+];
+    };
+}
+
+guides! {
+    "character" => "character-refinement.md",
+    "style" => "style-costume.md",
+    "light" => "form-light.md",
+    "motion" => "motion.md",
+    "materials" => "materials.md",
+    "nature" => "nature.md",
+    "projection" => "projection.md",
+    "scenes" => "scenes.md",
+}
+
+fn write_package(path: &std::path::Path) -> crate::project_io::FileResult<()> {
+    use std::io::Write;
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+        return Err("Skill 压缩包须以 .zip 结尾。".into());
+    }
+    crate::project_io::atomic_write(path, |output| {
+        let mut archive = ZipWriter::new(output);
+        let extras = [
+            ("SKILL.md", SKILL),
+            ("INSTALL.md", include_str!("../../plugins/agent-skill/INSTALL.md")),
+            ("LICENSE.md", include_str!("../../plugins/agent-skill/LICENSE.md")),
+            ("CC-BY-SA-4.0.txt", include_str!("../../LICENSES/CC-BY-SA-4.0.txt")),
+        ];
+        let topics = REFERENCES.iter().zip(&TOPICS[1..]).map(|(&file, &(_, text))| (file, text));
+        for (file, text) in extras.into_iter().chain(topics) {
+            archive.start_file(format!("pixelpen-studio/{file}"), SimpleFileOptions::default())?;
+            archive.write_all(text.as_bytes())?;
+        }
+        archive.finish()?;
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn export_skill_archive(path: std::path::PathBuf) -> Result<(), String> {
+    crate::project_io::run_file(move || write_package(&path)).await
+}
+
+#[test]
+fn offline_package_includes_each_mcp_topic_and_terms() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("技能.zip");
+    assert!(write_package(&dir.path().join("draft.pxp")).is_err());
+    write_package(&path).unwrap();
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    assert_eq!(zip.len(), TOPICS.len() + 3);
+    for (&file, &(_, text)) in std::iter::once(&"SKILL.md").chain(REFERENCES.iter()).zip(TOPICS) {
+        let mut actual = String::new();
+        zip.by_name(&format!("pixelpen-studio/{file}")).unwrap().read_to_string(&mut actual).unwrap();
+        assert_eq!(text, actual);
+    }
+    for name in ["INSTALL.md", "LICENSE.md", "CC-BY-SA-4.0.txt"] {
+        assert!(zip.by_name(&format!("pixelpen-studio/{name}")).unwrap().size() > 0);
+    }
+}
 
 // Send a short reminder once, even to clients that skip MCP resources and instructions.
 pub const DRAWING_CUE: &str = concat!(

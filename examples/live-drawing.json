@@ -1,9 +1,5 @@
 {
   "label": "星糖药水",
-  "copyright": "Copyright (c) 2026 PixelPen contributors",
-  "license": "CC-BY-4.0",
-  "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
-  "source": "https://github.com/Bytehaven-dev/PixelPen/blob/main/examples/live-drawing.json",
   "durationMs": 8000,
   "ops": [
     {

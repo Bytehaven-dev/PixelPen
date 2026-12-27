@@ -603,9 +603,15 @@ pub(crate) fn launch_path() -> Option<PathBuf> {
 }
 
 #[tauri::command]
-pub(crate) async fn example_project() -> Result<Response, String> {
-    run_file(|| {
-        let project = read_project(std::io::Cursor::new(include_bytes!("../assets/fox.pxp")))?;
+pub(crate) async fn example_project(sample: Option<String>) -> Result<Response, String> {
+    run_file(move || {
+        let bytes: &[u8] = match sample.as_deref().unwrap_or("fox") {
+            "fox" => include_bytes!("../assets/fox.pxp"),
+            "harbor" => include_bytes!("../assets/harbor.pxp"),
+            "potion" => include_bytes!("../assets/potion.pxp"),
+            _ => return Err("Unknown sample".into()),
+        };
+        let project = read_project(std::io::Cursor::new(bytes))?;
         project_response(&project)
     })
     .await

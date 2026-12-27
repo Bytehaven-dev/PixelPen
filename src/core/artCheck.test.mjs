@@ -1,0 +1,81 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { inspectPixels, checkPreview } from "./artCheck.ts";
+import { image, red } from "./drawing/testSetup.mjs";
+import { parseColor } from "./palette/color.ts";
+import { firstReviewFrame, pairFrames, reviewPixels } from "./agentCompare.ts";
+import { addRecentFile, changeRecentFile, defaultSettings, normalizeRecentFiles } from "./settings.ts";
+
+test("inspection ignores hidden RGB, distinguishes alpha, and checks four neighbors without row wrap", () => {
+  const pixels = image(["..r", "a..", "xrr"], { x: [12, 24, 36, 0], a: [255, 0, 0, 128] });
+  const report = inspectPixels(pixels, 3, 3, ["#FF0000", "#fffFFF", "#ff0000ff"]);
+  assert.deepEqual(report.totals, { visible: 4, isolated: 2, translucent: 1, outside: 1 });
+  assert.deepEqual(report.colors, [parseColor("ff0000"), parseColor("ff000080")]);
+  assert.deepEqual(report.unused, [parseColor("ffffff")]);
+  assert.deepEqual([...checkPreview(report, "color", "isolated", false).matches], [2, 3]);
+  assert.deepEqual([...checkPreview(report, "color", "outside", true).matches], [3]);
+  assert.deepEqual([...checkPreview(report, "color", "translucent", true).matches], [3]);
+  assert.deepEqual([...checkPreview(report, "color", parseColor("ff0000"), true).matches], [2, 7, 8]);
+});
+
+test("read-only silhouette and grayscale match native preview and preserve alpha", () => {
+  const original = image(["ar"], { a: [255, 0, 0, 128] });
+  const pixels = original.slice();
+  const report = inspectPixels(pixels, 2, 1, []);
+  assert.equal(report.totals.outside, 0);
+  assert.deepEqual([...checkPreview(report, "gray", null, false).image.slice(0,4)], [54,54,54,128]);
+  assert.deepEqual([...checkPreview(report, "silhouette", null, false).image.slice(0,4)], [0,0,0,128]);
+  assert.deepEqual([...checkPreview(report, "silhouette", null, true).image.slice(0,4)], [255,255,255,128]);
+  checkPreview(report, "gray", "translucent", true);
+  assert.deepEqual(pixels, original);
+  const blank = inspectPixels(image([".."]),2,1,["#abcdef"]);
+  assert.equal(blank.colors.length, 0);
+  assert.deepEqual(blank.unused, [parseColor("#abcdef")]);
+  assert.equal(checkPreview(blank, "color", "outside", true).matches.length, 0);
+});
+
+test("Agent comparisons pair frame IDs across insertions, reordering and deletions", () => {
+  const make = ids => ({ frames: ids.map(id => ({ id })) });
+  assert.deepEqual(pairFrames(make(["a","b","c"]), make(["c","d","a"])), [
+    { id: "c", before: 2, after: 0 }, { id: "d", before: -1, after: 1 },
+    { id: "a", before: 0, after: 2 }, { id: "b", before: 1, after: -1 },
+  ]);
+  const doc = { width: 1, height: 2, layers: [{ id: "l", parentId: null, kind: "raster", visible: true, opacity: 100, blendMode: "normal" }],
+    frames: [{ id: "f", cels: { l: "p" } }], celStore: new Map([["p", new Uint8ClampedArray([...red, ...red])]]),
+    palette: [], paletteVariants: [], tileConfig: {} };
+  assert.deepEqual(reviewPixels(doc, 0, 3, 3, null), image(["r..","r..","..."]));
+  assert.deepEqual(reviewPixels(doc, -1, 3, 3, null), image(["...","...","..."]));
+});
+
+test("Agent comparison opens the edited frame even if the Agent drew off the active frame", () => {
+  const make = (a, b) => ({
+    frames: ["a", "b"].map(id => ({ id, cels: { ink: id } })),
+    celStore: new Map([["a", image([a])], ["b", image([b])]]),
+  });
+  const before = make("r", "g"), after = make("r", "b");
+  const pairs = pairFrames(before, after);
+  assert.equal(firstReviewFrame({ before, after, initialId: "a" }, pairs), 1);
+  assert.equal(firstReviewFrame({ before, after: make("g","r"), initialId: "b" }, pairs), 1);
+  assert.equal(firstReviewFrame({ before, after: make("r","g"), initialId: "b" }, pairs), 1);
+});
+
+test("recent files merge Windows spellings, retain pins and preserve case on POSIX", () => {
+  const earlier = [{ path: "C:/art/Fox.pxp", openedAtMs: 1, pinned: true }, { path: "/Art.pxp", openedAtMs: 5 },
+    { path: "c:\\art\\fox.pxp", openedAtMs: 9 }, { path: "/art.pxp", openedAtMs: 10 }];
+  const files = normalizeRecentFiles(earlier);
+  assert.equal(files.length, 3);
+  assert.equal(files[0].path, earlier[2].path);
+  assert.ok(files[0].pinned);
+  const settings = { ...defaultSettings(), recentFiles: files };
+  const moved = changeRecentFile(settings, earlier[0].path, { relocatedTo: "/art.pxp" });
+  assert.equal(moved.recentFiles.length, 2);
+  assert.ok(moved.recentFiles[0].pinned);
+  assert.equal(changeRecentFile(moved, "/art.pxp", "remove").recentFiles[0].path, "/Art.pxp");
+  assert.equal(changeRecentFile(moved, "/art.pxp", "pin").recentFiles[0].pinned, false);
+  assert.equal(earlier.length, 4);
+  let many = settings;
+  for (let i = 0; i < 20; i++) many = addRecentFile(many, "/new/" + i, i + 100);
+  assert.equal(many.recentFiles.length, 15);
+  assert.ok(many.recentFiles[0].pinned);
+  assert.equal(many.recentFiles[1].path, "/new/19");
+});

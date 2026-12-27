@@ -1,0 +1,185 @@
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Crosshair, Scan, Sun, X } from "lucide-react";
+import { compositeFrame } from "../core/compositor";
+import { checkPreview, inspectPixels, issues } from "../core/artCheck";
+import type { CheckView, Highlight } from "../core/artCheck";
+import type { PixelDocument, Point } from "../core/types";
+import { formatColor, readColor } from "../core/palette/color";
+import { buildPaletteSwap, findPaletteVariant } from "../core/palette/swap";
+import { Dialog, label } from "../ui";
+import { SegmentedControl } from "./ui/Controls";
+import "./artCheck.css";
+
+type Props = {
+  doc: PixelDocument;
+  initialFrame: number;
+  variant: string | null;
+  onClose: () => void;
+  onLocate: (frame: number, point: Point) => void;
+};
+
+export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, onLocate }: Props) {
+  const [position, setPosition] = useState(initialFrame);
+  const frame = Math.min(doc.frames.length - 1, position);
+  const [view, setView] = useState<CheckView>("color");
+  const [zoom, setZoom] = useState(0);
+  const [dark, setDark] = useState(true);
+  const [filter, setFilter] = useState<Highlight>(null);
+  const [index, setIndex] = useState(0);
+  const [budget, setBudget] = useState("32");
+  const [list, setList] = useState<"used" | "unused">("used");
+  const [page, setPage] = useState(0);
+  const [fit, setFit] = useState(1);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const stage = useRef<HTMLDivElement>(null);
+  const { width, height } = doc;
+  const report = useMemo(() => {
+    const swap = findPaletteVariant(doc, variant);
+    const palette = swap ? Array.from(buildPaletteSwap(doc.palette, swap).values(), formatColor) : doc.palette;
+    return inspectPixels(compositeFrame(doc, frame, { forExport: true, variantId: variant }), width, height, palette);
+  }, [doc, frame, variant, width, height]);
+  const limit = Math.max(1, Math.min(4096, Math.round(Number(budget) || 32)));
+  const { totals, counts, colors, unused, allowed } = report;
+  const { image, matches } = useMemo(() => checkPreview(report, view, filter, dark), [report, view, filter, dark]);
+  const scale = zoom || fit;
+  const selected = matches.length ? index % matches.length : -1;
+  const target = selected < 0 ? null : matches[selected];
+  const column = target === null ? 0 : target % width;
+  const row = target === null ? 0 : Math.floor(target / width);
+  const entries = list === "used" ? colors : unused;
+  const perPage = 24;
+  const pages = Math.max(1, Math.ceil(entries.length / perPage));
+  const current = Math.min(page, pages - 1);
+  const names = {
+    isolated: label("孤立像素", "Isolated"),
+    translucent: label("半透明", "Partial alpha"),
+    outside: label("色板外", "Off palette"),
+  };
+  function focus(next: Highlight) {
+    setFilter(next === filter ? null : next);
+    setIndex(0);
+  }
+  function step(next: number) {
+    setPosition(next); setIndex(0); setPage(0);
+    if (typeof filter === "number") setFilter(null);
+  }
+  useLayoutEffect(() => {
+    const el = stage.current!;
+    const measure = () => {
+      const size = Math.min((el.clientWidth - 24) / width, (el.clientHeight - 24) / height);
+      setFit(Math.max(0.01, size < 1 ? size : Math.floor(size)));
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    measure();
+    return () => observer.disconnect();
+  }, [width, height]);
+  useLayoutEffect(() => {
+    canvas.current!.getContext("2d")!.putImageData(new ImageData(image, width, height), 0, 0);
+  }, [image, width, height]);
+  useLayoutEffect(() => {
+    const el = stage.current!;
+    el.scrollLeft = target === null ? (el.scrollWidth - el.clientWidth) / 2 : (column + .5) * scale - el.clientWidth / 2;
+    el.scrollTop = target === null ? (el.scrollHeight - el.clientHeight) / 2 : (row + .5) * scale - el.clientHeight / 2;
+  }, [target, scale, column, row]);
+
+  return <Dialog className="art-check" icon={Scan} title={label("作品检查", "Artwork inspection")} close={onClose}>
+    <div className="ac-body">
+      <section className="ac-main">
+        <div className="ac-tools">
+          <SegmentedControl<CheckView> value={view} ariaLabel={label("检查模式", "Inspection view")}
+            options={[{ value: "color", label: label("原色", "Color") }, { value: "silhouette", label: label("剪影", "Silhouette") },
+              { value: "gray", label: label("灰度", "Grayscale") }]} onChange={setView} />
+          <button type="button" className="pp-icon" aria-label={label("切换深浅背景", "Toggle background")} onClick={() => setDark(!dark)}><Sun size={15} /></button>
+          <select aria-label={label("检查缩放", "Inspection zoom")} value={zoom} onChange={event => setZoom(Number(event.target.value))}>
+            <option value={0}>{label("适应", "Fit")}</option>
+            {[1, 2, 4, 8, 16, 32].map(n => <option key={n} value={n}>{n}×</option>)}
+          </select>
+        </div>
+        <div ref={stage} className={"ac-stage" + (dark ? " dark" : "")}>
+          <div className="ac-image" style={{ width: width * scale, height: height * scale }}>
+            <canvas ref={canvas} width={width} height={height} onClick={e => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const x = Math.floor((e.clientX - rect.left) * width / rect.width);
+              const y = Math.floor((e.clientY - rect.top) * height / rect.height);
+              const offset = y * width + x;
+              const key = readColor(report.pixels, offset * 4);
+              if (!(key & 255)) { focus(null); return; }
+              setFilter(key);
+              let at = 0;
+              for (let i = 0; i < offset; i++) if (readColor(report.pixels, i * 4) === key) at++;
+              setIndex(at); setList("used"); setPage(Math.floor(colors.indexOf(key) / perPage));
+            }} />
+            {target !== null && <i className="ac-marker" style={{ left: (column + .5) * scale, top: (row + .5) * scale,
+              width: Math.max(scale + 4, 12), height: Math.max(scale + 4, 12) }} />}
+          </div>
+        </div>
+        <div className="ac-status">
+          <span className="mono">{width} × {height}</span>
+          <button className="pp-icon" disabled={frame === 0} aria-label={label("上一帧", "Previous frame")} onClick={() => step(frame - 1)}><ChevronLeft /></button>
+          <span>{label(`第 ${frame + 1} / ${doc.frames.length} 帧`, `Frame ${frame + 1} / ${doc.frames.length}`)}</span>
+          <button className="pp-icon" disabled={frame === doc.frames.length - 1} aria-label={label("下一帧", "Next frame")} onClick={() => step(frame + 1)}><ChevronRight /></button>
+          <span className="mono">{totals.visible.toLocaleString()} px</span>
+        </div>
+        <div className="ac-locator">
+          {filter === null ? <span>{label("点击检查项或画面中的颜色，定位对应像素。", "Select a check or click a color in the preview to locate pixels.")}</span> : <>
+            <strong>{typeof filter === "number" ? formatColor(filter) : names[filter]}</strong>
+            {target !== null && <><span className="mono">X {column} · Y {row}</span>
+              <button className="pp-icon" disabled={matches.length < 2} aria-label={label("上一个像素", "Previous pixel")} onClick={() => setIndex((selected + matches.length - 1) % matches.length)}><ChevronLeft /></button>
+              <span>{selected + 1} / {matches.length}</span>
+              <button className="pp-icon" disabled={matches.length < 2} aria-label={label("下一个像素", "Next pixel")} onClick={() => setIndex(selected + 1)}><ChevronRight /></button>
+            </>}
+            {target === null && <span>{label("本帧没有匹配像素", "No matches in this frame")}</span>}
+            <button className="pp-icon" aria-label={label("清除高亮", "Clear highlight")} onClick={() => focus(null)}><X /></button>
+          </>}
+        </div>
+      </section>
+      <aside className="ac-report">
+        <div className="ac-budget">
+          <div><span>{label("本帧用色", "Frame colors")}</span><strong>{colors.length.toLocaleString()}</strong></div>
+          <label>{label("参考上限", "Color target")}<input type="number" min={1} max={4096} value={budget}
+            onChange={e => setBudget(e.target.value)}
+            onBlur={() => setBudget(String(limit))} /></label>
+        </div>
+        <div className="ac-meter"><i className={colors.length > limit ? "over" : ""}
+          style={{ width: Math.min(100, 100 * colors.length / limit) + "%" }} /></div>
+        {colors.length > limit && <small className="ac-over">{label(`超出参考上限 ${colors.length - limit} 色，仍可正常绘制和导出。`,
+          `${colors.length - limit} over target. Drawing and export are unaffected.`)}</small>}
+        <div className="ac-checks">
+          {issues.map(key => <button type="button" key={key} aria-pressed={key === filter} disabled={!totals[key] && key !== filter}
+            onClick={() => focus(key)}><span>{names[key]}</span><b>{totals[key].toLocaleString()}</b></button>)}
+        </div>
+        <small>{label("按合成帧统计 RGBA，忽略全透明像素。孤立指上下左右均透明，仅供检查。", "Composite RGBA, excluding transparent pixels. Isolated pixels have no visible four-way neighbors.")}</small>
+        <SegmentedControl<"used" | "unused"> ariaLabel={label("色板分析", "Palette analysis")} value={list} fullWidth
+          onChange={value => { setPage(0); setList(value); focus(null); }}
+          options={[{ value: "used", label: label("用色占比", "Color usage") }, { value: "unused", label: label(`未用色 ${unused.length}`, `Unused ${unused.length}`) }]} />
+        <div className="ac-colors" key={current + "-" + frame + "-" + list}>
+          {!entries.length && <p>{list === "used" ? label("这一帧是空白的", "Empty frame") : label("没有未使用的颜色", "No unused colors")}</p>}
+          {entries.slice(current * perPage, (current + 1) * perPage).map(color => {
+            const count = counts.get(color) ?? 0;
+            const pct = count / Math.max(totals.visible, 1) * 100;
+            const hex = formatColor(color);
+            return <button type="button" key={color} disabled={!count} aria-pressed={filter === color} onClick={() => focus(color)}>
+              <i style={{ background: hex }} /><code>{hex}</code>
+              {!!allowed.size && !allowed.has(color) && <em aria-label={names.outside}>*</em>}
+              <span>{count.toLocaleString()} px</span><b>{pct > 0 && pct < .1 ? "<0.1" : pct.toFixed(1)}%</b>
+              <u style={{ width: pct + "%" }} />
+            </button>;
+          })}
+        </div>
+        {pages > 1 && <div className="ac-pages">
+          <button className="pp-icon" disabled={!current} onClick={() => setPage(current - 1)} aria-label={label("上一页", "Previous page")}><ChevronLeft /></button>
+          {current + 1} / {pages}
+          <button className="pp-icon" disabled={current === pages - 1} onClick={() => setPage(current + 1)} aria-label={label("下一页", "Next page")}><ChevronRight /></button>
+        </div>}
+        {totals.outside > 0 && <small>{label("* 不在当前色板中", "* Outside the current palette")}</small>}
+      </aside>
+    </div>
+    <div className="dialog-footer">
+      <span>{label("仅预览，不修改作品", "Read-only preview")}</span>
+      <button type="button" className="secondary" onClick={onClose}>{label("关闭", "Close")}</button>
+      <button type="button" className="primary" disabled={target === null}
+        onClick={() => onLocate(frame, { x: column, y: row })}><Crosshair size={14} />{label("在画布中定位", "Locate on canvas")}</button>
+    </div>
+  </Dialog>;
+}

@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { Columns2, GitCompareArrows, Layers, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Columns2, GitCompareArrows, Layers, X } from "lucide-react";
 import { computeFrameDiff } from "../core/timeline/frameDiff";
 import type { Pixels } from "../core/types";
-import { label } from "../ui";
+import { Dialog, label } from "../ui";
+import { firstReviewFrame, pairFrames, reviewPixels } from "../core/agentCompare";
+import type { AgentReview } from "../core/agentCompare";
 import { SegmentedControl } from "./ui/Controls";
 
 export type VisualDiffMode = "wipe" | "diff" | "blend";
@@ -16,6 +18,7 @@ export type VisualDiffOverlayProps = {
   afterLabel: string;
   beforePixels: Pixels;
   afterPixels: Pixels;
+  frameControls?: React.ReactNode;
   onClose: () => void;
 };
 
@@ -40,12 +43,12 @@ export function VisualDiffOverlay({
   afterLabel,
   beforePixels,
   afterPixels,
+  frameControls,
   onClose,
 }: VisualDiffOverlayProps) {
   const [mode, setMode] = useState<VisualDiffMode>("wipe");
   const [split, setSplit] = useState(50);
   const [blendAlpha, setBlendAlpha] = useState(50);
-  const stageRef = useRef<HTMLDivElement>(null);
   const beforeRef = useRef<HTMLCanvasElement>(null);
   const afterRef = useRef<HTMLCanvasElement>(null);
   const diffRef = useRef<HTMLCanvasElement>(null);
@@ -65,18 +68,6 @@ export function VisualDiffOverlay({
     if (diff) drawRgbaToCanvas(diffRef.current, diff.overlay, width, height);
   }, [open, beforePixels, afterPixels, width, height, diff, mode]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   const totalPixels = Math.max(1, width * height);
@@ -84,7 +75,7 @@ export function VisualDiffOverlay({
   const changedPct = ((changedCount / totalPixels) * 100).toFixed(1);
 
   function updateSplitFromClientX(clientX: number) {
-    const rect = stageRef.current?.getBoundingClientRect();
+    const rect = afterRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return;
     const pct = ((clientX - rect.left) / rect.width) * 100;
     setSplit(Math.max(0, Math.min(100, Number(pct.toFixed(1)))));
@@ -111,12 +102,12 @@ export function VisualDiffOverlay({
   }
 
   return (
-    <div className="pp-vdiff-backdrop" role="dialog" aria-modal="true" aria-label={label("卷帘视觉对比", "Visual diff compare")}>
-      <div className="pp-vdiff-card">
+    <Dialog className="pp-vdiff-card" close={onClose} heading={false}
+      title={frameControls ? label("Agent 作画前后对比", "Compare Agent edits") : label("卷帘视觉对比", "Visual diff compare")}>
         <header className="pp-vdiff-head">
           <div className="pp-vdiff-title">
             <Columns2 size={15} aria-hidden="true" />
-            <strong>{label("卷帘视觉对比", "Visual Diff Compare")}</strong>
+            <strong>{frameControls ? label("Agent 作画前后对比", "Compare Agent edits") : label("卷帘视觉对比", "Visual Diff Compare")}</strong>
             <span className="pp-vdiff-stat mono">
               {changedCount
                 ? label(`变更 ${changedCount} px (${changedPct}%)`, `${changedCount} px changed (${changedPct}%)`)
@@ -139,19 +130,21 @@ export function VisualDiffOverlay({
           </button>
         </header>
 
+        {frameControls}
         <div
-          ref={stageRef}
           className={"pp-vdiff-stage checker checker-slate" + (mode === "wipe" ? " is-wipe" : "")}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
         >
-          <div className="pp-vdiff-canvas-wrap" style={{ aspectRatio: `${width} / ${height}` }}>
+          <div className="pp-vdiff-canvas-wrap" style={{ aspectRatio: `${width} / ${height}`, width: `min(85cqw, ${82 * width / height}cqh)` }}>
             {mode === "diff" ? (
               <canvas ref={diffRef} className="pp-vdiff-canvas" />
             ) : (
               <>
-                <canvas ref={afterRef} className="pp-vdiff-canvas" />
+                <canvas ref={afterRef} className="pp-vdiff-canvas"
+                  style={mode === "wipe" ? { clipPath: `inset(0 0 0 ${split}%)` } : undefined} />
                 <canvas
                   ref={beforeRef}
                   className="pp-vdiff-canvas is-before"
@@ -161,12 +154,12 @@ export function VisualDiffOverlay({
                 />
               </>
             )}
+            {mode === "wipe" && <div className="pp-vdiff-divider" style={{ left: `${split}%` }} aria-hidden="true">
+              <span className="pp-vdiff-handle" />
+            </div>}
           </div>
           {mode === "wipe" && (
             <>
-              <div className="pp-vdiff-divider" style={{ left: `${split}%` }} aria-hidden="true">
-                <span className="pp-vdiff-handle" />
-              </div>
               <span className="pp-vdiff-tag is-left">{beforeLabel}</span>
               <span className="pp-vdiff-tag is-right">{afterLabel}</span>
             </>
@@ -199,9 +192,39 @@ export function VisualDiffOverlay({
           )}
           <button type="button" className="secondary" onClick={onClose}>{label("关闭", "Close")}</button>
         </footer>
-      </div>
-    </div>
+    </Dialog>
   );
+}
+
+export function AgentCompare({ review, variant, onClose }: {
+  review: AgentReview; variant: string | null; onClose: () => void;
+}) {
+  const { before, after, name } = review;
+  const pairs = useMemo(() => pairFrames(before, after), [before, after]);
+  const [selected, setSelected] = useState<{ review: AgentReview; index: number }>();
+  const cursor = useMemo(() => selected?.review === review ? selected.index : firstReviewFrame(review, pairs),
+    [review, pairs, selected]);
+  const setCursor = (index: number) => setSelected({ review, index });
+  const pair = pairs[cursor];
+  const width = Math.max(before.width, after.width), height = Math.max(before.height, after.height);
+  const left = useMemo(() => reviewPixels(before, pair.before, width, height, variant), [before, pair, width, height, variant]);
+  const right = useMemo(() => reviewPixels(after, pair.after, width, height, variant), [after, pair, width, height, variant]);
+  const title = (i: number) => i < 0 ? "—" : label(`第 ${i + 1} 帧`, `Frame ${i + 1}`);
+  return <VisualDiffOverlay open width={width} height={height} beforePixels={left} afterPixels={right} onClose={onClose}
+    beforeLabel={label("作画前 · ", "Before · ") + title(pair.before)}
+    afterLabel={label("作画后 · ", "After · ") + title(pair.after)}
+    frameControls={<div className="pp-agent-compare">
+      <strong title={name}>{name}</strong>
+      <span>{pair.before < 0 ? label("新增帧", "New frame") : pair.after < 0 ? label("删除帧", "Removed frame")
+        : before.width !== after.width || before.height !== after.height ? label("左上角对齐", "Top-left aligned")
+        : label("最近一次作画", "Last Agent edit")}</span>
+      <button type="button" className="pp-icon" disabled={!cursor} onClick={() => setCursor(cursor - 1)} aria-label={label("上一帧", "Previous frame")}><ChevronLeft size={15} /></button>
+      <select value={cursor} aria-label={label("选择对比帧", "Compare frame")} onChange={e => setCursor(Number(e.target.value))}>
+        {pairs.map((item, i) => <option key={item.id} value={i}>{title(item.after < 0 ? item.before : item.after)}
+          {item.before < 0 ? " +" : item.after < 0 ? " −" : ""}</option>)}
+      </select>
+      <button type="button" className="pp-icon" disabled={cursor + 1 === pairs.length} onClick={() => setCursor(cursor + 1)} aria-label={label("下一帧", "Next frame")}><ChevronRight size={15} /></button>
+    </div>} />;
 }
 
 export default VisualDiffOverlay;

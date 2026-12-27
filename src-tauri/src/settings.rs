@@ -70,6 +70,8 @@ pub enum RightClickAction {
 pub struct RecentFile {
     pub path: String,
     pub opened_at_ms: u64,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +235,23 @@ pub(crate) fn startup_theme(app: &AppHandle) -> ThemeMode {
 }
 
 #[tauri::command]
+pub(crate) async fn reveal_project_file(path: PathBuf) -> Result<(), String> {
+    run_file(move || {
+        use std::process::Command;
+        if !path.is_absolute() || !path.is_file() {
+            return Err("PIXELPEN_FILE_MISSING".into());
+        }
+        #[cfg(target_os = "windows")]
+        Command::new("explorer.exe").arg("/select,").arg(&path).spawn()?;
+        #[cfg(target_os = "macos")]
+        Command::new("open").arg("-R").arg(&path).spawn()?;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        Command::new("xdg-open").arg(path.parent().ok_or("No parent directory")?).spawn()?;
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
 pub(crate) async fn load_settings(app: AppHandle) -> Result<Settings, String> {
     let path = settings_path(&app)?;
     run_file(move || read(&path)).await
@@ -289,6 +308,7 @@ mod tests {
                 .map(|index| RecentFile {
                     path: format!("E:/角色/{index}.pxp"),
                     opened_at_ms: 20 - index,
+                    pinned: index == 0,
                 })
                 .collect(),
         };

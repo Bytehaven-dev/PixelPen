@@ -244,8 +244,10 @@ export function decodeProjectPacket(buffer: ArrayBuffer): { doc: DecodedPixelDoc
 
 export const launchPath = (): Promise<string | null> => invoke<string | null>("launch_path");
 
-export async function exampleProject(): Promise<DecodedPixelDocument> {
-  return decodeProjectPacket(await invoke<ArrayBuffer>("example_project")).doc;
+export type SampleKind = "fox" | "potion" | "harbor";
+
+export async function exampleProject(sample: SampleKind = "fox"): Promise<DecodedPixelDocument> {
+  return decodeProjectPacket(await invoke<ArrayBuffer>("example_project", { sample })).doc;
 }
 
 export async function openProjectFile(path: string) {
@@ -328,6 +330,7 @@ export async function runMacro(doc: PixelDocument, macroDef: MacroDef, projectPa
 
 export const loadSettings = (): Promise<Settings> => invoke<Settings>("load_settings");
 export const saveSettings = (settings: Settings): Promise<void> => invoke<void>("save_settings", { settings });
+export const revealProjectFile = (path: string): Promise<void> => invoke<void>("reveal_project_file", { path });
 export const readBinaryFile = (path: string): Promise<ArrayBuffer> => invoke<ArrayBuffer>("read_binary_file", { path });
 
 export type InstallKind = "nsis" | "appBundle" | "portable" | "dev";
@@ -467,6 +470,9 @@ export const agentConnectInfo = (): Promise<AgentConnectInfo> =>
 
 export const exportSkillFile = (path: string): Promise<string> =>
   invoke<string>("export_skill_file", { path });
+
+export const exportSkillArchive = (path: string): Promise<void> =>
+  invoke<void>("export_skill_archive", { path });
 
 export type BmfontExportPayload = {
   outputDir: string;

@@ -6,8 +6,10 @@ Copyright (c) 2026 PixelPen contributors
 
 | 作品 / Work | 授权范围 / Coverage |
 | --- | --- |
+| [潮汐灯塔 / Tidewatch](../src-tauri/assets/harbor.pxp) | 工程、图块集和动画 / Project, tileset and animation |
 | [林间邮差 / Forest Courier](../src-tauri/assets/fox.pxp) | 工程、图层和动画 / Project, layers and animation |
-| [星糖药水 / Starlight Potion](live-drawing.json) | 试画数据及示例图 / Demo drawing data and artwork |
+| [星糖药水 / Starlight Potion](../src-tauri/assets/potion.pxp) | [试画数据 / Drawing data](live-drawing.json) 和完成稿 / Finished artwork |
+| [示例预览 / Sample previews](../docs/samples/) | 欢迎页和 README 预览图 / Welcome screen and README previews |
 | [精灵加工坊 / Sprite Tools](sprite-tools.pxpack.json) | 动作包中的预设数据 / Action pack presets |
 
 对外分享原件或改编版时，请以合理方式保留署名、版权和许可声明，附上来源和许可链接，标明所作修改并保留已有的修改说明。可以把署名放在游戏鸣谢、素材说明或随附文档中。示例的改编版无需按相同许可发布。

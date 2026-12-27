@@ -1,0 +1,68 @@
+.dialog.art-check[open] {
+  display: flex; flex-direction: column; width: min(1000px, calc(100vw - 24px)); height: min(695px, calc(100vh - 24px));
+  padding: 16px 18px; overflow: hidden;
+}
+.art-check .dialog-head, .art-check .dialog-footer { flex: none; }
+.art-check .dialog-footer { margin-top: 12px; padding-top: 12px; }
+.art-check .dialog-footer > span { margin-right: auto; color: var(--muted); font-size: 12px; }
+.ac-body { display: grid; grid-template-columns: minmax(0, 1fr) 310px; flex: 1; gap: 16px; min-height: 0; }
+.ac-main, .ac-report { display: flex; flex-direction: column; min-height: 0; min-width: 0; font-size: 12px; }
+.ac-report { gap: 10px; padding: 0 6px 0 4px; overflow: auto; }
+.ac-report > * { flex: none; }
+.ac-report small { color: var(--muted); font-size: 11.5px; line-height: 1.55; }
+.ac-tools, .ac-status, .ac-locator, .ac-budget, .ac-pages, .ac-budget label { display: flex; align-items: center; gap: 6px; }
+.ac-tools { flex-wrap: wrap; margin-bottom: 10px; }
+.ac-tools > button { margin-left: auto; }
+.ac-tools select { width: auto; height: 29px; }
+.ac-stage {
+  display: flex; flex: 1; min-height: 130px; background: #e6e8ef; border-radius: var(--radius-md);
+  box-shadow: inset 0 0 0 1px var(--border-subtle); overflow: auto;
+}
+.ac-stage.dark { background: #171a20; }
+.ac-image { flex: none; margin: auto; position: relative; }
+.ac-image canvas { width: 100%; height: 100%; image-rendering: pixelated; cursor: crosshair; display: block; }
+.ac-marker {
+  position: absolute; transform: translate(-50%, -50%); pointer-events: none;
+  border: 2px solid #fff; box-shadow: 0 0 0 1px #141523, inset 0 0 0 1px #141523; border-radius: 2px;
+}
+.ac-status { margin-top: 8px; font-variant-numeric: tabular-nums; }
+.ac-status .mono { color: var(--muted); font-size: 11px; }
+.ac-status .mono:first-child { margin-right: auto; }
+.ac-status .mono:last-child { margin-left: auto; }
+.ac-locator { flex-wrap: wrap; min-height: 36px; justify-content: center; color: var(--muted); font-size: 12px; }
+.ac-locator strong { color: var(--text); }
+.art-check .pp-icon svg { width: 15px; height: 15px; }
+.ac-budget { justify-content: space-between; color: var(--muted); }
+.ac-budget div { display: flex; align-items: baseline; gap: 8px; }
+.ac-budget strong { font: 650 22px var(--mono); color: var(--text); }
+.ac-budget input[type=number] { width: 64px; }
+.ac-meter, .ac-meter i { height: 4px; display: block; border-radius: 4px; background: var(--border-control); }
+.ac-meter i { background: var(--accent); }
+.ac-meter i.over, .ac-colors em { background: #ef9953; }
+.ac-report .ac-over { color: var(--text); }
+.ac-checks { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px; }
+.ac-checks button, .ac-colors button {
+  display: flex; background: var(--well); border: 1px solid var(--border-subtle);
+  align-items: center; border-radius: var(--radius-sm); font-size: 12px; gap: 6px; box-shadow: none;
+}
+.ac-checks button { min-width: 0; justify-content: center; flex-direction: column; padding: 9px 3px; font-size: 11.5px; }
+.ac-checks b { font: 600 14px var(--mono); }
+.ac-checks button[aria-pressed=true], .ac-colors button[aria-pressed=true] { border-color: var(--accent); color: var(--accent-text); }
+.ac-checks button:not(:disabled):hover, .ac-colors button:not(:disabled):hover { background: var(--raised); border-color: var(--accent-border); }
+.ac-report .ac-colors { flex: 1 0 125px; min-height: 125px; overflow-y: auto; padding: 1px; }
+.ac-colors p { color: var(--muted); text-align: center; padding: 15px; }
+.ac-colors button { position: relative; width: 100%; padding: 7px; margin-bottom: 4px; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.ac-colors button:disabled { opacity: .82; }
+.ac-colors i { height: 16px; width: 16px; border: 1px solid var(--border-control); border-radius: 4px; }
+.ac-colors em { color: #281800; display: inline-grid; place-items: center; width: 12px; height: 12px; border-radius: 50%; }
+.ac-colors span { margin-left: auto; color: var(--muted); }
+.ac-colors b { min-width: 42px; text-align: right; }
+.ac-colors u { position: absolute; inset: auto auto 0 0; height: 2px; background: var(--accent); opacity: .7; }
+.ac-pages { justify-content: center; }
+@media (max-width: 750px) {
+  .ac-body { display: block; overflow-y: auto; }
+  .ac-main { height: clamp(290px, 52vh, 445px); margin-bottom: 14px; }
+  .ac-report .ac-colors { max-height: 240px; flex-basis: auto; }
+  .art-check .dialog-footer > span { display: none; }
+  .ac-report { overflow: visible; }
+}

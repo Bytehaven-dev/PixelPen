@@ -1,5 +1,7 @@
+import { pathKey } from "./projectAssets";
+
 export type Locale = "zh-CN" | "en-US";
-export type RecentFile = { path: string; openedAtMs: number };
+export type RecentFile = { path: string; openedAtMs: number; pinned?: boolean };
 export type DefaultCanvas = { width: number; height: number; fps: number };
 export type ThemeChecker = "light" | "dark" | "slate";
 export type ThemeMode = "dark" | "light" | "system";
@@ -68,8 +70,30 @@ export function resolveRightClickAction(action: unknown): RightClickAction {
   return "bg";
 }
 
+export function normalizeRecentFiles(files: RecentFile[]): RecentFile[] {
+  const unique = new Map<string, RecentFile>();
+  for (const file of files) {
+    if (!file.path) continue;
+    const key = pathKey(file.path);
+    const prior = unique.get(key);
+    const latest = prior && prior.openedAtMs >= file.openedAtMs ? prior : file;
+    unique.set(key, prior?.pinned || file.pinned ? { ...latest, pinned: true } : latest);
+  }
+  return [...unique.values()].sort((a, b) =>
+    Number(!!b.pinned) - Number(!!a.pinned) || b.openedAtMs - a.openedAtMs).slice(0, MAX_RECENT_FILES);
+}
+
+export function changeRecentFile(settings: Settings, path: string, action: "pin" | "remove" | { relocatedTo: string }): Settings {
+  const key = pathKey(path);
+  const files = settings.recentFiles.flatMap(file => {
+    if (pathKey(file.path) !== key) return [file];
+    if (action === "remove") return [];
+    return [action === "pin" ? { ...file, pinned: !file.pinned } : { ...file, path: action.relocatedTo }];
+  });
+  return { ...settings, recentFiles: normalizeRecentFiles(files) };
+}
+
 export function addRecentFile(settings: Settings, path: string, openedAtMs = Date.now()): Settings {
   if (!path) return settings;
-  const recentFiles = [{ path, openedAtMs }, ...settings.recentFiles.filter((file) => file.path !== path)];
-  return { ...settings, recentFiles: recentFiles.slice(0, MAX_RECENT_FILES) };
+  return { ...settings, recentFiles: normalizeRecentFiles([{ path, openedAtMs }, ...settings.recentFiles]) };
 }

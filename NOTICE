@@ -19,12 +19,15 @@ The following materials by PixelPen contributors (copyright 2026) have
 separate licenses, including when distributed with the application.
 
 Agent art guide (CC-BY-SA-4.0)
-  plugins/agent-skill/SKILL.md and plugins/agent-skill/references/*.md
+  plugins/agent-skill/SKILL.md, INSTALL.md and references/*.md
   https://github.com/Bytehaven-dev/PixelPen/tree/main/plugins/agent-skill
   https://creativecommons.org/licenses/by-sa/4.0/
   Full terms in LICENSES/CC-BY-SA-4.0.txt.
 
 Official samples (CC-BY-4.0)
+  Tidewatch project, tiles and art      src-tauri/assets/harbor.pxp
+  Starlight Potion project              src-tauri/assets/potion.pxp
+  Sample stills and animations          docs/samples/
   Forest Courier project and art        src-tauri/assets/fox.pxp
   Starlight Potion drawing and data     examples/live-drawing.json
   Sprite Tools action presets           examples/sprite-tools.pxpack.json

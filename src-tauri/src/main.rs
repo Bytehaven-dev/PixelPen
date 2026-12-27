@@ -103,6 +103,7 @@ fn main() {
             restore_points::delete_restore_point,
             settings::load_settings,
             settings::save_settings,
+            settings::reveal_project_file,
             importers::import_aseprite,
             importers::import_gif,
             importers::import_smart_sheet,
@@ -128,6 +129,7 @@ fn main() {
             live_bridge::agent_connect_info,
             live_bridge::agent_drawing_demo,
             live_bridge::export_skill_file,
+            art_guide::export_skill_archive,
             exporters::bmfont::export_bmfont_packet,
             style_pipeline::run_style_pipeline
         ])
