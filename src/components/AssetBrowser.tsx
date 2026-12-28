@@ -51,7 +51,10 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
     [assets, query, filter, stars, dirty, locale]);
   const eligible = useMemo(() => shown.filter((a) => a.kind === "pxp" && !a.error &&
     a.profiles?.length && !dirty.has(pathKey(a.path))), [shown, dirty]);
-  const chosen = useMemo(() => eligible.filter((asset) => checked.has(asset.path)), [eligible, checked]);
+  // A filter can narrow the reviewed set, but it must never opt in an unchecked project.
+  const chosen = useMemo(() => eligible.filter((asset) => checked.has(pathKey(asset.path))), [eligible, checked]);
+  const excluded = checked.size - chosen.length;
+  const allChosen = eligible.length > 0 && chosen.length === eligible.length;
   const busy = activity !== "idle";
   const status = activity === "syncing" ? t("正在同步工程…", "Syncing projects…")
     : activity === "scanning" ? t("正在扫描目录…", "Scanning folder…") : props.message;
@@ -62,7 +65,6 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
   const currentDir = parentDirectory(activePath);
   function resetRange() {
     setLimit(PAGE);
-    setChecked(new Set());
     list.current?.scrollTo({ top: 0 });
   }
   function update(patch: Partial<AssetFilter>) {
@@ -118,9 +120,14 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
             onClick={() => update({ starred: !filter.starred })}><Star /></button>
         </div>
         <div className="asset-count">
-          <span>{t(`${shown.length} 项 · ${eligible.length} 个可同步工程`, `${shown.length} items · ${eligible.length} syncable`)}</span>
+          <span>{t(`${shown.length} 项 · ${eligible.length} 个可同步工程`, `${shown.length} ${shown.length === 1 ? "item" : "items"} · ${eligible.length} syncable`)}</span>
           <button type="button" className="text-button" onClick={() => { update(initialFilter); props.onQueryChange(""); }}>{t("重置筛选", "Reset filters")}</button>
         </div>
+        {excluded > 0 && <div className="asset-count" role="status">
+          <span>{t(`已排除 ${excluded} 个隐藏或不可用的勾选项`, `${excluded} excluded (hidden or unavailable)`)}</span>
+          <button type="button" className="text-button" disabled={busy} onClick={() => setChecked(new Set())}>
+            {t("清空选择", "Clear all")}</button>
+        </div>}
         <ul className="pp-hub-list asset-rows" aria-label={t("资产列表", "Assets")} aria-busy={busy} ref={list}>
           {shown.slice(0, limit).map((asset) => {
             const key = pathKey(asset.path), starred = stars.has(key);
@@ -128,16 +135,18 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
             const selectable = !asset.error && !!asset.profiles?.length && state !== "dirty" && asset.kind === "pxp";
             const starLabel = starred ? t("取消收藏", "Unstar") : t("收藏", "Star");
             const folder = parentDirectory(asset.relativePath);
-            return <li key={asset.path} data-selected={selectable && checked.has(asset.path) || undefined}>
-              <input type="checkbox" disabled={busy || !selectable} checked={selectable && checked.has(asset.path)}
+            const importHint = asset.kind === "pxp" ? "" : t("导入为新工程", "Import as a new project");
+            return <li key={asset.path} data-selected={selectable && checked.has(key) || undefined}>
+              <input type="checkbox" disabled={busy || !selectable} checked={selectable && checked.has(key)}
                 aria-label={t("选择 ", "Select ") + asset.relativePath} onChange={() => setChecked((old) => {
                   const next = new Set(old);
-                  if (next.has(asset.path)) next.delete(asset.path); else next.add(asset.path);
+                  if (next.has(key)) next.delete(key); else next.add(key);
                   return next;
                 })} />
               <button type="button" className="pp-asset" onClick={() => props.onOpenProject(asset.path)}
                 aria-current={activePath && pathKey(activePath) === key ? "true" : undefined}
-                data-tip={asset.error ? asset.relativePath + " · " + asset.error : asset.relativePath}>
+                aria-description={importHint || asset.relativePath}
+                data-tip={[asset.relativePath, asset.error || importHint].filter(Boolean).join(" · ")}>
                 <span className="pp-hub-thumb checker checker-slate" aria-hidden="true">
                   {asset.thumbnailPng?.length ? <AssetThumbnail png={asset.thumbnailPng} /> : <Image size={14} />}
                 </span>
@@ -150,7 +159,8 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
                     {!!asset.tagCount && <span>{asset.tagCount}{t(" 标签", " tags")}</span>}
                   </span>
                 </span>
-                {state && <span className="asset-state" data-state={state} data-tip={asset.error ?? stateLabels[state]}>{stateLabels[state]}</span>}
+                {state ? <span className="asset-state" data-state={state} data-tip={asset.error ?? stateLabels[state]}>{stateLabels[state]}</span>
+                  : importHint && <span className="asset-state">{t("导入副本", "Import copy")}</span>}
               </button>
               <button type="button" className="pp-icon asset-star" aria-label={starLabel + " " + asset.relativePath}
                 data-tip={starLabel} aria-pressed={starred} onClick={() => toggleStar(key)}><Star /></button>
@@ -163,11 +173,17 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
         </ul>
         <div className="asset-footer">
           <button type="button" className="pp-button" disabled={busy || !eligible.length}
-            onClick={() => setChecked(chosen.length === eligible.length ? new Set() : new Set(eligible.map((a) => a.path)))}>
-            {chosen.length && chosen.length === eligible.length ? t("取消全选", "Clear all") : t("全选可同步", "Select all")}</button>
-          <button type="button" className="primary" disabled={busy || !eligible.length} onClick={() =>
-            setReview(new Set((chosen.length ? chosen : eligible).map((a) => a.path)))}>
-            <Upload size={13} />{chosen.length ? t("预览所选", "Review selected") : t("预览同步", "Review sync")} ({chosen.length || eligible.length})
+            onClick={() => setChecked(old => {
+              const next = new Set(old);
+              for (const { path } of eligible) {
+                if (allChosen) next.delete(pathKey(path)); else next.add(pathKey(path));
+              }
+              return next;
+            })}>
+            {allChosen ? t("取消全选", "Deselect matches") : t("全选可同步", "Select all")}</button>
+          <button type="button" className="primary" disabled={busy || !chosen.length} onClick={() =>
+            setReview(new Set(chosen.map((a) => a.path)))}>
+            <Upload size={13} />{t("预览所选", "Review selected")} ({chosen.length})
           </button>
         </div>
       </> : <div className="pp-hub-empty">

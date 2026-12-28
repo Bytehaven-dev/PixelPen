@@ -3,7 +3,7 @@ import type { MouseEvent as ReactMouseEvent, RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Cpu, Download, History, Menu, Minimize2, Moon, PanelLeftOpen, Redo2, RefreshCw, Search, Sun, Undo2 } from "lucide-react";
-import { t } from "../core/i18n";
+import { getLocale, t } from "../core/i18n";
 import {
   isInteractiveDragTarget,
   shouldCollapseMenuBar,
@@ -13,7 +13,7 @@ import {
 } from "../core/windowState";
 import type { DesktopPlatform } from "../core/windowState";
 import type { ShortcutId } from "../shortcuts";
-import { IconButton, label } from "../ui";
+import { IconButton, label, syncProfilesLabel } from "../ui";
 import type { MenuItem, OpenMenu } from "../ui";
 
 type MaxButtonState = { hover: boolean; active: boolean };
@@ -26,6 +26,7 @@ export type TitleBarProps = {
   fullscreen: boolean;
   focusMode: boolean;
   menus: ReadonlyArray<readonly [string, MenuItem[]]>;
+  expandedMenu?: string;
   welcomeRef: RefObject<HTMLButtonElement | null>;
   onShowWelcome: (anchor: HTMLElement) => void;
   onShowMenu: OpenMenu;
@@ -34,6 +35,7 @@ export type TitleBarProps = {
   onExitFocus: () => void;
   canUndo: boolean;
   canRedo: boolean;
+  historyRef: RefObject<HTMLButtonElement | null>;
   historyOpen: boolean;
   hubOpen: boolean;
   syncMode: "empty" | "running" | "error" | "synced" | "pending";
@@ -50,7 +52,7 @@ export type TitleBarProps = {
   overlayBlocked: boolean;
   onUndo: () => void;
   onRedo: () => void;
-  onToggleHistory: (anchor: HTMLElement) => void;
+  onToggleHistory: () => void;
   onToggleTheme: (anchor?: HTMLElement | null) => void;
   onOpenUpdate: () => void;
   onToggleHub: () => void;
@@ -79,6 +81,7 @@ export function TitleBar(props: TitleBarProps) {
   } = props;
 
   const headerRef = useRef<HTMLElement>(null);
+  const rightRef = useRef<HTMLDivElement>(null);
   const maxButtonRef = useRef<HTMLButtonElement>(null);
   const [collapsedMenus, setCollapsedMenus] = useState(() =>
     typeof window !== "undefined" ? shouldCollapseMenuBar(window.innerWidth) : false,
@@ -87,6 +90,7 @@ export function TitleBar(props: TitleBarProps) {
 
   const reserveTrafficLights = shouldReserveTrafficLightSpace(runtime, platform, fullscreen);
   const showWindowControls = shouldShowWindowControls(runtime, platform);
+  const locale = getLocale();
   const agentTitle = props.agentCount
     ? label(`Agent 正在 ${props.agentCount} 个标签作画`, `Agent drawing in ${props.agentCount} tab(s)`)
     : props.agentReadOnly ? label("Agent 只读模式", "Agent is read-only")
@@ -98,6 +102,7 @@ export function TitleBar(props: TitleBarProps) {
   useEffect(() => {
     const element = headerRef.current;
     if (!element || typeof ResizeObserver === "undefined") return;
+    // Recheck the full menu after the space available for its labels changes.
     const observer = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width ?? window.innerWidth;
       const next = shouldCollapseMenuBar(width);
@@ -105,7 +110,7 @@ export function TitleBar(props: TitleBarProps) {
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [locale, focusMode, props.focusShortcut, props.agentCount, props.hasUpdate, props.appVersion]);
 
   // Listen for Win11 native HTMAXBUTTON hover/active feedback emitted by the transparent overlay HWND.
   useEffect(() => {
@@ -121,37 +126,51 @@ export function TitleBar(props: TitleBarProps) {
     };
   }, [runtime, platform]);
 
-  // Keep the Windows 11 HTMAXBUTTON overlay synchronized with the rendered Maximize button geometry.
+  // Measure the actual labels before positioning the native Windows snap target.
+  // A locale or shortcut change can move a button without resizing it.
   useLayoutEffect(() => {
-    if (!runtime || platform !== "windows") return;
-
-    const sendRect = () => {
+    const header = headerRef.current;
+    const right = rightRef.current;
+    if (!header || !right) return;
+    const layout = () => {
+      const edge = header.getBoundingClientRect().right;
+      header.removeAttribute("data-tight");
+      if (right.getBoundingClientRect().right > edge) {
+        header.dataset.tight = "labels";
+        if (right.getBoundingClientRect().right > edge) {
+          header.dataset.tight = "all";
+          // Large system fonts may still crowd the window controls above the normal breakpoint.
+          if (!collapsedMenus && right.getBoundingClientRect().right > edge) setCollapsedMenus(true);
+        }
+      }
+      if (!runtime || platform !== "windows") return;
       const button = maxButtonRef.current;
       if (!button || overlayBlocked || fullscreen) {
-        setMaxButtonState({ hover: false, active: false });
+        setMaxButtonState((state) => state.hover || state.active ? { hover: false, active: false } : state);
         void invoke("set_snap_overlay_rect", { rect: null }).catch(() => {});
         return;
       }
       const box = button.getBoundingClientRect();
-      const rect = box.width > 0 && box.height > 0
+      const rect = box.width > 0 && box.height > 0 && box.left >= 0 && box.right <= edge
         ? { x: box.left, y: box.top, width: box.width, height: box.height }
         : null;
       void invoke("set_snap_overlay_rect", { rect }).catch(() => {});
     };
 
-    sendRect();
-    const button = maxButtonRef.current;
-    const observer = button && typeof ResizeObserver !== "undefined" ? new ResizeObserver(sendRect) : null;
-    if (button && observer) observer.observe(button);
-    const header = headerRef.current;
-    if (header && observer) observer.observe(header);
-    window.addEventListener("resize", sendRect);
+    layout();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(layout) : null;
+    observer?.observe(header);
+    if (maxButtonRef.current) observer?.observe(maxButtonRef.current);
+    const nav = header.querySelector(".titlebar-nav");
+    if (nav) observer?.observe(nav);
+    window.addEventListener("resize", layout);
 
     return () => {
       observer?.disconnect();
-      window.removeEventListener("resize", sendRect);
+      window.removeEventListener("resize", layout);
     };
-  }, [runtime, platform, overlayBlocked, fullscreen, collapsedMenus, focusMode, maximized]);
+  }, [runtime, platform, overlayBlocked, fullscreen, collapsedMenus, focusMode, maximized,
+    locale, props.focusShortcut, props.agentCount, props.hasUpdate, props.appVersion]);
 
   useEffect(() => {
     if (!runtime || platform !== "windows") return;
@@ -201,9 +220,11 @@ export function TitleBar(props: TitleBarProps) {
             type="button"
             className="titlebar-brand"
             ref={welcomeRef}
-            aria-haspopup="menu"
-            aria-label={t("document.recent")}
-            data-tip={t("document.recent")}
+            data-titlebar-menu="welcome"
+            aria-haspopup={props.noDoc || props.expandedMenu === "welcome" ? "menu" : "dialog"}
+            aria-expanded={props.noDoc || props.expandedMenu === "welcome" ? props.expandedMenu === "welcome" : undefined}
+            aria-label={props.noDoc ? t("document.recent") : label("主页", "Home")}
+            data-tip={props.noDoc ? t("document.recent") : label("主页", "Home")}
             onClick={(event) => props.onShowWelcome(event.currentTarget)}
           >
             <img src="/pixelpen.png" alt="" />
@@ -237,7 +258,9 @@ export function TitleBar(props: TitleBarProps) {
             type="button"
             className="titlebar-menu-button"
             data-tour="main-menu"
+            data-titlebar-menu="compact"
             aria-haspopup="menu"
+            aria-expanded={props.expandedMenu === "compact"}
             aria-label={t("titlebar.mainMenu")}
             data-tip={t("titlebar.mainMenu")}
             onClick={(event) => props.onShowMenu(event.currentTarget, collapsedMenuItems)}
@@ -250,7 +273,9 @@ export function TitleBar(props: TitleBarProps) {
               <button
                 key={text}
                 type="button"
+                data-titlebar-menu={text}
                 aria-haspopup="menu"
+                aria-expanded={props.expandedMenu === text}
                 onClick={(event) => props.onShowMenu(event.currentTarget, items, "titlebar")}
                 onMouseEnter={(event) => props.onHoverMenu(event.currentTarget, items)}
               >
@@ -275,7 +300,7 @@ export function TitleBar(props: TitleBarProps) {
         </button>
       </div>
 
-      <div className="titlebar-right">
+      <div className="titlebar-right" ref={rightRef}>
         {focusMode && (
           <button
             type="button"
@@ -294,23 +319,21 @@ export function TitleBar(props: TitleBarProps) {
             title={props.shortcutTitle(t("edit.undo"), "undo")}
             click={props.onUndo}
             disabled={!props.canUndo}
-            className="optional-compact-action"
+            className="undo-button"
           />
           <IconButton
             icon={Redo2}
             title={props.shortcutTitle(t("edit.redo"), "redo")}
             click={props.onRedo}
             disabled={!props.canRedo}
-            className="optional-compact-action"
+            className="redo-button"
           />
-          <IconButton
-            icon={History}
-            title={t("history.title")}
-            active={props.historyOpen}
-            click={(event) => props.onToggleHistory(event.currentTarget)}
-            disabled={props.noDoc}
-            className="optional-compact-action"
-          />
+          <button type="button" ref={props.historyRef} className="icon-button history-button"
+            aria-label={t("history.title")} data-tip={t("history.title")}
+            aria-haspopup="dialog" aria-expanded={props.historyOpen}
+            onClick={props.onToggleHistory} disabled={props.noDoc}>
+            <History aria-hidden />
+          </button>
           <span className="separator optional-compact-action" aria-hidden="true" />
           <button
             type="button"
@@ -330,14 +353,14 @@ export function TitleBar(props: TitleBarProps) {
           </button>
           <IconButton
             icon={PanelLeftOpen}
-            title={props.shortcutTitle(label("项目抽屉", "Project assets"), "projectHub")}
+            title={props.shortcutTitle(t("workspace.title"), "projectHub")}
             active={props.hubOpen}
             tourId="project-hub"
             click={props.onToggleHub}
           />
           <IconButton
             icon={RefreshCw}
-            title={label("一键同步引擎 · ", "Sync engines · ") + props.syncTitle}
+            title={syncProfilesLabel() + " · " + props.syncTitle}
             className={"sync-button sync-" + props.syncMode}
             click={props.onSync}
             disabled={!props.canSync}

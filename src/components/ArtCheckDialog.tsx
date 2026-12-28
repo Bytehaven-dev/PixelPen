@@ -51,7 +51,8 @@ export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, on
   const pages = Math.max(1, Math.ceil(entries.length / perPage));
   const current = Math.min(page, pages - 1);
   const names = {
-    isolated: label("孤立像素", "Isolated"),
+    suspect: label("四邻疑点", "4-way suspects"),
+    isolated: label("八邻孤点", "8-way isolated"),
     translucent: label("半透明", "Partial alpha"),
     outside: label("色板外", "Off palette"),
   };
@@ -149,10 +150,11 @@ export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, on
           {issues.map(key => <button type="button" key={key} aria-pressed={key === filter} disabled={!totals[key] && key !== filter}
             onClick={() => focus(key)}><span>{names[key]}</span><b>{totals[key].toLocaleString()}</b></button>)}
         </div>
-        <small>{label("按合成帧统计 RGBA，忽略全透明像素。孤立指上下左右均透明，仅供检查。", "Composite RGBA, excluding transparent pixels. Isolated pixels have no visible four-way neighbors.")}</small>
+        <small>{label("按本帧可见合成统计 RGBA，忽略全透明像素。四邻疑点的上下左右均为空，其中斜角也为空的是八邻孤点。",
+          "Visible frame RGBA excludes transparent pixels. Four-way suspects have no horizontal or vertical neighbors. Eight-way isolated pixels also have no diagonal neighbors.")}</small>
         <SegmentedControl<"used" | "unused"> ariaLabel={label("色板分析", "Palette analysis")} value={list} fullWidth
           onChange={value => { setPage(0); setList(value); focus(null); }}
-          options={[{ value: "used", label: label("用色占比", "Color usage") }, { value: "unused", label: label(`未用色 ${unused.length}`, `Unused ${unused.length}`) }]} />
+          options={[{ value: "used", label: label("用色占比", "Color usage") }, { value: "unused", label: label(`本帧未用色 ${unused.length}`, `Unused here ${unused.length}`) }]} />
         <div className="ac-colors" key={current + "-" + frame + "-" + list}>
           {!entries.length && <p>{list === "used" ? label("这一帧是空白的", "Empty frame") : label("没有未使用的颜色", "No unused colors")}</p>}
           {entries.slice(current * perPage, (current + 1) * perPage).map(color => {
@@ -176,7 +178,6 @@ export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, on
       </aside>
     </div>
     <div className="dialog-footer">
-      <span>{label("仅预览，不修改作品", "Read-only preview")}</span>
       <button type="button" className="secondary" onClick={onClose}>{label("关闭", "Close")}</button>
       <button type="button" className="primary" disabled={target === null}
         onClick={() => onLocate(frame, { x: column, y: row })}><Crosshair size={14} />{label("在画布中定位", "Locate on canvas")}</button>

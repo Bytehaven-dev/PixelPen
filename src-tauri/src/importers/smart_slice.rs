@@ -40,7 +40,11 @@ fn slice(sheet: &RgbaImage, name: String) -> FileResult<Project> {
             continue;
         }
         if islands.len() == MAX_FRAMES {
-            return Err("PNG 图集检测出的精灵数量超出工程帧数上限。".into());
+            return Err(format!(
+                "检测到至少 {} 帧，超过工程上限 {MAX_FRAMES} 帧。请分批导入。",
+                MAX_FRAMES + 1
+            )
+            .into());
         }
         let (mut left, mut top) = (first % width, first / width);
         let (mut right, mut bottom) = (left, top);
@@ -53,7 +57,7 @@ fn slice(sheet: &RgbaImage, name: String) -> FileResult<Project> {
             top = top.min(y);
             bottom = bottom.max(y);
             if right - left >= MAX_SIDE as usize || bottom - top >= MAX_SIDE as usize {
-                return Err("PNG 图集中的单个精灵尺寸超出工程画布上限。".into());
+                return Err(format!("单帧宽高不能超过 {MAX_SIDE} 像素。").into());
             }
             for row in y.saturating_sub(1)..=(y + 1).min(height - 1) {
                 for col in x.saturating_sub(1)..=(x + 1).min(width - 1) {
@@ -87,6 +91,7 @@ fn slice(sheet: &RgbaImage, name: String) -> FileResult<Project> {
     validate_size(canvas_w, canvas_h, 1, islands.len())?;
     islands.sort_by_key(|(top, left, _)| (*top, *left));
     let mut project = image_project(name, canvas_w, canvas_h);
+    project.manifest.palette = crate::project_io::PALETTE.iter().map(|c| (*c).to_owned()).collect();
     for (_, _, island) in islands {
         let mut padded = RgbaImage::new(canvas_w, canvas_h);
         image::imageops::replace(
@@ -95,7 +100,8 @@ fn slice(sheet: &RgbaImage, name: String) -> FileResult<Project> {
             i64::from((canvas_w - island.width()) / 2),
             i64::from((canvas_h - island.height()) / 2),
         );
-        append_image(&mut project, padded.into_raw(), IMAGE_DURATION_MS)?;
+        // Each island is independently editable, even if its pixels match.
+        append_image(&mut project, padded.into_raw(), IMAGE_DURATION_MS, false)?;
     }
     Ok(project)
 }
@@ -104,26 +110,62 @@ fn slice(sheet: &RgbaImage, name: String) -> FileResult<Project> {
 mod tests {
     use super::*;
     use image::Rgba;
+    use serde::Deserialize;
+    use std::collections::HashMap;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Fixtures {
+        fps: u32,
+        duration_ms: u32,
+        frame_limit: usize,
+        colors: HashMap<char, [u8; 4]>,
+        cases: Vec<Case>,
+    }
+
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        sheet: Vec<String>,
+        frames: Vec<Vec<String>>,
+    }
 
     #[test]
-    fn diagonal_pixels_join_and_nested_islands_remain_separate() {
-        let mut image = RgbaImage::new(9, 7);
-        for offset in 0..7 {
-            for (x, y) in [(0, offset), (6, offset), (offset, 0), (offset, 6)] {
-                image.put_pixel(x, y, Rgba([240, 0, 0, 128]));
+    #[cfg_attr(not(local_smart_slice), ignore = "requires smart-slice.json")]
+    fn visual_and_native_slices_match_pixels_order_and_timing() {
+        let bytes = std::fs::read("../tests/fixtures/smart-slice.json").unwrap();
+        let fixtures: Fixtures = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(MAX_FRAMES, fixtures.frame_limit);
+        let image = |rows: &[String]| {
+            RgbaImage::from_fn(rows[0].len() as u32, rows.len() as u32, |x, y| {
+                Rgba(fixtures.colors[&(rows[y as usize].as_bytes()[x as usize] as char)])
+            })
+        };
+        for case in fixtures.cases {
+            let project = slice(&image(&case.sheet), case.name).unwrap();
+            let manifest = &project.manifest;
+            assert_eq!(manifest.fps, fixtures.fps);
+            assert_eq!(manifest.layers[0].opacity, 100);
+            assert_eq!(manifest.frames.len(), case.frames.len());
+            for (frame, rows) in manifest.frames.iter().zip(case.frames) {
+                let pixels = image(&rows);
+                assert_eq!((manifest.width, manifest.height), pixels.dimensions());
+                assert_eq!(frame.duration_ms, fixtures.duration_ms);
+                assert_eq!(&project.cel_store[&frame.cels["import-layer"]], pixels.as_raw());
             }
         }
-        image.put_pixel(2, 2, Rgba([0, 0, 255, 255]));
-        image.put_pixel(3, 3, Rgba([0, 0, 255, 255]));
-        let project = slice(&image, "fixture".into()).unwrap();
-        assert_eq!((project.manifest.width, project.manifest.height), (7, 7));
-        assert_eq!(project.manifest.frames.len(), 2);
-        let pixels = |index: usize| {
-            project.cel_store[&project.manifest.frames[index].cels["import-layer"]]
-                .chunks_exact(4)
-                .filter(|p| p[3] != 0)
-                .count()
+    }
+
+    #[test]
+    fn exact_limit_imports_but_extra_frames_and_oversized_sprites_fail() {
+        let dots = |count: usize| {
+            RgbaImage::from_fn(count as u32 * 2 - 1, 1, |x, _| Rgba([0, 0, 0, (x % 2 == 0) as u8]))
         };
-        assert_eq!((pixels(0), pixels(1)), (24, 2));
+        let project = slice(&dots(MAX_FRAMES), "limit".into()).unwrap();
+        assert_eq!(project.manifest.frames.len(), MAX_FRAMES);
+        let error = slice(&dots(MAX_FRAMES + 1), "overflow".into()).unwrap_err().to_string();
+        assert!(error.contains("513") && error.contains("512"));
+        let wide = RgbaImage::from_pixel(MAX_SIDE + 1, 1, Rgba([255; 4]));
+        assert!(slice(&wide, "wide".into()).is_err());
     }
 }

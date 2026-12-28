@@ -1,6 +1,13 @@
 import { compositeFrame } from "./compositor";
 import type { PixelDocument, Pixels } from "./types";
 
+/** Use the same browser-safe stem for the descriptor and both downloads. */
+export function bmfontDownloadStem(name: string): string {
+  const stem = name.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "");
+  if (!stem) return "PixelFont";
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(stem) ? "_" + stem : stem;
+}
+
 export type BmfontPreset = {
   id: string;
   labelZh: string;
@@ -59,6 +66,8 @@ export type BmfontGlyph = {
 };
 
 export type BmfontBuildResult = {
+  duplicate?: { char: string; first: number; second: number };
+  overLimit?: boolean;
   atlasWidth: number;
   atlasHeight: number;
   atlasPixels: Pixels;
@@ -67,6 +76,11 @@ export type BmfontBuildResult = {
   lineHeight: number;
   base: number;
 };
+
+// Keep the single-page budget aligned with exporters/bmfont.rs.
+export const BMFONT_MAX_SIDE = 4096;
+const MAX_WORKING_BYTES = 128 * 1024 * 1024;
+const MAX_PREVIEW_SIDE = 1024;
 
 function findOpaqueBounds(pixels: Pixels, width: number, height: number): { x: number; y: number; w: number; h: number } | null {
   let minX = width;
@@ -91,113 +105,62 @@ function findOpaqueBounds(pixels: Pixels, width: number, height: number): { x: n
  * compatible with Godot FontFile, Unity TextMeshPro, Phaser, PixiJS, and Raylib.
  */
 export function buildBmfontAtlas(doc: PixelDocument, options: BmfontOptions): BmfontBuildResult {
-  const chars = Array.from(options.charset);
+  const chars: string[] = [];
+  for (const ch of options.charset) {
+    if (chars.length === doc.frames.length) break;
+    chars.push(ch);
+  }
   const pad = Math.max(0, Math.min(8, Math.round(options.padding)));
   const spacing = Math.max(-4, Math.min(32, Math.round(options.letterSpacing)));
   const spaceAdv = Math.max(1, Math.min(doc.width * 2, Math.round(options.spaceAdvance)));
-  const count = Math.min(chars.length, doc.frames.length);
-
-  type RawGlyph = {
-    char: string;
-    codePoint: number;
-    frameIndex: number;
-    framePixels: Pixels;
-    srcX: number;
-    srcY: number;
-    w: number;
-    h: number;
-    xoffset: number;
-    yoffset: number;
-    xadvance: number;
-  };
-
-  const items: RawGlyph[] = [];
+  const count = chars.length;
+  const mapped = new Map<string, number>();
+  let duplicate: BmfontBuildResult["duplicate"];
   for (let i = 0; i < count; i++) {
-    const ch = chars[i];
-    const codePoint = ch.codePointAt(0) ?? 32;
-    const framePixels = compositeFrame(doc, i, { forExport: true });
-    const bounds = findOpaqueBounds(framePixels, doc.width, doc.height);
-    if (!bounds) {
-      items.push({
-        char: ch,
-        codePoint,
-        frameIndex: i,
-        framePixels,
-        srcX: 0,
-        srcY: 0,
-        w: 0,
-        h: 0,
-        xoffset: 0,
-        yoffset: 0,
-        xadvance: ch === " " ? spaceAdv : Math.max(1, (options.autoAdvance ? spaceAdv : doc.width) + spacing),
-      });
-    } else if (options.autoAdvance) {
-      items.push({
-        char: ch,
-        codePoint,
-        frameIndex: i,
-        framePixels,
-        srcX: bounds.x,
-        srcY: bounds.y,
-        w: bounds.w,
-        h: bounds.h,
-        xoffset: 0,
-        yoffset: bounds.y,
-        xadvance: Math.max(1, bounds.w + spacing),
-      });
-    } else {
-      items.push({
-        char: ch,
-        codePoint,
-        frameIndex: i,
-        framePixels,
-        srcX: 0,
-        srcY: 0,
-        w: doc.width,
-        h: doc.height,
-        xoffset: 0,
-        yoffset: 0,
-        xadvance: Math.max(1, doc.width + spacing),
-      });
+    const first = mapped.get(chars[i]);
+    if (first !== undefined) {
+      duplicate = { char: chars[i], first, second: i };
+      break;
     }
+    mapped.set(chars[i], i);
   }
 
-  const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, items.length))));
+  const cols = Math.max(1, Math.ceil(Math.sqrt(count)));
+  const rows = Math.ceil(count / cols);
   const cellW = doc.width + pad * 2;
   const cellH = doc.height + pad * 2;
-  const rows = Math.max(1, Math.ceil(items.length / cols));
-  const atlasWidth = Math.max(1, cols * cellW);
-  const atlasHeight = Math.max(1, rows * cellH);
-  const atlasPixels = new Uint8ClampedArray(atlasWidth * atlasHeight * 4);
+  const atlasWidth = count ? cols * cellW : 1;
+  const atlasHeight = count ? rows * cellH : 1;
+  const workingBytes = (atlasWidth * atlasHeight + (count ? doc.width * doc.height : 0)) * 4;
+  if (atlasWidth > BMFONT_MAX_SIDE || atlasHeight > BMFONT_MAX_SIDE
+      || !Number.isSafeInteger(workingBytes) || workingBytes > MAX_WORKING_BYTES) {
+    return {
+      atlasWidth, atlasHeight, atlasPixels: new Uint8ClampedArray(0), overLimit: true,
+      duplicate, glyphs: [], fntText: "", lineHeight: doc.height, base: doc.height,
+    };
+  }
 
+  // Copy each glyph straight to its final cell. Linked and blank frames must
+  // never make us retain an array of full-canvas composites.
+  const atlasPixels = new Uint8ClampedArray(atlasWidth * atlasHeight * 4);
   const glyphs: BmfontGlyph[] = [];
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const col = i % cols;
-    const row = Math.floor(i / cols);
-    const dstX = col * cellW + pad;
-    const dstY = row * cellH + pad;
-    for (let y = 0; y < item.h; y++) {
-      for (let x = 0; x < item.w; x++) {
-        const s = ((item.srcY + y) * doc.width + (item.srcX + x)) * 4;
-        const d = ((dstY + y) * atlasWidth + (dstX + x)) * 4;
-        atlasPixels[d] = item.framePixels[s];
-        atlasPixels[d + 1] = item.framePixels[s + 1];
-        atlasPixels[d + 2] = item.framePixels[s + 2];
-        atlasPixels[d + 3] = item.framePixels[s + 3];
-      }
+  for (let i = 0; i < count; i++) {
+    const ch = chars[i];
+    const frame = compositeFrame(doc, i, { forExport: true });
+    const bounds = findOpaqueBounds(frame, doc.width, doc.height);
+    const src = bounds && !options.autoAdvance ? { x: 0, y: 0, w: doc.width, h: doc.height }
+      : bounds ?? { x: 0, y: 0, w: 0, h: 0 };
+    const advance = bounds ? src.w : options.autoAdvance ? spaceAdv : doc.width;
+    const x = (i % cols) * cellW + pad;
+    const y = Math.floor(i / cols) * cellH + pad;
+    for (let row = 0; row < src.h; row++) {
+      const start = ((src.y + row) * doc.width + src.x) * 4;
+      atlasPixels.set(frame.subarray(start, start + src.w * 4), ((y + row) * atlasWidth + x) * 4);
     }
     glyphs.push({
-      char: item.char,
-      codePoint: item.codePoint,
-      frameIndex: item.frameIndex,
-      x: dstX,
-      y: dstY,
-      width: item.w,
-      height: item.h,
-      xoffset: item.xoffset,
-      yoffset: item.yoffset,
-      xadvance: item.xadvance,
+      char: ch, codePoint: ch.codePointAt(0) ?? 32, frameIndex: i,
+      x, y, width: src.w, height: src.h, xoffset: 0, yoffset: src.y,
+      xadvance: !bounds && ch === " " ? spaceAdv : Math.max(1, advance + spacing),
     });
   }
 
@@ -220,11 +183,31 @@ export function buildBmfontAtlas(doc: PixelDocument, options: BmfontOptions): Bm
     atlasWidth,
     atlasHeight,
     atlasPixels,
-    fntText: lines.join("\n") + "\n",
+    duplicate,
+    fntText: duplicate ? "" : lines.join("\n") + "\n",
     glyphs,
     lineHeight,
     base,
   };
+}
+
+/** Keep the preview canvas small without resizing the exported page. */
+export function bmfontAtlasPreview(built: BmfontBuildResult) {
+  if (built.overLimit) return { width: 1, height: 1, pixels: new Uint8ClampedArray(4) };
+  const { atlasWidth: w, atlasHeight: h, atlasPixels } = built;
+  const step = Math.ceil(Math.max(w, h) / MAX_PREVIEW_SIDE);
+  if (step <= 1) return { width: w, height: h, pixels: atlasPixels };
+  const width = Math.ceil(w / step);
+  const height = Math.ceil(h / step);
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  const source = new Uint32Array(atlasPixels.buffer, atlasPixels.byteOffset, w * h);
+  const target = new Uint32Array(pixels.buffer);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      target[y * width + x] = source[(y * w + x) * step];
+    }
+  }
+  return { width, height, pixels };
 }
 
 /** Renders a live sample string using a built BMFont atlas for instant dialog preview. */
@@ -232,22 +215,34 @@ export function renderBmfontSample(
   built: BmfontBuildResult,
   text: string,
 ): { width: number; height: number; pixels: Pixels } {
+  if (built.duplicate || built.overLimit) return { width: 1, height: 1, pixels: new Uint8ClampedArray(4) };
   const byChar = new Map(built.glyphs.map((g) => [g.char, g]));
   const lines = text.split(/\r?\n/);
-  const lineWidths = lines.map((line) =>
-    Array.from(line).reduce((sum, ch) => sum + (byChar.get(ch)?.xadvance ?? Math.max(4, Math.floor(built.lineHeight / 2))), 0),
-  );
-  const width = Math.max(1, Math.min(1024, ...lineWidths));
   const height = Math.max(1, Math.min(512, lines.length * built.lineHeight));
+  const missingAdvance = Math.max(4, Math.floor(built.lineHeight / 2));
+  const rows = Math.min(lines.length, Math.ceil(height / built.lineHeight));
+  let width = 1;
+  for (let row = 0; row < rows && width < 1024; row++) {
+    let cursor = 0;
+    for (const ch of lines[row]) {
+      const glyph = byChar.get(ch);
+      // Negative spacing advances the pen inside the last glyph's ink.
+      if (glyph) width = Math.max(width, cursor + glyph.xoffset + glyph.width);
+      cursor += glyph?.xadvance ?? missingAdvance;
+      width = Math.min(1024, Math.max(width, cursor));
+      if (width === 1024) break;
+    }
+  }
   const pixels = new Uint8ClampedArray(width * height * 4);
 
-  for (let row = 0; row < lines.length; row++) {
+  for (let row = 0; row < rows; row++) {
     let cursorX = 0;
     const baseY = row * built.lineHeight;
-    for (const ch of Array.from(lines[row])) {
+    for (const ch of lines[row]) {
+      if (cursorX >= width) break;
       const g = byChar.get(ch);
       if (!g) {
-        cursorX += Math.max(4, Math.floor(built.lineHeight / 2));
+        cursorX += missingAdvance;
         continue;
       }
       for (let y = 0; y < g.height; y++) {

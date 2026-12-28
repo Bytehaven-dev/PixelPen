@@ -74,9 +74,10 @@ fn rgba_words(hex: &str) -> impl Iterator<Item = [u8; 4]> + '_ {
 }
 
 #[test]
+#[cfg_attr(not(local_blend_grid), ignore = "requires blend-grid.json")]
 fn blend_grid_matches_golden_bytes() {
-    let grid: BlendGrid =
-        serde_json::from_str(include_str!("../../tests/fixtures/blend-grid.json")).unwrap();
+    let bytes = fs::read("../tests/fixtures/blend-grid.json").unwrap();
+    let grid: BlendGrid = serde_json::from_slice(&bytes).unwrap();
     use schema::BlendMode::*;
     assert_eq!(grid.alphas, [0, 64, 128, 200, 255]);
     assert_eq!(grid.opacities, [0, 35, 75, 100]);

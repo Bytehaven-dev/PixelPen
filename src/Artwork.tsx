@@ -251,9 +251,10 @@ export function onionArt(doc: PixelDocument, index: number, settings: OnionSetti
   });
 }
 
-export async function decodeLocalImage(file: Blob, maxSide?: number) {
+export async function decodeLocalImage(file: Blob, maxSide?: number, checkSource?: (width: number, height: number) => void) {
   const bitmap = await createImageBitmap(file);
   try {
+    checkSource?.(bitmap.width, bitmap.height);
     const scale = maxSide ? Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height)) : 1;
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(bitmap.width * scale));

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canSaveAgentProject, decodeStrokes, drawingDuration, resolveAgentTarget, startDrawing, streamDrawing, validateStream } from "./agentDrawing.ts";
+import { agentDisplay, canSaveAgentProject, decodeStrokes, drawingDuration, resolveAgentTarget, startDrawing, streamDrawing, validateStream } from "./agentDrawing.ts";
+import { gunzipSync } from "node:zlib";
+import { packAgentSnapshot, readAgentDelta } from "./agentDelta.ts";
 import { pathKey } from "./projectAssets.ts";
 
 test("an explicit agent target beats a pinned tab, which beats focus, never fall back after a mismatch", () => {
@@ -31,6 +33,11 @@ test("ordered ink updates handle changed cel IDs, independent frames, overwrites
   assert.equal(ink.frameIndex("first"), 1);
   assert.equal(ink.length, 3);
   ink.advance(1);
+  const display = agentDisplay({ strokes: ink, kind: "playback" }, before);
+  assert.equal(display.frame(0), 1);
+  assert.equal(display.frameVersion(0), 1);
+  assert.equal(display.celVersion("new"), 0);
+  assert.deepEqual(display.target, { frameIndex: 0, frameId: "first", layerId: "layer", celId: "fork" });
   assert.deepEqual([...ink.preview.celStore.get("fork")], [...green, ...red]);
   assert.deepEqual(ink.tip(1), { cel: "fork", x: 1, y: 0 });
   assert.equal(ink.tip(0), null);
@@ -38,9 +45,73 @@ test("ordered ink updates handle changed cel IDs, independent frames, overwrites
   assert.deepEqual([...ink.preview.celStore.get("new")], [...red, ...blank]);
   assert.equal(ink.tip(1), null);
   ink.advance(3);
+  assert.equal(agentDisplay({ strokes: ink }, before).frameVersion(0), 3);
   assert.deepEqual(ink.preview.celStore, after.celStore);
   assert.deepEqual([...original], [...green, ...green]);
   assert.notEqual(ink.preview.celStore.get("fork"), after.celStore.get("fork"));
+});
+
+test("agent snapshot transport leaves small packets alone and preserves every byte of a large draft", async () => {
+  const small = new TextEncoder().encode("PXP1").buffer;
+  assert.equal(await packAgentSnapshot(small), small);
+  const draft = new Uint8Array(1024 * 1024);
+  draft.set(new Uint8Array(small));
+  draft[draft.length - 1] = 199;
+  const packed = await packAgentSnapshot(draft.buffer);
+  assert.ok(packed.byteLength < draft.length);
+  assert.deepEqual(gunzipSync(new Uint8Array(packed)), Buffer.from(draft));
+});
+
+function packet(updates, bindings = [], rgba = []) {
+  const header = Buffer.from(JSON.stringify({ updates, bindings, tip: null }));
+  const start = Math.ceil((8 + header.length) / 4) * 4;
+  const bytes = new Uint8Array(start + rgba.length);
+  bytes.set(Buffer.from("PXD1"));
+  new DataView(bytes.buffer).setUint32(4, header.length, true);
+  bytes.set(header, 8);
+  bytes.set(rgba, start);
+  return bytes.buffer;
+}
+
+test("stream delta keeps untouched layers and marks every updated frame, including a new linked fork", () => {
+  const blank = () => new Uint8ClampedArray(8);
+  const base = { width: 2, height: 1, layers: [{ id: "l", kind: "raster" }, { id: "b", kind: "raster" }],
+    frames: [{ id: "a", cels: { l: "shared", b: "one" } }, { id: "b", cels: { l: "shared" } }, { id: "c", cels: {} }],
+    celStore: new Map([["shared", blank()], ["one", blank()]]) };
+  const { candidate } = readAgentDelta(base, packet([["one",1,1],["fork",0,2]], [[1,"l","fork"]],
+    [10,20,30,255, 1,2,3,4, 20,30,40,50]));
+  assert.equal(candidate.frames[0], base.frames[0]);
+  assert.equal(candidate.frames[1].cels.l, "fork");
+  assert.equal(base.frames[1].cels.l, "shared");
+  assert.equal(candidate.celStore.get("shared"), base.celStore.get("shared"));
+  assert.deepEqual([...base.celStore.get("one")], [...blank()]);
+  assert.deepEqual([...candidate.celStore.get("one")], [0,0,0,0,10,20,30,255]);
+  const target = { id: "test", revision: 0, activeFrame: 0, activeLayer: 0 };
+  const a = streamDrawing(target, "test", undefined, candidate, 2, { cel: "fork", x: 0, y: 0 }, () => {}, base);
+  const view = agentDisplay(a, base);
+  assert.deepEqual([0,1,2].map(view.frameVersion), [2,2,0]);
+  assert.equal(view.target.frameIndex, 1);
+  assert.equal(view.celVersion("shared"), 0);
+  assert.equal(agentDisplay(a, { ...base, width: 20 }), null);
+  const erase = readAgentDelta(candidate, packet([["one",1,1]], [], [0,0,0,0])).candidate;
+  const b = streamDrawing(target, "test", a, erase, 1, null, () => {});
+  assert.deepEqual([0,1,2].map(agentDisplay(b, base).frameVersion), [3,2,0]);
+  assert.equal(view.frameVersion(0), 2);
+  assert.equal(readAgentDelta(erase, packet([])).candidate, erase);
+});
+
+test("invalid stream deltas cannot mutate the source or introduce unbound pixel stores", () => {
+  const doc = { width: 1, height: 1, layers: [{ id: "l", kind: "raster" }],
+    frames: [{ id: "a", cels: {} }], celStore: new Map() };
+  assert.equal(readAgentDelta(doc, new TextEncoder().encode("PXP1....").buffer), null);
+  const bytes = [0,0,0,255];
+  for (const malformed of [
+    packet([["c",0,1]], [[0,"l","c"]], []), packet([["c",0,1]], [], bytes),
+    packet([["c",1,1]], [[0,"l","c"]], bytes), packet([["c",0,1]], [[1,"l","c"]], bytes),
+    packet([["c",0,1]], [[0,"z","c"]], bytes), packet([], [], bytes),
+  ]) assert.throws(() => readAgentDelta(doc, malformed));
+  assert.equal(doc.celStore.size, 0);
+  assert.deepEqual(doc.frames[0].cels, {});
 });
 
 test("desktop speed, explicit durations and instant opt-out work together", () => {
@@ -83,9 +154,12 @@ test("stream steps expose the new frame immediately and retain no simulated prog
   assert.equal(start.strokes.tip(0), null);
   assert.deepEqual(step.strokes.tip(step.strokes.frameIndex("frame")), tip);
   assert.equal(step.strokes.frameIndex("other"), -1);
+  const skipped = streamDrawing(target, "Demo", step, draft, 1, null, () => {});
+  assert.equal(skipped.info.opCount, 4);
+  assert.deepEqual(skipped.strokes.tip(0), tip);
 });
 
-test("only the matching stream, sequence, frame, layer and revision may advance the draft", () => {
+test("navigation keeps the stream target while identity, revision and sequence are enforced", () => {
   const closed = [];
   const target = { id: "tab", activeFrame: 0, activeLayer: 1, revision: 2 };
   const draft = { frames: [] };
@@ -96,10 +170,13 @@ test("only the matching stream, sequence, frame, layer and revision may advance 
   assert.throws(() => validateStream(stream, id, { ...target, id: "other" }), /CANCELLED/);
   assert.throws(() => validateStream(stream, id, target, 2), /OUT_OF_ORDER/);
   assert.deepEqual(closed, []);
-  for (const field of ["activeLayer", "activeFrame", "revision"]) {
-    assert.throws(() => validateStream(stream, id, { ...target, [field]: 3 }), /REVISION_CONFLICT/);
+  for (const field of ["activeLayer", "activeFrame"]) {
+    assert.equal(validateStream(stream, id, { ...target, [field]: 3 }, 1), stream);
   }
-  assert.deepEqual(closed, ["interrupt", "interrupt", "interrupt"]);
+  assert.deepEqual(stream.target, { id: "tab", activeFrame: 0, activeLayer: 1, revision: 2 });
+  assert.deepEqual(closed, []);
+  assert.throws(() => validateStream(stream, id, { ...target, revision: 3 }), /REVISION_CONFLICT/);
+  assert.deepEqual(closed, ["interrupt"]);
 });
 
 test("only an explicitly finished stream on a clean versioned project may write the source", () => {

@@ -1,5 +1,7 @@
 import { compositeFrame, prepareStrokeComposite, prepareStrokeData } from "./compositor";
 import type { StrokePreparation } from "./compositor";
+import { isLayerEffectivelyVisible } from "./layers/tree";
+import { onWorkerMessageError } from "./workerEvents";
 import type { LayerId, PixelDocument, Pixels } from "./types";
 
 export const FRAME_CACHE_BYTES = 32 * 1024 * 1024;
@@ -72,6 +74,7 @@ export function createFrameCache(source: FrameSource, storage: number | ReturnTy
   const options = { variantId: variant, forExport: true };
   const keys = new Map<number, { exact: string; background?: string }>();
   const target = doc.layers.findIndex(l => l.id === layer);
+  const visible = doc.layers.map((_, index) => isLayerEffectivelyVisible(doc.layers, index));
   const context = [doc.width, doc.height, layer, variant, identity(doc.layers), identity(doc.palette),
     identity(doc.paletteVariants), identity(doc.tilesets), identity(doc.tilePixelStore)];
   function key(frame: number) {
@@ -79,10 +82,12 @@ export function createFrameCache(source: FrameSource, storage: number | ReturnTy
     if (value) return value;
     const cels = doc.frames[frame].cels;
     const ids = doc.layers.map(l => Object.hasOwn(cels, l.id) ? cels[l.id] : null);
-    const sources = ids.map((id, i) => id === null ? null : [id,
-      identity(doc.layers[i].kind === "tilemap" ? doc.tilemapStore?.get(id) : doc.celStore.get(id))]);
-    const exact = JSON.stringify([context, sources]);
     const id = ids[target];
+    // The stroke plan also depends on the target and all of its aliases,
+    // including hidden ones. Other invisible inputs cannot affect this composite.
+    const sources = ids.map((cel, i) => cel === null || (!visible[i] && cel !== id) ? null : [cel,
+      identity(doc.layers[i].kind === "tilemap" ? doc.tilemapStore?.get(cel) : doc.celStore.get(cel))]);
+    const exact = JSON.stringify([context, sources]);
     const linked = id != null && ids.some((other, i) => i !== target && other === id);
     sources[target] = null;
     value = { exact, background: linked ? undefined : JSON.stringify([context, sources]) };
@@ -171,7 +176,7 @@ export function createFrameCache(source: FrameSource, storage: number | ReturnTy
           dispatch();
         };
         instance.onerror = event => { event.preventDefault(); failed(); };
-        instance.onmessageerror = failed;
+        onWorkerMessageError(instance, failed);
       }
       busy = true;
       worker.postMessage({ frame, source: initial ? source : undefined } satisfies FrameRequest);

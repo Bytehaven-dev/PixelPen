@@ -1,4 +1,5 @@
 export const MAX_SIDE = 1024;
+export const MAX_EDITABLE_MAP_SIDE = 4096;
 export const MAX_TILEMAP_SIDE = 256;
 export const MAX_LAYERS = 64;
 export const MAX_FRAMES = 512;
@@ -117,6 +118,8 @@ export type GameMetadata = {
   sockets: Socket[];
   framePivots?: Record<number, Pivot>;
   socketAttachments?: SocketAttachment[];
+  animationPlays?: number;
+  tagPlays?: Record<string, number>;
 };
 
 export type AutoTileMode = "none" | "blob16" | "blob47";
@@ -186,7 +189,10 @@ export type PackingOptions = {
   layerSplit: LayerSplit;
   scale: number;
 };
-export type EngineOptions = { ppu?: number; resPrefix?: string };
+export type EngineOptions = {
+  ppu?: number; resPrefix?: string; allowMapApproximation?: boolean;
+  omitMapEffects?: boolean; allowSingleCycle?: boolean;
+};
 export type ExportProfile = {
   id: string;
   name: string;

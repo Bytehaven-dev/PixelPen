@@ -81,7 +81,7 @@ pub fn sprite_metadata(export: &SheetExport<'_>) -> Result<Vec<u8>, String> {
         "emissionImage": export.emission_image(), "specularImage": export.specular_image(),
         "coordinateSpace": "sourcePixelsTopLeft", "fps": export.manifest.fps,
         "pivot": {"x": x, "y": y}, "slice9": slice_borders(export.slice9()?),
-        "animations": export.clips, "frames": export.top_left_frames(),
+        "animations": export.engine_clips(), "frames": export.top_left_frames(),
     }))
 }
 

@@ -1,14 +1,36 @@
 import { compositeFrame } from "../compositor";
 import { checkPixels } from "../drawing/pixels";
-import { isLayerEffectivelyLocked, layerAncestors } from "../layers/tree";
+import { isLayerProtected, layerAncestors } from "../layers/tree";
 import { getSocketAtFrame, setSocketKeyframe } from "../metadata/index";
-import { writeRasterCels } from "../timeline/ops";
+import { applyPositionPlan, planLayerShift } from "../timeline/ops";
 import type { LayerId, PixelDocument, Pixels, Point, Socket } from "../types";
-import { rasterCelPixels, translateRaster } from "./raster";
+import { rasterCelPixels } from "./raster";
 import type { FrameRange } from "./raster";
 
 export type MotionNode = Point & { frameIndex: number };
 export type MotionTarget = { kind: "socket" | "layer"; id: string };
+export type MotionTracking = { target: MotionTarget | null; radius: number; visible: boolean };
+
+/** Removing a target stops tracking instead of redirecting the next drag.
+ * Drop its id even while hidden so a later layer with a recycled id is unrelated. */
+export function validateMotionTracking(doc: PixelDocument, tracking: MotionTracking): MotionTracking {
+  const { target } = tracking;
+  if (!target) return tracking;
+  const exists = target.kind === "socket"
+    ? doc.metadata.sockets.some(socket => socket.id === target.id)
+    : doc.layers.some(layer => layer.id === target.id && layer.kind !== "reference");
+  return exists ? tracking : { ...tracking, visible: false, target: null };
+}
+
+export function toggleMotionTracking(doc: PixelDocument, tracking: MotionTracking, annotationId: string | null): MotionTracking {
+  const current = validateMotionTracking(doc, tracking);
+  if (current.target) return { ...current, visible: !current.visible };
+  const socket = doc.metadata.sockets.find(({ id }) => id === annotationId) ?? doc.metadata.sockets[0];
+  if (socket) return { ...current, visible: true, target: { kind: "socket", id: socket.id } };
+  const layer = doc.layers[doc.activeLayer];
+  if (!layer || layer.kind === "reference") return current;
+  return { ...current, visible: true, target: { kind: "layer", id: layer.id } };
+}
 
 /** Every nontransparent pixel has one vote. Coordinates use the center of that pixel. */
 export function getPixelCentroid(pixels: Pixels, width: number, height: number): Point | null {
@@ -59,15 +81,45 @@ function layerPixels(doc: PixelDocument, id: LayerId): (frameIndex: number) => P
 export function getMotionPath(
   doc: PixelDocument, target: MotionTarget, frameIndex: number, radius = 4, range?: FrameRange,
 ): MotionNode[] {
+  return createMotionPathReader(doc, target)(frameIndex, radius, range);
+}
+
+/** Keep only centroids in the last window, including null for empty frames.
+ * A document revision or a different target gets its own reader. */
+export function createMotionPathReader(doc: PixelDocument, target: MotionTarget) {
   if (target.kind === "socket") {
     const socket = doc.metadata.sockets.find(({ id }) => id === target.id);
-    return socket ? getSocketMotionPath(socket, doc.frames.length, frameIndex, radius, range) : [];
+    return (frameIndex: number, radius = 4, range?: FrameRange) =>
+      socket ? getSocketMotionPath(socket, doc.frames.length, frameIndex, radius, range) : [];
   }
   const read = layerPixels(doc, target.id);
-  return samplePath(doc.frames.length, frameIndex, radius, range, (index) => {
-    const pixels = read(index);
-    return pixels && getPixelCentroid(pixels, doc.width, doc.height);
-  });
+  let previous = new Map<number, Point | null>();
+  return (frameIndex: number, radius = 4, range?: FrameRange) => {
+    const next = new Map<number, Point | null>();
+    const nodes = samplePath(doc.frames.length, frameIndex, radius, range, (index) => {
+      let point = previous.get(index);
+      if (point === undefined) {
+        const pixels = read(index);
+        point = pixels && getPixelCentroid(pixels, doc.width, doc.height);
+      }
+      next.set(index, point);
+      return point;
+    });
+    previous = next;
+    return nodes;
+  };
+}
+
+export function planMotionMove(doc: PixelDocument, target: MotionTarget, node: MotionNode, includeHidden = false) {
+  const { frameIndex, x, y } = node;
+  if (target.kind !== "layer" || !doc.frames[frameIndex] || !Number.isFinite(x) || !Number.isFinite(y)) return;
+  const layers = doc.layers.filter((_, index) => layerAncestors(doc.layers, index).some(({ id }) => id === target.id));
+  if (layers.some(({ kind }) => kind === "tilemap" || kind === "reference")) return;
+  const raster = layers.filter(({ kind }) => kind === "raster");
+  if (!raster.length || raster.some(layer => isLayerProtected(doc.layers, doc.layers.indexOf(layer)))) return;
+  const origin = getMotionPath(doc, target, frameIndex, 0)[0];
+  if (!origin) return;
+  return planLayerShift(doc, raster, frameIndex, Math.round(x - origin.x), Math.round(y - origin.y), includeHidden);
 }
 
 export function moveMotionNode(doc: PixelDocument, target: MotionTarget, node: MotionNode): PixelDocument {
@@ -79,16 +131,6 @@ export function moveMotionNode(doc: PixelDocument, target: MotionTarget, node: M
     if (!pose || (pose.x === x && pose.y === y)) return doc;
     return { ...doc, metadata: setSocketKeyframe(doc.metadata, target.id, frameIndex, { x, y, angle: pose.angle }) };
   }
-  const layers = doc.layers.filter((_, index) => layerAncestors(doc.layers, index).some(({ id }) => id === target.id));
-  if (layers.some(({ kind }) => kind === "tilemap" || kind === "reference")) return doc;
-  const raster = layers.filter(({ kind }) => kind === "raster");
-  if (!raster.length || raster.some((layer) => isLayerEffectivelyLocked(doc.layers, doc.layers.indexOf(layer)))) return doc;
-  const origin = getMotionPath(doc, target, frameIndex, 0)[0];
-  if (!origin) return doc;
-  const offset = { x: Math.round(x - origin.x), y: Math.round(y - origin.y) };
-  if (!offset.x && !offset.y) return doc;
-  return writeRasterCels(doc, raster.flatMap(({ id: layerId }) => {
-    const pixels = rasterCelPixels(doc, layerId, frameIndex);
-    return pixels ? [{ layerId, frameIndex, pixels: translateRaster(pixels, doc.width, doc.height, offset) }] : [];
-  }));
+  const plan = planMotionMove(doc, target, node);
+  return plan ? applyPositionPlan(doc, plan) : doc;
 }

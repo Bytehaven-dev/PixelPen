@@ -140,6 +140,7 @@ struct Import {
     ancestors: Vec<usize>,
     backgrounds: Vec<bool>,
     tags: Vec<AnimationTag>,
+    tag_plays: BTreeMap<String, u16>,
     slices: Vec<Slice>,
     cels: BTreeMap<CelKey, Cel>,
     durations: Vec<u32>,
@@ -162,6 +163,7 @@ pub fn decode(bytes: &[u8], name: String) -> FileResult<Project> {
         ancestors: Vec::new(),
         backgrounds: Vec::new(),
         tags: Vec::new(),
+        tag_plays: BTreeMap::new(),
         slices: Vec::new(),
         cels: BTreeMap::new(),
         durations: Vec::new(),
@@ -425,6 +427,9 @@ impl Import {
             if from > to || to >= self.header.frame_count {
                 return Err("Aseprite 标签包含无效的帧区间。".into());
             }
+            if repeat > 1 {
+                self.tag_plays.insert(tag.id.clone(), repeat);
+            }
             self.tags.push(tag);
         }
         Ok(())
@@ -438,6 +443,7 @@ impl Import {
             std::mem::take(&mut self.layers),
         );
         project.manifest.tags = std::mem::take(&mut self.tags);
+        project.manifest.metadata.tag_plays = std::mem::take(&mut self.tag_plays);
         project.manifest.frames = self
             .durations
             .iter()
@@ -705,6 +711,7 @@ fn import_slices(project: &mut Project, slices: &[Slice]) {
                 .get(i + 1)
                 .map_or(manifest.frames.len(), |key| key.frame);
             let mut props = BTreeMap::from([("asepriteSlice".into(), json!(true))]);
+            props.insert("asepriteSliceId".into(), json!(format!("ase-slice-{index}")));
             if let Some(center) = key.center {
                 props.insert("center".into(), json!(center));
                 let (x, y) = (key.rect.x + center.x, key.rect.y + center.y);

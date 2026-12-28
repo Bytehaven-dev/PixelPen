@@ -554,12 +554,15 @@ function renderBounds(
         break;
       }
     }
+    // A zero-strength effect can return the original Cel. The prefetch worker
+    // transfers static sources, so it must never include that shared buffer.
+    const celBuffer = layer.kind === "raster" ? view.pixels.buffer : undefined;
     if (hasLiveFx(layer)) {
       const image = { width: bounds.w, height: bounds.h, pixels: compactView(view, rowBytes, bounds.h) };
       view = packed(applyLayerLiveFx(image, layer.liveFx!).pixels);
     }
     if (stroke?.capture && withinStroke && !stroke.plan.affected.has(layer.id)
-      && (layer.kind !== "raster" || hasLiveFx(layer)) && stroke.plan.cacheBytes >= output.length) {
+      && view.pixels.buffer !== celBuffer && stroke.plan.cacheBytes >= output.length) {
       stroke.plan.staticSources.set(layer.id, view.swap ? compactView(view, rowBytes, bounds.h) : view.pixels);
       stroke.plan.cacheBytes -= output.length;
     }
@@ -899,7 +902,8 @@ export function compositeFrame(
 }
 
 /** Reuse immutable layer structure and effect padding across tiles of a single frame. */
-export function frameViewportReader(doc: PixelDocument, frameIndex: number, options: CompositeFrameOptions) {
+export function frameViewportReader(doc: PixelDocument, frameIndex: number, options: CompositeFrameOptions,
+  maxReadPixels = Infinity) {
   const canvas = canvasBounds(doc);
   const children = groupLayersByParent(doc.layers);
   const halo = liveFxHalo(children);
@@ -907,6 +911,7 @@ export function frameViewportReader(doc: PixelDocument, frameIndex: number, opti
     const rect = clippedRect(canvas, viewport);
     if (rect.w === 0 || rect.h === 0) return new Uint8ClampedArray();
     const read = padBounds(rect, canvas, halo);
+    if (read.w * read.h > maxReadPixels) throw new RangeError("实时特效范围超出分块预览上限。");
     const pixels = renderBounds(doc, frameIndex, options, read, children);
     if (read.w === rect.w && read.h === rect.h) return pixels;
     const output = new Uint8ClampedArray(rect.w * rect.h * 4);

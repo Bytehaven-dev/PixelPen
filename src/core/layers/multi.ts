@@ -1,6 +1,7 @@
 import type { Layer, LayerId, PixelDocument } from "../types";
+import { getLocale, t } from "../i18n";
 import { addGroup, duplicateLayer, removeFrameCels, reorderLayer, updateLayer } from "./edit";
-import { groupLayersByParent, layerAncestors } from "./tree";
+import { groupLayersByParent, layerAncestors, layerDeletionPlan } from "./tree";
 
 export type LayerSelection = { ids: LayerId[]; anchor: LayerId };
 export type LayerAction = "group" | "ungroup" | "duplicate" | "delete" | "visible" | "locked";
@@ -37,14 +38,14 @@ export function layerRoots(layers: Layer[], ids: readonly LayerId[]) {
 
 function group(doc: PixelDocument, roots: Layer[], name: string) {
   const parentId = roots[0].parentId;
-  if (roots.some((node) => node.parentId !== parentId)) throw new RangeError("请选择同一层级、同一父组下的图层进行编组。");
+  if (roots.some((node) => node.parentId !== parentId)) throw new RangeError(t("layer.groupSiblings"));
   if (doc.layers.find((node) => node.id === parentId)?.groupMode === "slot" || roots.some((node) => node.groupMode === "slot")) {
-    throw new RangeError("请先将装备槽转为普通组。");
+    throw new RangeError(t("layer.normalGroup"));
   }
   const siblings = doc.layers.filter((node) => node.parentId === parentId);
   for (let i = 0; i < siblings.length; i++) {
     if (siblings[i].clippingMask && roots.includes(siblings[i]) !== roots.includes(siblings[i - 1])) {
-      throw new RangeError("请一起选中剪贴蒙版和基底图层。");
+      throw new RangeError(t("layer.includeBase"));
     }
   }
   let next = addGroup(doc, name, { parentId, index: siblings.indexOf(roots.at(-1)!) + 1 });
@@ -59,13 +60,13 @@ function ungroup(doc: PixelDocument, roots: Layer[]) {
   for (const root of roots) {
     const folder = layers.find((node) => node.id === root.id)!;
     const siblings = layers.filter((node) => node.parentId === folder.parentId);
-    if (folder.kind !== "group") throw new RangeError("请选择图层组。");
+    if (folder.kind !== "group") throw new RangeError(t("layer.chooseGroup"));
     if (folder.groupMode === "slot" || layers.find((node) => node.id === folder.parentId)?.groupMode === "slot") {
-      throw new RangeError("请先将装备槽转为普通组。");
+      throw new RangeError(t("layer.normalGroup"));
     }
     if (folder.clippingMask || siblings[siblings.indexOf(folder) + 1]?.clippingMask || folder.liveFx?.length
       || folder.opacity !== 100 || folder.blendMode !== "normal") {
-      throw new RangeError("请先还原图层组的剪贴、混合模式、不透明度和特效，再解组。");
+      throw new RangeError(t("layer.resetGroup"));
     }
     const children = layers.filter((node) => node.parentId === folder.id);
     ids.push(...children.map((node) => node.id));
@@ -73,12 +74,12 @@ function ungroup(doc: PixelDocument, roots: Layer[]) {
       : children.map((child) => ({ ...child, parentId: folder.parentId,
         visible: folder.visible && child.visible, locked: folder.locked || child.locked })));
   }
-  if (!layers.length) throw new RangeError("至少保留一个图层。");
+  if (!layers.length) throw new RangeError(t("layer.keepOne"));
   const activeLayer = ids.length ? layers.findIndex((node) => node.id === ids.at(-1)) : Math.min(doc.activeLayer, layers.length - 1);
   return { doc: { ...doc, layers, activeLayer }, ids: ids.length ? ids : [layers[activeLayer].id] };
 }
 
-export function applyLayerAction(doc: PixelDocument, ids: LayerId[], action: LayerAction, name = "图层组") {
+export function applyLayerAction(doc: PixelDocument, ids: LayerId[], action: LayerAction, name = "图层组", discardHidden = false) {
   const roots = layerRoots(doc.layers, ids);
   if (!roots.length) return { doc, ids };
   switch (action) {
@@ -98,9 +99,12 @@ export function applyLayerAction(doc: PixelDocument, ids: LayerId[], action: Lay
       return { doc: next, ids: copies };
     }
     case "delete": {
-      const removed = new Set(doc.layers.filter((_, i) => layerAncestors(doc.layers, i).some((p) => ids.includes(p.id))).map((node) => node.id));
+      const { removed, allowed, locked, hiddenCount } = layerDeletionPlan(doc.layers, ids);
+      const en = getLocale() === "en-US";
+      if (locked) throw new RangeError(en ? "Unlock the affected layers, groups and alpha before deleting." : "请先解除相关图层、图层组及透明度锁定再删除。");
+      if (!allowed) throw new RangeError(en ? "Check the selection and keep at least one layer." : "请检查所选图层，至少保留一个图层。");
+      if (hiddenCount && !discardHidden) throw new RangeError(en ? "Confirm deletion of hidden layers first." : "请先确认是否删除隐藏图层。");
       const layers = doc.layers.filter((node) => !removed.has(node.id));
-      if (!layers.length) throw new RangeError("至少保留一个图层。");
       const activeLayer = Math.min(doc.activeLayer, layers.length - 1);
       return { doc: { ...doc, layers, activeLayer, ...removeFrameCels(doc, removed) }, ids: [layers[activeLayer].id] };
     }

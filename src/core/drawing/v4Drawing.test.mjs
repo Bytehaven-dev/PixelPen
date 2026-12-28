@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { createSelectionMask } from "../selection/mask.ts";
 import { drawBezier, rasterizeBezier } from "./bezier.ts";
 import { createBrushMask, stampBrush } from "./brushes.ts";
-import { captureCustomBrush, sampleCustomBrushStroke, stampCustomBrush } from "./customBrush.ts";
+import { captureCustomBrush, createCustomBrushStroke, sampleCustomBrushStroke, stampCustomBrush } from "./customBrush.ts";
+import { changedBounds } from "./pixels.ts";
 import { applyGradient } from "./gradient.ts";
 import { isoGridLines, isoToPixel, pickIsoCell, pixelToIso, snapIsoLineEndpoint } from "./isoGrid.ts";
 import { pixelFonts } from "./pixelFonts.ts";
@@ -16,6 +17,28 @@ import { alphaGrid, blue, green, image, point, rect, red, rgba, transparent, whi
 const blank = (w, h) => new Uint8ClampedArray(w * h * 4);
 const filled = (pixels) => pixels.filter((value, index) => index % 4 === 3 && value > 0).length;
 const colorSet = (pixels) => new Set(Array.from({ length: pixels.length / 4 }, (_, i) => rgba(pixels, i).join()));
+
+test("incremental stamps match a fresh replay at every prefix across corners and randomized transforms", () => {
+  const brush = { w: 3, h: 2, pixels: image(["r.b", ".gw"]) };
+  const path = [point(2, 1), point(3, 1), point(3, 1), point(6, 4), point(0, 3), point(-3, 7), point(2, 1)];
+  const selection = createSelectionMask(rect(0, 0, 8, 8), Uint8Array.from({length:64}, (_, i) => i % 5));
+  for (const spacing of [1, 3, { percent: 55 }]) {
+    const options = { seed: 904, spacing, randomFlipX: true, randomFlipY: true, randomRotate: true,
+      wrapX: true, selection, symmetry: { mode: "both" } };
+    const append = createCustomBrushStroke(8, 8, brush, options);
+    const source = blank(8, 8);
+    let last = source;
+    for (const [i, p] of path.entries()) {
+      const before = last.slice();
+      const result = append(last, [p]);
+      assert.deepEqual(result.pixels, stampCustomBrush(source, 8, 8, path.slice(0, i + 1), brush, options).pixels);
+      assert.deepEqual(result.dirty, changedBounds(before, result.pixels, 8, 8));
+      assert.deepEqual(last, before);
+      last = result.pixels;
+    }
+    assert.ok(filled(last) > 0);
+  }
+});
 
 test("linear and radial gradients output only whole palette swatches across all Bayer sizes", () => {
   const colors = [red, green, blue];

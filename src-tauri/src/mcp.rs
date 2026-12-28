@@ -7,16 +7,15 @@ use serde_json::{json, Value};
 use crate::agent_ops::{self, AgentOp, CreateProjectSpec, ImageImportMode};
 use crate::agent_preview::{self, PreviewOptions};
 use crate::exporters::bmfont::{export_bmfont, BmfontExportOptions};
-use crate::exporters::ExportOptions;
 use crate::lint::{self, Rules};
 use crate::{art_guide, live_bridge};
 use crate::macro_runner;
-use crate::project_io::{open_project, write_project, FileResult};
+use crate::project_io::{open_project, FileResult, ProjectTarget};
 use crate::schema::{
     EngineOptions, ExportProfile, ExportTarget, LayerSplit, MacroDef, PackingLayout, PackingOptions,
 };
 use crate::style_pipeline::{self, StylePipelineOptions};
-use crate::sync::{run_profile, run_profiles, sync_workspace};
+use crate::sync::{output_guard::SourceFile, run_mcp_profiles, sync_workspace};
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -127,18 +126,17 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "instructions": concat!(
-                    "For drawing or refinement, follow the user's style and scope. Use pixelpen_art_guide ",
-                    "for art direction. Default to at most 32 visible colors per composite frame unless the brief or palette dictates otherwise. ",
-                    "Share ramps. Keep useful outlines and overlap lines without boxing in each part. ",
-                    "For characters read character, style and light. Match the reference proportions (2, 3, 3.5 or more heads tall). ",
-                    "Distinguish rendering style from costume. Fit Japanese or Chinese briefs to their references. ",
-                    "Design cape, hem and footwear before shading. Separate shoulder and waist drape. Size shoes to the feet. ",
-                    "Align pose, pivot and support. Trace shoulder-elbow-wrist and hip-knee-ankle. ",
-                    "Check head, eyes and layered hair. Convey mood through pose first, adding facial cues when readable and needed. ",
-                    "For props use materials. Block in symmetric construction where appropriate, then shade each side under the same light. ",
+                    "Follow the requested style, palette and scope. Choose relevant pixelpen_art_guide topics as needed. ",
+                    "For critique only, inspect existing art without starting a drawing or changing the project. ",
+                    "Match comparable assets at display size. Preserve intentional features and protect unrelated areas, layers and frames. ",
+                    "Default to at most 32 visible colors per composite frame unless the brief or palette dictates otherwise. ",
+                    "Share ramps and keep useful outlines and overlap lines. For figures check same-view pose, proportions, pivot, support, ",
+                    "shoulder-elbow-wrist and hip-knee-ankle. Read gestures from palm orientation and contact. Project foot placement ",
+                    "from the ground plane and check which faces of gear are visible as it turns. ",
+                    "For props check symmetry of paired parts and light each side separately. ",
                     "For open or unsaved art check pixelpen_live_status and pixelpen_live_inspect. Respect readOnly. ",
                     "Pin the requested tabId, else session.agentTabId, else the original active tab. Never change focus. ",
-                    "Start pixelpen_live_stream immediately with tabId and expectedRevision. Append strokes as generated, ",
+                    "When asked to draw or refine, start pixelpen_live_stream immediately with tabId and expectedRevision. Append strokes as generated, ",
                     "never replay a precomputed drawing. Inspect drafts via pixelpen_live_preview with tabId and streamId, ",
                     "using view silhouette for pose, grayscale for values and color at scale 1 before finish. ",
                     "Check actual draft colors with pixelpen_live_inspect(tabId, streamId, deep=true) via project.frameDiagnostics[].uniqueColors. ",
@@ -172,7 +170,7 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
                 {
                     "uri": "pixelpen://guide",
                     "name": "PixelPen Pixel Art Workshop",
-                    "description": "Pixel art direction. For detailed guidance use pixelpen_art_guide with topic character, style, light or materials.",
+                    "description": "Pixel art overview with offline links and topic keys for pixelpen_art_guide.",
                     "mimeType": "text/markdown"
                 }
             ]
@@ -287,6 +285,7 @@ fn handle_create_project(args: Value) -> FileResult<Value> {
         spec: CreateProjectSpec,
     }
     let parsed: Args = serde_json::from_value(args)?;
+    let target = ProjectTarget::capture(&parsed.output_path)?;
     let project = agent_ops::create_project(parsed.spec)?;
     if let Some(dir) = parsed
         .output_path
@@ -295,7 +294,7 @@ fn handle_create_project(args: Value) -> FileResult<Value> {
     {
         std::fs::create_dir_all(dir)?;
     }
-    write_project(&parsed.output_path, &project)?;
+    target.write(&project)?;
     Ok(tool_ok_json(&json!({
         "ok": true,
         "outputPath": parsed.output_path,
@@ -328,8 +327,10 @@ fn handle_import_asset(args: Value) -> FileResult<Value> {
     let parsed: Args = serde_json::from_value(args)?;
     let cell_size = match (parsed.cell_w, parsed.cell_h) {
         (Some(w), Some(h)) => Some((w, h)),
-        _ => None,
+        (None, None) => None,
+        _ => return Err("请同时提供格宽和格高。 / Provide both cellW and cellH together.".into()),
     };
+    let target = ProjectTarget::capture(&parsed.output_path)?;
     let project = agent_ops::import_image_project(&parsed.input_path, parsed.mode, cell_size)?;
     if let Some(dir) = parsed
         .output_path
@@ -338,7 +339,7 @@ fn handle_import_asset(args: Value) -> FileResult<Value> {
     {
         std::fs::create_dir_all(dir)?;
     }
-    write_project(&parsed.output_path, &project)?;
+    target.write(&project)?;
     Ok(tool_ok_json(&json!({
         "ok": true,
         "inputPath": parsed.input_path,
@@ -369,7 +370,7 @@ fn handle_inspect(args: Value) -> FileResult<Value> {
 
 fn handle_apply_ops(args: Value) -> FileResult<Value> {
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Args {
         path: PathBuf,
         ops: Vec<AgentOp>,
@@ -379,14 +380,18 @@ fn handle_apply_ops(args: Value) -> FileResult<Value> {
         dry_run: bool,
     }
     let parsed: Args = serde_json::from_value(args)?;
+    if parsed.ops.is_empty() {
+        return Err("ops 数组不能为空。".into());
+    }
+    let dst = parsed.output_path.as_deref().unwrap_or(&parsed.path);
+    let target = (!parsed.dry_run).then(|| ProjectTarget::capture(dst)).transpose()?;
     let mut project = open_project(&parsed.path)?;
     let report = agent_ops::apply_ops(&mut project, &parsed.ops, parsed.dry_run)?;
-    let dst = parsed.output_path.unwrap_or(parsed.path);
-    if !parsed.dry_run {
+    if let Some(target) = target {
         if let Some(dir) = dst.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        write_project(&dst, &project)?;
+        target.write(&project)?;
     }
     Ok(tool_ok_json(&json!({
         "ok": true,
@@ -414,10 +419,16 @@ fn handle_render_preview(args: Value) -> FileResult<Value> {
         if !out_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
             return Err("outputPath must end in .png".into());
         }
+        let source = SourceFile::open(&parsed.path)?;
+        source.check_output(out_path)?;
         if let Some(dir) = out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(out_path, &rendered.png_bytes)?;
+        crate::project_io::atomic_write(out_path, |file| {
+            file.write_all(&rendered.png_bytes)?;
+            source.check_output(out_path)?;
+            Ok(())
+        })?;
     }
     let summary = json!({
         "ok": true,
@@ -487,10 +498,7 @@ fn handle_run_macro(args: Value) -> FileResult<Value> {
     let parsed: Args = serde_json::from_value(args)?;
     let mut entries = Vec::new();
     let mut all_ok = true;
-    for file_path in lint::project_paths(&parsed.path)? {
-        let res = open_project(&file_path).and_then(|mut project| {
-            macro_runner::execute(&mut project, &parsed.definition, Some(&file_path), true)
-        });
+    for (file_path, res) in macro_runner::execute_path(&parsed.path, &parsed.definition)? {
         match res {
             Ok(exports) => {
                 let ok = exports.iter().all(|e| e.success);
@@ -503,7 +511,9 @@ fn handle_run_macro(args: Value) -> FileResult<Value> {
             }
         }
     }
-    Ok(tool_ok_json(&json!({ "ok": all_ok, "entries": entries })))
+    let mut response = tool_ok_json(&json!({ "ok": all_ok, "entries": entries }));
+    response["isError"] = json!(!all_ok);
+    Ok(response)
 }
 
 fn handle_export(args: Value) -> FileResult<Value> {
@@ -540,14 +550,8 @@ fn handle_export(args: Value) -> FileResult<Value> {
     }
     let parsed: Args = serde_json::from_value(args)?;
     let project = open_project(&parsed.path)?;
-    let options = ExportOptions::default();
     let results = if parsed.all_profiles {
-        run_profiles(
-            &project,
-            &project.manifest.export_profiles,
-            Some(&parsed.path),
-            &options,
-        )
+        run_mcp_profiles(&project, &project.manifest.export_profiles, &parsed.path)?
     } else if let Some(name) = parsed.profile {
         let profile = project
             .manifest
@@ -555,7 +559,7 @@ fn handle_export(args: Value) -> FileResult<Value> {
             .iter()
             .find(|p| p.id == name || p.name == name)
             .ok_or_else(|| format!("找不到名为 {name:?} 的导出预设。"))?;
-        vec![run_profile(&project, profile, Some(&parsed.path), &options)]
+        run_mcp_profiles(&project, std::slice::from_ref(profile), &parsed.path)?
     } else if let (Some(target), Some(output_dir)) = (parsed.target, parsed.output_dir) {
         let mut packing = PackingOptions {
             layout: parsed.layout.unwrap_or(PackingLayout::Packed),
@@ -593,12 +597,14 @@ fn handle_export(args: Value) -> FileResult<Value> {
             engine_options: EngineOptions::default(),
             auto_sync_on_save: false,
         };
-        vec![run_profile(&project, &temp, Some(&parsed.path), &options)]
+        run_mcp_profiles(&project, &[temp], &parsed.path)?
     } else {
         return Err("请提供 allProfiles=true、profile 名称，或 target + outputDir。".into());
     };
     let ok = results.iter().all(|r| r.success);
-    Ok(tool_ok_json(&json!({ "ok": ok, "results": results })))
+    let mut response = tool_ok_json(&json!({ "ok": ok, "results": results }));
+    response["isError"] = json!(!ok);
+    Ok(response)
 }
 
 fn handle_export_bmfont(args: Value) -> FileResult<Value> {
@@ -612,14 +618,25 @@ fn handle_export_bmfont(args: Value) -> FileResult<Value> {
     }
     let parsed: Args = serde_json::from_value(args)?;
     let project = open_project(&parsed.path)?;
+    let source = SourceFile::open(&parsed.path)?;
+    let (_, png, fnt) = crate::exporters::bmfont::font_names(&parsed.options.font_name);
+    for name in [png, fnt] {
+        source.check_output(&parsed.output_dir.join(name))?;
+    }
     let res = export_bmfont(&project, &parsed.output_dir, &parsed.options)?;
     Ok(tool_ok_json(&serde_json::to_value(res)?))
 }
 
 fn handle_unify_assets(args: Value) -> FileResult<Value> {
-    let options: StylePipelineOptions = serde_json::from_value(args)?;
+    let color_omitted = args.get("outlineColor").is_none();
+    let mut options: StylePipelineOptions = serde_json::from_value(args)?;
+    if color_omitted && options.outline_mode == crate::schema::OutlineMode::SelOut {
+        options.outline_color = Some(style_pipeline::SEL_OUT_COLOR.to_owned());
+    }
     let report = style_pipeline::run_pipeline(&options)?;
-    Ok(tool_ok_json(&serde_json::to_value(report)?))
+    let mut response = tool_ok_json(&serde_json::to_value(&report)?);
+    response["isError"] = json!(report.failed > 0);
+    Ok(response)
 }
 
 fn handle_batch_sync(args: Value) -> FileResult<Value> {
@@ -634,10 +651,28 @@ fn handle_batch_sync(args: Value) -> FileResult<Value> {
     }
     let parsed: Args = serde_json::from_value(args)?;
     let report = sync_workspace(Path::new(&parsed.root), parsed.changed_only, parsed.all_profiles)?;
-    Ok(tool_ok_json(&serde_json::to_value(report)?))
+    let any_failed = report
+        .entries
+        .iter()
+        .any(|entry| entry.status == crate::schema::BatchSyncStatus::Failed);
+    let mut response = tool_ok_json(&serde_json::to_value(report)?);
+    response["isError"] = json!(any_failed);
+    Ok(response)
 }
 
 fn tool_definitions() -> Value {
+    let unsigned = json!({ "type":"integer", "minimum":0, "maximum":u32::MAX });
+    let macro_step = json!({ "type":"object", "oneOf":[
+        { "required":["kind","mode","connectivity","inner","thickness","color"], "properties":{
+            "kind":{"const":"outline"}, "mode":{"enum":["solid","selOut"]},
+            "connectivity":{"enum":[4,8]}, "inner":{"type":"boolean"}, "thickness":{"enum":[1,2]},
+            "color":{"type":"string","pattern":"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"}
+        }},
+        { "required":["kind","maxIslandSize"], "properties":{"kind":{"const":"cleanup"},"maxIslandSize":unsigned} },
+        { "required":["kind","margin"], "properties":{"kind":{"const":"autoTrim"},"margin":unsigned} },
+        { "required":["kind","bevel"], "properties":{"kind":{"const":"generateNormals"},"bevel":{"type":"integer","minimum":1,"maximum":16}} },
+        { "required":["kind"], "properties":{"kind":{"const":"syncAllProfiles"}} }
+    ]});
     let region = json!({
         "type":"object", "additionalProperties":false, "required":["x","y","w","h"],
         "description":"Exact region of up to 4096 pixels. Specify a raster layer ID for raw RGBA, otherwise composite. Returns drawGrid-compatible rows and legend.",
@@ -683,7 +718,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "pixelpen_art_guide",
-            "description": "Read PixelPen art direction for drawing, critique or targeted refinement. Use character for proportions, expression, hair and joints. Use style for Japanese and Chinese pixel art directions, cape and hem silhouettes and shoe scale. Use light for the default 32-color budget, shadows and selective outlines, materials for prop symmetry and shading. Works offline without a document.",
+            "description": "Read art guidance offline without a canvas. Choose overview for critique and scope, character for pose, gestures, stance, proportions and expression, style for matching references, costume and footwear, light for color budgets, shading and pixel edges, motion for timing, contacts and turns, materials for props and icons, nature for water and effects, projection for perspective, foot placement and grids, or scenes for tiles, composition and UI.",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
             "inputSchema": { "type":"object", "additionalProperties": false, "properties": {
                 "topic": { "type":"string", "default":"overview",
@@ -706,7 +741,7 @@ fn tool_definitions() -> Value {
                     "name": { "type": "string", "description": "Project display name." },
                     "width": { "type": "integer", "minimum": 1, "maximum": 1024 },
                     "height": { "type": "integer", "minimum": 1, "maximum": 1024 },
-                    "fps": { "type": "integer", "minimum": 1, "maximum": 120, "default": 8 },
+                    "fps": { "type": "integer", "minimum": 1, "maximum": agent_ops::MAX_DEFAULT_FPS, "default": 8 },
                     "frames": { "type": "integer", "minimum": 1, "maximum": 512, "default": 1 },
                     "palette": { "type": "array", "items": { "type": "string" } },
                     "layers": { "type": "array", "items": { "type": "string" } }
@@ -738,12 +773,14 @@ fn tool_definitions() -> Value {
             "description": "Atomically apply an array of AgentOp mutations to a .pxp file on disk: drawGrid (palette ASCII grid), setPixels, drawLine, drawRect, drawEllipse, floodFill, shiftCel, flipCel, outline, dropShadow, quantizeToPalette, remapPalette, addLayer/addFrame, setTags, upsertBox/upsertSocket/setPivot, etc. Supports dryRun.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": ["path", "ops"],
                 "properties": {
                     "path": { "type": "string" },
                     "outputPath": { "type": "string", "description": "Optional separate .pxp path to save to instead of overwriting path." },
                     "dryRun": { "type": "boolean", "default": false },
-                    "ops": { "type": "array", "items": { "type": "object" } }
+                    "ops": { "type": "array", "minItems": 1, "items": { "type": "object" },
+                        "description": "Use only the fields listed for each op in pixelpen_schema. Unknown fields are rejected. cleanup applies to all writable raster cels." }
                 }
             }
         },
@@ -783,7 +820,10 @@ fn tool_definitions() -> Value {
                 "required": ["path", "macro"],
                 "properties": {
                     "path": { "type": "string" },
-                    "macro": { "type": "object", "required": ["steps"], "properties": { "steps": { "type": "array", "items": { "type": "object" } } } }
+                    "macro": { "type": "object", "required": ["steps"], "properties": {
+                        "name": { "type": "string", "default": "" },
+                        "steps": { "type": "array", "minItems": 1, "items": macro_step }
+                    }}
                 }
             }
         },
@@ -825,13 +865,14 @@ fn tool_definitions() -> Value {
                     "autoAdvance": { "type": "boolean", "default": true },
                     "letterSpacing": { "type": "integer", "default": 1 },
                     "spaceAdvance": { "type": "integer", "default": 4 },
+                    "overwrite": { "type": "boolean", "default": false, "description": "Replace an existing font pair only with explicit approval." },
                     "padding": { "type": "integer", "default": 1 }
                 }
             }
         },
         {
             "name": "pixelpen_unify_assets",
-            "description": "Batch AI asset style-unification pipeline: import/smart-slice raw PNGs, pixelate downsample, quantize to master palette with alpha snap, cleanup stray pixels, add optional unified outline & auto-trim, and output cohesive .pxp (+ PNG) files.",
+            "description": "Batch process PNG, GIF, Aseprite or PXP assets with optional slicing, downsampling, palette mapping, alpha snapping, cleanup, outlining and trimming. Writes new PXP files and optional PNG sheets. Duplicate names, input collisions and existing targets stop the batch before writing.",
             "inputSchema": {
                 "type": "object",
                 "required": ["inputPath", "outputDir"],
@@ -845,7 +886,8 @@ fn tool_definitions() -> Value {
                     "snapAlpha": { "type": "boolean", "default": true },
                     "cleanupMaxIsland": { "type": "integer", "default": 1 },
                     "outlineColor": { "type": "string" },
-                    "outlineMode": { "type": "string", "enum": ["solid", "selOut"], "default": "solid" },
+                    "outlineMode": { "type": "string", "enum": ["solid", "selOut"], "default": "solid",
+                        "description": "selOut enables adaptive outlines even when outlineColor is omitted." },
                     "autoTrimMargin": { "type": "integer", "minimum": 0 },
                     "exportPng": { "type": "boolean", "default": true }
                 }
@@ -860,7 +902,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "root": { "type": "string" },
                     "allProfiles": { "type": "boolean", "default": false },
-                    "changedOnly": { "type": "boolean", "default": true }
+                    "changedOnly": { "type": "boolean", "default": false }
                 }
             }
         },

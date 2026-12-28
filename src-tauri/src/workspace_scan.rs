@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -18,14 +18,15 @@ use crate::{
     project_io::{FileResult, open_project, run_file},
     schema::{
         LayerKind, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, Project, TILE_INDEX_MASK,
-        WorkspaceAsset, WorkspaceAssetKind, WorkspaceSyncStatus,
+        WorkspaceAsset, WorkspaceAssetKind, WorkspaceProfile, WorkspaceSyncStatus,
     },
-    sync::workspace_profiles,
+    sync::{files_fresh, workspace_profile_outputs},
 };
 
 const THUMB_SIDE: u32 = 32;
 const RECENT_SIDE: u32 = 128;
 const CACHE_ENTRIES: usize = 128;
+const MAX_CACHED_PLAN_BYTES: usize = 64 * 1024;
 static THUMBNAILS: LazyLock<Mutex<VecDeque<CachedThumbnail>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
 
@@ -34,7 +35,46 @@ struct CachedThumbnail {
     modified: SystemTime,
     length: u64,
     side: u32,
+    preview: Arc<SourcePreview>,
+}
+
+// Only keep the tiny preview and source-derived data, never a decoded project.
+struct SourcePreview {
     thumbnail: ProjectThumbnail,
+    tag_count: usize,
+    profiles: Vec<(WorkspaceProfile, Vec<PathBuf>)>,
+}
+
+impl SourcePreview {
+    fn plain(thumbnail: ProjectThumbnail) -> Self {
+        Self {
+            thumbnail,
+            tag_count: 0,
+            profiles: Vec::new(),
+        }
+    }
+
+    fn cacheable(&self) -> bool {
+        // Bound retained metadata even for profiles that expand into long PNG sequences.
+        let mut bytes = 0;
+        for (profile, paths) in &self.profiles {
+            bytes += std::mem::size_of::<WorkspaceProfile>()
+                + profile.id.len()
+                + profile.name.len()
+                + profile.output_dir.len()
+                + profile.first_file.as_ref().map_or(0, String::len);
+            if bytes > MAX_CACHED_PLAN_BYTES {
+                return false;
+            }
+            for path in paths {
+                bytes += std::mem::size_of::<PathBuf>() + path.as_os_str().len();
+                if bytes > MAX_CACHED_PLAN_BYTES {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -159,40 +199,50 @@ pub fn scan(root: &Path) -> Result<Vec<WorkspaceAsset>, String> {
         .collect())
 }
 
-fn summarize(asset: &AssetPath, summary: &mut WorkspaceAsset) -> FileResult<()> {
+fn decode_preview(asset: &AssetPath) -> FileResult<SourcePreview> {
     if asset.kind == WorkspaceAssetKind::Png {
         let image = open_png(&asset.path, MAX_UNIQUE_CEL_PIXELS as u64)?;
-        summary.width = Some(image.width());
-        summary.height = Some(image.height());
-        summary.frame_count = Some(1);
-        summary.tag_count = Some(0);
-        summary.thumbnail_png = Some(workspace_thumbnail(asset, || {
-            image_thumbnail(image, THUMB_SIDE)
-        })?);
-        return Ok(());
+        return Ok(SourcePreview::plain(image_thumbnail(image, THUMB_SIDE)?));
     }
     let project = match asset.kind {
         WorkspaceAssetKind::Aseprite => aseprite::import(&asset.path)?,
         _ => open_project(&asset.path)?,
     };
-    let manifest = &project.manifest;
-    summary.width = Some(manifest.width);
-    summary.height = Some(manifest.height);
-    summary.frame_count = Some(manifest.frames.len());
-    summary.tag_count = Some(manifest.tags.len());
-    if asset.kind == WorkspaceAssetKind::Pxp {
-        summary.profiles = workspace_profiles(&project, &asset.path, asset.modified);
-        if !summary.profiles.is_empty() {
-            summary.sync_status = if summary.profiles.iter().all(|p| p.fresh) {
-                WorkspaceSyncStatus::Synced
-            } else {
-                WorkspaceSyncStatus::Stale
-            };
-        }
+    Ok(SourcePreview {
+        thumbnail: project_thumbnail(&project, 0, THUMB_SIDE)?,
+        tag_count: project.manifest.tags.len(),
+        profiles: if asset.kind == WorkspaceAssetKind::Pxp {
+            workspace_profile_outputs(&project, &asset.path)
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+fn summarize(asset: &AssetPath, summary: &mut WorkspaceAsset) -> FileResult<()> {
+    let preview = cached_thumbnail(&asset.path, asset.modified, asset.length, THUMB_SIDE, || {
+        decode_preview(asset)
+    })?;
+    summary.width = Some(preview.thumbnail.width);
+    summary.height = Some(preview.thumbnail.height);
+    summary.frame_count = Some(preview.thumbnail.frame_count);
+    summary.tag_count = Some(preview.tag_count);
+    summary.thumbnail_png = Some(preview.thumbnail.png.clone());
+    summary.profiles = preview
+        .profiles
+        .iter()
+        .map(|(profile, files)| WorkspaceProfile {
+            fresh: files_fresh(files, asset.modified),
+            ..profile.clone()
+        })
+        .collect();
+    if !summary.profiles.is_empty() {
+        summary.sync_status = if summary.profiles.iter().all(|p| p.fresh) {
+            WorkspaceSyncStatus::Synced
+        } else {
+            WorkspaceSyncStatus::Stale
+        };
     }
-    summary.thumbnail_png = Some(workspace_thumbnail(asset, || {
-        project_thumbnail(&project, 0, THUMB_SIDE)
-    })?);
     Ok(())
 }
 
@@ -231,34 +281,21 @@ fn project_thumbnail(project: &Project, frame: usize, side: u32) -> FileResult<P
     })
 }
 
-fn workspace_thumbnail(
-    asset: &AssetPath,
-    render: impl FnOnce() -> FileResult<ProjectThumbnail>,
-) -> FileResult<Vec<u8>> {
-    Ok(cached_thumbnail(
-        &asset.path,
-        asset.modified,
-        asset.length,
-        THUMB_SIDE,
-        render,
-    )?
-    .png)
-}
-
 fn recent_thumbnail(path: &Path) -> FileResult<ProjectThumbnail> {
     let metadata = fs::metadata(path)?;
     if !metadata.is_file() {
         return Err("无法预览该文件。".into());
     }
     // Look up the cache before decoding. The home screen needs no workspace scan or sync checks.
-    cached_thumbnail(
+    let preview = cached_thumbnail(
         path,
         metadata.modified()?,
         metadata.len(),
         RECENT_SIDE,
         || {
             if extension(path, "png") {
-                return image_thumbnail(open_png(path, MAX_UNIQUE_CEL_PIXELS as u64)?, RECENT_SIDE);
+                let image = open_png(path, MAX_UNIQUE_CEL_PIXELS as u64)?;
+                return Ok(SourcePreview::plain(image_thumbnail(image, RECENT_SIDE)?));
             }
             let project = if extension(path, "gif") {
                 gif::import(path)?
@@ -267,9 +304,11 @@ fn recent_thumbnail(path: &Path) -> FileResult<ProjectThumbnail> {
             } else {
                 open_project(path)?
             };
-            project_thumbnail(&project, project.manifest.active_frame, RECENT_SIDE)
+            let image = project_thumbnail(&project, project.manifest.active_frame, RECENT_SIDE)?;
+            Ok(SourcePreview::plain(image))
         },
-    )
+    )?;
+    Ok(preview.thumbnail.clone())
 }
 
 #[tauri::command]
@@ -282,8 +321,8 @@ fn cached_thumbnail(
     modified: SystemTime,
     length: u64,
     side: u32,
-    render: impl FnOnce() -> FileResult<ProjectThumbnail>,
-) -> FileResult<ProjectThumbnail> {
+    render: impl FnOnce() -> FileResult<SourcePreview>,
+) -> FileResult<Arc<SourcePreview>> {
     {
         let mut cache = THUMBNAILS
             .lock()
@@ -297,12 +336,15 @@ fn cached_thumbnail(
             let item = cache
                 .remove(index)
                 .expect("cache index came from the locked list");
-            let thumbnail = item.thumbnail.clone();
+            let preview = Arc::clone(&item.preview);
             cache.push_back(item);
-            return Ok(thumbnail);
+            return Ok(preview);
         }
     }
-    let thumbnail = render()?;
+    let preview = Arc::new(render()?);
+    if !preview.cacheable() {
+        return Ok(preview);
+    }
     let mut cache = THUMBNAILS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -315,9 +357,9 @@ fn cached_thumbnail(
         modified,
         length,
         side,
-        thumbnail: thumbnail.clone(),
+        preview: Arc::clone(&preview),
     });
-    Ok(thumbnail)
+    Ok(preview)
 }
 
 fn fit_size(w: u32, h: u32, side: u32) -> (u32, u32) {
@@ -403,11 +445,65 @@ pub async fn scan_workspace(root_dir: PathBuf) -> Result<Vec<WorkspaceAsset>, St
     run_file(move || Ok(scan(&root_dir)?)).await
 }
 
+// A folder action needs deterministic paths only. Decode and check disk versions at execution.
+fn project_paths(root: &Path) -> Result<Vec<String>, String> {
+    asset_paths(root)?
+        .into_iter()
+        .filter(|asset| asset.kind == WorkspaceAssetKind::Pxp)
+        .map(|asset| {
+            asset.path.into_os_string().into_string()
+                .map_err(|_| "工程路径包含无法转换的字符。".to_string())
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub(crate) async fn list_workspace_projects(root_dir: PathBuf) -> Result<Vec<String>, String> {
+    run_file(move || Ok(project_paths(&root_dir)?)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::project_io::{read_project, write_project};
     use std::io::Cursor;
+
+    #[test]
+    fn folder_actions_enumerate_only_sorted_projects_without_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("target")).unwrap();
+        fs::create_dir(root.join("art")).unwrap();
+        for name in ["b.pxp", "target/ignore.pxp", "art/a.PXP", "bad.png", "bad.ase"] {
+            fs::write(root.join(name), b"invalid").unwrap();
+        }
+        let paths = project_paths(root).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(Path::new(&paths[0]).ends_with("art/a.PXP"));
+        assert!(Path::new(&paths[1]).ends_with("b.pxp"));
+    }
+
+    #[test]
+    fn a_warm_workspace_preview_reuses_dimensions_and_rechecks_the_source_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.png");
+        RgbaImage::new(42, 17).save(&path).unwrap();
+        let first = scan(dir.path()).unwrap().remove(0);
+        let metadata = fs::metadata(&path).unwrap();
+        let preview = cached_thumbnail(
+            &std::path::absolute(&path).unwrap(),
+            metadata.modified().unwrap(),
+            metadata.len(),
+            THUMB_SIDE,
+            || panic!("cache hit decoded a file"),
+        )
+        .unwrap();
+        assert_eq!(first.width, Some(preview.thumbnail.width));
+        assert_eq!(first.height, Some(preview.thumbnail.height));
+        assert_eq!(first.tag_count, Some(0));
+        fs::write(&path, b"broken").unwrap();
+        assert!(scan(dir.path()).unwrap()[0].error.is_some());
+    }
 
     #[test]
     fn recent_preview_uses_saved_frame_without_changing_workspace_preview() {

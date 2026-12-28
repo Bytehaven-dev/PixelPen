@@ -3,7 +3,8 @@ import { Activity, Ban, Layers, MapPin, Play, Sparkles, Wind, X, Zap } from "luc
 import { ColorChipInput, ScrubNumber, SegmentedControl, ToggleSwitch, VisualSelect } from "./ui/Controls";
 import type { VisualSelectOption } from "./ui/Controls";
 import { DitherGlyph } from "./ui/PixelGlyphs";
-import type { MotionTarget } from "../core/motion/motionPath";
+import { MotionReview, type MotionReviewProps } from "./MotionReview";
+import type { MotionTarget, MotionTracking } from "../core/motion/motionPath";
 import { generateMotionCels, rasterCelPixels } from "../core/motion/raster";
 import type { FrameRange } from "../core/motion/raster";
 import { generateSecondaryMotion } from "../core/motion/secondaryMotion";
@@ -15,8 +16,6 @@ import type { Locale } from "../core/settings";
 import { MAX_FRAMES } from "../core/types";
 import type { LayerId, PixelDocument, SelectionMask } from "../core/types";
 import "./panels.css";
-
-export type MotionTracking = { target: MotionTarget | null; radius: number };
 
 export type MotionPreviewRequest =
   | { kind: "afterimage"; layerId: LayerId; frameIndex: number; options: AfterimageOptions & { layerName?: string } }
@@ -33,6 +32,7 @@ export type MotionPanelProps = {
   onTrackingChange: (tracking: MotionTracking) => void;
   /** Present the generated document as a preview before recording an edit. */
   onPreview: (preview: MotionPreview) => void;
+  review?: Omit<MotionReviewProps, "original">;
   onClose: () => void;
   locale?: Locale;
 };
@@ -83,7 +83,7 @@ function targetValue(target: MotionTarget) {
 }
 
 export function MotionPanel({
-  doc, activeFrame = doc.activeFrame, selection, tracking, onTrackingChange, onPreview, onClose, locale = "zh-CN",
+  doc, activeFrame = doc.activeFrame, selection, tracking, onTrackingChange, onPreview, review, onClose, locale = "zh-CN",
 }: MotionPanelProps) {
   const english = locale === "en-US";
   const [sourceId, setSource] = useState("");
@@ -103,6 +103,8 @@ export function MotionPanel({
   const [shake, setShake] = useState({ amplitude: Math.min(2, Math.max(doc.width, doc.height)), length: 4, flashFrames: 1 });
   const [repeatPose, setRepeatPose] = useState(false);
   const [onlySelection, setOnlySelection] = useState(true);
+  // Keep the panel mounted across review → Back, retaining even inactive effect settings.
+  if (review) return <MotionReview original={doc} {...review} />;
   const title = english ? "Pixel motion" : "像素动力学";
   const closeLabel = english ? "Close motion panel" : "关闭像素动力学";
   const sockets = doc.metadata.sockets.map((socket) => ({ ...socket, kind: "socket" as const }));
@@ -111,7 +113,7 @@ export function MotionPanel({
     ...sockets.map(({ id }) => ["socket:" + id, { kind: "socket" as const, id }] as const),
     ...trackLayers.map(({ id }) => ["layer:" + id, { kind: "layer" as const, id }] as const),
   ]);
-  const target = tracking.target ? targetValue(tracking.target) : "";
+  const target = tracking.visible && tracking.target ? targetValue(tracking.target) : "";
   const rasterLayers = trackLayers.filter((layer) => layer.kind === "raster");
   const source = rasterLayers.find((layer) => layer.id === sourceId)
     ?? rasterLayers.find((layer) => layer.id === doc.layers[doc.activeLayer]?.id) ?? rasterLayers[0];
@@ -212,7 +214,10 @@ export function MotionPanel({
                   icon: <Layers size={13} />,
                 })),
               ]}
-              onChange={(val) => onTrackingChange({ ...tracking, target: targets.get(val) ?? null })}
+              onChange={(val) => {
+                const chosen = targets.get(val);
+                onTrackingChange({ ...tracking, visible: !!chosen, target: chosen ?? tracking.target });
+              }}
             />
           </label>
           {targets.has(target) && <NumberField label={english ? "Frame radius" : "前后帧数"} value={tracking.radius} min={3} max={16}
@@ -390,7 +395,7 @@ export function MotionPanel({
     </div>
     {error && <p className="pp-motion-error pp-error" role="alert">{error}</p>}
     <div className="pp-motion-footer">
-      <button type="button" className="primary" disabled={!canPreview} onClick={preview}>
+      <button type="button" autoFocus className="primary" disabled={!canPreview} onClick={preview}>
         <Play size={13} aria-hidden="true" />{english ? "Generate preview" : "生成预览"}
       </button>
     </div>

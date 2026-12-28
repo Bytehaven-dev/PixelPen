@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use image::{Rgba, RgbaImage};
@@ -8,20 +8,22 @@ use tauri::ipc::{Request, Response};
 
 use crate::{
     atlas::{self, FrameRenderer, Rect},
-    exporters::ExportOptions,
     live_fx::apply_layer_live_fx,
     project_io::{
         atomic_write, copy_request_body, decode_macro_packet, project_response, run_file,
-        write_project, FileResult,
+        disk_version, FileResult, ProjectTarget,
     },
     schema::{
         LayerKind, LiveLayerFx, MacroDef, MacroStep, Project, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS,
         TILE_INDEX_MASK,
     },
-    sync::{run_profiles, ExportResult},
+    sync::{expected_files, keyed_outputs, macro_output_version, publish_macro_batches, ExportResult, MacroBatch, OutputClaims},
 };
 
 fn validate_steps(definition: &MacroDef) -> FileResult<()> {
+    if definition.steps.is_empty() {
+        return Err("动作没有可执行的步骤。 / No enabled action steps.".into());
+    }
     for step in &definition.steps {
         match step {
             MacroStep::Outline {
@@ -63,69 +65,315 @@ pub async fn save_macro_file(path: String, definition: MacroDef) -> Result<(), S
     run_file(move || write_macro(Path::new(&path), &definition)).await
 }
 
-pub fn execute(
-    project: &mut Project,
-    definition: &MacroDef,
-    source_path: Option<&Path>,
-    save_project: bool,
-) -> FileResult<Vec<ExportResult>> {
-    validate_steps(definition)?;
-    let saved_path = if save_project {
-        Some(source_path.ok_or("保存宏结果需要工程路径。")?)
-    } else {
-        None
-    };
-    let mut exported = Vec::new();
-    let mut written = false;
-    for (index, step) in definition.steps.iter().enumerate() {
-        match step {
-            MacroStep::Outline {
-                mode,
-                connectivity,
-                inner,
-                thickness,
-                color,
-            } => edit_raster_cels(project, |image| {
-                apply_layer_live_fx(
-                    image,
-                    &[LiveLayerFx::Outline {
-                        id: "macro-outline".into(),
-                        enabled: true,
-                        mode: *mode,
-                        connectivity: *connectivity,
-                        inner: *inner,
-                        thickness: *thickness,
-                        color: color.clone(),
-                    }],
-                )
-            })?,
-            MacroStep::Cleanup { max_island_size } => {
-                edit_raster_cels(project, |image| cleanup(image, *max_island_size))?
-            }
-            MacroStep::AutoTrim { margin } => trim_canvas(project, *margin)?,
-            MacroStep::GenerateNormals { bevel } => generate_normals(project, *bevel)?,
-            MacroStep::SyncAllProfiles => {
-                if let Some(path) = saved_path.filter(|_| index + 1 == definition.steps.len()) {
-                    write_project(path, project)?;
-                    written = true;
-                }
-                let results = run_profiles(
-                    project,
-                    &project.manifest.export_profiles,
-                    source_path,
-                    &ExportOptions::default(),
-                );
-                exported.extend(results);
+pub(crate) fn execute_file(path: &Path, definition: &MacroDef) -> FileResult<Vec<ExportResult>> {
+    // With an early sync, dry-run later transforms before even creating a
+    // staging directory. Folder execution already performed this pass.
+    if definition.steps.iter().rev().skip_while(|s| matches!(s, MacroStep::SyncAllProfiles))
+        .any(|s| matches!(s, MacroStep::SyncAllProfiles))
+    {
+        validate_steps(definition)?;
+        ProjectTarget::capture(path)?;
+        let mut claims = OutputClaims::default();
+        let (disk_version, outputs) = inspect_macro_source(path, definition, &mut claims, &mut Vec::new())?;
+        if let Some(error) = claims.errors.into_values().next() { return Err(error.into()); }
+        return execute_entry(&FolderEntry {
+            path: path.to_owned(), relative_path: path.to_owned(), disk_version, outputs, error: None,
+        }, definition);
+    }
+    let (mut project, target) = ProjectTarget::open(path)?;
+    execute(&mut project, definition, Some(path), Some(&target))
+}
+
+/// CLI and MCP share the GUI's directory preflight, including aliases and
+/// material companions. Independent projects can still complete.
+pub(crate) fn execute_path(
+    path: &Path, definition: &MacroDef,
+) -> FileResult<Vec<(PathBuf, FileResult<Vec<ExportResult>>)>> {
+    if !path.is_dir() {
+        return Ok(vec![(path.to_owned(), execute_file(path, definition))]);
+    }
+    let entries = plan_entries(path, definition, None, true)?;
+    Ok(entries.into_iter().map(|entry| {
+        let result = execute_entry(&entry, definition);
+        (entry.path, result)
+    }).collect())
+}
+
+fn execute_entry(entry: &FolderEntry, definition: &MacroDef) -> FileResult<Vec<ExportResult>> {
+    if let Some(error) = &entry.error { return Err(error.clone().into()); }
+    let (mut project, target) = ProjectTarget::open(&entry.path)?;
+    if disk_version(&entry.path)? != entry.disk_version { return Err("PIXELPEN_FILE_CHANGED".into()); }
+    // A directory alias or output can change while earlier entries are running.
+    let mut by_parent = BTreeMap::<&Path, Vec<PathBuf>>::new();
+    let mut stamps = BTreeMap::new();
+    for output in &entry.outputs {
+        by_parent.entry(output.path.parent().ok_or("无效输出路径 / Invalid output path")?)
+            .or_default().push(output.path.clone());
+        stamps.insert(&output.path, output);
+    }
+    for paths in by_parent.into_values() {
+        for (path, key) in keyed_outputs(paths)? {
+            let output = stamps[&path];
+            if key != output.key || macro_output_version(&path)? != output.version {
+                return Err(format!("输出已变化 / Output changed: {}", path.display()).into());
             }
         }
     }
-    if let Some(path) = saved_path.filter(|_| !written) {
-        write_project(path, project)?;
-    }
-    Ok(exported)
+    execute_bound(&mut project, definition, Some(&entry.path), Some(&target), Some(&entry.outputs))
 }
 
-fn trim_canvas(project: &mut Project, margin: u32) -> FileResult<()> {
+pub(crate) fn execute(
+    project: &mut Project,
+    definition: &MacroDef,
+    source_path: Option<&Path>,
+    save_project: Option<&ProjectTarget<'_>>,
+) -> FileResult<Vec<ExportResult>> {
+    execute_bound(project, definition, source_path, save_project, None)
+}
+
+fn execute_bound(
+    project: &mut Project,
+    definition: &MacroDef,
+    source_path: Option<&Path>,
+    save_project: Option<&ProjectTarget<'_>>,
+    approved: Option<&[FolderOutput]>,
+) -> FileResult<Vec<ExportResult>> {
+    validate_steps(definition)?;
+    if let Some(target) = save_project { target.verify()?; }
+    let mut batches = Vec::new();
+    let mut modifies = false;
+    for (index, step) in definition.steps.iter().enumerate() {
+        if let StepEffect::Transform(changed) = apply_transform(project, step)? {
+            modifies |= changed;
+            continue;
+        }
+        for (profile_index, profile) in project.manifest.export_profiles.iter().enumerate() {
+            let stage = MacroBatch::stage(project, profile, profile_index, source_path)
+                .map_err(|e| format!("{} · {e}", profile.name))?;
+            batches.push((stage, index + 1 == definition.steps.len()));
+        }
+    }
+    // Compare the actual encoded file list with the reviewed union. A repeated
+    // sync can reuse a path only within the same profile, never across owners.
+    let profiles = &project.manifest.export_profiles;
+    let mut outputs = BTreeMap::new();
+    let mut owners = BTreeMap::new();
+    for (batch, _) in &batches {
+        let index = batch.profile_index;
+        for (path, key, version) in batch.destinations()? {
+            if owners.insert(key.clone(), (index, path.clone())).is_some_and(|old| old != (index, path.clone())) {
+                return Err(format!("输出冲突 / Output conflict: {}", path.display()).into());
+            }
+            outputs.insert((index, path.clone()), FolderOutput {
+                profile: profiles[index].name.clone(), path, key, version,
+            });
+        }
+    }
+    if approved.is_some_and(|items| !outputs.values().eq(items.iter())) {
+        return Err("输出清单或文件版本已变化，请重新预览。 / Output plan or versions changed. Review again.".into());
+    }
+    let mut saved = None;
+    if let Some(target) = save_project {
+        target.verify()?;
+        if modifies {
+            target.write(project)?;
+            if let Some(path) = source_path {
+                saved = Some(std::fs::metadata(path)?.modified()?);
+            }
+        }
+    }
+    if batches.is_empty() { return Ok(Vec::new()); }
+    Ok(publish_macro_batches(batches, saved))
+}
+
+enum StepEffect {
+    Transform(bool),
+    Sync,
+}
+
+/// Preflight and execution use the same transforms. An unchanged transform
+/// still ran successfully, but does not require rewriting the source archive.
+fn apply_transform(project: &mut Project, step: &MacroStep) -> FileResult<StepEffect> {
+    let changed = match step {
+        MacroStep::Outline {
+            mode,
+            connectivity,
+            inner,
+            thickness,
+            color,
+        } => edit_raster_cels(project, *inner, |image| {
+            apply_layer_live_fx(
+                image,
+                &[LiveLayerFx::Outline {
+                    id: "macro-outline".into(),
+                    enabled: true,
+                    mode: *mode,
+                    connectivity: *connectivity,
+                    inner: *inner,
+                    thickness: *thickness,
+                    color: color.clone(),
+                }],
+            )
+        })?,
+        MacroStep::Cleanup { max_island_size } => {
+            edit_raster_cels(project, false, |image| cleanup(image, *max_island_size))?
+        }
+        MacroStep::AutoTrim { margin } => trim_canvas(project, *margin)?,
+        MacroStep::GenerateNormals { bevel } => generate_normals(project, *bevel)?,
+        MacroStep::SyncAllProfiles => return Ok(StepEffect::Sync),
+    };
+    Ok(StepEffect::Transform(changed))
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FolderSource {
+    pub path: PathBuf,
+    pub disk_version: String,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FolderEntry {
+    pub path: PathBuf,
+    relative_path: PathBuf,
+    pub disk_version: String,
+    pub outputs: Vec<FolderOutput>,
+    error: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FolderOutput {
+    profile: String,
+    pub path: PathBuf,
+    key: PathBuf,
+    version: Option<String>,
+}
+
+fn inspect_macro_source(
+    path: &Path, definition: &MacroDef, claims: &mut OutputClaims, owners: &mut Vec<usize>,
+) -> FileResult<(String, Vec<FolderOutput>)> {
+    let version = disk_version(path)?;
+    let mut project = crate::project_io::open_project(path)?;
+    // A repeated sync may intentionally publish a second revision of the same
+    // profile. Reserve its union of outputs once, including generated materials.
+    let mut files = BTreeMap::<usize, BTreeSet<PathBuf>>::new();
+    for step in &definition.steps {
+        if let StepEffect::Transform(_) = apply_transform(&mut project, step)? { continue; }
+        for (index, profile) in project.manifest.export_profiles.iter().enumerate() {
+            let names = expected_files(&project, profile, Some(path))?;
+            if names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+                return Err(format!("输出重名 / Duplicate outputs · {}", profile.name).into());
+            }
+            files.entry(index).or_default().extend(names);
+        }
+    }
+    let mut outputs = Vec::new();
+    for (index, paths) in files {
+        let profile = &project.manifest.export_profiles[index];
+        let keyed = keyed_outputs(paths.into_iter().collect())?;
+        for (file, key) in &keyed {
+            outputs.push(FolderOutput {
+                profile: profile.name.clone(), path: file.clone(), key: key.clone(),
+                version: macro_output_version(file)?,
+            });
+        }
+        owners.push(claims.register_keyed(Some(path), profile, Ok(keyed)));
+    }
+    if version != disk_version(path)? { return Err("PIXELPEN_FILE_CHANGED".into()); }
+    Ok((version, outputs))
+}
+
+/// No writes or retained pixel buffers between projects. Confirmation is bound
+/// to the exact reviewed subset and disk revisions, never to a fresh "all".
+pub(crate) fn folder_plan(
+    root: &Path, definition: &MacroDef, approved: Option<Vec<FolderSource>>,
+) -> FileResult<Vec<FolderEntry>> {
+    plan_entries(root, definition, approved, false)
+}
+
+fn plan_entries(
+    root: &Path, definition: &MacroDef, approved: Option<Vec<FolderSource>>, mark_conflicts: bool,
+) -> FileResult<Vec<FolderEntry>> {
+    validate_steps(definition)?;
+    let root = std::path::absolute(root)?;
+    let mut selected = approved.map(|items| items.into_iter()
+        .map(|item| (item.path, item.disk_version)).collect::<BTreeMap<_, _>>());
+    let mut entries = Vec::new();
+    let mut claims = OutputClaims::default();
+    let mut owner_lists = Vec::new();
+    for asset in crate::workspace_scan::asset_paths(&root)? {
+        if asset.kind != crate::schema::WorkspaceAssetKind::Pxp { continue; }
+        let path = asset.path;
+        let expected = if let Some(chosen) = &mut selected {
+            let Some(version) = chosen.remove(&path) else { continue; };
+            Some(version)
+        } else { None };
+        let mut owners = Vec::new();
+        let (disk_version, outputs, error) = match inspect_macro_source(&path, definition, &mut claims, &mut owners) {
+            Ok((version, files)) => (version, files, None),
+            Err(error) if selected.is_none() => (String::new(), Vec::new(), Some(error.to_string())),
+            Err(error) => return Err(error),
+        };
+        if expected.is_some_and(|value| value != disk_version) {
+            return Err(format!("工程已变化，请重新预览。 / Project changed. Review again. {}", path.display()).into());
+        }
+        owner_lists.push(owners);
+        entries.push(FolderEntry {
+            relative_path: path.strip_prefix(&root)?.to_path_buf(),
+            path, disk_version, outputs, error,
+        });
+    }
+    if mark_conflicts {
+        for (entry, owners) in entries.iter_mut().zip(owner_lists) {
+            if let Some(error) = owners.iter().find_map(|owner| claims.errors.get(owner)) {
+                entry.error = Some(error.clone());
+            }
+        }
+    }
+    if let Some(remaining) = selected {
+        if !remaining.is_empty() { return Err("工程缺失，请重新预览。 / Project missing. Review again.".into()); }
+        if let Some(error) = claims.errors.into_values().next() { return Err(error.into()); }
+        for entry in &entries {
+            if disk_version(&entry.path)? != entry.disk_version { return Err("PIXELPEN_FILE_CHANGED".into()); }
+        }
+    }
+    Ok(entries)
+}
+
+#[tauri::command]
+pub(crate) async fn preview_folder_macro(
+    root_dir: PathBuf, definition: MacroDef, approved: Option<Vec<FolderSource>>,
+) -> Result<Vec<FolderEntry>, String> {
+    run_file(move || folder_plan(&root_dir, &definition, approved)).await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FolderResult {
+    disk_version: String,
+    error: Option<String>,
+}
+
+fn export_errors(reports: &[ExportResult]) -> Option<String> {
+    let mut errors = reports.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    if errors.is_empty() { return None; }
+    let files = reports.iter().flat_map(|r| &r.files).cloned().collect::<Vec<_>>();
+    if !files.is_empty() { errors.push(format!("已导出文件 / Already exported: {}", files.join(", "))); }
+    Some(errors.join("\n"))
+}
+
+#[tauri::command]
+pub(crate) async fn run_folder_macro_file(
+    entry: FolderEntry, definition: MacroDef,
+) -> Result<FolderResult, String> {
+    run_file(move || {
+        let results = execute_entry(&entry, &definition)?;
+        Ok(FolderResult { disk_version: disk_version(&entry.path)?, error: export_errors(&results) })
+    }).await
+}
+
+fn trim_canvas(project: &mut Project, margin: u32) -> FileResult<bool> {
     let manifest = &project.manifest;
     let (width, height) = (manifest.width, manifest.height);
     let raster_layers: BTreeSet<_> = manifest
@@ -213,7 +461,7 @@ fn trim_canvas(project: &mut Project, margin: u32) -> FileResult<()> {
         }
     }
     let Some(mut bounds) = bounds else {
-        return Ok(());
+        return Ok(false);
     };
     if manifest
         .layers
@@ -251,7 +499,7 @@ fn trim_canvas(project: &mut Project, margin: u32) -> FileResult<()> {
         h: bottom - y,
     };
     if (crop.w, crop.h) == (width, height) {
-        return Ok(());
+        return Ok(false);
     }
 
     let manifest = &mut project.manifest;
@@ -366,7 +614,8 @@ fn trim_canvas(project: &mut Project, margin: u32) -> FileResult<()> {
     }
     manifest.width = crop.w;
     manifest.height = crop.h;
-    prune_cels(project)
+    prune_cels(project)?;
+    Ok(true)
 }
 
 fn extend_bounds(bounds: &mut Option<Rect>, rect: Rect) {
@@ -384,15 +633,20 @@ fn extend_bounds(bounds: &mut Option<Rect>, rect: Rect) {
     });
 }
 
-fn edit_raster_cels(
+pub(crate) fn edit_raster_cels(
     project: &mut Project,
+    preserves_alpha: bool,
     edit: impl Fn(&RgbaImage) -> RgbaImage,
-) -> FileResult<()> {
+) -> FileResult<bool> {
     let manifest = &mut project.manifest;
     let layers: BTreeSet<_> = manifest
         .layers
         .iter()
-        .filter(|layer| layer.kind == LayerKind::Raster && !layer.locked)
+        .filter(|layer| {
+            layer.kind == LayerKind::Raster
+                && !manifest.layer_locked(layer)
+                && (preserves_alpha || !layer.alpha_lock)
+        })
         .map(|layer| layer.id.as_str())
         .collect();
     let ids: BTreeSet<String> = manifest
@@ -424,6 +678,7 @@ fn edit_raster_cels(
         );
         replaced.insert(id, new_id);
     }
+    if replaced.is_empty() { return Ok(false); }
     for frame in &mut manifest.frames {
         for (layer, id) in &mut frame.cels {
             if layers.contains(layer.as_str()) {
@@ -433,7 +688,8 @@ fn edit_raster_cels(
             }
         }
     }
-    prune_cels(project)
+    prune_cels(project)?;
+    Ok(true)
 }
 
 fn insert_cel(
@@ -499,14 +755,12 @@ fn cleanup(image: &RgbaImage, limit: u32) -> RgbaImage {
     result
 }
 
-fn generate_normals(project: &mut Project, bevel: u32) -> FileResult<()> {
+fn generate_normals(project: &mut Project, bevel: u32) -> FileResult<bool> {
     let manifest = &project.manifest;
     if manifest.width > MAX_SIDE || manifest.height > MAX_SIDE {
         return Err("生成法线需要工程画布的宽高均不超过 1024 像素。".into());
     }
     let mut maps = manifest.effective_material_maps().into_owned();
-    maps.normal_enabled = true;
-    maps.cels.normal.clear();
     let render = FrameRenderer::new(project, None, None);
     let mut generated = BTreeMap::new();
     let mut last_id = None;
@@ -514,6 +768,12 @@ fn generate_normals(project: &mut Project, bevel: u32) -> FileResult<()> {
     let frame_area = (manifest.width * manifest.height) as usize;
     for (i, frame) in manifest.frames.iter().enumerate() {
         let raw = bevel_normals(&render.diffuse(i)?, bevel).into_raw();
+        // Retain existing references (even nonconsecutive links) whenever the
+        // frame's normals already match. Never edit a shared buffer in place.
+        if maps.cels.normal.get(&frame.id).and_then(|id| project.cel_store.get(id)) == Some(&raw) {
+            last_id = None;
+            continue;
+        }
         let id = if let Some(id) = last_id.filter(|id| generated.get(id) == Some(&raw)) {
             id
         } else {
@@ -531,9 +791,12 @@ fn generate_normals(project: &mut Project, bevel: u32) -> FileResult<()> {
         maps.cels.normal.insert(frame.id.clone(), id.clone());
         last_id = Some(id);
     }
+    if generated.is_empty() && maps.normal_enabled { return Ok(false); }
+    maps.normal_enabled = true;
     project.manifest.set_material_maps(maps);
     project.cel_store.extend(generated);
-    prune_cels(project)
+    prune_cels(project)?;
+    Ok(true)
 }
 
 fn bevel_normals(image: &RgbaImage, bevel: u32) -> RgbaImage {
@@ -616,15 +879,9 @@ pub async fn run_macro(request: Request<'_>) -> Result<Response, String> {
             &mut owned,
             &definition,
             path.as_deref().map(Path::new),
-            false,
+            None,
         )?;
-        let errors: Vec<_> = reports
-            .into_iter()
-            .filter_map(|result| result.error)
-            .collect();
-        if !errors.is_empty() {
-            return Err(errors.join("\n").into());
-        }
+        if let Some(error) = export_errors(&reports) { return Err(error.into()); }
         project_response(&owned)
     })
     .await
@@ -633,6 +890,30 @@ pub async fn run_macro(request: Request<'_>) -> Result<Response, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_protection_macro_both_save_branches_keep_external_versions() {
+        use crate::project_io::write_project;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("working.pxp");
+        for last_sync in [false, true] {
+            let mut initial = crate::exporters::test_support::project();
+            write_project(&path, &initial).unwrap();
+            let (mut old, target) = ProjectTarget::open(&path).unwrap();
+            initial.manifest.name = "newer external project · long enough for a new size".into();
+            write_project(&path, &initial).unwrap();
+            let external = std::fs::read(&path).unwrap();
+            let mut steps = vec![MacroStep::AutoTrim { margin: 0 }];
+            if last_sync { steps.push(MacroStep::SyncAllProfiles); }
+            let definition = MacroDef { name: "test".into(), steps };
+            let error = execute(&mut old, &definition, Some(&path), Some(&target)).unwrap_err();
+            assert!(error.to_string().contains("PIXELPEN_FILE_CHANGED"));
+            assert_eq!(std::fs::read(&path).unwrap(), external);
+            execute_file(&path, &definition).unwrap();
+            let (after, _) = ProjectTarget::open(&path).unwrap();
+            assert_eq!(after.manifest.name, initial.manifest.name);
+        }
+    }
 
     #[test]
     fn saving_macros_preserves_step_order_and_rejects_invalid_replacements() {
@@ -707,7 +988,7 @@ mod tests {
             name: "Trim".into(),
             steps: vec![MacroStep::AutoTrim { margin: 1 }],
         };
-        execute(&mut project, &definition, None, false).unwrap();
+        execute(&mut project, &definition, None, None).unwrap();
         let manifest = &project.manifest;
         assert_eq!((manifest.width, manifest.height), (3, 3));
         assert_eq!(manifest.frames[0].cels, manifest.frames[1].cels);
@@ -717,6 +998,16 @@ mod tests {
         assert_eq!(manifest.metadata.pivot.y, 1.0 / 3.0);
         assert_eq!(manifest.metadata.frame_pivots[&1].x, 3.0);
         assert_eq!(manifest.metadata.frame_pivots[&1].y, 2.0);
+    }
+
+    #[test]
+    fn cleanup_at_one_preserves_diagonals_even_at_low_alpha() {
+        let mut image = RgbaImage::new(2, 2);
+        image.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+        assert_eq!(cleanup(&image, 1), RgbaImage::new(2, 2));
+        image.put_pixel(1, 1, Rgba([1, 2, 3, 1]));
+        assert_eq!(cleanup(&image, 1), image);
+        assert_eq!(cleanup(&image, 2), RgbaImage::new(2, 2));
     }
 
     #[test]

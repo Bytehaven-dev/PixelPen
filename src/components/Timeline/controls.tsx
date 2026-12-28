@@ -1,22 +1,39 @@
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Film, Layers, Settings2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, EyeOff, Film, Layers, Settings2 } from "lucide-react";
 import { t } from "../../core/i18n";
-import type { AnimationDirection, Layer } from "../../core/types";
+import type { AnimationDirection, Frame, Layer, PixelDocument } from "../../core/types";
 import { ONION_PRESETS } from "../../core/timeline/onion";
 import type { OnionSettings } from "../../core/timeline/onion";
-import type { TagDraft, TweenEasing } from "../../core/timeline/ops";
+import { planLayerTween, type PositionPlan, type TagDraft, type TweenEasing } from "../../core/timeline/ops";
+import { usePositionReview } from "../PositionReview";
+import { MAX_DEFAULT_FPS, MIN_FRAME_MS, normalizeDurationMs } from "../../core/timeline/playback";
 import { Dialog, Popup, label as uiLabel } from "../../ui";
+import { useToolbarPages } from "../ui/useToolbarPages";
 import { ColorChipInput, FillSlider, ScrubNumber, SegmentedControl, ToggleSwitch } from "../ui/Controls";
 
-export function TimelineIcon({ title, action, children, disabled, pressed, audioToggle }: {
-  title: string; action(): void; children: ReactNode; disabled?: boolean; pressed?: boolean; audioToggle?: boolean;
+export function TimelineIcon({ title, hint, action, children, disabled, pressed, audioToggle }: {
+  title: string; hint?: string; action(): void; children: ReactNode; disabled?: boolean; pressed?: boolean; audioToggle?: boolean;
 }) {
-  return <button type="button" className="icon-button" data-tip={title} aria-label={title}
+  return <button type="button" className="icon-button" data-tip={hint ?? title} aria-label={title} aria-description={hint}
     data-audio-toggle={audioToggle ? "true" : undefined}
     onClick={action} disabled={disabled} aria-pressed={pressed}>{children}</button>;
+}
+
+/** Page only the middle tools. Transport and selection controls keep their own columns. */
+export function TimelineTools({ children, batch = false }: { children: ReactNode; batch?: boolean }) {
+  const { row, edges, page } = useToolbarPages();
+  const back = batch ? uiLabel("上一组批量操作", "Previous batch actions") : uiLabel("上一组时间轴工具", "Previous timeline tools");
+  const next = batch ? uiLabel("下一组批量操作", "More batch actions") : uiLabel("下一组时间轴工具", "More timeline tools");
+  return <div className="pp-timeline-pages">
+    {edges.overflow && <TimelineIcon title={back} disabled={edges.start} action={() => page(-1)}><ChevronLeft /></TimelineIcon>}
+    <div ref={row} className={"pp-timeline-tools-inner " + (batch ? "pp-timeline-batch-actions" : "pp-timeline-tools")}>
+      {children}
+    </div>
+    {edges.overflow && <TimelineIcon title={next} disabled={edges.end} action={() => page(1)}><ChevronRight /></TimelineIcon>}
+  </div>;
 }
 
 export function InlineNumber({ value, label, suffix, min, max, onCommit }: {
@@ -24,7 +41,15 @@ export function InlineNumber({ value, label, suffix, min, max, onCommit }: {
 }) {
   const [editing, setEditing] = useState(false);
   const cancelled = useRef(false);
-  if (!editing) return <button type="button" className="pp-timeline-number mono" data-tip={label} aria-label={label}
+  const trigger = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (editing || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    if (document.activeElement === document.body) trigger.current?.focus({ preventScroll: true });
+  }, [editing]);
+  if (!editing) return <button ref={trigger} type="button" className="pp-timeline-number mono" data-tip={label} aria-label={label}
+    aria-description={suffix ? `${value} ${suffix}` : undefined}
     onClick={() => { cancelled.current = false; setEditing(true); }}>{value} {suffix}</button>;
 
   return <input className="pp-timeline-number mono" type="number" min={min} max={max} aria-label={label}
@@ -35,9 +60,11 @@ export function InlineNumber({ value, label, suffix, min, max, onCommit }: {
       if (!cancelled.current && Number.isFinite(number)) onCommit(Math.max(min, Math.min(max, Math.round(number))));
     }}
     onKeyDown={(event) => {
-      if (event.key !== "Enter" && event.key !== "Escape") return;
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || (event.key !== "Enter" && event.key !== "Escape")) return;
       event.stopPropagation();
       event.preventDefault();
+      // Tab and pointer blur keep the browser's chosen destination.
+      restoreFocus.current = true;
       cancelled.current = event.key === "Escape";
       event.currentTarget.blur();
     }} />;
@@ -57,15 +84,15 @@ export function ContextMenu({ menu, dismiss }: { menu: Menu; dismiss(): void }) 
   return createPortal(<Popup menu={popup} close={dismiss} ariaLabel={uiLabel("时间轴操作", "Timeline actions")} />, document.body);
 }
 
-function TimelineDialog({ title, submit, close, children }: {
-  title: string; submit(event: FormEvent<HTMLFormElement>): void; close(): void; children: ReactNode;
+function TimelineDialog({ title, submit, close, children, disabled }: {
+  title: string; submit(event: FormEvent<HTMLFormElement>): void; close(): void; children: ReactNode; disabled?: boolean;
 }) {
   return createPortal(<Dialog title={title} icon={Film} close={close} className="pp-timeline-dialog">
     <form className="dialog-form" onSubmit={submit} onKeyDown={event => event.stopPropagation()}>
       {children}
       <div className="dialog-footer">
         <button type="button" className="secondary" onClick={close}>{t("common.cancel")}</button>
-        <button type="submit" className="primary">{t("common.confirm")}</button>
+        <button type="submit" className="primary" disabled={disabled}>{t("common.confirm")}</button>
       </div>
     </form>
   </Dialog>, document.body);
@@ -88,8 +115,8 @@ export function MarkerForm({ index, initial, apply, close }: {
 
 export const TAG_COLOR = "#30d158";
 
-export function TagForm({ tag, frameCount, apply, close }: {
-  tag: TagDraft; frameCount: number; apply(tag: TagDraft): void; close(): void;
+export function TagForm({ tag, selected, frameCount, apply, close }: {
+  tag: TagDraft; selected?: readonly number[]; frameCount: number; apply(tag: TagDraft): void; close(): void;
 }) {
   const [name, setName] = useState(tag.name);
   const [from, setFrom] = useState(tag.from + 1);
@@ -99,6 +126,14 @@ export function TagForm({ tag, frameCount, apply, close }: {
   const [colorChanged, setColorChanged] = useState(false);
   const [loop, setLoop] = useState(tag.loop);
   const [error, setError] = useState("");
+  const extra = useMemo(() => {
+    if (!selected || from > to) return [];
+    const picked = new Set(selected);
+    const missing: number[] = [];
+    for (let n = from; n <= to; n++) if (!picked.has(n - 1)) missing.push(n);
+    return missing;
+  }, [selected, from, to]);
+  const added = extra.slice(0, 6).join(uiLabel("、", ", ")) + (extra.length > 6 ? "…" : "");
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmed = name.trim();
@@ -117,6 +152,12 @@ export function TagForm({ tag, frameCount, apply, close }: {
       <ScrubNumber label={uiLabel("起始帧", "Start frame")} ariaLabel={uiLabel("起始帧", "Start frame")} value={from} min={1} max={frameCount} onChange={setFrom} />
       <ScrubNumber label={uiLabel("结束帧", "End frame")} ariaLabel={uiLabel("结束帧", "End frame")} value={to} min={1} max={frameCount} onChange={setTo} />
     </div>
+    {selected && extra.length > 0 && <p className="pp-timeline-range-note" role="status">
+      {uiLabel(
+        `已选 ${selected.length} 帧。Tag 将覆盖第 ${from}–${to} 帧，含 ${extra.length} 个未选帧（${added}）。`,
+        `${selected.length} selected. The tag spans frames ${from}–${to}, including ${extra.length} unselected frame${extra.length === 1 ? "" : "s"} (${added}).`,
+      )}
+    </p>}
     <div style={{ display: "grid", gap: 4 }}>
       <span className="pp-section-caption">{uiLabel("方向", "Direction")}</span>
       <SegmentedControl
@@ -142,6 +183,44 @@ export function TagForm({ tag, frameCount, apply, close }: {
   </TimelineDialog>;
 }
 
+export function FpsForm({ fps, frames, selected, apply, close }: {
+  fps: number; frames: readonly Pick<Frame, "durationMs">[]; selected: readonly number[];
+  apply(fps: number, indices?: readonly number[]): void; close(): void;
+}) {
+  const [value, setValue] = useState(String(fps));
+  const [scope, setScope] = useState<"new" | "selected" | "all">("new");
+  const rate = Number(value);
+  const valid = Number.isInteger(rate) && rate >= 1 && rate <= MAX_DEFAULT_FPS;
+  const ms = normalizeDurationMs(1000 / rate);
+  const indices = scope === "new" ? undefined : scope === "selected" ? selected : frames.map((_, i) => i);
+  const changed = indices?.filter(i => frames[i]?.durationMs !== ms).length ?? 0;
+  const title = uiLabel("默认 FPS", "Default FPS");
+  return <TimelineDialog title={title} close={close} disabled={!valid} submit={(event) => {
+    event.preventDefault();
+    if (valid) apply(rate, indices);
+  }}>
+    <label>{uiLabel("新帧的默认帧率", "Default rate for new frames")}
+      <input data-initial-focus type="number" required min={1} max={MAX_DEFAULT_FPS} step={1}
+        value={value} aria-label={title} aria-invalid={!valid} onChange={event => setValue(event.currentTarget.value)} />
+    </label>
+    <SegmentedControl fullWidth ariaLabel={uiLabel("应用范围", "Apply to")} value={scope}
+      options={[
+        { value: "new", label: uiLabel("仅新帧", "New only") },
+        { value: "selected", label: selected.length === 1 ? uiLabel("当前帧", "Current") : uiLabel("所选帧", "Selected") },
+        { value: "all", label: uiLabel("全部帧", "All frames") },
+      ]} onChange={setScope} />
+    {valid ? <p role="status" className="pp-timeline-range-note">
+      {uiLabel(`新帧默认 ${ms} ms。`, `New frames last ${ms} ms. `)}
+      {indices ? uiLabel(`范围内 ${indices.length} 帧中有 ${changed} 帧将同步。`,
+        `${changed} of ${indices.length} existing frames will be updated.`)
+        : uiLabel("保留现有帧时长。", "Existing durations stay unchanged.")}
+    </p> : <p role="alert" className="pp-timeline-range-note">
+      {uiLabel(`每帧至少 ${MIN_FRAME_MS} ms。请输入 1–${MAX_DEFAULT_FPS} 的整数。`,
+        `Each frame lasts at least ${MIN_FRAME_MS} ms. Enter a whole number from 1 to ${MAX_DEFAULT_FPS}.`)}
+    </p>}
+  </TimelineDialog>;
+}
+
 export function DurationForm({ durationMs, count, apply, close }: {
   durationMs: number; count: number; apply(durationMs: number): void; close(): void;
 }) {
@@ -150,29 +229,34 @@ export function DurationForm({ durationMs, count, apply, close }: {
     event.preventDefault();
     apply(value);
   }}>
-    <ScrubNumber label={uiLabel("时长", "Duration")} ariaLabel={uiLabel("时长（毫秒）", "Duration (ms)")} unit="ms" value={value} min={10} max={10000} step={10} onChange={setValue} />
+    <ScrubNumber label={uiLabel("时长", "Duration")} ariaLabel={uiLabel("时长（毫秒）", "Duration (ms)")} unit="ms" value={value} min={MIN_FRAME_MS} max={10000} onChange={setValue} />
   </TimelineDialog>;
 }
 
-export function TweenForm({ fromFrame, toFrame, layerName, apply, close }: {
+export function TweenForm({ doc, layer, fromFrame, toFrame, apply, close }: {
+  doc: PixelDocument;
+  layer: Layer;
   fromFrame: number;
   toFrame: number;
-  layerName: string;
-  apply(dx: number, dy: number, ease: TweenEasing): void;
+  apply(plan: PositionPlan): void;
   close(): void;
 }) {
   const [dx, setDx] = useState(8);
   const [dy, setDy] = useState(0);
   const [ease, setEase] = useState<TweenEasing>("linear");
-  const spanCount = toFrame - fromFrame + 1;
-  return <TimelineDialog title={uiLabel("整数像素位移补间", "Integer position tween")} close={close} submit={(event) => {
+  const plan = useMemo(() => planLayerTween(doc, layer.id, fromFrame, toFrame, dx, dy, ease),
+    [doc, layer.id, fromFrame, toFrame, dx, dy, ease]);
+  const { ready, notice } = usePositionReview(plan);
+  const valid = ready && !!plan.moves.length;
+  const targets = fromFrame + 1 === toFrame ? String(toFrame + 1) : `${fromFrame + 2}–${toFrame + 1}`;
+  return <TimelineDialog title={uiLabel("整数像素位移补间", "Integer position tween")} close={close} disabled={!valid} submit={(event) => {
     event.preventDefault();
-    apply(dx, dy, ease);
+    if (valid) apply(plan);
   }}>
     <p className="pp-timeline-tween-hint">
       {uiLabel(
-        `图层「${layerName}」· 第 ${fromFrame + 1}–${toFrame + 1} 帧（共 ${spanCount} 帧）。以第 ${fromFrame + 1} 帧像素为起点逐帧插值平移。`,
-        `Layer "${layerName}" · Frames ${fromFrame + 1}–${toFrame + 1} (${spanCount} frames). Translates frame ${fromFrame + 1} pixels in integer steps.`,
+        `「${layer.name}」· 从第 ${fromFrame + 1} 帧平移，写入第 ${targets} 帧。`,
+        `“${layer.name}” · Move from frame ${fromFrame + 1} and write to ${toFrame === fromFrame + 1 ? "frame" : "frames"} ${targets}.`,
       )}
     </p>
     <div className="pp-timeline-field-row">
@@ -193,11 +277,15 @@ export function TweenForm({ fromFrame, toFrame, layerName, apply, close }: {
         onChange={setEase}
       />
     </div>
+    {!plan.moves.length && !plan.overBudget && <p className="field-error" role="alert">{uiLabel(
+      "没有可写入的变化。请调整位移，或确认图层可见、未锁定且起始帧有像素。",
+      "No changes to apply. Adjust the offset or use a visible, unlocked layer with pixels in the start frame.")}</p>}
+    {notice}
   </TimelineDialog>;
 }
 
-export function OnionControls({ enabled, settings, change, layers, activeLayerId, holdKey }: {
-  layers: readonly Layer[]; activeLayerId: string; holdKey: string;
+export function OnionControls({ enabled, playing, settings, change, layers, activeLayerId, holdKey }: {
+  layers: readonly Layer[]; activeLayerId: string; holdKey: string; playing: boolean;
   enabled: boolean; settings: OnionSettings; change(enabled: boolean, settings: OnionSettings): void;
 }) {
   const details = useRef<HTMLDetailsElement>(null);
@@ -219,7 +307,7 @@ export function OnionControls({ enabled, settings, change, layers, activeLayerId
     };
     const observer = new ResizeObserver(fit);
     observer.observe(anchor.closest(".pp-timeline")!);
-    const header = anchor.closest(".pp-timeline-head")!;
+    const header = anchor.closest(".pp-timeline-tools")!;
     observer.observe(header);
     header.addEventListener("scroll", fit);
     anchor.addEventListener("toggle", fit);
@@ -236,8 +324,12 @@ export function OnionControls({ enabled, settings, change, layers, activeLayerId
   const update = (patch: Partial<OnionSettings>) => change(true, { ...settings, ...patch });
   const choices = layers.filter(layer => layer.kind === "raster");
   const checked = settings.layerIds ?? [];
+  const hidden = enabled && playing;
+  const hint = hidden ? uiLabel("洋葱皮在播放时暂隐，暂停后恢复", "Onion skin is hidden during playback and returns on pause") : undefined;
   return <div className="pp-timeline-onion">
-    <TimelineIcon title={uiLabel("洋葱皮", "Onion skin")} pressed={enabled} action={() => change(!enabled, settings)}><Layers /></TimelineIcon>
+    <TimelineIcon title={uiLabel("洋葱皮", "Onion skin")} hint={hint} pressed={enabled} action={() => change(!enabled, settings)}>
+      {hidden ? <EyeOff /> : <Layers />}
+    </TimelineIcon>
     <details ref={details} onKeyDown={(event) => {
       if (event.key === "Escape" && details.current?.open) {
         details.current.open = false;
@@ -247,7 +339,7 @@ export function OnionControls({ enabled, settings, change, layers, activeLayerId
       <summary className="icon-button" data-tip={uiLabel("洋葱皮设置", "Onion skin settings")} aria-label={uiLabel("洋葱皮设置", "Onion skin settings")}><Settings2 /></summary>
       <div className="pp-timeline-onion-settings">
         <div className="pp-ghost-title">
-          <b>{uiLabel("洋葱皮", "Onion skin")}</b>
+          <b>{hidden ? uiLabel("洋葱皮 · 播放时暂隐", "Onion skin · Paused") : uiLabel("洋葱皮", "Onion skin")}</b>
           {holdKey && <span>{uiLabel("按住切换", "Hold to toggle")} <kbd>{holdKey}</kbd></span>}
         </div>
         <div className="pp-ghost-presets">

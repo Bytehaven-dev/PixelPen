@@ -1,4 +1,5 @@
 import { checkPixels, checkSize } from "../drawing/pixels";
+import { onWorkerMessageError } from "../workerEvents";
 import type { Pixels } from "../types";
 import type { PbrFrame } from "./materialOps";
 import { renderMultiLight } from "./multiLight";
@@ -76,7 +77,7 @@ export function createPbrPreview(width: number, height: number): PbrPreview {
         if (next) launch(next);
       };
       worker.onerror = (event) => { event.preventDefault(); fallBack(); };
-      worker.onmessageerror = fallBack;
+      onWorkerMessageError(worker, fallBack);
     } catch {
       fallBack();
     }

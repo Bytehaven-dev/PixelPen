@@ -32,17 +32,52 @@ export type TourStep = {
   tips: readonly TourTip[];
 };
 
+export const HOME_TOUR_STEPS: readonly TourStep[] = [
+  {
+    id: "new", selector: ".project-home-action.primary", placement: "bottom",
+    badgeZh: "快速入门", badgeEn: "Quick start",
+    titleZh: "欢迎来到 PixelPen", titleEn: "Welcome to PixelPen",
+    summaryZh: "从「新建工程」开始，给作品命名并设置画布尺寸。",
+    summaryEn: "Choose New project to name your work and set the canvas size.",
+    tips: [],
+  },
+  {
+    id: "open", selector: ".project-home-action.secondary", placement: "bottom",
+    badgeZh: "继续创作", badgeEn: "Continue creating",
+    titleZh: "打开已有作品", titleEn: "Open your work",
+    summaryZh: "可打开 PXP 工程，或导入 PNG、GIF 和 Aseprite 文件。最近打开的工程会出现在首页。",
+    summaryEn: "Open a PXP project or import a PNG, GIF or Aseprite file. Recent projects appear on the home screen.",
+    tips: [],
+  },
+  {
+    id: "quick", selector: ".project-home-template-grid .pp-template-card", placement: "left",
+    badgeZh: "快速创建", badgeEn: "Quick create",
+    titleZh: "一键创建 32×32 空白画布", titleEn: "Start with a 32×32 canvas",
+    summaryZh: "点卡片直接创建固定尺寸的工程。做地形、地图或界面时，也可以选用旁边的模板。",
+    summaryEn: "Each card creates a fixed-size project immediately. Other presets cover terrain, maps and UI.",
+    tips: [],
+  },
+  {
+    id: "samples", selector: ".sample-fox, .project-home-recent:has(.project-home-recent-list) .sample-switch", placement: "right",
+    badgeZh: "示例工程", badgeEn: "Sample projects",
+    titleZh: "用副本练习", titleEn: "Practice on a copy",
+    summaryZh: "示例都可编辑。选择跟练会打开「林间邮差」副本，带你认识工具和动画时间轴。",
+    summaryEn: "Samples open as editable copies. Practice with Forest Courier to explore the tools and animation timeline.",
+    tips: [],
+  },
+];
+
 export const ONBOARDING_STEPS: readonly TourStep[] = [
   {
     id: "welcome",
     selector: null,
     placement: "center",
-    badgeZh: "快速入门",
-    badgeEn: "Quick Start",
-    titleZh: "欢迎来到 PixelPen",
-    titleEn: "Welcome to PixelPen",
-    summaryZh: "花 30 秒认识工作区和几个最顺手的高效操作，让你画像素图、做动画、导引擎资产一步到位。",
-    summaryEn: "Take 30 seconds to tour the workspace and essential shortcuts for pixel art, animation, and game-engine export.",
+    badgeZh: "编辑器导览",
+    badgeEn: "Editor tour",
+    titleZh: "认识工作区",
+    titleEn: "Explore your workspace",
+    summaryZh: "先了解常用手势，再看看工具、动画和导出。",
+    summaryEn: "Start with shortcuts, then explore drawing, animation and export.",
     tips: [
       { keyZh: "Ctrl+K", keyEn: "Ctrl+K", zh: "随时呼出全局命令面板，搜索任意工具、滤镜、切片与设置", en: "Open Command Palette anytime to find any tool, filter, or command" },
       { keyZh: "Space", keyEn: "Space", zh: "按住空格拖动画布平移，滚轮缩放，按 0 适应窗口", en: "Hold Space to pan, scroll to zoom, press 0 to fit view" },
@@ -57,15 +92,15 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     spotlightRadius: 10,
     badgeZh: "顶部菜单",
     badgeEn: "Menu Bar",
-    titleZh: "顶栏九大功能菜单",
+    titleZh: "在顶栏找命令",
     titleEn: "Top Menu Bar Overview",
-    summaryZh: "文件、编辑、画布、图层、滤镜、动画、视图、引擎与帮助覆盖所有进阶命令，也可随时按 Ctrl+K 直接搜索。",
-    summaryEn: "File, Edit, Canvas, Layer, Filters, Animation, View, Engine, and Help hold every advanced command — all searchable via Ctrl+K.",
+    summaryZh: "按任务找菜单，也可以在命令面板里搜索。",
+    summaryEn: "Browse menus by task or search the command palette.",
     tips: [
-      { keyZh: "文件 · 画布", keyEn: "File · Canvas", zh: "导入 Aseprite / GIF、精灵表切片、概念图智能像素化；画布缩放（含 Scale2x）、自动裁切透明边与循环偏移", en: "Import Aseprite/GIF, slice sprite sheets, pixelate concept art; resize, Scale2x, auto-trim, and wrap offset" },
-      { keyZh: "编辑 · 图层", keyEn: "Edit · Layer", zh: "选区扩缩/描边、捕获印章笔刷、跨帧批量变换；剪贴蒙版、实时图层特效（描边/投影/叠加）与合并拼合", en: "Expand/stroke selection, capture stamps, batch cel transform; clipping masks, live layer FX, and merge/flatten" },
-      { keyZh: "滤镜 · 动画", keyEn: "Filters · Anim", zh: "自动描边、像素投影、颜色量化到调色板、HSV/色替、孤立像素清理与动作宏；残影拉丝动力学、运动轨迹与音频轨", en: "Outline, Drop Shadow, Quantize to Palette, HSV/replace, stray cleanup, macros; smears/afterimages, motion path & audio" },
-      { keyZh: "视图 · 引擎 · 帮助", keyEn: "View · Engine · Help", zh: "明度检查、双屏对比、参考线与悬浮参考图板；引擎预设同步；偏好设置、快捷键自定义及随时重看本引导", en: "Value check, split view, guides & ref board; engine sync; Preferences, custom shortcuts & reopen this tour" },
+      { keyZh: "文件 · 画布", keyEn: "File · Canvas", zh: "导入素材、切分精灵表或调整尺寸", en: "Import art, slice a sheet or resize a canvas." },
+      { keyZh: "编辑 · 图层", keyEn: "Edit · Layer", zh: "调整选区、变换内容或合并图层", en: "Edit selections, transform art or merge layers." },
+      { keyZh: "滤镜 · 动画", keyEn: "Filters · Animation", zh: "添加描边、检查运动轨迹或对齐音频", en: "Add outlines, inspect motion or sync audio." },
+      { keyZh: "视图 · 引擎 · 帮助", keyEn: "View · Engine · Help", zh: "对比画面、同步引擎或重看本导览", en: "Compare views, sync assets or replay this tour." },
     ],
   },
   {
@@ -123,7 +158,7 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
   },
   {
     id: "timeline",
-    selector: ".timeline-host",
+    selector: ".timeline-host .pp-timeline:not([data-collapsed])",
     placement: "top",
     spotlightPadding: 0,
     spotlightRadius: 8,
@@ -140,7 +175,7 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
   },
   {
     id: "inspector",
-    selector: ".inspector",
+    selector: ".inspector:not(.layers-maximized)",
     placement: "left",
     spotlightPadding: 0,
     spotlightRadius: 8,
@@ -169,7 +204,7 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     summaryEn: "The slide-over Project Assets drawer opens without shifting your canvas and includes built-in asset linting.",
     tips: [
       { keyZh: "资产质检", keyEn: "Asset lint", zh: "打开抽屉切到「质检」页签，可一键检查画布尺寸、显存预算、缺失 Tag、越界判定框与色板规范", en: "Switch to the Lint tab to validate canvas size, VRAM budget, required tags, hitboxes, and palette purity" },
-      { keyZh: "精灵表切片", keyEn: "Sheet slicer", zh: "点击「文件 → 精灵表可视化切片导入…」可按固定网格或智能识别把现成 PNG 精灵表切成动画帧", en: "Use File → Visual Sprite Sheet Slicer to split existing PNG sprite sheets into frames" },
+      { keyZh: "精灵表切片", keyEn: "Sheet slicer", zh: "在「文件 → 导入精灵表…」中选择固定网格或智能识别，把精灵表切成动画帧", en: "Use File → Import sprite sheet to split a sheet into frames with Grid or Smart detect" },
     ],
   },
   {
@@ -180,10 +215,10 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     spotlightRadius: 999,
     badgeZh: "引擎导出",
     badgeEn: "Export & Sync",
-    titleZh: "实时图集预览与一键导出引擎",
+    titleZh: "图集与导出预览",
     titleEn: "Live Atlas Preview & Engine Export",
-    summaryZh: "导出窗口自带实时图集打包预览，所见即所得地查看去重槽位、空间利用率与显存估算。",
-    summaryEn: "Inspect live atlas packing, deduplicated slots, occupancy percentage, and VRAM budget before exporting.",
+    summaryZh: "在导出窗口查看图集排布和显存估算。选好帧范围后，点击「预览输出」核对文件路径、尺寸和同名冲突。",
+    summaryEn: "Inspect atlas packing and memory use. Choose a frame range and select Preview output to check paths, sizes and existing files.",
     tips: [
       { keyZh: "多引擎预设", keyEn: "Engine presets", zh: "原生支持 Godot / Unity / Unreal / Tiled / LDtk / Aseprite JSON 及 GIF / APNG / WebP", en: "Supports Godot, Unity, Unreal, Tiled, LDtk, Aseprite JSON, plus GIF/APNG/WebP" },
       { keyZh: "随时回看", keyEn: "Reopen anytime", zh: "以后忘掉操作时，随时点击顶部「帮助 → 新手引导与功能导览」即可再次查看", en: "Reopen this guide anytime from Help → Interactive Feature Tour" },

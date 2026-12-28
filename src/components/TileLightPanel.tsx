@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent, ReactNode } from "react";
 import { Flame, Grid2X2, Layers3, Moon, Sliders, Sun, Zap } from "lucide-react";
 import { isLayerEffectivelyLocked } from "../core/layers/tree";
+import { isoGuideSize } from "../core/drawing/isoGrid";
 import { FLAT_NORMAL_COLOR, normalRgbToHex } from "../core/normal/encoding";
 import { DEFAULT_NORMAL_GENERATION, generateNormalMap } from "../core/normal/generator";
 import type { NormalGenerationOptions } from "../core/normal/generator";
@@ -10,7 +11,10 @@ import {
   extractEmissionByColors, generateAllFramesNormal, generateFrameNormal, materialChannelEnabled, readMaterialFrame,
   setMaterialChannelEnabled, SPECULAR_PRESETS,
 } from "../core/pbr/materialOps";
-import type { PbrBrushView, PbrFrame, SpecularPreset } from "../core/pbr/materialOps";
+import type { PbrFrame, SpecularPreset } from "../core/pbr/materialOps";
+import type { PbrLightingView } from "../core/pbr/lightingView";
+export type { PbrLightingView } from "../core/pbr/lightingView";
+export { createPbrLightingView } from "../core/pbr/lightingView";
 import { createPbrScene } from "../core/pbr/multiLight";
 import type { LightColor, PbrPointLight, PbrPreset, PbrScene } from "../core/pbr/multiLight";
 import { createPbrPreview } from "../core/pbr/pbrPreview";
@@ -19,11 +23,13 @@ import { createAutoTileTemplate, getAutoTileLayout, resolveAutoTileLayout } from
 import type { AutoTileTemplate } from "../core/tiles/autotile";
 import { convertRasterLayerToTilemap, extractTerrainTilesetFromAtlas } from "../core/tiles/extractTileset";
 import { addTilesetAsset } from "../core/tiles/tilesetOps";
+import { selectTileset } from "../core/tiles/palette";
 import type { TileGridPlacement } from "../core/tiles/wrap";
-import { MAX_SIDE } from "../core/types";
+import { MAX_SIDE, MAX_TILEMAP_SIDE } from "../core/types";
 import type { PixelDocument, Pixels, TileConfig } from "../core/types";
 import { label as uiLabel } from "../ui";
 import { AutoTileSandbox } from "./AutoTileSandbox";
+import type { SandboxSession } from "./AutoTileSandbox";
 import { NormalBallPicker } from "./NormalBallPicker";
 import { TilemapPalette } from "./TilemapPalette";
 import type { TilemapPaletteProps } from "./TilemapPalette";
@@ -32,6 +38,7 @@ import type { VisualSelectOption } from "./ui/Controls";
 
 /** Transient settings kept by the host per document tab. */
 export type TileLightView = {
+  sandbox?: SandboxSession;
   wrapOpacity: number;
   gridPlacement: TileGridPlacement;
   showGuide: boolean;
@@ -98,8 +105,8 @@ function Slider({ label, value, min, max, step, text, onChange, disabled }: {
   return <FillSlider label={label} value={value} min={min} max={max} step={step} displayValue={text} disabled={disabled} onChange={onChange} />;
 }
 
-function Card({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) {
-  return <section className="inspector-card">
+function Card({ icon, title, children, section }: { icon: ReactNode; title: string; children: ReactNode; section?: string }) {
+  return <section data-inspector-section={section} className="inspector-card">
     <header><h2>{icon}{title}</h2></header>
     <div style={rows}>{children}</div>
   </section>;
@@ -131,6 +138,12 @@ export function TileWorkshopPanel({
   const canCreateTemplate = layout && templateSize > 0 && Number.isInteger(templateSize)
     && templateSize * Math.max(layout.columns, layout.rows) <= MAX_SIDE;
   const activeLayer = nativeTiles?.doc.layers[nativeTiles.doc.activeLayer];
+  const iso = tileConfig.gridKind === "isometric" ? isoGuideSize(tileConfig.gridW) : null;
+  const cols = Math.ceil(width / tileConfig.gridW), rowsCount = Math.ceil(height / tileConfig.gridH);
+  const tooManyCells = cols > MAX_TILEMAP_SIDE || rowsCount > MAX_TILEMAP_SIDE;
+  const cutHelp = uiLabel(
+    `从左上角按 ${tileConfig.gridW}×${tileConfig.gridH} px 矩形切分，边缘不足处补透明。悬停或聚焦可预览边界。`,
+    `Cut ${tileConfig.gridW}×${tileConfig.gridH} px rectangles from the top left. Partial cells use transparent padding. Hover or focus to preview cuts.`);
   const atlasLayout = mode === "none" ? undefined
     : resolveAutoTileLayout(mode, width, height, tileConfig.gridW, tileConfig.gridH);
   function convertLayer() {
@@ -139,7 +152,8 @@ export function TileWorkshopPanel({
       const next = convertRasterLayerToTilemap(nativeTiles.doc, activeLayer.id, tileConfig.gridW, tileConfig.gridH, dedupTransforms);
       if (next !== nativeTiles.doc) {
         nativeTiles.onDocumentChange(next, uiLabel("转换栅格层为瓦片地图", "Convert raster layer to tilemap"));
-        nativeTiles.onViewChange({ tilesetId: next.tilesets?.at(-1)?.id ?? null, stamp: null, mode: "stamp" });
+        const set = next.tilesets?.at(-1);
+        if (set) nativeTiles.onViewChange(selectTileset(nativeTiles.view, set));
       }
       setError("");
     } catch (cause) {
@@ -151,7 +165,7 @@ export function TileWorkshopPanel({
     try {
       const asset = extractTerrainTilesetFromAtlas(pixels, width, height, tileConfig.gridW, tileConfig.gridH, mode);
       nativeTiles.onDocumentChange(addTilesetAsset(nativeTiles.doc, asset.tileset, asset.tilePixelStore), uiLabel("导入地形瓦片集", "Import terrain tileset"));
-      nativeTiles.onViewChange({ tilesetId: asset.tileset.id, stamp: null, mode: "stamp" });
+      nativeTiles.onViewChange(selectTileset(nativeTiles.view, asset.tileset));
       setError("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -173,8 +187,24 @@ export function TileWorkshopPanel({
       </div>
       <Slider label={uiLabel("副本透明度", "Ghost opacity")} value={view.wrapOpacity} min={0} max={1} step={0.05}
         text={percent(view.wrapOpacity)} onChange={(wrapOpacity) => updateView({ wrapOpacity })} />
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+      <div style={{ ...row, justifyContent: "space-between" }}>
         <Check label={uiLabel("显示瓦片网格", "Show tile grid")} checked={tileConfig.showGrid} onChange={(showGrid) => updateTile({ showGrid })} />
+        {iso && tileConfig.showGrid && <span className="pp-section-caption tile-iso-size"
+          data-tip={uiLabel("等距辅助线的宽取单元宽并向上对齐偶数，高固定为宽的一半。", "Guides round cell width up to an even number. Guide height is half that width.")}>
+          {uiLabel("等距辅助线", "Iso guide")} {iso.width}×{iso.height}
+        </span>}
+      </div>
+      {tileConfig.showGrid && <details>
+        <summary>{iso ? uiLabel("辅助线偏移", "Guide offset") : uiLabel("网格偏移与间距", "Grid offset & spacing")}</summary>
+        <div style={{ ...columns, marginTop: 5 }}>
+          {gridFields.filter(field => !iso || field.key.startsWith("offset")).map(({ key, label, min }) =>
+            <NumberField key={key} label={uiLabel(label[0], label[1])}
+              value={view.gridPlacement[key]} min={min} max={MAX_SIDE}
+              onChange={(value) => updateView({ gridPlacement: { ...view.gridPlacement, [key]: value } })} />)}
+        </div>
+      </details>}
+      <div style={{ ...row, justifyContent: "space-between" }}>
+        <span className="pp-section-caption">{uiLabel("矩形切分单元", "Cut cell size")}</span>
         <div style={{ display: "inline-flex", gap: 4 }}>
           {[8, 16, 32].map((size) => <button type="button" className="pp-chip-btn mono" key={size}
             aria-label={uiLabel(size + "×" + size + " 瓦片", `${size}×${size} tile`)}
@@ -186,23 +216,21 @@ export function TileWorkshopPanel({
         <NumberField label={uiLabel("宽", "W")} value={tileConfig.gridW} min={1} max={MAX_SIDE} onChange={(gridW) => updateTile({ gridW })} />
         <NumberField label={uiLabel("高", "H")} value={tileConfig.gridH} min={1} max={MAX_SIDE} onChange={(gridH) => updateTile({ gridH })} />
       </div>
-      {nativeTiles && activeLayer?.kind === "raster" && <div style={row}>
-        <button type="button" className="pp-panel-btn" disabled={isLayerEffectivelyLocked(nativeTiles.doc.layers, nativeTiles.doc.activeLayer)}
-          onClick={convertLayer}>{uiLabel("转换当前栅格层", "Convert raster layer")}</button>
+      {nativeTiles && activeLayer?.kind === "raster" && <>
         <Check label={uiLabel("识别翻转和旋转", "Deduplicate flips & rotations")} checked={dedupTransforms} onChange={setDedupTransforms} />
-      </div>}
-      {error && <div role="alert">{error}</div>}
-      {tileConfig.showGrid && <details>
-        <summary>{uiLabel("网格偏移与间距", "Grid offset & spacing")}</summary>
-        <div style={{ ...columns, marginTop: 5 }}>
-          {gridFields.map(({ key, label, min }) => <NumberField key={key} label={uiLabel(label[0], label[1])}
-            value={view.gridPlacement[key]} min={min} max={MAX_SIDE}
-            onChange={(value) => updateView({ gridPlacement: { ...view.gridPlacement, [key]: value } })} />)}
+        <div style={{ ...row, justifyContent: "space-between" }}>
+          <button type="button" className="pp-panel-btn tile-convert" data-tip={cutHelp} aria-description={cutHelp}
+            disabled={tooManyCells || isLayerEffectivelyLocked(nativeTiles.doc.layers, nativeTiles.doc.activeLayer)}
+            onClick={convertLayer}>{uiLabel("转换当前栅格层", "Convert raster layer")}</button>
+          <span className="pp-section-caption tile-cut-count">{cols}×{rowsCount} {uiLabel("格", "cells")}</span>
         </div>
-      </details>}
+        {tooManyCells && <span className="field-error">{uiLabel(`每轴最多 ${MAX_TILEMAP_SIDE} 格，请增大单元尺寸。`,
+          `Limit: ${MAX_TILEMAP_SIDE} cells per axis. Increase cell size.`)}</span>}
+      </>}
+      {error && <div role="alert">{error}</div>}
     </Card>
 
-    <Card icon={<Layers3 aria-hidden="true" />} title={uiLabel("Auto-Tile 沙盒", "Auto-Tile Sandbox")}>
+    <Card section="autotile" icon={<Layers3 aria-hidden="true" />} title={uiLabel("Auto-Tile 沙盒", "Auto-Tile Sandbox")}>
       <SegmentedControl fullWidth size="xs" ariaLabel={uiLabel("Auto-Tile 模式", "Auto-Tile mode")} value={mode}
         options={[
           { value: "none", label: uiLabel("无", "None") },
@@ -219,7 +247,7 @@ export function TileWorkshopPanel({
           <Check label={uiLabel("显示引导", "Show guides")} checked={view.showGuide} onChange={(showGuide) => updateView({ showGuide })} />
           {nativeTiles && atlasLayout && <button type="button" className="pp-panel-btn" onClick={importTerrainAtlas}>{uiLabel("导入为地形瓦片集", "Import as terrain tileset")}</button>}
         </div>
-        <AutoTileSandbox mode={mode} pixels={pixels} width={width} height={height}
+        <AutoTileSandbox session={view.sandbox} mode={mode} pixels={pixels} width={width} height={height}
           tileWidth={tileConfig.gridW} tileHeight={tileConfig.gridH} />
       </>}
     </Card>
@@ -301,13 +329,6 @@ export function TileLightPanel(props: TileLightPanelProps) {
   </>;
 }
 
-export type PbrLightingView = PbrBrushView & {
-  generation: Omit<NormalGenerationOptions, "invertY">;
-  previewLighting: boolean;
-  scene: PbrScene;
-  preset: PbrPreset | "";
-};
-
 export type PbrLightingPanelProps = {
   doc: PixelDocument;
   /** Diffuse composite for the active frame. Supply frame for a material brush draft. */
@@ -315,20 +336,11 @@ export type PbrLightingPanelProps = {
   frame?: PbrFrame;
   view: PbrLightingView;
   onViewChange: (view: PbrLightingView) => void;
-  onDocumentChange: (doc: PixelDocument, label: string) => void;
+  onDocumentChange: (apply: (current: PixelDocument) => PixelDocument, label: string) => void;
 };
 
-export function createPbrLightingView(width: number, height: number): PbrLightingView {
-  const { bevelWidth, strength, profile } = DEFAULT_NORMAL_GENERATION;
-  return {
-    channel: "diffuse", normalColor: FLAT_NORMAL_COLOR, emissionColor: "#FFAC51", emissionStrength: 1,
-    specularPreset: "metal", generation: { bevelWidth, strength, profile }, previewLighting: false,
-    scene: createPbrScene("daylight", width, height), preset: "daylight",
-  };
-}
-
 const materialChannels = [
-  ["diffuse", "漫反射", "Diffuse"], ["normal", "法线", "Normal"], ["emission", "自发光", "Emission"], ["specular", "高光", "Specular"],
+  ["diffuse", "基础色", "Base"], ["normal", "法线", "Normal"], ["emission", "自发光", "Emission"], ["specular", "高光", "Specular"],
 ] as const;
 const scenery: ReadonlyArray<[PbrPreset, string, string]> = [
   ["daylight", "白昼", "Daylight"], ["dungeonTorch", "地牢火把", "Dungeon torch"], ["moonlight", "月夜", "Moonlight"], ["cyberNeon", "赛博霓虹", "Cyber neon"],
@@ -357,16 +369,19 @@ function LightingViewport({
   const renderer = useRef<PbrPreview | null>(null);
   const drag = useRef<{ id: number; light: number } | null>(null);
   const [error, setError] = useState("");
-  useEffect(() => {
+  useLayoutEffect(() => {
     const current = createPbrPreview(width, height);
     renderer.current = current;
     return () => { current.dispose(); renderer.current = null; };
   }, [width, height]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    // Don't leave the previous material on this canvas while its replacement renders.
+    const context = canvas.current?.getContext("2d");
+    context?.putImageData(new ImageData(frame.diffuse, width, height), 0, 0);
     let current = true;
     renderer.current?.render(frame, scene).then((lit) => {
       if (!current) return;
-      canvas.current?.getContext("2d")?.putImageData(new ImageData(lit, width, height), 0, 0);
+      context?.putImageData(new ImageData(lit, width, height), 0, 0);
       setError("");
     }).catch((cause: unknown) => {
       if (current && !(cause instanceof DOMException && cause.name === "AbortError")) {
@@ -374,7 +389,7 @@ function LightingViewport({
       }
     });
     return () => { current = false; };
-  }, [frame, scene, width, height]);
+  }, [frame.diffuse, frame.normal, frame.emission, frame.specular, scene, width, height]);
 
   function move(event: PointerEvent<HTMLDivElement>) {
     const light = drag.current;
@@ -422,12 +437,12 @@ function LightingViewport({
 export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDocumentChange }: PbrLightingPanelProps) {
   const [selectedLight, setSelectedLight] = useState(0);
   const [selectedColors, setSelectedColors] = useState<string[]>([]);
-  const [error, setError] = useState("");
   const { width, height } = doc;
   const channel = view.channel;
   const material = channel === "diffuse" ? null : channel;
   const layer = doc.layers[doc.activeLayer];
   const canBake = width <= MAX_SIDE && height <= MAX_SIDE;
+  const enabled = material !== null && materialChannelEnabled(doc, material);
   const canPreview = canBake && (frame?.diffuse ?? pixels).length === width * height * 4;
   const rendered = useMemo(() => view.previewLighting && canPreview
     ? frame ?? readMaterialFrame(doc, doc.activeFrame, pixels) : null, [canPreview, doc, frame, pixels, view.previewLighting]);
@@ -446,35 +461,45 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
   const updateGeneration = (change: Partial<PbrLightingView["generation"]>) =>
     updateView({ generation: { ...generation, ...change } });
 
-  function commit(label: string, edit: () => PixelDocument) {
-    try {
-      const next = edit();
-      if (next !== doc) onDocumentChange(next, label);
-      setError("");
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    }
-  }
-
   return <Card icon={<Sun aria-hidden="true" />} title={uiLabel("2D PBR 材质", "2D PBR Materials")}>
-    <SegmentedControl
-      fullWidth
-      size="sm"
-      ariaLabel={uiLabel("材质通道", "Material channels")}
-      value={channel}
-      options={materialChannels.map(([id, zh, en]) => ({
-        value: id,
-        label: uiLabel(zh, en),
-        disabled: id !== "diffuse" && !canBake,
-      }))}
-      onChange={(next) => updateView({ channel: next })}
-    />
-    {material && <div style={row}><Check label={uiLabel("启用通道", "Enable channel")} checked={materialChannelEnabled(doc, material)} disabled={!canBake}
-      onChange={(value) => commit(uiLabel("切换材质通道", "Toggle material channel"), () => setMaterialChannelEnabled(doc, material, value))} /></div>}
+    <style href="pixelpen-material-controls" precedence="default">{`
+      .palette-grid.pp-emission-palette { max-height: 120px; }
+      .pp-emission-palette .swatch { touch-action: pan-y; }
+      @container (max-width: 264px) {
+        .pp-material-options.pp-seg-full .pp-seg-btn { padding-inline: 0; font-size: 11px; }
+        .pp-material-options:lang(en) .pp-seg-btn { font-size: 10.5px; letter-spacing: -0.15px; }
+        .pp-material-channels.pp-seg-full:lang(en) { grid-template-columns: .74fr 1fr 1.14fr 1.12fr; }
+      }
+    `}</style>
+    <div style={{ ...rows, position: "sticky", top: 0, zIndex: 2, background: "var(--raised)", gap: 4, paddingBlock: 3 }}>
+      <SegmentedControl
+        className="pp-material-options pp-material-channels"
+        fullWidth
+        size="xs"
+        ariaLabel={uiLabel("材质通道", "Material channels")}
+        value={channel}
+        options={materialChannels.map(([id, zh, en]) => ({
+          value: id,
+          label: uiLabel(zh, en),
+          disabled: id !== "diffuse" && !canBake,
+        }))}
+        onChange={(next) => updateView({ channel: next })}
+      />
+      {material && <div style={{ ...row, justifyContent: "space-between" }}>
+        <Check label={uiLabel("启用通道", "Enable channel")} checked={enabled} disabled={!canBake}
+          onChange={(value) => onDocumentChange((current) => setMaterialChannelEnabled(current, material, value),
+            uiLabel("切换材质通道", "Toggle material channel"))} />
+        <output className="pp-section-caption">{!canBake ? uiLabel("尺寸超限", "Canvas too large")
+          : enabled ? uiLabel(`第 ${doc.activeFrame + 1} 帧`, `Frame ${doc.activeFrame + 1}`)
+          : uiLabel("启用后可绘制", "Painting paused")}</output>
+      </div>}
+    </div>
     {channel === "normal" && <>
+      <NormalBallPicker value={view.normalColor} invertY={scene.invertY} onChange={(normalColor) => updateView({ normalColor })} />
       <div style={{ display: "grid", gap: 4 }}>
         <span className="pp-section-caption">{uiLabel("轮廓", "Profile")}</span>
         <SegmentedControl
+          className="pp-material-options"
           fullWidth
           size="sm"
           ariaLabel={uiLabel("轮廓", "Profile")}
@@ -494,15 +519,17 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
       {(layer?.kind === "raster" || layer?.kind === "tilemap" || layer?.kind === "group")
         && !isLayerEffectivelyLocked(doc.layers, doc.activeLayer) &&
         <NumberField label={uiLabel("当前图层高度偏差", "Layer height bias")} value={layer.heightBias ?? 0} min={-16} max={16}
-          onChange={(heightBias) => commit(uiLabel("图层高度偏差", "Layer height bias"),
-            () => ({ ...doc, layers: doc.layers.map((item) => item === layer ? { ...layer, heightBias } : item) }))} />}
+          onChange={(heightBias) => onDocumentChange((current) => ({ ...current,
+            layers: current.layers.map((item) => item.id === layer.id ? { ...item, heightBias } : item) }),
+            uiLabel("图层高度偏差", "Layer height bias"))} />}
       <div style={columns}>
-        <button type="button" className="pp-panel-btn" disabled={!canBake} onClick={() => commit(uiLabel("生成当前帧法线", "Generate frame normal"),
-          () => generateFrameNormal(doc, doc.activeFrame, { ...generation, invertY: scene.invertY }))}>{uiLabel("生成当前帧", "Current frame")}</button>
-        <button type="button" className="pp-panel-btn" disabled={!canBake} onClick={() => commit(uiLabel("生成全帧法线", "Generate all frame normals"),
-          () => generateAllFramesNormal(doc, { ...generation, invertY: scene.invertY }))}>{uiLabel("生成全帧", "All frames")}</button>
+        <button type="button" className="pp-panel-btn" disabled={!canBake} onClick={() => onDocumentChange(
+          (current) => generateFrameNormal(current, current.activeFrame, { ...generation, invertY: scene.invertY }),
+          uiLabel("生成当前帧法线", "Generate frame normal"))}>{uiLabel("生成当前帧", "Current frame")}</button>
+        <button type="button" className="pp-panel-btn" disabled={!canBake} onClick={() => onDocumentChange(
+          (current) => generateAllFramesNormal(current, { ...generation, invertY: scene.invertY }),
+          uiLabel("生成全帧法线", "Generate all frame normals"))}>{uiLabel("生成全帧", "All frames")}</button>
       </div>
-      <NormalBallPicker value={view.normalColor} invertY={scene.invertY} onChange={(normalColor) => updateView({ normalColor })} />
       <Check label={uiLabel("翻转 Y（DirectX）", "Invert Y (DirectX)")} checked={scene.invertY ?? false} onChange={(invertY) => updateScene({ invertY })} />
     </>}
     {channel === "emission" && <>
@@ -511,18 +538,21 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
       </label>
       <Slider label={uiLabel("发光强度", "Emission strength")} value={view.emissionStrength} min={0} max={1} step={0.01}
         text={percent(view.emissionStrength)} onChange={(emissionStrength) => updateView({ emissionStrength })} />
-      {palette.length > 0 && <div style={row} role="group" aria-label={uiLabel("提取为自发光的调色板颜色", "Palette colors to extract as emission")}>
-        {palette.map((color) => <button key={color} type="button" title={color} aria-label={uiLabel("发光色 " + color, "Emission color " + color)}
+      {palette.length > 0 && <div className="palette-grid pp-emission-palette" role="group" aria-label={uiLabel("提取为自发光的调色板颜色", "Palette colors to extract as emission")}>
+        {palette.map((color) => <button key={color} type="button" className="swatch checker checker-slate"
+          title={color} aria-label={uiLabel("发光色 " + color, "Emission color " + color)}
           aria-pressed={selectedColors.includes(color)}
-          style={{ width: 21, height: 21, background: color, borderColor: selectedColors.includes(color) ? "var(--accent)" : "var(--rule)",
-            boxShadow: selectedColors.includes(color) ? "inset 0 0 0 2px var(--top)" : undefined }}
           onClick={() => setSelectedColors((previous) => previous.includes(color)
-            ? previous.filter((item) => item !== color) : [...previous, color])} />)}
+            ? previous.filter((item) => item !== color) : [...previous, color])}>
+          <span aria-hidden="true" style={{ backgroundColor: color }} />
+        </button>)}
       </div>}
       <button type="button" className="pp-panel-btn" disabled={!canBake || emissionColors.length === 0}
-        onClick={() => commit(uiLabel("从调色板提取全帧自发光", "Extract emission from palette"), () => extractEmissionByColors(doc, emissionColors))}>{uiLabel("提取选中色到全帧", "Extract selected colors")}</button>
+        onClick={() => onDocumentChange((current) => extractEmissionByColors(current, emissionColors),
+          uiLabel("从调色板提取全帧自发光", "Extract emission from palette"))}>{uiLabel("提取选中色到全帧", "Extract selected colors")}</button>
     </>}
     {channel === "specular" && <SegmentedControl
+      className="pp-material-options"
       fullWidth
       size="sm"
       ariaLabel={uiLabel("高光与光滑度画笔", "Specular & smoothness brush")}
@@ -534,7 +564,6 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
       }))}
       onChange={(specularPreset) => updateView({ specularPreset })}
     />}
-    {error && <div role="alert">{error}</div>}
     <div style={row}>
       <Check label={uiLabel("光照预览", "Lighting preview")} disabled={!canPreview} checked={view.previewLighting && canPreview}
         onChange={(previewLighting) => updateView({ previewLighting })} />

@@ -32,7 +32,7 @@
 
 想试试画瓦片、做角色动画，或者看 Agent 怎么画出一瓶药水？点击下方动图或作品名，下载 `.pxp` 工程，拖进 PixelPen 就能接着画。
 
-在 1.6.2 的欢迎页也可以直接打开示例副本。已有最近项目时，点右上方的「示例工程」切换，鼠标悬停即可预览动画。
+在主页点示例就能打开可编辑的副本。如果看到的是最近项目，先点「示例工程」。画到一半想看示例，点左上角的 PixelPen 标志回到主页，或按 `Ctrl+K` 搜索作品名。当前画稿会留在原来的标签里。
 
 <table>
   <tr>
@@ -43,15 +43,24 @@
   <tr>
     <td valign="top"><b><a href="src-tauri/assets/harbor.pxp">潮汐灯塔</a></b> · 160 × 96 · 8 帧<br/>选中「潮汐瓦片」编辑 16 × 16 海面图块，开关「粼粼波光」观察水面明暗。</td>
     <td valign="top"><b><a href="src-tauri/assets/fox.pxp">林间邮差</a></b> · 48 × 48 · 6 帧<br/>播放动画，再单独显示「围巾与邮包」图层，观察它们怎样跟着小狐狸摆动。</td>
-    <td valign="top"><b><a href="src-tauri/assets/potion.pxp">星糖药水</a></b> · 32 × 32<br/>桌面版可在新标签逐笔试画，无需外部模型。下载的是完成稿。</td>
+    <td valign="top"><b><a href="src-tauri/assets/potion.pxp">星糖药水</a></b> · 32 × 32<br/>点击作品名获取完成稿。想看绘制过程，点桌面版顶栏的「Agent」，选择「在新标签试画」，无需外部模型。</td>
   </tr>
 </table>
 
-打开《潮汐灯塔》，在「视图 → 作品检查与用色分析」里切到灰度，看看灯塔和远山能不能分开。点选一种颜色，再选「在画布中定位」，就能找到它用在了哪里。试画完《星糖药水》，还可以从「视图 → Agent 作画前后对比」拖动分隔线查看变化。
+打开《潮汐灯塔》，在「视图 → 作品检查与用色分析」里切到灰度，看看灯塔和远山能不能分开。点选一种颜色，再选「在画布中定位」，就能找到它用在了哪里。试画完《星糖药水》，还可以从「视图 → 画面对比与基准 → Agent 作画前后对比」拖动分隔线查看变化。
 
 示例及预览 © 2026 PixelPen contributors，采用 [CC BY 4.0](examples/LICENSE.md)。[试画数据](examples/live-drawing.json)也可单独查看。你自己的原创作品可自由商用。
 
 ---
+
+## 检查动画与导出
+
+- **导入素材**。在「文件 → 打开或导入」选择 PNG、GIF、Aseprite 或 PXP。整张精灵表用「导入精灵表」，切换网格或智能模式，逐帧核对切片。
+- **调整动画节奏**。点时间轴的「默认 FPS」设置新帧时长。要调整已有动画，可选「所选帧」或「全部帧」。只想看快放、慢放时，改「预览倍速」即可。
+- **导出一段动画**。在时间轴选帧并新建 Tag，设置方向和循环。按 `Ctrl+E` 选择 GIF、APNG 或 WebP，使用合并图层输出，在「帧范围」选「指定 Tag」。拖动预览滑块核对帧序。范围仅对本次导出生效。
+- **检查滑步**。在引擎检查器中为脚底设置挂点及各帧位置。打开「动画 → 支撑脚滑移检查」，选一只或两只脚的挂点。点击接地起始帧，按住 `Shift` 点击结束帧，至少连续两帧。输入水平速度，单位为原画像素/秒，向右为正。点击超差记录跳回时间轴。接地标记只保留在当前标签中。
+- **对照改动**。用「视图 → 画面对比与基准 → 保存当前帧为对比基准」固定一帧。在「画面对比」里切换基准、上次保存和最近一次 Agent 作画记录，查看卷帘、混合或差异。
+- **核对导出**。按 `Ctrl+E`，选好目标和帧范围，点「预览输出」核对文件路径、尺寸和重名项。确认后再点「立即导出」。批量整理外部素材时，同名输入需先重命名，已有目标可换目录再试。
 
 <a id="features"></a>
 ## 核心特性
@@ -98,7 +107,7 @@
         <li><b>工程还原点</b>按 <code>Ctrl+Alt+R</code> 为当前工程创建本机还原点。可按名称搜索、逐帧对照，再打开为独立副本。保存和退出后还原点仍会保留。副本默认关闭保存时自动同步。</li>
         <li><b>多工程保存</b>按 <code>Ctrl+Alt+S</code> 勾选要保存的标签。磁盘上已变化的工程单独核对，可对照两份画面、另存为、重新加载或确认覆盖。</li>
         <li><b>快速定位</b>按 <code>Ctrl+P</code> 搜索图层和父组、动画标签、标记、帧事件或工程。输入 <code>#128</code> 可跳到第 128 帧。按 <code>Ctrl+K</code> 切换到命令搜索。</li>
-        <li><b>动作扩展库</b>按 <code>Ctrl+Shift+M</code> 编辑描边、去杂点、裁边、法线与同步步骤，预览逐帧效果，保存后按 <code>Ctrl+K</code> 运行。可导入<a href="examples/sprite-tools.pxpack.json">精灵加工坊示例包</a>，也可按<a href="docs/action-packs.md">动作包格式说明</a>制作和分享自己的动作。</li>
+        <li><b>动作扩展库</b>按 <code>Ctrl+Shift+M</code> 编辑描边、去杂点、裁边、法线与同步步骤，自动预览逐帧效果，保存后按 <code>Ctrl+K</code> 运行。可导入<a href="examples/sprite-tools.pxpack.json">精灵加工坊示例包</a>，也可按<a href="docs/action-packs.md">动作包格式说明</a>制作和分享自己的动作。</li>
         <li><b>项目资产与批量同步</b>按 <code>Ctrl+Shift+B</code> 打开资产抽屉。按路径、预设、引擎或同步状态筛选，收藏常用资产，勾选工程并预览输出，可只重试失败项。默认只写入有变更的自动预设，手动预设可按需加入。</li>
         <li><b>保存即同步</b>支持多套导出预设。勾选“保存时自动同步”后，每次 <code>Ctrl+S</code> 自动刷新对应引擎目录资源。按 <code>Ctrl+Shift+E</code> 手动同步当前工程的全部预设。</li>
       </ul>
@@ -175,6 +184,10 @@ flowchart LR
 | **通用媒体** | `png-sheet` / `png-sequence` | 合并图集或逐帧 PNG 序列 |
 | | `gif` / `apng` / `webp` | 动图与无损/透明静态及动画导出 |
 
+导出可编辑的 Tiled、Godot 或 LDtk 地图时，栅格层特效会写入对应图片。若可见的瓦片层或组启用了实时特效，导出会指出受影响的图层。可关闭特效，也可勾选「忽略瓦片层和组的实时特效」保留地图结构。命令行使用 `--omit-map-effects`。原有的 `--allow-map-approximation` 只允许近似处理组透明度、混合和剪贴。
+
+Godot SpriteFrames 和 Unity 2D 按有限播放次数展开帧索引，共用图集切片。每张图集的有限多轮动画合计最多展开 131,072 个播放帧。合计超限时可按标签拆分。Unity 还会检查展开后相邻关键帧的时间是否重合。遇到这两种限制时，可减少播放次数，或显式允许超限动画只播一轮（`--allow-single-cycle`）。
+
 ---
 
 <a id="plugins"></a>
@@ -192,32 +205,36 @@ Godot 和 Unity 两个引擎插件均采用 MIT 许可证，可用于闭源商�
 <a id="cli"></a>
 ## 无头 CLI 与自动化管线
 
-右键工程标签，选择「指定为 Agent 作画标签」。Agent 可通过 `pixelpen_live_stream` 边生成边画，也可以把模型的文本增量直接写入 `PixelPen --cli live-stream`。切换到其他工程时，原标签会继续显示作画进度，完成后可一次撤销。打开「帮助 → AI Agent 与 MCP 连接中心」可在新标签试画，或复制客户端配置和画布上下文。Agent 可读取未保存的画布，在副本上预览绘制结果，再按版本提交可撤销的编辑。通过 `pixelpen_art_guide` 读取[像素美术工坊](plugins/agent-skill/SKILL.md)的角色结构、画风与服装、光影指导。按同屏参照选择头身与表情，检查披风、下摆和鞋型，用剪影和灰度预览判断哪些边需要保留。参见 [Agent 接入指南](docs/ai-agent-integration.md)。
+右键工程标签，选择「指定为 Agent 作画标签」。Agent 可通过 `pixelpen_live_stream` 边生成边画，也可以把模型的文本增量直接写入 `pixelpen --cli live-stream`。切换到其他工程时，原标签会继续显示作画进度，完成后可一次撤销。打开「帮助 → AI Agent 与 MCP 连接中心」可在新标签试画，或复制客户端配置和画布上下文。Agent 可读取未保存的画布，在副本上预览绘制结果，再按版本提交可撤销的编辑。通过 `pixelpen_art_guide` 读取[像素美术工坊](plugins/agent-skill/SKILL.md)的角色结构、画风与服装、光影指导。按同屏参照选择头身与表情，检查披风、下摆和鞋型，用剪影和灰度预览判断哪些边需要保留。参见 [Agent 接入指南](docs/ai-agent-integration.md)。
 
 在连接中心选择「导出完整技能包」，可以离线查看主指导、八篇专题和[安装说明](plugins/agent-skill/INSTALL.md)。支持技能的客户端可直接加载解压后的 `pixelpen-studio` 文件夹。
 
-流式作画每段都先将分层草稿保存到本地，异常退出后可从「恢复上次工作区」找回。作画中按 Ctrl+S 可另存进度副本。正常结束时，已保存且没有其他修改或磁盘冲突的工程会自动写回原文件，其余保留恢复副本。闲置超时会保留进度，主动按 Esc 会丢弃本次作画。
+作画时，时间轴和图层缩略图会随笔画更新。帧号旁的小铅笔表示 Agent 正在画这一帧。点击时间轴标题旁的定位按钮可找到它。想看 Agent 在另一帧画什么，点实时预览的「跟随 Agent 作画帧」，主画布会留在你正在编辑的帧。
 
-`PixelPen.exe` 同时提供完整的 `--cli` 命令行模式，所有命令均输出格式化 JSON 并返回确定性退出码（`0` 成功 / `1` 执行失败 / `2` 参数错误），适合直接接入 CI/CD 与资产构建脚本：
+流式作画每段都先将分层草稿保存到本地，异常退出后可从「恢复上次工作区」找回。作画中按 Ctrl+S 可另存进度副本。正常结束时，已保存且没有其他修改或磁盘冲突的工程会自动写回原文件，其余保留恢复副本。闲置超时会保留进度。按住吸管时，`Esc` 只取消取色，Agent 继续作画。画布没有进行中的手势时，`Esc` 会丢弃当前标签的 Agent 草稿。
+
+使用 `--cli` 时先检查退出码（`0` 成功，`1` 执行失败，`2` 参数错误）。参数错误或导出前检查失败时，默认向标准错误写入文本。加上 `--json-errors` 可从标准输出读取这些错误的 JSON 报告。
+
+以下 PowerShell 示例使用当前目录的便携版。`Out-Host` 用于在终端显示结果，自动化脚本可直接捕获输出并解析。
 
 ```powershell
 # 1. 按目标格式导出（支持覆盖打包与引擎参数）
-PixelPen.exe --cli export .\hero.pxp --target godot-spriteframes --out .\export --trim --dedup --extrude 1
+.\PixelPen.exe --cli export .\hero.pxp --target godot-spriteframes --out .\export --trim --dedup --extrude 1 | Out-Host
 
 # 2. 按工程内已保存的预设导出，或增量批量同步整个工作区
-PixelPen.exe --cli export .\hero.pxp --all-profiles
-PixelPen.exe --cli batch-export .\art --all-profiles --changed-only
+.\PixelPen.exe --cli export .\hero.pxp --all-profiles | Out-Host
+.\PixelPen.exe --cli batch-export .\art --all-profiles --changed-only | Out-Host
 
-# 3. 批量将 Aseprite 工程转换为 PixelPen .pxp
-PixelPen.exe --cli import-aseprite .\hero.aseprite --out .\hero.pxp
+# 3. 将 Aseprite 工程转为 .pxp，旧脚本也可继续使用 import-aseprite
+.\PixelPen.exe --cli import-image .\hero.aseprite --out .\hero.pxp | Out-Host
 
 # 4. 资产规范质检（画布尺寸、图集内存预算、调色板约束、必填标签、判定框越界、同步状态）
-PixelPen.exe --cli validate .\art --rules .\asset-rules.json
+.\PixelPen.exe --cli validate .\art --rules .\asset-rules.json | Out-Host
 
 # 5. 运行前请备份目标目录。命令行会将结果写入 PXP，并执行动作中配置的导出。
 # 检视工程结构与内存占用 / 执行批处理宏（描边、去杂点、自动裁边、生成法线、同步导出）
-PixelPen.exe --cli inspect .\hero.pxp
-PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
+.\PixelPen.exe --cli inspect .\hero.pxp | Out-Host
+.\PixelPen.exe --cli run-macro .\art --macro .\build-macro.json | Out-Host
 ```
 
 ---
@@ -235,7 +252,8 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 | **绘制工具** | 铅笔 / 橡皮擦 / 抖动 / 明暗 | `B` / `E` / `D` / `S` |
 | | 油漆桶 / 像素渐变 / 吸管 | `G` / `Shift+G` / `I` |
 | | 油漆桶与魔棒预览 / 调整容差 / 取消 | 按住鼠标 / 左右拖动 / `Esc` |
-| | 直线 / 贝塞尔曲线 / 像素文字 | `L` / `Shift+L` / `Shift+T` |
+| | 直线 / 贝塞尔曲线 | `L` / `Shift+L` |
+| | 像素文字 | `Shift+T` |
 | | 矩形 / 椭圆（按住 `Shift` 约束比例） | `U` / `O` |
 | | 矩形或椭圆选框 / 套索 / 魔棒 / 平移 / 游戏标注 | `M` / `Q` / `W` / `H` / `J` |
 | | 临时橡皮擦 / 调节笔宽或半径 / 恢复默认尺寸 | 按住 `E` / `Alt+右键横拖` / 双击笔宽或半径标签 |
@@ -276,7 +294,7 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 
 前往 [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases) 下载对应平台的发布包：
 
-- **Windows (x64)**：**NSIS 安装包 (`PixelPen_<version>_x64-setup.exe`)**（推荐）或 **便携版 (`PixelPen.exe`)**。依赖 Windows 内置 WebView2 运行时，完全离线运行。
+- **Windows (x64)** 推荐使用 **NSIS 安装包 (`PixelPen_<version>_x64-setup.exe`)**，也可以选择 **便携版 (`PixelPen.exe`)**。两者都需要 WebView2 运行时。离线使用前请确认已安装，缺少运行时时安装程序会尝试联网下载。
 - **macOS (Apple Silicon / M1 及以上)**：**磁盘镜像 (`PixelPen_<version>_aarch64.dmg`)**，将 `PixelPen.app` 拖入「应用程序」即可使用。
   - 由于开源版本暂未购买 Apple 开发者证书，首次打开若遇到系统提示「无法验证开发者」或「已损坏」，在终端执行一次以下命令放行即可：
     ```bash
@@ -293,7 +311,7 @@ PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
 
 - **OS**：Windows 10 / 11 (x64) + WebView2 Runtime，或 macOS 11+ (Apple Silicon / M1 及以上)
 - **Node.js**：26 LTS（推荐 `v26.14+`，最低支持 `v24+`）
-- **Rust**：1.85+（Edition 2024），Windows 需 MSVC 工具链（`stable-x86_64-pc-windows-msvc`）与 Visual Studio C++ Build Tools
+- **Rust 1.94+**（Edition 2024，当前锁定的 Tauri 插件要求至少 1.94），Windows 需 MSVC 工具链（`stable-x86_64-pc-windows-msvc`）与 Visual Studio C++ Build Tools
 
 ### 启动开发与打包
 
@@ -310,11 +328,14 @@ npm run tauri -- dev
 
 # 构建生产版本与 Windows NSIS 安装包
 npm run tauri -- build --bundles nsis
+
+# 在 Apple Silicon Mac 上构建应用和磁盘镜像
+npm run tauri -- build --bundles app,dmg
 ```
 
 构建产物默认输出在 `dist/` 与 `src-tauri/target/release/`（安装包位于 `src-tauri/target/release/bundle/nsis/`）。
 
-> **版本号单一数据源与多平台自动发版**：版本号统一由根目录 `package.json` 管理（`src-tauri/tauri.conf.json` 直接引用 `../package.json`，前端通过 Vite 自动注入）。发版时只需运行 `npm version 1.0.x`（或修改 `package.json` 后执行 `npm run version:sync` 同步 `Cargo.toml`），推送 `v*` 标签即可由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 并行完成 **Windows x64 + macOS Apple Silicon** 测试、签名打包、合并双平台 `latest.json` 与发布。
+> **版本与发布** 以根目录 `package.json` 为准，Tauri 直接引用该文件，Vite 将版本注入界面。手动修改版本后用 `npm run version:sync` 同步 Cargo 清单和两份锁文件，再用 `npm run version:check` 核对。推送对应的 `v<版本号>` 标签会触发[发布工作流](.github/workflows/release.yml)，测试并构建 Windows x64 和 macOS Apple Silicon 版本，生成签名与双平台 `latest.json`。重跑时只能复用指向同一提交的未发布草稿。
 
 ### 运行测试与跨端校验
 
@@ -323,11 +344,10 @@ npm run tauri -- build --bundles nsis
 npm test
 
 # Rust 单元测试与 CLI / 导出端到端集成测试
-cargo test --manifest-path src-tauri/Cargo.toml
-
-# 前端 TypeScript 与后端 Rust 混合模式像素级一致性对照
-node tests/blend-parity.mjs
+cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
+
+根目录的 `tests/` 仅在本地保留。上述命令逐项检查 `tests/fixtures/`，仅跳过缺少所需样本的用例。已有完整测试目录的开发者还可以运行 `node tests/blend-parity.mjs`，逐像素核对 TypeScript 与 Rust 的混合模式输出。
 
 ---
 
@@ -347,10 +367,9 @@ PixelPen/
 │   ├── agent-skill/        # Agent 绘画指导与专题文档
 │   ├── godot/              # Godot 4.3+ Runtime 插件
 │   └── unity/              # Unity 2D Importer UPM 插件
-├── tests/                  # 跨端像素一致性测试、共用 fixtures 与性能基准脚本
 ├── public/                 # 前端静态资源与图标
 ├── BRANDING.md             # PixelPen 名称和标志使用规范
-├── LICENSES/               # 两份 Creative Commons 许可全文
+├── LICENSES/               # Creative Commons 许可全文与第三方组件声明
 ├── NOTICE                  # 分模块授权与历史 MIT 声明
 └── LICENSE                 # 主程序 GNU GPL 第 3 版
 ```

@@ -1,6 +1,7 @@
 import { MAX_SIDE } from "../types";
 import type { Point, Rect } from "../types";
 import type { GuidesState } from "../guides";
+import { canvasGuides } from "../guides";
 import type { ActiveSelection, SelectionMode } from "./mask";
 import { ellipseSelection, rectangleSelection } from "./mask";
 import { moveDelta } from "../layers/move";
@@ -47,8 +48,8 @@ export function selectionDelta(bounds: Rect, raw: Point, width: number, height: 
   snap: boolean, zoom: number, shift: boolean, alt: boolean) {
   const x = snap ? [0, width / 2, width] : [];
   const y = snap ? [0, height / 2, height] : [];
-  if (guides?.visible && guides.snap) {
-    for (const guide of guides.items) (guide.axis === "x" ? x : y).push(guide.pos);
+  if (guides?.snap) {
+    for (const guide of canvasGuides(guides, width, height)) (guide.axis === "x" ? x : y).push(guide.pos);
   }
   return moveDelta({ bounds, x, y }, raw, alt ? 0 : Math.min(4, 5 / zoom), shift);
 }

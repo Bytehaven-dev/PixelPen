@@ -1,3 +1,5 @@
+import type { GameMetadata, PixelDocument } from "../types";
+
 function splitPath(path: string) {
   const slashes = path.replaceAll("\\", "/");
   const root = /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+(?:\/|$)|\/)/i.exec(slashes)?.[0];
@@ -32,4 +34,40 @@ export function projectRelativeAssetPath(projectPath: string, assetPath: string)
     && fold(directory[shared]) === fold(asset.parts[shared])) shared++;
   const relative = ["../".repeat(directory.length - shared), asset.parts.slice(shared).join("/")].join("");
   return relative || undefined;
+}
+
+/** A detached copy has no save target. Keep a resolved address until it gets one. */
+function rebaseAsset(path: string, from: string | null, to: string | null): string {
+  const absolute = resolveProjectAssetPath(path, from);
+  if (!splitPath(absolute)) return path;
+  return to ? projectRelativeAssetPath(to, absolute) ?? absolute : absolute;
+}
+
+export function rebaseAttachments(meta: GameMetadata, from: string | null, to: string | null): GameMetadata {
+  if (from === to || !meta.socketAttachments?.length) return meta;
+  let changed = false;
+  const socketAttachments = meta.socketAttachments.map(item => {
+    const sourcePath = rebaseAsset(item.sourcePath, from, to);
+    if (sourcePath === item.sourcePath) return item;
+    changed = true;
+    return { ...item, sourcePath };
+  });
+  return changed ? { ...meta, socketAttachments } : meta;
+}
+
+/** Also accepts sparse undo patches. Never add fields that the edit did not touch. */
+export function withRebasedAttachments<T extends Partial<Pick<PixelDocument, "metadata" | "audioTrack">>>(
+  doc: T, from: string | null, to: string | null,
+): T {
+  if (from === to) return doc;
+  let next = doc;
+  if (doc.metadata) {
+    const metadata = rebaseAttachments(doc.metadata, from, to);
+    if (metadata !== doc.metadata) next = { ...doc, metadata };
+  }
+  if (doc.audioTrack) {
+    const path = rebaseAsset(doc.audioTrack.path, from, to);
+    if (path !== doc.audioTrack.path) next = { ...next, audioTrack: { ...doc.audioTrack, path } };
+  }
+  return next;
 }

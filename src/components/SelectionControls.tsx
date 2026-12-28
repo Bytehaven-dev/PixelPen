@@ -17,6 +17,8 @@ import "./selectionControls.css";
 export type SelectionControlsProps = {
   selection: SelectionMask;
   floating: FloatingEdit | null;
+  transformTitle: string;
+  canTransform: boolean;
   selectionOptions: SelectionOptions;
   changeSelection: (patch: Partial<SelectionOptions>) => void;
   transform: (action: TransformAction) => void;
@@ -34,7 +36,8 @@ type Props = SelectionControlsProps & {
 export function SelectionControls(props: Props) {
   const { tool, vertical, selection, floating, transform, shortcut, showMenu, selectionOptions: options, changeSelection } = props;
   const bounds = floating?.image.bounds ?? selection?.bounds;
-  const disabled = !bounds?.w;
+  const disabled = !bounds?.w || (!floating && !props.canTransform);
+  const canAlignOutline = !floating && options.outline && !!selection?.bounds.w;
   const align = (value: Alignment) => () => transform({ align: value });
   const alignMenu = (): MenuItem[] => [
     { text: label("画布居中", "Center on canvas"), icon: Crosshair, action: align("center") }, null,
@@ -91,11 +94,11 @@ export function SelectionControls(props: Props) {
       {bounds && <span className="mono selection-size">{bounds.w}×{bounds.h}</span>}
     </>}
     <div className="control-transform-group">
-      {!floating && <IconButton icon={Focus} title={[label("自由变换", "Free transform"), shortcut("transform")].filter(Boolean).join(" · ")}
-        click={() => transform("start")} disabled={disabled} />}
+      {!floating && <IconButton icon={Focus} title={[props.transformTitle, shortcut("transform")].filter(Boolean).join(" · ")}
+        click={() => transform("start")} disabled={!props.canTransform} />}
       <IconButton icon={Magnet} title={label("吸附画布边缘与中心", "Snap to canvas edges and center")} active={options.snap}
         click={() => changeSelection({ snap: !options.snap })} />
-      <IconButton icon={Crosshair} title={label("对齐画布", "Align to canvas")} disabled={disabled}
+      <IconButton icon={Crosshair} title={label("对齐画布", "Align to canvas")} disabled={disabled && !canAlignOutline}
         click={(e) => showMenu(e.currentTarget, alignMenu())} />
       {(floating || tool !== "wand") && <>
         <IconButton icon={RotateCw} className="wide-transform" title={label("顺时针旋转 90°", "Rotate 90° clockwise")} disabled={disabled} click={() => transform("cw")} />

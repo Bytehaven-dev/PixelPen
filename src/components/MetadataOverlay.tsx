@@ -1,12 +1,12 @@
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { PointerEvent, ReactNode } from "react";
 import { Artwork } from "../Artwork";
 import {
   addBox, addSocket, getBoxesAtFrame, getEffectivePivot, getPivotInPixels, getSocketAtFrame,
   getSocketsAtFrame, normalizeAngle, setEffectivePivotInPixels, setSliceMargin, setSocketKeyframe, updateBox,
 } from "../core/metadata";
-import { getSocketAttachmentPlacements, loadSocketAttachmentAsset } from "../core/metadata/attachments";
+import { getSocketAttachmentPlacements, watchSocketAttachmentAsset } from "../core/metadata/attachments";
 import type { SocketAttachmentAsset, SocketAttachmentPlacement } from "../core/metadata/attachments";
 import { getSocketMotionPath } from "../core/motion/motionPath";
 import type { MotionNode } from "../core/motion/motionPath";
@@ -67,22 +67,18 @@ export function useSocketAttachmentAssets(
   attachments: readonly SocketAttachment[] | undefined, projectPath?: string | null,
 ): ReadonlyMap<string, SocketAttachmentAsset> {
   const key = JSON.stringify([...new Set(attachments?.map(({ sourcePath }) => sourcePath))].sort());
-  const [state, setState] = useState<{ path: string | null | undefined; assets: ReadonlyMap<string, SocketAttachmentAsset> }>();
-  useEffect(() => {
-    let cancelled = false;
+  const [state, setState] = useState<{ key: string; path?: string | null; assets: ReadonlyMap<string, SocketAttachmentAsset> }>();
+  useLayoutEffect(() => {
     const paths = JSON.parse(key) as string[];
-    for (const path of paths) {
-      void loadSocketAttachmentAsset(path, projectPath).then((asset) => {
-        if (!cancelled) setState((previous) => ({
-          path: projectPath,
-          assets: new Map([...(previous?.path === projectPath ? previous?.assets ?? [] : [])]
-            .filter(([name]) => name !== path && paths.includes(name)).concat([[path, asset]])),
-        }));
-      }).catch(() => { /* The binding remains available in the inspector for relinking. */ });
-    }
-    return () => { cancelled = true; };
+    const assets = new Map<string, SocketAttachmentAsset>();
+    setState(undefined);
+    const releases = paths.map(path => watchSocketAttachmentAsset(path, projectPath, asset => {
+      assets.set(path, asset);
+      setState({ key, path: projectPath, assets: new Map(assets) });
+    }));
+    return () => { for (const release of releases) release(); };
   }, [key, projectPath]);
-  return state?.path === projectPath ? state?.assets ?? EMPTY_ASSETS : EMPTY_ASSETS;
+  return state?.key === key && state.path === projectPath ? state.assets : EMPTY_ASSETS;
 }
 
 export function SocketAttachmentLayer({ placements, zoom, layer }: {
@@ -347,6 +343,57 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
     { side: "b", x1: 0, y1: height - slice.b, x2: width, y2: height - slice.b },
   ] : [];
 
+  // SVG uses paint order for hit testing. Keep the active handle above overlapping namesakes and motion nodes.
+  const shapes: ReactNode[] = [];
+  let editing: ReactNode;
+  for (const box of showAnnotations ? getBoxesAtFrame(meta, frameIndex) : []) {
+    if (props.hiddenIds?.has(box.id)) continue;
+    const { rect, kind } = box;
+    const color = BOX_COLORS[kind];
+    const picked = selectedId === box.id;
+    const editable = active && mode === kind;
+    const shape = <g key={box.id} pointerEvents={editable ? "auto" : "none"}>
+      <rect x={rect.x} y={rect.y} width={Math.max(0, rect.w)} height={Math.max(0, rect.h)}
+        fill={color} fillOpacity={picked ? 0.22 : 0.12} stroke={color} strokeWidth={picked ? 2 : 1}
+        vectorEffect="non-scaling-stroke" cursor={editable ? "move" : undefined}
+        onPointerDown={(event) => begin(event, { kind: "box", box })}><title>{uiLabel(...BOX_LABEL_PAIRS[kind]) + " · " + box.name}</title></rect>
+      {labelText(rect.x + 3 * unit, rect.y + 11 * unit, unit, color, box.name)}
+      {picked && editable && handles.map((handle) => <rect key={handle.x + "," + handle.y}
+        x={rect.x + rect.w * handle.x - 3.5 * unit} y={rect.y + rect.h * handle.y - 3.5 * unit}
+        width={7 * unit} height={7 * unit} fill="var(--panel)" stroke={color} strokeWidth={1}
+        vectorEffect="non-scaling-stroke" cursor={handle.cursor}
+        onPointerDown={(event) => begin(event, { kind: "box", box, handle })} />)}
+      {picked && editable && Math.min(rect.w, rect.h) < 9 * unit &&
+        <rect x={rect.x + rect.w / 2 - 3 * unit} y={rect.y + rect.h / 2 - 3 * unit} width={6 * unit} height={6 * unit}
+          fill="transparent" cursor="move" onPointerDown={(event) => begin(event, { kind: "box", box })} />}
+    </g>;
+    if (picked && editable) editing = shape;
+    else shapes.push(shape);
+  }
+  for (const { socket, position } of showAnnotations ? getSocketsAtFrame(meta, frameIndex) : []) {
+    if (props.hiddenIds?.has(socket.id)) continue;
+    const picked = selectedId === socket.id;
+    const shape = <g key={socket.id} transform={"translate(" + position.x + " " + position.y + ")"} pointerEvents={withHit(mode === "socket")}
+      cursor="move" onPointerDown={(event) => begin(event, { kind: "socket", id: socket.id, pose: position })}>
+      <title>{socket.name + " · " + uiLabel("Shift 拖动调整角度", "Shift+drag to rotate")}</title>
+      <circle r={11 * unit} fill="transparent" />
+      {picked && <circle r={9 * unit} fill="none" stroke="var(--accent)" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
+      <g stroke="#f4cc69" fill="var(--well)">
+        <circle r={5 * unit} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+        <path d={"M" + (-7 * unit) + " 0h" + (14 * unit) + " M0 " + (-7 * unit) + "v" + (14 * unit)}
+          strokeWidth={1} vectorEffect="non-scaling-stroke" />
+        <g transform={"rotate(" + position.angle + ")"}>
+          <line x1={6 * unit} y1={0} x2={14 * unit} y2={0} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+          <polygon points={(14 * unit) + ",0 " + (10 * unit) + "," + (-3 * unit) + " " + (10 * unit) + "," + (3 * unit)}
+            fill="#f4cc69" stroke="none" />
+        </g>
+      </g>
+      {labelText(8 * unit, -7 * unit, unit, "#f4cc69", socket.name)}
+    </g>;
+    if (picked && active && mode === "socket") editing = shape;
+    else shapes.push(shape);
+  }
+
   return <>
     {(attachmentLayer === "back" || attachmentLayer === "both") && <>
       <style href="pixelpen-socket-attachment-stacking" precedence="default">
@@ -361,7 +408,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
     aria-hidden={!active && !motionEditable}
     style={{
       position: "absolute", inset: 0, width: "100%", height: "100%", overflow: "visible",
-      pointerEvents: active ? "auto" : "none", touchAction: active ? "none" : undefined, outline: "none",
+      pointerEvents: active ? "auto" : "none", touchAction: active ? "none" : undefined, outline: "none", zIndex: active ? 3 : undefined,
       cursor: active && mode !== "slice9" ? "crosshair" : undefined,
     }}
     onPointerDown={(event) => {
@@ -379,45 +426,11 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
         cursor={side === "l" || side === "r" ? "ew-resize" : "ns-resize"}
         onPointerDown={(event) => begin(event, { kind: "slice9", side, margin: slice![side] })} />
     </g>)}
-    {getBoxesAtFrame(meta, frameIndex).filter(({ id }) => !props.hiddenIds?.has(id)).map((box) => {
-      const { rect, kind } = box;
-      const color = BOX_COLORS[kind];
-      const picked = selectedId === box.id;
-      const editable = active && mode === kind;
-      return <g key={box.id} pointerEvents={editable ? "auto" : "none"}>
-        <rect x={rect.x} y={rect.y} width={Math.max(0, rect.w)} height={Math.max(0, rect.h)}
-          fill={color} fillOpacity={picked ? 0.22 : 0.12} stroke={color} strokeWidth={picked ? 2 : 1}
-          vectorEffect="non-scaling-stroke" cursor={editable ? "move" : undefined}
-          onPointerDown={(event) => begin(event, { kind: "box", box })}><title>{uiLabel(...BOX_LABEL_PAIRS[kind]) + " · " + box.name}</title></rect>
-        {labelText(rect.x + 3 * unit, rect.y + 11 * unit, unit, color, box.name)}
-        {picked && editable && handles.map((handle) => <rect key={handle.x + "," + handle.y}
-          x={rect.x + rect.w * handle.x - 3.5 * unit} y={rect.y + rect.h * handle.y - 3.5 * unit}
-          width={7 * unit} height={7 * unit} fill="var(--panel)" stroke={color} strokeWidth={1}
-          vectorEffect="non-scaling-stroke" cursor={handle.cursor}
-          onPointerDown={(event) => begin(event, { kind: "box", box, handle })} />)}
-      </g>;
-    })}
+    {shapes}
     {current?.newRect && current.drag.action.kind === "newBox" && <rect
       x={current.newRect.x} y={current.newRect.y} width={current.newRect.w} height={current.newRect.h}
       stroke={BOX_COLORS[current.drag.action.boxKind]} fill={BOX_COLORS[current.drag.action.boxKind]} fillOpacity={0.2}
       strokeWidth={1} strokeDasharray="4 3" vectorEffect="non-scaling-stroke" pointerEvents="none" />}
-    {getSocketsAtFrame(meta, frameIndex).filter(({ socket }) => !props.hiddenIds?.has(socket.id)).map(({ socket, position }) =>
-      <g key={socket.id} transform={"translate(" + position.x + " " + position.y + ")"} pointerEvents={withHit(mode === "socket")}
-        cursor="move" onPointerDown={(event) => begin(event, { kind: "socket", id: socket.id, pose: position })}>
-        <title>{socket.name + " · " + uiLabel("Shift 拖动调整角度", "Shift+drag to rotate")}</title>
-        <circle r={11 * unit} fill="transparent" />
-        <g stroke="#f4cc69" fill="var(--well)">
-          <circle r={5 * unit} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
-          <path d={"M" + (-7 * unit) + " 0h" + (14 * unit) + " M0 " + (-7 * unit) + "v" + (14 * unit)}
-            strokeWidth={1} vectorEffect="non-scaling-stroke" />
-          <g transform={"rotate(" + position.angle + ")"}>
-            <line x1={6 * unit} y1={0} x2={14 * unit} y2={0} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
-            <polygon points={(14 * unit) + ",0 " + (10 * unit) + "," + (-3 * unit) + " " + (10 * unit) + "," + (3 * unit)}
-              fill="#f4cc69" stroke="none" />
-          </g>
-        </g>
-        {labelText(8 * unit, -7 * unit, unit, "#f4cc69", socket.name)}
-      </g>)}
     <g transform={"translate(" + pivot.x + " " + pivot.y + ")"} pointerEvents={withHit(mode === "pivot")}
       cursor="move" onPointerDown={(event) => begin(event, { kind: "pivot", pivot, place: false })}>
       <title>{(pivotOverride ? uiLabel("逐帧锚点", "Per-frame pivot") : uiLabel("文档默认锚点", "Default document pivot")) + " · " + uiLabel("Shift 吸附中心或边缘", "Shift to snap to center or edge")}</title>
@@ -469,6 +482,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
         {labelText(7 * unit, -5 * unit, unit, color, String(node.frameIndex + 1))}
       </g>;
     })}
+    {editing}
   </svg>}
   </>;
 }

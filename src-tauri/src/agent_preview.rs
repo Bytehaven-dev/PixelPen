@@ -115,10 +115,19 @@ pub fn preview_plan(
     options: &PreviewOptions,
     ops: &[AgentOp],
 ) -> FileResult<(RenderedPreview, Option<PreviewReport>)> {
+    preview_plan_with_trace(project, options, ops, agent_ops::StrokeTrace::default())
+}
+
+pub(crate) fn preview_plan_with_trace(
+    project: &Project,
+    options: &PreviewOptions,
+    ops: &[AgentOp],
+    mut trace: agent_ops::StrokeTrace,
+) -> FileResult<(RenderedPreview, Option<PreviewReport>)> {
     if ops.is_empty() {
         return Ok((render_preview(project, options, None)?, None));
     }
-    let (candidate, operations) = agent_ops::plan_ops(project, ops)?;
+    let (candidate, operations) = agent_ops::plan_with_strokes(project.clone(), ops, &mut trace)?;
     let mut report = PreviewReport { operations, visual_diff: Vec::new() };
     let preview = render_preview(&candidate, options, Some((project, &mut report)))?;
     Ok((preview, Some(report)))
@@ -448,12 +457,14 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
         let bbox = trim_rect(&img);
         let mut opaque_pixels = 0usize;
         let mut off_palette_pixels = 0usize;
+        let mut partial_alpha_pixels = 0usize;
         let mut color_counts: BTreeMap<[u8; 4], usize> = BTreeMap::new();
         for px in img.pixels() {
             if px.0[3] == 0 {
                 continue;
             }
             opaque_pixels += 1;
+            partial_alpha_pixels += usize::from(px.0[3] < 255);
             *color_counts.entry(px.0).or_default() += 1;
             if !palette_set.is_empty() && !palette_set.contains(&px.0) {
                 off_palette_pixels += 1;
@@ -467,7 +478,7 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
             .map(|(rgba, count)| json!({"color": format_rgba(*rgba), "pixels": count}))
             .collect();
 
-        let stray_pixels = count_stray_1px_islands(&img);
+        let (suspects, isolated) = count_isolation(&img);
         let diff_from_prev = if let Some(prev) = &previous {
             Some(
                 img.pixels()
@@ -487,7 +498,10 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
             "opaquePixels": opaque_pixels,
             "uniqueColors": top_colors.len(),
             "offPalettePixels": off_palette_pixels,
-            "stray1pxPixels": stray_pixels,
+            "partialAlphaPixels": partial_alpha_pixels,
+            "fourNeighborSuspects": suspects,
+            "eightNeighborIsolated": isolated,
+            "stray1pxPixels": isolated,
             "diffPixelsFromPrev": diff_from_prev,
             "topColors": top_colors_json
         }));
@@ -504,6 +518,7 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
             "socketCount": manifest.metadata.sockets.len(),
             "sockets": manifest.metadata.sockets
         },
+        "frameDiagnosticScope": "visibleComposite",
         "frameDiagnostics": frame_diagnostics,
         "asciiDump": ascii
     }))
@@ -557,28 +572,52 @@ fn build_ascii_dump(img: &RgbaImage, palette: &[String]) -> Value {
     })
 }
 
-fn count_stray_1px_islands(img: &RgbaImage) -> usize {
+// Only the eight-neighbor subset can be removed by a one-pixel cleanup.
+fn count_isolation(img: &RgbaImage) -> (usize, usize) {
     let (w, h) = img.dimensions();
-    let mut count = 0usize;
+    let mut suspects = 0;
+    let mut isolated = 0;
+    let occupied = |(x, y)| x < w && y < h && img.get_pixel(x, y).0[3] != 0;
     for y in 0..h {
         for x in 0..w {
             if img.get_pixel(x, y).0[3] == 0 {
                 continue;
             }
-            let has_neighbor = [
-                (x.wrapping_sub(1), y),
-                (x + 1, y),
-                (x, y.wrapping_sub(1)),
-                (x, y + 1),
-            ]
-            .into_iter()
-            .any(|(nx, ny)| nx < w && ny < h && img.get_pixel(nx, ny).0[3] > 0);
-            if !has_neighbor {
-                count += 1;
+            let (left, top) = (x.wrapping_sub(1), y.wrapping_sub(1));
+            if [(left, y), (x + 1, y), (x, top), (x, y + 1)].into_iter().any(occupied) {
+                continue;
+            }
+            suspects += 1;
+            if ![(left, top), (x + 1, top), (left, y + 1), (x + 1, y + 1)].into_iter().any(occupied) {
+                isolated += 1;
             }
         }
     }
-    count
+    (suspects, isolated)
+}
+
+#[cfg(test)]
+#[test]
+fn deep_diagnostics_keep_diagonal_pairs_separate_from_single_pixel_islands() {
+    let mut project = agent_ops::create_project(serde_json::from_value(json!({
+        "width":2, "height":2, "frames":2, "palette":["#ff0000"]
+    })).unwrap()).unwrap();
+    for (frame, pixels) in project.manifest.frames.iter().zip([1, 2]) {
+        let data = project.cel_store.get_mut(&frame.cels["layer-1"]).unwrap();
+        data[..4].copy_from_slice(&[255, 0, 0, 255]);
+        if pixels == 2 {
+            data[12..].copy_from_slice(&[1, 2, 3, 1]);
+        }
+    }
+    let report = inspect_deep(&project, None).unwrap();
+    let frames = &report["frameDiagnostics"];
+    assert_eq!(frames[0]["fourNeighborSuspects"], 1);
+    assert_eq!(frames[0]["eightNeighborIsolated"], 1);
+    assert_eq!(frames[0]["stray1pxPixels"], 1);
+    assert_eq!(frames[1]["fourNeighborSuspects"], 2);
+    assert_eq!(frames[1]["eightNeighborIsolated"], 0);
+    assert_eq!(frames[1]["stray1pxPixels"], 0);
+    assert_eq!(frames[1]["partialAlphaPixels"], 1);
 }
 
 fn alpha_over(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {

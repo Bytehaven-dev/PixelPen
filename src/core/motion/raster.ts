@@ -1,46 +1,19 @@
-import { BoundsAccumulator, intersectRects } from "../drawing/geometry";
-import { checkPixels, pixelWords } from "../drawing/pixels";
+export { translateRaster, visibleBounds } from "../drawing/pixels";
 import type { PixelEdit } from "../drawing/pixels";
 import { addLayer } from "../layers/edit";
 import { isLayerEffectivelyLocked, layerAncestors } from "../layers/tree";
 import { getCelId, writeRasterCels } from "../timeline/ops";
 import type { RasterCelWrite } from "../timeline/ops";
 import { MAX_UNIQUE_CEL_PIXELS } from "../types";
-import type { LayerId, PixelDocument, Pixels, Point, Rect } from "../types";
+import type { LayerId, PixelDocument, Pixels } from "../types";
 
 export type FrameRange = { from: number; to: number };
 export type MotionOutput = "replace" | { layerName: string; belowSource?: boolean };
-
-export function visibleBounds(pixels: Pixels, width: number, height: number): Rect | null {
-  checkPixels(pixels, width, height);
-  const bounds = new BoundsAccumulator();
-  for (let i = 0; i < width * height; i++) {
-    if (pixels[i * 4 + 3]) bounds.add(i % width, Math.floor(i / width));
-  }
-  return bounds.rect;
-}
 
 export function rasterCelPixels(doc: PixelDocument, layerId: LayerId, frameIndex: number): Pixels | null {
   const frame = doc.frames[frameIndex];
   const id = frame && getCelId(frame, layerId);
   return id ? doc.celStore.get(id) ?? null : null;
-}
-
-/** Clip the shifted image on all four sides and retain the source bytes inside the canvas. */
-export function translateRaster(pixels: Pixels, width: number, height: number, offset: Point): Pixels {
-  checkPixels(pixels, width, height);
-  const x = Math.round(offset.x), y = Math.round(offset.y);
-  if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y)) throw new RangeError("位移必须是有限像素坐标。");
-  if (!x && !y) return pixels;
-  const moved = new Uint8ClampedArray(pixels.length);
-  const clip = intersectRects({ x: 0, y: 0, w: width, h: height }, { x, y, w: width, h: height });
-  if (!clip.w || !clip.h) return moved;
-  const source = pixelWords(pixels), target = pixelWords(moved);
-  for (let row = clip.y; row < clip.y + clip.h; row++) {
-    const from = (row - y) * width + clip.x - x;
-    target.set(source.subarray(from, from + clip.w), row * width + clip.x);
-  }
-  return moved;
 }
 
 /** Build all affected cels before returning a single immutable document edit. */

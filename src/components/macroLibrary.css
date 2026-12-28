@@ -41,9 +41,13 @@
   border-radius: var(--radius-sm);
   text-align: left;
 }
-.macro-item span { flex: 1; }
+.macro-item-title { flex: 1; }
+.macro-item-title > span { display: block; }
+.macro-item:has(.macro-recipe) { height: 46px; }
+.macro-item span .macro-recipe { display: block; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-family: inherit; }
 .macro-item small { font: 11px var(--mono); color: var(--muted); }
 .pp-macro .macro-item[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-soft); }
+.macro-library .macro-organize { margin-top: 8px; padding-inline: 5px; font-size: 11.5px; }
 .macro-tools { margin: 10px 0 1px; }
 .macro-tools button { flex: 1; }
 .macro-name input { min-width: 0; flex: 1; height: 30px; font-weight: 600; }
@@ -64,7 +68,8 @@
 .macro-color input::-webkit-color-swatch-wrapper { padding: 0; }
 .macro-color input::-webkit-color-swatch { border: none; }
 .macro-preview {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 150px) 15px minmax(0, 150px);
   align-items: center;
   justify-content: center;
   flex: none;
@@ -74,7 +79,8 @@
   border-top: 1px solid var(--rule);
   color: var(--muted);
 }
-.macro-preview figure { margin: 0; flex: 0 1 150px; min-width: 0; }
+.macro-preview[data-normals="true"] { grid-template-columns: minmax(0, 150px) 15px repeat(2, minmax(0, 150px)); }
+.macro-preview figure { margin: 0; min-width: 0; }
 .macro-preview .checker {
   display: grid;
   place-items: center;
@@ -86,19 +92,38 @@
 .macro-preview .frame-thumbnail { min-width: 0; min-height: 0; }
 .macro-preview .checker canvas { width: 100%; height: 100%; object-fit: contain; min-width: 0; min-height: 0; image-rendering: pixelated; }
 .macro-preview figcaption { text-align: center; margin-top: 4px; font-size: 11px; }
-.macro-frame { gap: 2px; font: 11px var(--mono); }
-.macro-footer { flex: none; margin-top: 10px; }
+.macro-frame { grid-column: -1; grid-row: 1; gap: 2px; font: 11px var(--mono); white-space: nowrap; }
+.macro-footer { flex: none; justify-content: flex-end; margin-top: 10px; }
 .macro-status, .macro-confirm-line span { flex: 1; min-width: 0; overflow: auto; overflow-wrap: anywhere; max-height: 72px; color: var(--muted); font-size: 11.5px; }
 .macro-status[data-error="true"] { color: var(--danger); }
+.macro-editor .macro-status { flex: none; margin-top: 5px; }
 .macro-confirm { width: 100%; }
 .macro-confirm-line span { color: var(--text); }
 .macro-pack-summary { overflow: auto; max-height: 24dvh; overflow-wrap: anywhere; margin-bottom: 10px; }
 .macro-pack-summary p, .macro-pack-summary small { color: var(--muted); }
 .macro-pack-summary ul { margin: 4px 0 0; padding: 0 0 0 18px; }
-@media (max-height: 530px), (max-width: 685px) {
-  .dialog.pp-macro[open] { overflow: auto; }
-  .macro-layout { min-height: 360px; min-width: 560px; }
-  .macro-footer { flex-wrap: wrap; }
+@media (max-height: 560px), (max-width: 685px) {
+  .dialog.pp-macro[open] { padding: 10px 12px; }
+  .pp-macro .pp-panel-head { margin-bottom: 8px; }
+  .macro-library, .macro-editor { padding-top: 7px; }
+  .macro-subhead { margin-top: 6px; }
+  .macro-preview { margin-top: 5px; padding-top: 5px; gap: 4px; }
+  .macro-preview .checker { height: clamp(48px, 11dvh, 78px); }
+  .macro-footer { margin-top: 6px; padding-top: 8px; }
   .macro-outline { padding-left: 0; }
-  .macro-status { flex-basis: 100%; }
+}
+@media (max-width: 685px) {
+  .macro-layout { grid-template-columns: minmax(125px, 30%) minmax(0, 1fr); }
+  .macro-library { padding-right: 7px; }
+  .macro-editor { padding-left: 8px; }
+  .macro-tools { flex-direction: column; align-items: stretch; gap: 4px; }
+  .macro-tools button { flex: auto; }
+  .macro-name { flex-wrap: wrap; gap: 4px; }
+  .macro-name input { flex-basis: 100%; }
+  .macro-frame { grid-column: 1 / -1; grid-row: 2; justify-content: center; }
+  .macro-editor .macro-status, .macro-footer .macro-status { max-height: 42px; flex: none; width: 100%; }
+  .macro-editor .pp-macro-steps { min-height: 54px; }
+  .macro-step-row { gap: 4px; }
+  .macro-confirm-line { flex-wrap: wrap; justify-content: flex-end; }
+  .macro-confirm-line span { flex-basis: 100%; }
 }

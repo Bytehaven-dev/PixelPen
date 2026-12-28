@@ -19,6 +19,32 @@ export function paintFreehand(
   from: StrokeSample, samples: StrokeSample[], ink: Ink,
 ) {
   const edit = new PixelEditor(pixels, width, height);
+  paintSamples(edit, width, height, tool, from, samples, ink);
+  return edit.finish();
+}
+
+/** Rasterize each input immediately. Only publish immutable buffers at preview/commit boundaries. */
+export function createPencilStroke(pixels: Pixels, width: number, height: number, tool: "pencil" | "eraser", ink: Ink) {
+  let edit: PixelEditor | undefined;
+  return {
+    append(from: StrokeSample, samples: StrokeSample[]) {
+      edit ??= new PixelEditor(pixels, width, height);
+      paintSamples(edit, width, height, tool, from, samples, ink);
+    },
+    flush() {
+      if (!edit) return;
+      const result = edit.finish();
+      edit = undefined;
+      pixels = result.pixels;
+      return result;
+    },
+  };
+}
+
+function paintSamples(
+  edit: PixelEditor, width: number, height: number, tool: Exclude<FreehandTool, "shade">,
+  from: StrokeSample, samples: StrokeSample[], ink: Ink,
+) {
   const { brush, options, color, background, random, ramp } = ink;
   for (const { size, points, coverage } of strokeBatches(from, samples, brush, tool === "spray" || tool === "jumble")) {
     if (tool === "spray" || tool === "jumble") {
@@ -39,5 +65,4 @@ export function paintFreehand(
       visitBrushPixels(width, height, points, { ...options, brush: mask }, (index) => edit.write(index, color, options.alphaLock));
     }
   }
-  return edit.finish();
 }

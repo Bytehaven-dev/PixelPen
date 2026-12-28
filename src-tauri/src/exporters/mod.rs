@@ -42,6 +42,8 @@ pub struct ExportOptions {
     pub variant_id: Option<String>,
     pub aseprite_format: AsepriteFormat,
     pub frame: Option<usize>,
+    /// Single animation selected for this export only, independent of saved profiles.
+    pub tag_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -53,6 +55,8 @@ pub struct Clip {
     pub direction: AnimationDirection,
     #[serde(rename = "loop")]
     pub looping: bool,
+    #[serde(skip)]
+    pub plays: u32,
     pub color: String,
     pub frame_indices: Vec<usize>,
 }
@@ -72,6 +76,7 @@ impl Clip {
             to,
             direction,
             looping,
+            plays: u32::from(!looping),
             color,
             frame_indices: playback(from, to, direction, looping),
         }
@@ -117,27 +122,96 @@ pub fn clips(
                 unique = format!("{name}_{serial}");
                 serial += 1;
             }
-            clips.push(Clip::new(
+            let mut clip = Clip::new(
                 unique,
                 from - first,
                 to - first,
                 tag.direction,
                 tag.r#loop,
                 tag.color.clone(),
-            ));
+            );
+            if tag.r#loop {
+                if let Some(&plays) = manifest.metadata.tag_plays.get(&tag.id) {
+                    clip.plays = u32::from(plays);
+                }
+            }
+            clips.push(clip);
         }
     }
     if clips.is_empty() {
-        clips.push(Clip::new(
+        let plays = manifest.metadata.animation_plays.unwrap_or(0);
+        let mut clip = Clip::new(
             "default".into(),
             0,
             last - first,
             AnimationDirection::Forward,
-            true,
+            plays != 1,
             "#000000".into(),
-        ));
+        );
+        clip.plays = plays;
+        clips.push(clip);
     }
     clips
+}
+
+/// SpriteFrames and Unity clips have a loop switch but no repeat count.
+/// Repeat references to the same slices, so poses, delays and events share
+/// the exact sequence already used by both runtime importers.
+pub fn expand_engine_repeats(
+    clips: &mut [Clip],
+    allow_single_cycle: bool,
+    unity_frames: Option<&[crate::schema::Frame]>,
+) -> Result<(), String> {
+    // Bound the total expanded slots per sheet. Each produces a Godot text
+    // resource entry or Unity keyframes, not just a small integer in JSON.
+    const MAX_REPEAT_SLOTS: usize = 131_072;
+    let mut remaining = MAX_REPEAT_SLOTS;
+    for clip in clips {
+        if clip.plays == 0 {
+            continue;
+        }
+        // A saved tag may specify one play while its loop flag is still set.
+        // Match the editor's one-shot ping-pong return to the starting pose.
+        if clip.plays == 1 && clip.looping && clip.direction == AnimationDirection::Pingpong {
+            clip.frame_indices = playback(clip.from, clip.to, clip.direction, false);
+        }
+        clip.looping = false;
+        if clip.plays == 1 {
+            continue;
+        }
+        let count = clip.plays as usize;
+        let slots = clip.frame_indices.len().saturating_mul(count);
+        if slots > remaining
+            || unity_frames.is_some_and(|frames| !unity::distinct_key_times(frames, &clip.frame_indices, slots))
+        {
+            if allow_single_cycle {
+                clip.plays = 1;
+                continue;
+            }
+            if slots > remaining {
+                return Err(format!(
+                    "「{0}」播放 {1} 次将超过每张图集 {2} 帧的有限循环展开上限。请减少次数、按标签拆分，或允许超限动画只播一轮。 / Playing “{0}” {1} times exceeds the {2} repeated-frame slots per atlas. Reduce repeats, split by tag or allow one cycle for oversized clips (--allow-single-cycle).",
+                    clip.name, count, MAX_REPEAT_SLOTS
+                ));
+            }
+            return Err(format!(
+                "「{0}」播放 {1} 次后，Unity 的时间精度不足以区分相邻关键帧。请减少次数，或允许超限动画只播一轮。 / Playing “{0}” {1} times gives adjacent Unity keys the same timestamp. Reduce repeats or allow one cycle (--allow-single-cycle).",
+                clip.name, count
+            ));
+        }
+        remaining -= slots;
+        clip.frame_indices = clip.frame_indices.repeat(count);
+    }
+    Ok(())
+}
+
+/// In the engine manifests, plays describes the cycles already represented
+/// by frameIndices (zero denotes an infinite loop). Other formats use Clip.
+#[derive(Serialize)]
+pub struct EngineClip<'a> {
+    #[serde(flatten)]
+    clip: &'a Clip,
+    plays: u32,
 }
 
 pub(crate) fn under_layer<'a>(
@@ -173,6 +247,10 @@ pub struct SheetExport<'a> {
 }
 
 impl SheetExport<'_> {
+    pub fn engine_clips(&self) -> Vec<EngineClip<'_>> {
+        self.clips.iter().map(|clip| EngineClip { clip, plays: clip.plays }).collect()
+    }
+
     pub fn image(&self) -> String {
         format!("{}.png", self.base)
     }
@@ -248,10 +326,10 @@ impl SheetExport<'_> {
             .metadata
             .slice9
             .map(|slice| {
-                if slice.l.saturating_add(slice.r) > self.manifest.width
-                    || slice.t.saturating_add(slice.b) > self.manifest.height
+                if slice.l.saturating_add(slice.r) >= self.manifest.width
+                    || slice.t.saturating_add(slice.b) >= self.manifest.height
                 {
-                    return Err("The 9-slice borders exceed the source canvas.".into());
+                    return Err("九宫格中心至少需要 1×1 像素。 / The 9-slice center must be at least 1×1 pixel.".into());
                 }
                 Ok(Slice9 {
                     l: slice.l * self.scale,

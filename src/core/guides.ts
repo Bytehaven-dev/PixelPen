@@ -15,6 +15,11 @@ export function defaultGuidesState(): GuidesState {
   return { items: [], visible: true, locked: false, snap: true };
 }
 
+/** Keep off-canvas guides in view state so undoing a crop restores them. */
+export function canvasGuides(guides: GuidesState | undefined, width: number, height: number): CanvasGuide[] {
+  return guides?.visible ? guides.items.filter(g => g.pos >= 0 && g.pos <= (g.axis === "x" ? width : height)) : [];
+}
+
 /** Snaps a coordinate (or box leading/trailing edge) to the nearest guide on the same axis. */
 export function snapValueToGuides(
   value: number,

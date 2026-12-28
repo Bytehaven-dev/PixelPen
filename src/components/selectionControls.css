@@ -22,7 +22,7 @@
 .floating-frame[data-narrow] :is(.ne, .se) { left: calc(100% + 4px); }
 .floating-frame[data-short] :is(.nw, .ne) { top: -4px; }
 .floating-frame[data-short] :is(.sw, .se) { top: calc(100% + 4px); }
-.canvas-viewport .selection-delta { top: 20%; white-space: nowrap; }
+.canvas-viewport .selection-delta { top: 20%; }
 @container editor (max-width: 730px) {
   .controls.is-horizontal[data-selection] .zoom-controls > .icon-button,
   .controls.is-horizontal[data-transform] .wide-transform { display: none; }

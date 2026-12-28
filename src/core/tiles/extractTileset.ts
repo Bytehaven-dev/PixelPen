@@ -1,5 +1,6 @@
 import { checkPixels, pixelWords } from "../drawing/pixels";
 import { isLayerEffectivelyLocked } from "../layers/tree";
+import { assertPixelCount, projectPixelCount } from "../projectBudget";
 import { referencedCelIds } from "../types";
 import type { CelId, PixelDocument, Pixels, TilePixelStore, Tileset } from "../types";
 import { resolveAutoTileLayout } from "./autotile";
@@ -29,8 +30,8 @@ function readBlock(
   return block;
 }
 
-function createExtractor(tileW: number, tileH: number, dedupTransforms: boolean, name: string) {
-  const tileset = createTilesetAsset(name, tileW, tileH);
+function createExtractor(tileset: Tileset, dedupTransforms: boolean, basePixels = 0) {
+  const { tileW, tileH } = tileset;
   const tilePixelStore: TilePixelStore = new Map();
   const byHash = new Map<number, number[]>();
   // A quarter turn can crop a rectangular cell. Deduplicate only bijective transforms.
@@ -48,6 +49,7 @@ function createExtractor(tileW: number, tileH: number, dedupTransforms: boolean,
     }
     const index = tileset.tiles.length + 1;
     if (index > MAX_TILE_ENTRY_INDEX) throw new RangeError("提取结果超过 65,535 种瓦片。");
+    assertPixelCount(basePixels + index * tileW * tileH);
     const celId = tileset.id + "_" + index;
     tileset.tiles.push({ index, celId, collision: "none", props: {} });
     tilePixelStore.set(celId, block);
@@ -80,7 +82,7 @@ function createExtractor(tileW: number, tileH: number, dedupTransforms: boolean,
 export function extractTilesetFromRaster(
   pixels: Pixels, width: number, height: number, tileW: number, tileH: number, dedupTransforms = false,
 ): ExtractedTilemap {
-  const extractor = createExtractor(tileW, tileH, dedupTransforms, "提取瓦片集");
+  const extractor = createExtractor(createTilesetAsset("提取瓦片集", tileW, tileH), dedupTransforms);
   const tilemap = extractor.extract(pixels, width, height);
   return { tileset: extractor.tileset, tilePixelStore: extractor.tilePixelStore, tilemap };
 }
@@ -93,7 +95,7 @@ export function convertRasterLayerToTilemap(
   const layer = doc.layers[layerIndex];
   if (layer?.kind !== "raster" || isLayerEffectivelyLocked(doc.layers, layerIndex)) return doc;
   getTilemapGridSize(doc.width, doc.height, tileW, tileH);
-  const extractor = createExtractor(tileW, tileH, dedupTransforms, layer.name + " · 瓦片集");
+  const tileset = createTilesetAsset(layer.name + " · 瓦片集", tileW, tileH);
   const fromRaster = new Map<CelId, CelId>();
   const tilemapStore = new Map(doc.tilemapStore);
   const frames = doc.frames.map((frame) => {
@@ -101,17 +103,24 @@ export function convertRasterLayerToTilemap(
     const originalId = frame.cels[layerId];
     let id = fromRaster.get(originalId);
     if (!id) {
-      const pixels = doc.celStore.get(originalId);
-      if (!pixels) throw new RangeError("工程缺少栅格图层 Cel。");
       id = "tmap_" + crypto.randomUUID();
       fromRaster.set(originalId, id);
-      tilemapStore.set(id, extractor.extract(pixels, doc.width, doc.height).cells);
     }
     return { ...frame, cels: { ...frame.cels, [layerId]: id } };
   });
   const layers = doc.layers.map((item) => item === layer
-    ? { ...item, kind: "tilemap" as const, tilesetId: extractor.tileset.id } : item);
-  const next = addTilesetAsset({ ...doc, layers, frames, tilemapStore }, extractor.tileset, extractor.tilePixelStore);
+    ? { ...item, kind: "tilemap" as const, tilesetId: tileset.id } : item);
+  // Charge the new grids up front. Release only raster IDs whose last reference
+  // disappears and charge padded tiles as each distinct block is discovered.
+  const basePixels = projectPixelCount({ ...doc, layers, frames, tilesets: [...doc.tilesets ?? [], tileset] });
+  assertPixelCount(basePixels);
+  const extractor = createExtractor(tileset, dedupTransforms, basePixels);
+  for (const [originalId, id] of fromRaster) {
+    const pixels = doc.celStore.get(originalId);
+    if (!pixels) throw new RangeError("工程缺少栅格图层 Cel。");
+    tilemapStore.set(id, extractor.extract(pixels, doc.width, doc.height).cells);
+  }
+  const next = addTilesetAsset({ ...doc, layers, frames, tilemapStore }, tileset, extractor.tilePixelStore);
   const referenced = new Set([...referencedCelIds(next), ...next.customBrushes?.map((brush) => brush.celId) ?? []]);
   const celStore = new Map(doc.celStore);
   for (const id of fromRaster.keys()) if (!referenced.has(id)) celStore.delete(id);

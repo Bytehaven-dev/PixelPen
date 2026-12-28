@@ -3,6 +3,66 @@ use serde_json::{json, Map, Value};
 use super::{json_bytes, AsepriteFormat, SheetExport};
 use crate::schema::{BlendMode, LayerKind};
 
+// Imported slices are stored as one metadata box per visible key. Preserve
+// separate source slices with the same name, including projects saved before
+// the explicit group property was introduced.
+fn named_slices(export: &SheetExport<'_>) -> Vec<Value> {
+    let frames = &export.atlas.frames;
+    let mut groups = std::collections::HashMap::new();
+    let mut slices: Vec<(&str, Vec<(usize, usize, Value)>)> = Vec::new();
+    let scaled = |n: f64| (n * f64::from(export.scale)).round() as i64;
+    for area in &export.manifest.metadata.boxes {
+        if area.props.get("asepriteSlice").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let start = frames.partition_point(|frame| frame.source_index < area.from_frame);
+        let end = frames.partition_point(|frame| frame.source_index <= area.to_frame);
+        if start >= end {
+            continue;
+        }
+        let group = area.props.get("asepriteSliceId").and_then(Value::as_str).or_else(|| {
+            let (id, _) = area.id.rsplit_once('-')?;
+            id.starts_with("ase-slice-").then_some(id)
+        });
+        let index = *groups.entry((group, &area.name)).or_insert_with(|| {
+            slices.push((&area.name, Vec::new()));
+            slices.len() - 1
+        });
+        let rect = area.rect;
+        let mut key = json!({
+            "frame": start,
+            "bounds": { "x": scaled(rect.x), "y": scaled(rect.y),
+                "w": scaled(rect.w).max(1), "h": scaled(rect.h).max(1) }
+        });
+        for (field, coords) in [("center", &["x", "y", "w", "h"][..]), ("pivot", &["x", "y"][..])] {
+            let Some(prop) = area.props.get(field) else { continue };
+            let mut local = Map::new();
+            for &coord in coords {
+                if let Some(n) = prop[coord].as_f64() {
+                    local.insert(coord.into(), json!(scaled(n)));
+                }
+            }
+            if local.len() == coords.len() {
+                key[field] = Value::Object(local);
+            }
+        }
+        slices[index].1.push((start, end, key));
+    }
+    slices.into_iter().map(|(name, mut spans)| {
+        spans.sort_by_key(|(start, _, _)| *start);
+        let mut keys = Vec::new();
+        let mut spans = spans.into_iter().peekable();
+        while let Some((_, end, key)) = spans.next() {
+            keys.push(key);
+            // Zero-size keys hide the slice between visible spans.
+            if end < spans.peek().map_or(frames.len(), |next| next.0) {
+                keys.push(json!({ "frame": end, "bounds": { "x": 0, "y": 0, "w": 0, "h": 0 } }));
+            }
+        }
+        json!({ "name": name, "color": "#000000ff", "keys": keys })
+    }).collect()
+}
+
 pub fn serialize(export: &SheetExport<'_>, format: AsepriteFormat) -> Result<Vec<u8>, String> {
     let mut array = Vec::new();
     let mut hash = Map::new();
@@ -35,8 +95,8 @@ pub fn serialize(export: &SheetExport<'_>, format: AsepriteFormat) -> Result<Vec
                 "name": tag.name, "from": tag.from, "to": tag.to, "direction": tag.direction,
                 "color": tag.color,
             });
-            if !tag.looping {
-                entry["repeat"] = json!("1");
+            if tag.plays != 0 {
+                entry["repeat"] = json!(tag.plays.to_string());
             }
             entry
         })
@@ -90,6 +150,8 @@ pub fn serialize(export: &SheetExport<'_>, format: AsepriteFormat) -> Result<Vec
         }
         keys.push(key);
     }
+    let mut slices = vec![json!({ "name": "PixelPen", "color": "#000000ff", "keys": keys })];
+    slices.extend(named_slices(export));
     let frames = match format {
         AsepriteFormat::Hash => Value::Object(hash),
         AsepriteFormat::Array => Value::Array(array),
@@ -100,7 +162,7 @@ pub fn serialize(export: &SheetExport<'_>, format: AsepriteFormat) -> Result<Vec
             "app": "PixelPen", "version": "3.0", "image": export.image(), "format": "RGBA8888",
             "size": export.atlas.size(), "scale": "1",
             "frameTags": tags, "layers": layers,
-            "slices": [{ "name": "PixelPen", "color": "#000000ff", "keys": keys }],
+            "slices": slices,
             "normalImage": export.normal_image(), "emissionImage": export.emission_image(),
             "specularImage": export.specular_image(),
         },

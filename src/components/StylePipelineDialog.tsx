@@ -1,9 +1,9 @@
-import { useState } from "react";
-import { CheckCircle2, FolderOpen, Play, Sparkles, XCircle } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { CheckCircle2, FolderOpen, Images, Play, XCircle } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import * as bridge from "../core/bridge";
-import type { StylePipelineReport } from "../core/bridge";
+import type { AssetOutput, StylePipelineOptions, StylePipelineReport } from "../core/bridge";
 import type { OutlineMode, PixelDocument } from "../core/types";
 import { Dialog, label } from "../ui";
 import { ColorChipInput, ScrubNumber, SegmentedControl, ToggleSwitch } from "./ui/Controls";
@@ -29,35 +29,54 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
   const [outlineColor, setOutlineColor] = useState("#181425");
   const [autoTrim, setAutoTrim] = useState(false);
   const [exportPng, setExportPng] = useState(true);
-  const [running, setRunning] = useState(false);
+  const [working, setWorking] = useState<"preview" | "run">();
+  const running = Boolean(working);
+  const [plan, setPlan] = useState<AssetOutput[]>();
   const [report, setReport] = useState<StylePipelineReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const resultRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setPlan(undefined);
+    setReport(null);
+    setError(null);
+  }, [inputPath, outputDir, exportPng]);
+  useEffect(() => {
+    if (plan || report || error) resultRef.current?.scrollIntoView({ block: "nearest" });
+  }, [plan, report, error]);
 
   async function pickPath(directory: boolean, setter: (v: string) => void) {
     if (!runtime) return;
-    const picked = await open({
-      directory,
-      multiple: false,
-      filters: directory ? undefined : [{ name: "Images / Projects", extensions: ["png", "gif", "ase", "aseprite", "pxp"] }],
-    });
-    if (typeof picked === "string") setter(picked);
+    setError(null);
+    try {
+      const picked = await open({
+        directory,
+        multiple: false,
+        filters: directory ? undefined : [{ name: "Images / Projects", extensions: ["png", "gif", "ase", "aseprite", "pxp"] }],
+      });
+      if (typeof picked === "string") setter(picked);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      setError(label("无法打开选择器，请重试或手动输入路径。", "Couldn't open the picker. Retry or enter the path manually.") + " " + reason);
+    }
   }
 
-  async function handleRun() {
+  async function handleRun(preview = false) {
+    if (running) return;
     setError(null);
     setReport(null);
+    if (preview) setPlan(undefined);
     if (!runtime) {
-      setError(label("批量磁盘风格管线需在桌面端运行（或通过 CLI `PixelPen --cli unify-assets` / MCP `pixelpen_unify_assets` 调用）。",
-        "Batch disk pipeline requires the desktop app (or CLI `PixelPen --cli unify-assets` / MCP `pixelpen_unify_assets`)."));
+      setError(label("请在桌面端批量整理素材。", "Open the desktop app to batch process assets."));
       return;
     }
     if (!inputPath.trim() || !outputDir.trim()) {
       setError(label("请先选择输入素材目录/文件与输出目录。", "Please select both input path and output directory."));
       return;
     }
-    setRunning(true);
+    setWorking(preview ? "preview" : "run");
     try {
-      const res = await bridge.runStylePipeline({
+      const options: StylePipelineOptions = {
         inputPath: inputPath.trim(),
         outputDir: outputDir.trim(),
         targetSide: useTargetSize ? targetSide : null,
@@ -69,24 +88,30 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
         outlineMode,
         autoTrimMargin: autoTrim ? 1 : null,
         exportPng,
-      });
+      };
+      if (preview) {
+        setPlan(await bridge.previewStylePipeline(options));
+        return;
+      }
+      const res = await bridge.runStylePipeline(options, plan);
+      setPlan(undefined);
       setReport(res);
       onDone?.(label(
-        `风格统一完成：成功 ${res.succeeded}/${res.processed} 个素材`,
-        `Style pipeline finished: ${res.succeeded}/${res.processed} assets unified`,
+        `批量整理素材 · ${res.succeeded} 成功 · ${res.failed} 失败`,
+        `Batch process assets · ${res.succeeded} succeeded · ${res.failed} failed`,
       ));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRunning(false);
+      setWorking(undefined);
     }
   }
 
   return (
     <Dialog
-      title={label("批量 AI 资产风格统一管线", "Batch AI Asset Style-Unification Pipeline")}
-      icon={Sparkles}
-      close={onClose}
+      title={label("批量整理素材", "Batch process assets")}
+      icon={Images}
+      close={() => { if (!running) onClose(); }}
       className="pp-pipeline-dialog"
     >
       <form
@@ -96,21 +121,15 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
           void handleRun();
         }}
       >
-        <div className="pp-fixed-body">
-          <p className="confirm-message" style={{ margin: 0, paddingBottom: 2 }}>
-          {label(
-            "将一批外部生图模型产出的高分辨率 PNG 一键完成「智能切帧 → 像素化下采样 → 主调色板量化 + 硬边缘 → 清理孤立杂点 → 统一 1px 描边 → 输出 .pxp 与 PNG」。",
-            "Turns raw AI-generated PNGs into cohesive game-ready pixel art in one pass: smart-slice, majority-vote pixelation, palette lock + hard alpha, stray cleanup, unified 1px outline, and .pxp/PNG output.",
-          )}
-        </p>
+        <div className="pp-fixed-body" inert={running}>
 
         <div className="pp-pipeline-path-row">
           <label className="grow">
-            {label("输入素材目录或单个文件", "Input folder or asset file")}
+            {label("输入文件或目录（不含子目录）", "Input file or folder (no subfolders)")}
             <input
               type="text"
               value={inputPath}
-              placeholder={label("选择含 PNG / GIF / Aseprite 的目录…", "Folder containing PNG / GIF / Aseprite…")}
+              placeholder="PNG / GIF / Aseprite / PXP"
               onChange={(e) => setInputPath(e.currentTarget.value)}
             />
           </label>
@@ -128,7 +147,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
 
         <div className="pp-pipeline-path-row">
           <label className="grow">
-            {label("输出目录（生成 .pxp 与预览 PNG）", "Output directory (.pxp + PNG)")}
+            {exportPng ? label("输出目录（新建 PXP 和 PNG 副本）", "Output folder (new PXP and PNG copies)") : label("输出目录（仅新建 PXP 副本）", "Output folder (new PXP copies only)")}
             <input
               type="text"
               value={outputDir}
@@ -236,10 +255,24 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
           </div>
         </div>
 
-        {error && <p className="field-error" role="alert">{error}</p>}
+        {error && <div ref={resultRef} className="field-error" role="alert" style={{ overflowWrap: "anywhere" }}>{error}</div>}
 
+        {plan && (
+          <div ref={resultRef} className="pp-pipeline-report">
+            <strong className="pp-pipeline-report-head" role="status">
+              {label(`${plan.length} 个素材 · 新建 ${plan.length * (exportPng ? 2 : 1)} 个文件`, `${plan.length} assets · ${plan.length * (exportPng ? 2 : 1)} new files`)}
+            </strong>
+            <div className="pp-pipeline-list mono" style={{ overflowWrap: "anywhere", userSelect: "text", fontSize: 11 }}>
+              {plan.map(({ input, outputPxp, outputPng }) => <div key={input}>
+                <strong>{input.split(/[\\/]/).pop()}</strong>
+                <div>{outputPxp}</div>
+                {outputPng && <div>{outputPng}</div>}
+              </div>)}
+            </div>
+          </div>
+        )}
         {report && (
-          <div className="pp-pipeline-report">
+          <div ref={resultRef} className="pp-pipeline-report">
             <div className="pp-pipeline-report-head mono">
               {label(`处理完成：${report.succeeded} 成功 · ${report.failed} 失败`, `Done: ${report.succeeded} ok · ${report.failed} failed`)}
             </div>
@@ -247,7 +280,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
               {report.entries.map((entry, idx) => (
                 <div key={idx} className={"pp-pipeline-entry" + (entry.success ? "" : " is-err")}>
                   {entry.success ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
-                  <span className="pp-pipeline-entry-name">{entry.input.split(/[\\/]/).pop()}</span>
+                  <span className="pp-pipeline-entry-name" title={[entry.input, entry.outputPxp, entry.outputPng].filter(Boolean).join("\n")}>{entry.input.split(/[\\/]/).pop()}</span>
                   <span className="mono pp-pipeline-entry-meta">
                     {entry.success ? `${entry.width}×${entry.height} · ${entry.frameCount}f` : (entry.error ?? "Error")}
                   </span>
@@ -259,10 +292,12 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
         </div>
 
         <div className="dialog-footer">
-          <button type="button" className="secondary" onClick={onClose}>{label("关闭", "Close")}</button>
+          <button type="button" className="secondary" disabled={running} onClick={onClose}>{label("关闭", "Close")}</button>
+          <button type="button" className="secondary" disabled={running} onClick={() => void handleRun(true)}>
+            {working === "preview" ? label("正在预览…", "Previewing…") : label("预览输出", "Preview output")}</button>
           <button type="submit" className="primary" disabled={running}>
             <Play size={13} aria-hidden="true" />
-            <span>{running ? label("正在批量处理…", "Processing…") : label("开始批量统一风格", "Run style pipeline")}</span>
+            <span>{working === "run" ? label("正在处理…", "Processing…") : label("开始整理", "Process assets")}</span>
           </button>
         </div>
       </form>

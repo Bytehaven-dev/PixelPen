@@ -3,7 +3,7 @@ import type { AnimationTag, Frame } from "../types";
 
 export type PlaybackTag = Pick<AnimationTag, "from" | "to" | "direction" | "loop">;
 export type PlaybackStep = { frameIndex: number; endMs: number };
-export type PlaybackPlan = { steps: readonly PlaybackStep[]; totalMs: number; loop: boolean };
+export type PlaybackPlan = { steps: readonly PlaybackStep[]; totalMs: number; loop: boolean; plays?: number };
 export type PlaybackPosition = { frameIndex: number; finished: boolean };
 export type PlaybackClock = {
   now(): number;
@@ -11,6 +11,8 @@ export type PlaybackClock = {
   cancel(id: number): void;
 };
 export type PlaybackCallbacks = {
+  /** Resume at the beginning of a particular occurrence, including a ping-pong return. */
+  startStep?: number;
   onFrame(frameIndex: number, step: number): void;
   onFinish?(): void;
   rate?(): number;
@@ -58,17 +60,25 @@ export function observePlayback(frames: TimedFrames, listener: PlaybackListener)
   return () => { source.listeners.delete(listener); };
 }
 
+export const MIN_FRAME_MS = 10;
+export const MAX_DEFAULT_FPS = 1000 / MIN_FRAME_MS;
+
+/** Match the last cumulative boundary in the GIF encoder's centisecond clock. */
+export function gifDurationMs(totalMs: number): number {
+  return Math.floor((totalMs + 5) / 10) * 10;
+}
+
 export function normalizeDurationMs(durationMs: number): number {
-  return Number.isFinite(durationMs) ? Math.max(10, Math.min(10_000, Math.round(durationMs))) : 125;
+  return Number.isFinite(durationMs) ? Math.max(MIN_FRAME_MS, Math.min(10_000, Math.round(durationMs))) : 125;
 }
 
 /** Endpoints repeat only on the return to the start of a one-shot ping-pong. */
 export function createPlaybackPlan(
-  frames: TimedFrames, tag?: PlaybackTag | null,
+  frames: TimedFrames, tag?: PlaybackTag | null, plays?: number,
 ): PlaybackPlan {
   const from = tag?.from ?? 0;
   const to = tag?.to ?? frames.length - 1;
-  const loop = tag?.loop ?? true;
+  const loop = (tag?.loop ?? true) && plays !== 1;
   if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to >= frames.length || from > to) {
     return { steps: [], totalMs: 0, loop };
   }
@@ -85,7 +95,9 @@ export function createPlaybackPlan(
     totalMs += normalizeDurationMs(frames[frameIndex].durationMs);
     return { frameIndex, endMs: totalMs };
   });
-  const plan = { steps, totalMs, loop };
+  // Keep a single cycle even for GIFs with 65,536 plays.
+  const plan: PlaybackPlan = { steps, totalMs, loop };
+  if (loop && plays !== undefined && Number.isInteger(plays) && plays > 1) plan.plays = plays;
   planSources.set(plan, frames);
   return plan;
 }
@@ -101,10 +113,16 @@ function stepAtTime({ steps, totalMs, loop }: PlaybackPlan, elapsed: number) {
   return low;
 }
 
+function playbackEnd(plan: PlaybackPlan) {
+  return plan.totalMs * (plan.loop ? plan.plays ?? Infinity : 1);
+}
+
 export function getPlaybackPosition(plan: PlaybackPlan, elapsedMs: number): PlaybackPosition | null {
   if (!plan.steps.length) return null;
   const elapsed = Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) : 0;
-  return { frameIndex: plan.steps[stepAtTime(plan, elapsed)].frameIndex, finished: !plan.loop && elapsed >= plan.totalMs };
+  const finished = elapsed >= playbackEnd(plan);
+  const step = finished ? plan.steps.length - 1 : stepAtTime(plan, elapsed);
+  return { frameIndex: plan.steps[step].frameIndex, finished };
 }
 
 const animationClock: PlaybackClock = {
@@ -120,11 +138,12 @@ export function startPlayback(
   let requestId: number | undefined;
   let stopped = false;
   let lastTimestamp = clock.now();
-  let elapsed = 0;
-  let frame = plan.steps[0]?.frameIndex;
+  const start = callbacks.startStep ?? 0;
+  let stepIndex = plan.steps[start] ? start : 0;
+  let elapsed = stepIndex ? plan.steps[stepIndex - 1].endMs : 0;
   const frames = planSources.get(plan);
   const source = frames && playbackSource(frames);
-  let ordinal = 0;
+  let ordinal = stepIndex;
   function speed() {
     const value = callbacks.rate?.() ?? 1;
     return [0.25, 0.5, 1, 2].includes(value) ? value : 1;
@@ -155,16 +174,18 @@ export function startPlayback(
       rate = nextRate;
       if (source?.current === session) for (const listener of source.listeners) listener(session);
     }
-    const step = stepAtTime(plan, elapsed);
-    const next = step + (plan.loop ? Math.floor(elapsed / plan.totalMs) * plan.steps.length : 0);
+    const finished = elapsed >= playbackEnd(plan);
+    const step = finished ? plan.steps.length - 1 : stepAtTime(plan, elapsed);
+    const cycle = finished ? (plan.plays ?? 1) - 1 : Math.floor(elapsed / plan.totalMs);
+    const next = step + cycle * plan.steps.length;
     if (plan.steps.length > 1 && next > ordinal + 1) callbacks.onDrop?.(next - ordinal - 1);
     ordinal = next;
-    if (plan.steps[step].frameIndex !== frame) {
-      frame = plan.steps[step].frameIndex;
-      callbacks.onFrame(frame, step);
+    if (step !== stepIndex) {
+      stepIndex = step;
+      callbacks.onFrame(plan.steps[step].frameIndex, step);
     }
     if (stopped) return;
-    if (!plan.loop && elapsed >= plan.totalMs) {
+    if (finished) {
       stop();
       callbacks.onFinish?.();
       return;
@@ -172,12 +193,12 @@ export function startPlayback(
     requestId = clock.request(tick);
   }
 
-  if (frame !== undefined) {
+  if (plan.steps.length) {
     if (source) {
       source.current = session;
       for (const listener of source.listeners) listener(session);
     }
-    callbacks.onFrame(frame, 0);
+    callbacks.onFrame(plan.steps[stepIndex].frameIndex, stepIndex);
     requestId = clock.request(tick);
   }
   return stop;

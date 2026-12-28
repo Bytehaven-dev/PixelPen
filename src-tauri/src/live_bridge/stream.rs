@@ -68,20 +68,7 @@ pub(super) fn parse(value: Value, has_id: bool) -> FileResult<Args> {
     if matches!(args.action, Action::Cancel | Action::Finish | Action::Interrupt) && !args.ops.is_empty() {
         return Err("Use append before finish. Control requests cannot contain ops.".into());
     }
-    if args.ops.len() > 256
-        || args.ops.iter().any(|op| {
-            !matches!(
-                op,
-                AgentOp::DrawGrid { .. }
-                    | AgentOp::SetPixels { .. }
-                    | AgentOp::DrawLine { .. }
-                    | AgentOp::DrawRect { .. }
-                    | AgentOp::DrawEllipse { .. }
-                    | AgentOp::FloodFill { .. }
-                    | AgentOp::ClearRect { .. }
-            )
-        })
-    {
+    if args.ops.len() > 256 || args.ops.iter().any(|op| !op.is_stroke()) {
         return Err("Each stream step accepts up to 256 drawing operations. Use apply_ops for structural changes.".into());
     }
     Ok(args)
@@ -139,6 +126,10 @@ impl<'a> Client<'a> {
     pub fn cancel(&self) -> FileResult<Value> {
         self.step(json!({"action":"cancel"}))
     }
+
+    pub(super) fn interrupt(&self) -> FileResult<Value> {
+        self.step(json!({"action":"interrupt"}))
+    }
 }
 
 struct Operations<'a, F>(&'a mut F);
@@ -192,7 +183,7 @@ pub(crate) fn run(request: Value, input: impl Read) -> FileResult<Value> {
         Ok(false) => client.cancel(),
         Err(error) => {
             // Only explicit cancellation discards acknowledged strokes.
-            let _ = client.step(json!({"action":"interrupt"}));
+            let _ = client.interrupt();
             Err(error)
         }
     }

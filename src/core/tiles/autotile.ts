@@ -1,4 +1,4 @@
-import { MAX_SIDE, PROJECT_FORMAT, PROJECT_VERSION, defaultMetadata, defaultTileConfig } from "../types";
+import { MAX_EDITABLE_MAP_SIDE, MAX_SIDE, PROJECT_FORMAT, PROJECT_VERSION, defaultMetadata, defaultTileConfig } from "../types";
 import type { AutoTileMode, PixelDocument, Pixels, Point } from "../types";
 
 export type AutoTileKind = Exclude<AutoTileMode, "none">;
@@ -155,47 +155,75 @@ const sectors = [
   [5, 4, 3],
 ] as const;
 
-function validTileSize(size: number, extent: number): boolean {
-  return Number.isInteger(size) && size >= 1 && size <= Math.floor(MAX_SIDE / extent);
-}
-
-/** Editor overlay. Green areas show connections and amber marks a missing inner corner. */
-export function createAutoTileGuide(layout: AutoTileLayout, tileWidth: number, tileHeight: number): AutoTileGuide {
-  if (!validTileSize(tileWidth, layout.columns) || !validTileSize(tileHeight, layout.rows)) {
+function checkGuideSize(layout: AutoTileLayout, w: number, h: number, limit: number) {
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 ||
+      w * layout.columns > limit || h * layout.rows > limit) {
     throw new RangeError("Auto-Tile cell sizes must fit the project canvas limits.");
   }
-  const width = layout.columns * tileWidth;
-  const height = layout.rows * tileHeight;
-  const pixels = new Uint8ClampedArray(width * height * 4);
-  const capX = Math.floor(tileWidth / 3);
-  const capY = Math.floor(tileHeight / 3);
+}
 
+// The guide changes color only at a cell edge, a sector boundary or its inner corner.
+function guideSpans(size: number) {
+  const cap = Math.floor(size / 3);
+  const edges = [...new Set([0, 1, cap - 1, cap, size - cap, size - cap + 1, size - 1, size])]
+    .filter(x => x >= 0 && x <= size).sort((a, b) => a - b);
+  return edges.slice(0, -1).map((x, i) => ({
+    start: x, length: edges[i + 1] - x, sector: x < cap ? 0 : x >= size - cap ? 2 : 1,
+    outer: x === 0 || x === size - 1, inner: x === cap - 1 || x === size - cap,
+  }));
+}
+
+function visitGuide(layout: AutoTileLayout, tileWidth: number, tileHeight: number,
+  paint: (x: number, y: number, w: number, h: number, color: readonly number[]) => void) {
+  const xs = guideSpans(tileWidth), ys = guideSpans(tileHeight);
   for (const slot of layout.slots) {
-    for (let y = 0; y < tileHeight; y++) {
-      const sy = y < capY ? 0 : y >= tileHeight - capY ? 2 : 1;
-      for (let x = 0; x < tileWidth; x++) {
-        const sx = x < capX ? 0 : x >= tileWidth - capX ? 2 : 1;
-        const bit = sectors[sy][sx];
-        const edge = x === 0 || y === 0 || x === tileWidth - 1 || y === tileHeight - 1;
-        const offset = ((slot.y * tileHeight + y) * width + slot.x * tileWidth + x) * 4;
+    for (const y of ys) {
+      for (const x of xs) {
+        const bit = sectors[y.sector][x.sector];
+        const edge = x.outer || y.outer;
+        let color;
         if (bit === -1 || slot.wangId[bit] === 1) {
-          pixels.set(edge ? connectedGuideEdge : connectedGuide, offset);
+          color = edge ? connectedGuideEdge : connectedGuide;
         } else if (layout.mode === "blob47" && bit % 2 === 1
           && slot.wangId[bit - 1] && slot.wangId[(bit + 1) % 8]) {
-          const fromInnerX = sx === 0 ? capX - 1 - x : x - (tileWidth - capX);
-          const fromInnerY = sy === 0 ? capY - 1 - y : y - (tileHeight - capY);
-          if (fromInnerX === 0 || fromInnerY === 0) pixels.set(cornerGuide, offset);
+          if (x.inner || y.inner) color = cornerGuide;
         } else if (edge) {
-          pixels.set(cellGuideEdge, offset);
+          color = cellGuideEdge;
         }
+        if (color) paint(slot.x * tileWidth + x.start, slot.y * tileHeight + y.start, x.length, y.length, color);
       }
     }
   }
+}
+
+/** The editor draws at most four paths even on 4096² maps. No canvas-sized RGBA overlay. */
+export function autoTileGuidePaths(layout: AutoTileLayout, tileWidth: number, tileHeight: number) {
+  checkGuideSize(layout, tileWidth, tileHeight, MAX_EDITABLE_MAP_SIDE);
+  const paths = new Map<readonly number[], string>();
+  visitGuide(layout, tileWidth, tileHeight, (x, y, w, h, color) => {
+    paths.set(color, (paths.get(color) ?? "") + `M${x} ${y}h${w}v${h}h-${w}Z`);
+  });
+  return [...paths].map(([[r, g, b, a], d]) => ({ d, fill: `rgba(${r},${g},${b},${a / 255})` }));
+}
+
+/** Green areas show connections and amber marks a missing inner corner. */
+export function createAutoTileGuide(layout: AutoTileLayout, tileWidth: number, tileHeight: number): AutoTileGuide {
+  checkGuideSize(layout, tileWidth, tileHeight, MAX_EDITABLE_MAP_SIDE);
+  const width = layout.columns * tileWidth;
+  const height = layout.rows * tileHeight;
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  visitGuide(layout, tileWidth, tileHeight, (x, y, w, h, color) => {
+    for (let row = y; row < y + h; row++) {
+      for (let col = x; col < x + w; col++) pixels.set(color, (row * width + col) * 4);
+    }
+  });
   return { width, height, pixels };
 }
 
 export function createAutoTileTemplate(mode: AutoTileKind, tileSize: number): AutoTileTemplate {
-  const guide = createAutoTileGuide(getAutoTileLayout(mode), tileSize, tileSize);
+  const layout = getAutoTileLayout(mode);
+  checkGuideSize(layout, tileSize, tileSize, MAX_SIDE);
+  const guide = createAutoTileGuide(layout, tileSize, tileSize);
   const name = mode === "blob16" ? "16 格瓦片集" : "47 格瓦片集";
   const doc: PixelDocument = {
     format: PROJECT_FORMAT, version: PROJECT_VERSION, name,

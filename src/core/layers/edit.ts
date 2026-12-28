@@ -1,6 +1,8 @@
-import { MAX_LAYERS, MAX_UNIQUE_CEL_PIXELS, referencedCelIds } from "../types";
+import { t } from "../i18n";
+import { MAX_LAYERS, referencedCelIds } from "../types";
+import { assertPixelCapacity, assertProjectHeaderBudget } from "../projectBudget";
 import type { Layer, LayerId, PixelDocument, ReferenceImage } from "../types";
-import { assignSlotVisibility, groupLayersByParent, layerAncestors } from "./tree";
+import { assignSlotVisibility, groupLayersByParent, isLayerEffectivelyLocked, isLayerEffectivelyVisible, layerAncestors, layerDeletionPlan } from "./tree";
 
 export type LayerPlacement = {
   parentId: LayerId | null;
@@ -59,12 +61,13 @@ function subtreeGroupDepth(nodes: readonly Layer[]): number {
 function checkPlacement(layers: readonly Layer[], nodes: readonly Layer[], placement: LayerPlacement): void {
   const { parentId } = placement;
   if (parentId === null) return;
+  if (nodes.some(node => node.groupMode === "slot")) throw new RangeError(t("layer.slotRoot"));
   const parentIndex = layers.findIndex((layer) => layer.id === parentId);
   const parents = layerAncestors(layers, parentIndex);
-  if (parents[0]?.kind !== "group") throw new RangeError("目标图层组不存在。");
-  if (nodes.some((node) => node.id === parentId)) throw new RangeError("图层组不能移入自己的子树。");
+  if (parents[0]?.kind !== "group") throw new RangeError(t("layer.missingGroup"));
+  if (nodes.some((node) => node.id === parentId)) throw new RangeError(t("layer.selfParent"));
   if (parents.length + subtreeGroupDepth(nodes) > MAX_GROUP_DEPTH) {
-    throw new RangeError("图层组最多允许两层嵌套。");
+    throw new RangeError(t("layer.depth"));
   }
 }
 
@@ -72,7 +75,7 @@ function insertAt(layers: Layer[], nodes: Layer[], placement: LayerPlacement): L
   const siblings = layers.filter((layer) => layer.parentId === placement.parentId);
   const index = placement.index ?? siblings.length;
   if (!Number.isInteger(index) || index < 0 || index > siblings.length) {
-    throw new RangeError("图层排序位置无效。");
+    throw new RangeError(t("layer.position"));
   }
   const offset = index < siblings.length ? layers.indexOf(siblings[index])
     : siblings.length > 0 ? layers.lastIndexOf(siblings[siblings.length - 1]) + 1
@@ -91,7 +94,7 @@ function selectVisibleSlotChild(layers: Layer[], layer: Layer): Layer[] {
 function addNode(
   doc: PixelDocument, name: string, placement: LayerPlacement, extras: Partial<Layer>,
 ): PixelDocument {
-  if (doc.layers.length >= MAX_LAYERS) throw new RangeError("工程图层数已达上限。");
+  if (doc.layers.length >= MAX_LAYERS) throw new RangeError(t("layer.limit"));
   const id = idAllocator("lyr", doc.layers.map((layer) => layer.id))();
   const layer = { ...newRasterLayer(id, name, placement.parentId), ...extras };
   checkPlacement(doc.layers, [layer], placement);
@@ -108,14 +111,14 @@ export function addGroup(doc: PixelDocument, name = "新建图层组", placement
 }
 
 function checkedPercent(value: number): number {
-  if (!Number.isFinite(value)) throw new RangeError("不透明度须为 0 到 100 的百分比。");
+  if (!Number.isFinite(value)) throw new RangeError(t("layer.opacity"));
   return Math.max(0, Math.min(100, Math.round(value)));
 }
 
 function checkedReference(ref: ReferenceImage): ReferenceImage {
   if (!ref.path.trim() || !Number.isFinite(ref.x) || !Number.isFinite(ref.y)
     || !Number.isFinite(ref.scale) || ref.scale <= 0) {
-    throw new RangeError("参考图路径、位置或缩放无效。");
+    throw new RangeError(t("layer.reference"));
   }
   return { ...ref, opacity: checkedPercent(ref.opacity) };
 }
@@ -124,7 +127,23 @@ export function addReferenceLayer(
   doc: PixelDocument, ref: ReferenceImage, name = "参考图", position: "bottom" | "top" = "bottom",
 ): PixelDocument {
   const placement: LayerPlacement = { parentId: null, index: position === "bottom" ? 0 : undefined };
-  return addNode(doc, name, placement, { kind: "reference", refImage: checkedReference(ref), locked: true });
+  const next = addNode(doc, name, placement, { kind: "reference", refImage: checkedReference(ref), locked: true });
+  assertProjectHeaderBudget(next, { doc });
+  return next;
+}
+
+export function canTransformReference(doc: PixelDocument, index: number): boolean {
+  const layer = doc.layers[index];
+  return layer?.kind === "reference" && !!layer.refImage
+    && isLayerEffectivelyVisible(doc.layers, index) && !isLayerEffectivelyLocked(doc.layers, index);
+}
+
+/** Check the current document again when a drag or inspector edit is applied. */
+export function transformReferenceLayer(
+  doc: PixelDocument, layerId: LayerId, patch: Partial<Pick<ReferenceImage, "x" | "y" | "scale">>,
+): PixelDocument {
+  const index = doc.layers.findIndex(layer => layer.id === layerId);
+  return canTransformReference(doc, index) ? updateReferenceLayer(doc, layerId, patch) : doc;
 }
 
 export function updateReferenceLayer(
@@ -132,17 +151,19 @@ export function updateReferenceLayer(
 ): PixelDocument {
   const index = doc.layers.findIndex((layer) => layer.id === layerId);
   const layer = doc.layers[index];
-  if (layer?.kind !== "reference" || !layer.refImage) throw new RangeError("参考图层不存在。");
+  if (layer?.kind !== "reference" || !layer.refImage) throw new RangeError(t("layer.missingReference"));
   const layers = doc.layers.slice();
   layers[index] = { ...layer, refImage: checkedReference({ ...layer.refImage, ...patch }) };
-  return { ...doc, layers };
+  const next = { ...doc, layers };
+  if (patch.path !== undefined) assertProjectHeaderBudget(next, { doc });
+  return next;
 }
 
 export function placeReferenceLayer(
   doc: PixelDocument, layerId: LayerId, position: "bottom" | "top",
 ): PixelDocument {
   if (!doc.layers.some((layer) => layer.id === layerId && layer.kind === "reference")) {
-    throw new RangeError("参考图层不存在。");
+    throw new RangeError(t("layer.missingReference"));
   }
   return reorderLayer(doc, layerId, { parentId: null, index: position === "bottom" ? 0 : undefined });
 }
@@ -150,7 +171,7 @@ export function placeReferenceLayer(
 export function updateLayer(doc: PixelDocument, layerId: LayerId, patch: LayerProperties): PixelDocument {
   const index = doc.layers.findIndex((layer) => layer.id === layerId);
   const layer = doc.layers[index];
-  if (!layer) throw new RangeError("图层不存在。");
+  if (!layer) throw new RangeError(t("layer.missing"));
   const layers = doc.layers.slice();
   layers[index] = { ...layer, ...patch, opacity: checkedPercent(patch.opacity ?? layer.opacity) };
   return { ...doc, layers: patch.visible === true ? selectVisibleSlotChild(layers, layers[index]) : layers };
@@ -158,7 +179,7 @@ export function updateLayer(doc: PixelDocument, layerId: LayerId, patch: LayerPr
 
 export function reorderLayer(doc: PixelDocument, layerId: LayerId, placement: LayerPlacement): PixelDocument {
   const layer = doc.layers.find((candidate) => candidate.id === layerId);
-  if (!layer) throw new RangeError("图层不存在。");
+  if (!layer) throw new RangeError(t("layer.missing"));
   const nodes = subtree(doc.layers, layer);
   checkPlacement(doc.layers, nodes, placement);
   const movedIds = new Set(nodes.map((node) => node.id));
@@ -175,9 +196,9 @@ export function reorderLayer(doc: PixelDocument, layerId: LayerId, placement: La
 
 export function duplicateLayer(doc: PixelDocument, layerId: LayerId): PixelDocument {
   const layer = doc.layers.find((candidate) => candidate.id === layerId);
-  if (!layer) throw new RangeError("图层不存在。");
+  if (!layer) throw new RangeError(t("layer.missing"));
   const originals = subtree(doc.layers, layer);
-  if (doc.layers.length + originals.length > MAX_LAYERS) throw new RangeError("工程图层数已达上限。");
+  if (doc.layers.length + originals.length > MAX_LAYERS) throw new RangeError(t("layer.limit"));
 
   const referenced = referencedCelIds(doc);
   const sourceIds = new Set(originals.filter((node) => node.kind === "raster" || node.kind === "tilemap").map((node) => node.id));
@@ -189,10 +210,6 @@ export function duplicateLayer(doc: PixelDocument, layerId: LayerId): PixelDocum
       if (Object.hasOwn(frame.cels, id)) (tileIds.has(id) ? maps : celIds).add(frame.cels[id]);
     }
   }
-  if (referenced.length + celIds.size > MAX_UNIQUE_CEL_PIXELS / (doc.width * doc.height)) {
-    throw new RangeError("复制图层后工程的总像素数将超出上限。");
-  }
-
   const nextLayerId = idAllocator("lyr", doc.layers.map((node) => node.id));
   const nextCelId = idAllocator("cel", [...doc.celStore.keys(), ...referenced, ...(doc.tilemapStore?.keys() ?? [])]);
   const remapLayers = new Map(originals.map(({ id }) => [id, nextLayerId()]));
@@ -201,8 +218,8 @@ export function duplicateLayer(doc: PixelDocument, layerId: LayerId): PixelDocum
   const tilemapStore = new Map(doc.tilemapStore);
   for (const [original, copy] of remapMaps) {
     const grid = tilemapStore.get(original);
-    if (!grid) throw new RangeError("瓦片图层数据缺失。");
-    tilemapStore.set(copy, grid.slice());
+    if (!grid) throw new RangeError(t("layer.missingGrid"));
+    tilemapStore.set(copy, grid);
   }
   const copies = originals.map((original): Layer => ({
     ...original,
@@ -217,8 +234,8 @@ export function duplicateLayer(doc: PixelDocument, layerId: LayerId): PixelDocum
   const celStore = new Map(doc.celStore);
   for (const [original, copy] of remapCels) {
     const pixels = doc.celStore.get(original);
-    if (!pixels) throw new RangeError("图层 Cel 像素缺失。");
-    celStore.set(copy, pixels.slice());
+    if (!pixels) throw new RangeError(t("layer.missingPixels"));
+    celStore.set(copy, pixels);
   }
   const frames = doc.frames.map((frame) => {
     const cels = { ...frame.cels };
@@ -227,8 +244,14 @@ export function duplicateLayer(doc: PixelDocument, layerId: LayerId): PixelDocum
     }
     return { ...frame, cels };
   });
-  return { ...doc, layers: selectVisibleSlotChild(layers, copies[0]), activeLayer: layers.indexOf(copies[0]), frames, celStore,
+  const next = { ...doc, layers: selectVisibleSlotChild(layers, copies[0]), activeLayer: layers.indexOf(copies[0]), frames, celStore,
     ...(maps.size ? { tilemapStore } : {}) };
+  // Validate the proposed IDs and embedded references before copying any large planes.
+  assertPixelCapacity(next);
+  assertProjectHeaderBudget(next, { doc });
+  for (const copy of remapMaps.values()) tilemapStore.set(copy, tilemapStore.get(copy)!.slice());
+  for (const copy of remapCels.values()) celStore.set(copy, celStore.get(copy)!.slice());
+  return next;
 }
 
 export function removeFrameCels(
@@ -261,12 +284,10 @@ export function removeFrameCels(
   return { frames, celStore, tilemapStore };
 }
 
-export function removeLayer(doc: PixelDocument, layerId: LayerId): PixelDocument {
-  const layer = doc.layers.find((candidate) => candidate.id === layerId);
-  if (!layer) return doc;
-  const removed = new Set(subtree(doc.layers, layer).map((node) => node.id));
+export function removeLayer(doc: PixelDocument, layerId: LayerId, discardHidden = false): PixelDocument {
+  const { allowed, removed, hiddenCount } = layerDeletionPlan(doc.layers, [layerId]);
+  if (!allowed || (hiddenCount && !discardHidden)) return doc;
   const layers = doc.layers.filter((node) => !removed.has(node.id));
-  if (layers.length === 0) return doc;
   const active = doc.layers[doc.activeLayer]?.id;
   const survivingIndex = layers.findIndex((node) => node.id === active);
   const activeLayer = survivingIndex >= 0 ? survivingIndex : Math.min(doc.activeLayer, layers.length - 1);

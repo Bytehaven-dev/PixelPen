@@ -27,6 +27,9 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
+# Local regression suite and benchmark data
+/tests/
+
 # Test & benchmark caches
 coverage/
 test-results/

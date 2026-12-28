@@ -11,7 +11,7 @@ use crate::agent_preview::{self, CheckerTheme, PreviewOptions, PreviewView};
 use crate::exporters::bmfont::{export_bmfont, BmfontExportOptions};
 use crate::exporters::{ExportOptions, PaletteMode};
 use crate::importers::{aseprite, extension, read_limited};
-use crate::project_io::{open_project, write_project, FileResult};
+use crate::project_io::{open_project, FileResult, ProjectTarget};
 use crate::schema::{
     BatchSyncStatus, EngineOptions, ExportProfile, ExportTarget, LayerSplit, MacroDef, OutlineMode,
     PackingLayout, PackingOptions, PROJECT_EXTENSION,
@@ -31,9 +31,9 @@ Usage: PixelPen --cli new <out.pxp> --width <w> --height <h> [--name <name>] [--
        PixelPen --cli live-apply-ops --request <args.json|->
        PixelPen --cli live-stream [--tab-id <id> [--expected-revision <n>]] [--label <text>]
          Stream an AgentOp JSON array on stdin, or individual objects followed by {\"action\":\"finish\"}.
-       PixelPen --cli export <project.pxp> <selection>
-       PixelPen --cli export-bmfont <project.pxp> --out <dir> --charset <chars> [--name <font>] [--monospace] [--spacing <px>] [--padding <px>]
-       PixelPen --cli unify-assets <input_file_or_dir> --out <dir> [--size <px>] [--palette <#hex,...> | --palette-from <ref.pxp>] [--smart-slice] [--cleanup <n>] [--outline <#hex>] [--sel-out] [--trim <px>] [--no-png]
+       PixelPen --cli export <project.pxp> (--all-profiles | --profile <name> | --target <target> --out <dir>)
+       PixelPen --cli export-bmfont <project.pxp> --out <dir> --charset <chars> [--name <font>] [--monospace] [--spacing <px>] [--padding <px>] [--overwrite]
+       PixelPen --cli unify-assets <input_file_or_dir> --out <dir> [--size <px>] [--palette <#hex,...> | --palette-from <ref.pxp>] [--smart-slice] [--no-snap-alpha] [--cleanup <n>] [--outline <#hex>] [--sel-out] [--trim <px>] [--no-png]
        PixelPen --cli batch-export <dir> [--all-profiles] [--changed-only]
        PixelPen --cli import-aseprite <in.aseprite> --out <out.pxp>
        PixelPen --cli validate <path> --rules <rules.json> [--fix]
@@ -55,6 +55,9 @@ Temporary profile flags:
   --trim --dedup --extrude <px> --padding <px> --scale <1-8>
   --layout <packed|grid|stripH|stripV> --columns <count> --pot --square
   --layer-split <merged|byTopLevelLayer|byTag|bySlotItem> --ppu <number> --res-prefix <path>
+  --allow-map-approximation  Allow map layers to approximate group opacity, blending and clipping.
+  --omit-map-effects         Omit live effects on tiles and groups in editable map exports.
+  --allow-single-cycle       Allow one cycle if repeats exceed the frame budget or Unity keyframe precision.
   --name <base name>
 
 One-shot options:
@@ -65,6 +68,14 @@ One-shot options:
 Relative output directories are based on the project file's directory.
 Outputs are reported as JSON. Exit 0 indicates success, 1 export failure, and 2 invalid arguments.
 ";
+
+/// Keep the machine-readable signatures identical to the CLI help, including aliases.
+pub(crate) fn command_signatures() -> Vec<&'static str> {
+    USAGE
+        .lines()
+        .filter_map(|line| line.trim_start().trim_start_matches("Usage: ").strip_prefix("PixelPen --cli "))
+        .collect()
+}
 
 enum Command {
     Help,
@@ -258,11 +269,12 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             Ok((reply, false))
         }
         Command::New { output, spec } => {
+            let target = ProjectTarget::capture(&output)?;
             let project = agent_ops::create_project(spec)?;
             if let Some(dir) = output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
             }
-            write_project(&output, &project)?;
+            target.write(&project)?;
             Ok((
                 json!({
                     "success": true,
@@ -284,11 +296,12 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             mode,
             cell_size,
         } => {
+            let target = ProjectTarget::capture(&output)?;
             let project = agent_ops::import_image_project(&input, mode, cell_size)?;
             if let Some(dir) = output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
             }
-            write_project(&output, &project)?;
+            target.write(&project)?;
             Ok((
                 json!({
                     "success": true,
@@ -310,14 +323,18 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
         } => {
             let raw = read_agent_json(Path::new(&ops_source))?;
             let ops = parse_ops_json(&raw)?;
+            if ops.is_empty() {
+                return Err("ops 数组不能为空。".into());
+            }
+            let target_path = output.as_deref().unwrap_or(&project_path);
+            let target = (!dry_run).then(|| ProjectTarget::capture(target_path)).transpose()?;
             let mut project = open_project(&project_path)?;
             let report = agent_ops::apply_ops(&mut project, &ops, dry_run)?;
-            let target_path = output.unwrap_or(project_path);
-            if !dry_run {
+            if let Some(target) = target {
                 if let Some(dir) = target_path.parent().filter(|d| !d.as_os_str().is_empty()) {
                     std::fs::create_dir_all(dir)?;
                 }
-                write_project(&target_path, &project)?;
+                target.write(&project)?;
             }
             Ok((
                 json!({
@@ -390,11 +407,12 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             Ok((serde_json::to_value(report)?, failed))
         }
         Command::ImportAseprite { input, output } => {
+            let target = ProjectTarget::capture(&output)?;
             let project = aseprite::import(&input)?;
             if let Some(dir) = output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
             }
-            write_project(&output, &project)?;
+            target.write(&project)?;
             Ok((
                 json!({"success":true, "input":input, "output":output, "version":project.manifest.version,
                 "frameCount":project.manifest.frames.len(), "layerCount":project.manifest.layers.len()}),
@@ -434,10 +452,7 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
                 serde_json::from_slice(&read_limited(&definition, 1024 * 1024)?)?;
             let mut entries = Vec::new();
             let mut failed = false;
-            for path in lint::project_paths(&path)? {
-                let result = open_project(&path).and_then(|mut project| {
-                    macro_runner::execute(&mut project, &definition, Some(&path), true)
-                });
+            for (path, result) in macro_runner::execute_path(&path, &definition)? {
                 match result {
                     Ok(exports) => {
                         let success = exports.iter().all(|result| result.success);
@@ -482,8 +497,15 @@ fn parse_ops_json(raw: &[u8]) -> FileResult<Vec<AgentOp>> {
     if val.is_array() {
         return Ok(serde_json::from_value(val)?);
     }
-    if let Some(ops) = val.get("ops") {
-        return Ok(serde_json::from_value(ops.clone())?);
+    if let Value::Object(mut fields) = val {
+        // Playback metadata in the bundled live-drawing example is harmless.
+        // Do not silently ignore a file destination, dry-run option or scope.
+        if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "ops" | "label" | "durationMs")) {
+            return Err(format!("未知的操作文件字段 {key:?}。请用 --dry-run 或 --out 指定写入方式。").into());
+        }
+        if let Some(ops) = fields.remove("ops") {
+            return Ok(serde_json::from_value(ops)?);
+        }
     }
     Err("ops JSON 须为操作数组或包含 ops 数组字段的对象。".into())
 }
@@ -612,6 +634,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
                         )
                     }
                     "--res-prefix" => engine.res_prefix = Some(value()?),
+                    "--allow-map-approximation" => engine.allow_map_approximation = Some(true),
+                    "--omit-map-effects" => engine.omit_map_effects = Some(true),
+                    "--allow-single-cycle" => engine.allow_single_cycle = Some(true),
                     "--name" => base_name = value()?,
                     _ => return Err(format!("Unknown export argument {flag:?}.")),
                 }
@@ -985,6 +1010,7 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                 .unwrap_or("PixelPenFont")
                 .to_string();
             let mut auto_advance = true;
+            let mut overwrite = false;
             let mut letter_spacing = 1i32;
             let mut space_advance = 4u32;
             let mut padding = 1u32;
@@ -1009,6 +1035,7 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                             .to_string()
                     }
                     "--monospace" => auto_advance = false,
+                    "--overwrite" if !overwrite => overwrite = true,
                     "--spacing" => {
                         let v = it
                             .next()
@@ -1045,6 +1072,7 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                     letter_spacing,
                     space_advance,
                     padding,
+                    overwrite,
                 },
             }
         }
@@ -1085,7 +1113,10 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                     "--outline" => {
                         outline_color = Some(it.next().and_then(|s| s.to_str()).ok_or("Expected hex color after --outline.")?.to_string());
                     }
-                    "--sel-out" => outline_mode = OutlineMode::SelOut,
+                    "--sel-out" => {
+                        outline_mode = OutlineMode::SelOut;
+                        outline_color.get_or_insert_with(|| style_pipeline::SEL_OUT_COLOR.to_owned());
+                    }
                     "--trim" => {
                         let v = it.next().and_then(|s| s.to_str()).ok_or("Expected margin px after --trim.")?;
                         auto_trim_margin = Some(number("--trim", v)?);
@@ -1230,6 +1261,24 @@ mod tests {
 
     fn parse_strings(args: &[&str]) -> Result<Command, String> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn schema_describes_every_cli_command_and_alias_once() {
+        let schema = agent_ops::schema_json();
+        let entries = schema["cliCommands"].as_array().unwrap();
+        let commands: BTreeSet<_> = entries
+            .iter()
+            .map(|entry| entry.as_str().unwrap().split_whitespace().next().unwrap())
+            .collect();
+        let expected = BTreeSet::from([
+            "new", "import-image", "import-aseprite", "apply-ops", "render-preview",
+            "live-status", "live-inspect", "live-preview", "live-apply-ops", "live-stream",
+            "export", "export-bmfont", "unify-assets", "batch-export", "validate", "inspect",
+            "run-macro", "schema",
+        ]);
+        assert_eq!(commands, expected);
+        assert_eq!(entries.len(), expected.len());
     }
 
     #[test]

@@ -1,7 +1,10 @@
 import { checkPixels, checkSize } from "../drawing/pixels";
+import { assertPixelCapacity } from "../projectBudget";
+import { parseProjectJson } from "../projectJson";
 import { MAX_LAYERS, MAX_SIDE, TILE_INDEX_MASK } from "../types";
 import type { AutoTileMode, CelId, Layer, PixelDocument, Pixels, TileEntry, Tileset } from "../types";
 import { normalizeAutoTileMask } from "./autotile";
+import { lockedTileError, tileProtection } from "./tileProtection";
 import { getTilemapGridSize, replaceTilesetTilemapCells } from "./tilemap";
 import type { TileGrid } from "./tilemap";
 
@@ -20,10 +23,9 @@ export function addTilesetAsset(doc: PixelDocument, tileset: Tileset, pixels: Re
     if (tilePixelStore.has(id) && tilePixelStore.get(id) !== image) throw new RangeError("工程中已存在不同内容的同 ID 瓦片。");
     tilePixelStore.set(id, image);
   }
-  return {
-    ...doc, tilesets: [...doc.tilesets ?? [], tileset],
-    tilePixelStore,
-  };
+  const next = { ...doc, tilesets: [...doc.tilesets ?? [], tileset], tilePixelStore };
+  assertPixelCapacity(next);
+  return next;
 }
 
 export function addTilemapLayer(doc: PixelDocument, tilesetId: string, name?: string): PixelDocument {
@@ -56,10 +58,11 @@ function insertTile(doc: PixelDocument, tileset: Tileset, pixels?: Pixels, sourc
   const celId = "tile_" + crypto.randomUUID();
   const { tileW, tileH } = tileset;
   if (pixels) checkPixels(pixels, tileW, tileH);
+  assertPixelCapacity(doc, tileW * tileH);
   const image = pixels?.slice() ?? new Uint8ClampedArray(tileW * tileH * 4);
   const tile: TileEntry = source ? {
     ...source, index, celId, collisionRect: source.collisionRect && { ...source.collisionRect },
-    props: structuredClone(source.props),
+    props: parseProjectJson<TileEntry["props"]>(JSON.stringify(source.props)),
   } : { index, celId, collision: "none", props: {} };
   const next = replaceTiles(doc, tileset, [...tileset.tiles, tile]);
   return { ...next, tilePixelStore: new Map(doc.tilePixelStore).set(celId, image) };
@@ -84,6 +87,10 @@ export function deleteTiles(doc: PixelDocument, tilesetId: string, indices: Iter
   const requested = new Set(indices);
   const removed = tileset.tiles.filter((tile) => requested.has(tile.index));
   if (!removed.length) return doc;
+  // Removing an asset cannot detach a locked reference without orphaning it.
+  // Reject the entire selection before clearing any cells or dropping pixels.
+  const locked = tileProtection(doc).locked.get(tilesetId);
+  for (const tile of removed) if (locked?.has(tile.index)) throw lockedTileError(tile.index);
   const deleted = new Set(removed.map(({ index }) => index));
   const tiles = tileset.tiles.filter((tile) => !deleted.has(tile.index));
   const layerIds = new Set(doc.layers.filter((layer) => layer.kind === "tilemap" && layer.tilesetId === tilesetId)
@@ -105,6 +112,7 @@ export function deleteTiles(doc: PixelDocument, tilesetId: string, indices: Iter
     if (next !== cells) edits.set(id, next);
   }
   const next = replaceTiles(replaceTilesetTilemapCells(doc, tilesetId, edits), tileset, tiles);
+  if (next.frames !== doc.frames) assertPixelCapacity(next);
   const remaining = new Set(next.tilesets?.flatMap((item) => item.tiles.map(({ celId }) => celId)));
   const tilePixelStore = new Map(doc.tilePixelStore);
   for (const { celId } of removed) if (!remaining.has(celId)) tilePixelStore.delete(celId);
@@ -119,6 +127,7 @@ export function updateTileMetadata(
   const tileset = requireTileset(doc, tilesetId);
   const source = tileset.tiles.find((tile) => tile.index === index);
   if (!source) return doc;
+  if (tileProtection(doc).locked.get(tilesetId)?.has(index)) throw lockedTileError(index);
   const next = { ...source, ...edit };
   if (next.collision === "customRect") {
     const rect = next.collisionRect ?? { x: 0, y: 0, w: tileset.tileW, h: tileset.tileH };

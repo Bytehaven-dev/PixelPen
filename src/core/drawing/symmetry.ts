@@ -14,6 +14,13 @@ export type SymmetryOptions = {
 };
 export type TileWrapOptions = { wrapX?: boolean; wrapY?: boolean };
 
+export function centeredSymmetry(options: SymmetryOptions): SymmetryOptions {
+  const { axisX, axisY, center, ...mode } = options;
+  return mode;
+}
+
+export const radialSegments = (options: SymmetryOptions) => options.segments ?? 4;
+
 export function symmetryAxes(width: number, height: number, options?: SymmetryOptions) {
   const mode = options?.mode;
   const x = mode === "horizontal" || mode === "both" ? (options?.axisX ?? width / 2) * 2 - 1 : null;
@@ -29,7 +36,7 @@ export function radialSymmetryTransforms(
   width: number, height: number, options: SymmetryOptions,
 ): ((point: Point) => Point)[] {
   const center = options.center ?? { x: (width - 1) / 2, y: (height - 1) / 2 };
-  const segments = options.segments ?? 4;
+  const segments = radialSegments(options);
   if (![4, 6, 8, 12].includes(segments) || !Number.isFinite(center.x) || !Number.isFinite(center.y)) {
     throw new RangeError("Radial symmetry requires 4, 6, 8 or 12 segments and a finite center.");
   }

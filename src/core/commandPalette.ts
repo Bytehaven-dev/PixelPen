@@ -4,12 +4,119 @@ export type CommandPaletteItem = {
   category: string;
   shortcut?: string;
   keywords?: string;
+  aliases?: readonly string[];
   checked?: boolean;
   disabled?: boolean;
   run: () => void;
 };
 
-type SearchableItem = Pick<CommandPaletteItem, "title" | "category" | "shortcut" | "keywords">;
+type MenuNode<T> = {
+  text: string;
+  action?: () => void;
+  commandId?: string;
+  keywords?: string;
+  disabled?: boolean;
+  children?: readonly (T | null)[];
+};
+
+/** Follow the same leaf actions as the popup, carrying the full path through nested submenus. */
+export function menuCommandLeaves<T extends MenuNode<T>>(menus: readonly (readonly [string, readonly (T | null)[]])[]) {
+  const leaves: { entry: T; parent?: T; category: string; id: string; disabled: boolean; keywords: string; run: () => void }[] = [];
+  function visit(nodes: readonly (T | null)[], category: string, path: string, blocked: boolean, inherited: string, parent?: T) {
+    nodes.forEach((entry, index) => {
+      if (!entry) return;
+      const disabled = blocked || !!entry.disabled;
+      const keywords = [inherited, entry.keywords].filter(Boolean).join(" ");
+      const position = path + ":" + index;
+      if (entry.children?.length) {
+        const branchNames = menuNames.get(entry.text) ?? [];
+        visit(entry.children, category + " › " + entry.text, position, disabled, [keywords, ...branchNames].filter(Boolean).join(" "), entry);
+      } else if (entry.action) {
+        const id = entry.commandId ? "action:" + entry.commandId : position + ":" + entry.text;
+        leaves.push({ entry, parent, category, id, disabled, keywords, run: entry.action });
+      }
+    });
+  }
+  for (const [category, nodes] of menus) visit(nodes, category, "menu:" + category, false, "");
+  return leaves;
+}
+
+// Also index names used outside the menus (title bar, shortcut editor and layout controls).
+const nameGroups = [
+  ["项目资产", "项目抽屉", "Project assets", "Project drawer"],
+  ["3×3 平铺", "3×3 tile wrap", "平铺预览", "Tiled preview", "3x3 平铺", "3x3 tile wrap"],
+  ["多轴对称", "Symmetry"],
+  ["关闭", "Off", "关闭对称", "Symmetry off"],
+  ["水平", "Horizontal", "水平对称", "Horizontal symmetry"],
+  ["垂直", "Vertical", "垂直对称", "Vertical symmetry"],
+  ["十字四向", "Four-way", "四向对称", "Four-way symmetry"],
+  ...[4, 6, 8, 12].map(n => [`径向 ${n}`, `径向${n}`, `Radial ${n}`, `Radial${n}`]),
+  ["万花筒镜像", "Kaleidoscope mirror"], ["居中参考线", "Center guides", "对称轴居中", "Center symmetry"],
+  ["标尺参考线", "Ruler guides"], ["显示参考线", "Show ruler guides", "Show guides"],
+  ["移动时吸附到参考线", "Snap to guides"], ["锁定参考线", "Lock guides"],
+  ["添加垂直中线", "Add vertical center guide"], ["添加水平中线", "Add horizontal center guide"],
+  ["添加十字中线", "Add center crosshair guides"], ["清除全部参考线", "Clear all guides"],
+  ["Agent 作画前后对比", "Compare Agent edits"], ["作品检查与用色分析", "Artwork inspection and color usage"],
+  ["帧差异高亮检查", "Frame diff highlight"], ["悬浮参考图板", "Floating reference board"],
+  ["2D 光照预览", "2D lighting preview"],
+  ["历史记录", "历史", "操作历史", "History", "Edit history"],
+  ["导出与引擎预设", "Export and engine profiles", "导出", "Export"],
+  ["导入精灵表", "Import sprite sheet", "固定网格", "Fixed grid"],
+  ["打开或导入", "Open or import", "打开工程", "Open project", "导入 GIF 动画", "Import animated GIF"],
+  ["工作区布局", "Workspace layout"],
+  ["标准布局", "Standard layout"], ["绘制布局", "Drawing layout"],
+  ["动画布局", "Animation layout"], ["场景布局", "Scene layout"],
+  ["检查器跟随工具和图层", "Follow tools and layers"], ["固定图层面板", "Pin layers"],
+  ["最大化图层面板", "Maximize layers"], ["恢复默认布局", "Reset layout"],
+];
+const menuNames = new Map(nameGroups.flatMap(names => names.map(name => [name, names] as const)));
+
+export function menuAliases(title: string, shortcut: string | undefined, names: ReadonlyMap<string, readonly string[]>) {
+  const label = title.replace(/(?:…|\.\.\.)$/, "");
+  const binding = (shortcut && names.get(shortcut)) || names.get(label);
+  return [...new Set([...(binding ?? []), ...(menuNames.get(label) ?? [])])];
+}
+
+/** Menu aliases share an action ID. Identical labels or key bindings alone are not aliases. */
+export function uniqueMenuCommands<T extends CommandPaletteItem>(entries: readonly T[]): T[] {
+  const byId = new Map<string, T>();
+  for (const entry of entries) {
+    const first = byId.get(entry.id);
+    if (!first) {
+      byId.set(entry.id, entry);
+      continue;
+    }
+    const primary = first.disabled && !entry.disabled ? entry : first;
+    const alias = primary === first ? entry : first;
+    byId.set(entry.id, { ...primary,
+      aliases: [...new Set([...(primary.aliases ?? []), alias.title, ...(alias.aliases ?? [])])],
+      keywords: [primary.keywords, alias.title, alias.category, alias.keywords].filter(Boolean).join(" "),
+    });
+  }
+  return [...byId.values()];
+}
+
+type SearchableItem = Pick<CommandPaletteItem, "title" | "category" | "shortcut" | "keywords" | "aliases" | "disabled">;
+
+function nameKey(value: string) {
+  return value.trim().toLowerCase().replace(/(?:…|\.\.\.)$/, "").replace(/\s+/g, " ");
+}
+
+function exactName(item: SearchableItem, name: string) {
+  return nameKey(item.title) === name || item.aliases?.some(alias => nameKey(alias) === name);
+}
+
+function shortcutKey(value: string) {
+  return value.trim().toLowerCase().replace(/\s*\+\s*/g, "+");
+}
+
+function exactShortcut(item: SearchableItem, key: string) {
+  if (!item.shortcut) return false;
+  const label = shortcutKey(item.shortcut);
+  return label === key || label.split(/\s+\/\s+/).includes(key);
+}
+
+const chordPrefix = /^(?:ctrl|control|cmd|command|meta|shift|alt|option)\s*\+/i;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -41,16 +148,23 @@ function subsequenceScore(haystack: string, needle: string, base: number, floor:
 }
 
 /** Computes a fuzzy relevance score for a command palette item, or null when unmatched. */
-export function scoreCommandMatch(item: SearchableItem, query: string): number | null {
+export function scoreCommandMatch(item: SearchableItem, query: string, navigation = false): number | null {
   const trimmed = query.trim().toLowerCase();
   if (!trimmed) return 0;
+  if (exactShortcut(item, shortcutKey(trimmed))) return 4000;
+  if (exactName(item, nameKey(trimmed))) return 3000;
 
   const title = item.title.toLowerCase();
-  const meta = [item.keywords ?? "", item.category, item.shortcut ?? ""].join(" ").toLowerCase();
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  const meta = [item.keywords ?? "", item.category, ...(item.aliases ?? [])].join(" ").toLowerCase();
+  const tokens = (navigation ? trimmed : shortcutKey(trimmed)).split(/\s+/).filter(Boolean);
   let total = 0;
 
   for (const token of tokens) {
+    if (!navigation && chordPrefix.test(token)) {
+      if (!exactShortcut(item, token)) return null;
+      total += 1200;
+      continue;
+    }
     if (title === token) {
       total += 1200;
       continue;
@@ -76,34 +190,45 @@ export function scoreCommandMatch(item: SearchableItem, query: string): number |
     }
     const titleFuzzy = subsequenceScore(title, token, 220, 40);
     if (titleFuzzy !== null) {
-      total += titleFuzzy;
+      total += Math.min(480, titleFuzzy);
       continue;
     }
     const metaFuzzy = subsequenceScore(meta, token, 120, 20);
     if (metaFuzzy !== null) {
-      total += metaFuzzy;
+      total += Math.min(260, metaFuzzy);
       continue;
     }
     return null;
   }
 
-  return total;
+  // Keep an exact phrase above a long series of partial word hits.
+  return total / tokens.length;
 }
 
 /** Filters and ranks command palette entries for the given search query. */
-export function filterCommandItems<T extends SearchableItem & { disabled?: boolean }>(
+export function filterCommandItems<T extends SearchableItem>(
   items: readonly T[],
   query: string,
-  options: { includeDisabled?: boolean } = {},
+  options: { includeDisabled?: boolean; inScope?: (entry: T) => boolean; boundShortcut?: string; navigation?: boolean } = {},
 ): T[] {
-  const includeDisabled = options.includeDisabled ?? false;
-  const visible = includeDisabled ? items : items.filter((item) => !item.disabled);
-  if (!query.trim()) return [...visible];
+  const visible = items.filter(item => (options.includeDisabled || !item.disabled) && (!options.inScope || options.inScope(item)));
+  if (!query.trim()) return visible;
+
+  // Resolve intent before hiding disabled/out-of-scope rows. A missing Ctrl+B must never
+  // select Ctrl+Shift+B, and a disabled Undo must not fall through to a fuzzy match.
+  if (!options.navigation) {
+    const key = shortcutKey(options.boundShortcut ?? query);
+    if (options.boundShortcut || items.some(item => exactShortcut(item, key))) {
+      return visible.filter(item => exactShortcut(item, key));
+    }
+    const name = nameKey(query);
+    if (name && items.some(item => exactName(item, name)) && !visible.some(item => exactName(item, name))) return [];
+  }
 
   const scored: Array<{ item: T; score: number; index: number }> = [];
   for (let index = 0; index < visible.length; index++) {
     const item = visible[index];
-    const score = scoreCommandMatch(item, query);
+    const score = scoreCommandMatch(item, query, options.navigation);
     if (score !== null) {
       scored.push({ item, score, index });
     }

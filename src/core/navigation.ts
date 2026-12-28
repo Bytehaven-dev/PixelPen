@@ -64,16 +64,16 @@ export const paletteScopes: Record<PaletteMode, readonly PaletteFilter[]> = {
 };
 
 export function inScope(entry: PaletteEntry, scope: PaletteFilter) {
-  return scope === "all" || entry.kind === scope || (scope === "marked" && entry.annotated);
+  return scope === "all" || entry.kind === scope || (scope === "marked" && !!entry.annotated);
 }
 
-export function filterPalette<T extends PaletteEntry>(items: readonly T[], scope: PaletteFilter, query: string, mode: PaletteMode): T[] {
+export function filterPalette<T extends PaletteEntry>(items: readonly T[], scope: PaletteFilter, query: string, mode: PaletteMode,
+  options: { boundShortcut?: string; includeDisabled?: boolean } = {}): T[] {
   const text = query.trim();
   const direct = mode === "navigate" && (scope === "all" || scope === "frame" || scope === "marked")
     && /^#?\d+$/.test(text) ? Number(text.replace(/^#/, "")) : null;
-  const scoped = items.filter((entry) => inScope(entry, scope));
-  if (direct !== null) return scoped.filter((entry) => !entry.disabled && entry.frameNumber === direct);
-  return filterCommandItems(scoped, text);
+  if (direct !== null) return items.filter((entry) => inScope(entry, scope) && !entry.disabled && entry.frameNumber === direct);
+  return filterCommandItems(items, text, { ...options, inScope: entry => inScope(entry, scope), navigation: mode === "navigate" });
 }
 
 export const RESULT_HEIGHT = 38;

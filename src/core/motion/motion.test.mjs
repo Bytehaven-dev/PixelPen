@@ -9,7 +9,7 @@ import { deleteFrame, duplicateFrame, insertFrame, reorderFrames } from "../time
 import { createPlaybackPlan, observePlayback, startPlayback } from "../timeline/playback.ts";
 import { defaultMetadata, defaultTileConfig, getMaterialMaps, withMaterialMaps } from "../types.ts";
 import { getFrameStartTimes, planAudioSpans, playAudioScrub, playSyncedAudio, sampleWaveformPeaks } from "./audioSync.ts";
-import { getMotionPath, getPixelCentroid, moveMotionNode } from "./motionPath.ts";
+import { createMotionPathReader, getMotionPath, getPixelCentroid, moveMotionNode, toggleMotionTracking, validateMotionTracking } from "./motionPath.ts";
 import { generateSecondaryMotion, hitShake, squashStretch, windWave } from "./secondaryMotion.ts";
 import { afterimage, generateAfterimageLayer, generateSmearLayer, pixelSmear } from "./smear.ts";
 
@@ -103,6 +103,28 @@ test("frame duplication and removal keep V3 tiles, brush pixels and the three ma
   assert.equal(deleted.normalMap.cels[copy.id], getMaterialMaps(deleted).cels.normal[copy.id]);
 });
 
+test("toggling a path keeps its manual layer or socket and radius until that target is deleted", () => {
+  const doc = document();
+  doc.layers.push({ ...raster, id: "scarf" });
+  const layer = { target: { kind: "layer", id: "scarf" }, visible: true, radius: 9 };
+  const hidden = toggleMotionTracking(doc, layer, "hand");
+  assert.deepEqual(hidden, { ...layer, visible: false });
+  assert.deepEqual(toggleMotionTracking(doc, hidden, "hand"), layer);
+  doc.layers.pop();
+  const stopped = { target: null, radius: 9, visible: false };
+  assert.deepEqual(validateMotionTracking(doc, layer), stopped);
+  assert.deepEqual(validateMotionTracking(doc, hidden), stopped);
+  const socket = toggleMotionTracking(doc, hidden, null);
+  assert.deepEqual(socket, { target: { kind: "socket", id: "hand" }, radius: 9, visible: true });
+  doc.metadata.sockets.push({ id: "other" });
+  assert.deepEqual(toggleMotionTracking(doc, toggleMotionTracking(doc, socket, "other"), "other"), socket);
+  doc.metadata.sockets = [];
+  assert.deepEqual(validateMotionTracking(doc, socket), stopped);
+  assert.deepEqual(toggleMotionTracking(doc, stopped, null).target, { kind: "layer", id: "paint" });
+  doc.layers[0] = { ...raster, kind: "reference" };
+  assert.deepEqual(toggleMotionTracking(doc, stopped, null), stopped);
+});
+
 test("motion paths use unweighted pixel centers and a drag isolates the requested linked Cel", () => {
   const doc = document(), layer = { kind: "layer", id: "paint" };
   assert.deepEqual(getPixelCentroid(image(["r..g"], { g: [9, 10, 11, 1] }), 4, 1), { x: 2, y: 0.5 });
@@ -110,6 +132,8 @@ test("motion paths use unweighted pixel centers and a drag isolates the requeste
     { frameIndex: 1, x: 2.5, y: 2.5 }, { frameIndex: 2, x: 6.5, y: 3 },
   ]);
   const moved = moveMotionNode(doc, layer, { frameIndex: 1, x: 6.5, y: 2.5 });
+  const locked = { ...doc, layers: [{ ...raster, alphaLock: true }] };
+  assert.equal(moveMotionNode(locked, layer, { frameIndex: 1, x: 6.5, y: 2.5 }), locked);
   assert.equal(moved.frames[0].cels.paint, "shared");
   assert.notEqual(moved.frames[1].cels.paint, "shared");
   assert.equal(moved.celStore.get("shared"), doc.celStore.get("shared"));
@@ -119,6 +143,31 @@ test("motion paths use unweighted pixel centers and a drag isolates the requeste
   const keyed = moveMotionNode(doc, socket, { frameIndex: 1, x: 3, y: 5 });
   assert.deepEqual(keyed.metadata.sockets[0].keyframes[1], { x: 3, y: 5, angle: 20 });
   assert.deepEqual(keyed.metadata.sockets[0].keyframes[0], { x: 2, y: 2, angle: 20 });
+});
+
+test("tracking reuses just the last group window, including blanks, across forward, reverse and tag changes", () => {
+  const doc = document();
+  doc.layers = [{...raster, id:"group", kind:"group"}, {...raster, parentId:"group"}];
+  doc.frames = Array.from({ length: 16 }, (_, i) => ({
+    ...doc.frames[i % 3], id: "f" + i, cels: { paint: i === 7 ? "blank" : i % 2 ? "shared" : "right" },
+  }));
+  doc.celStore.set("blank", new Uint8ClampedArray(doc.width * doc.height * 4));
+  const target = {kind:"layer", id:"group"};
+  let reads = 0;
+  const store = new Map(doc.celStore);
+  store.get = id => { reads++; return doc.celStore.get(id); };
+  const track = createMotionPathReader({ ...doc, celStore: store }, target);
+  for (const [index, count, range] of [[6, 13], [7, 1], [6, 1], [6, 0, {from:6, to:8}], [6, 10], [15, 3]]) {
+    reads = 0;
+    const window = track(index, 6, range);
+    assert.deepEqual(window, getMotionPath(doc, target, index, 6, range));
+    assert.equal(reads, count);
+    assert.ok(window.every(node => node.frameIndex !== 7));
+  }
+  const changed = {...doc, celStore: new Map(doc.celStore).set("blank", doc.celStore.get("right"))};
+  assert.deepEqual(createMotionPathReader(changed, target)(7, 0), [{frameIndex:7, x:6.5, y:3}]);
+  assert.deepEqual(track(7, 0), []);
+  assert.deepEqual(createMotionPathReader(doc, {kind:"socket", id:"hand"})(1, 0), [{frameIndex:1, x:2, y:2}]);
 });
 
 test("socket attachments use the source pivot, local offsets, rotation and a fixed or timed source frame", () => {

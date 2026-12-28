@@ -14,6 +14,7 @@ pub const MAX_SIDE: u32 = 1024;
 pub const MAX_TILEMAP_SIDE: u32 = 256;
 pub const MAX_LAYERS: usize = 64;
 pub const MAX_FRAMES: usize = 512;
+pub const MIN_FRAME_MS: u32 = 10;
 pub const MAX_UNIQUE_CEL_PIXELS: usize = 64 * 1024 * 1024;
 pub const MAX_CUSTOM_BRUSHES: usize = 16;
 pub const TILE_INDEX_MASK: u32 = 0x00ff_ffff;
@@ -402,6 +403,12 @@ pub struct GameMetadata {
     pub frame_pivots: BTreeMap<usize, Pivot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub socket_attachments: Vec<SocketAttachment>,
+    /// Total plays of an imported animation. Missing or zero means infinite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation_plays: Option<u32>,
+    /// Finite repetitions beyond the existing one-shot/loop flag, by tag ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tag_plays: BTreeMap<String, u16>,
 }
 
 impl Default for GameMetadata {
@@ -417,6 +424,8 @@ impl Default for GameMetadata {
             sockets: Vec::new(),
             frame_pivots: BTreeMap::new(),
             socket_attachments: Vec::new(),
+            animation_plays: None,
+            tag_plays: BTreeMap::new(),
         }
     }
 }
@@ -650,6 +659,12 @@ pub struct EngineOptions {
     pub ppu: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub res_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_map_approximation: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omit_map_effects: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_single_cycle: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -679,6 +694,7 @@ pub enum SmartSheetOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MacroDef {
+    #[serde(default)]
     pub name: String,
     pub steps: Vec<MacroStep>,
 }
@@ -736,6 +752,8 @@ pub struct WorkspaceProfile {
     pub output_dir: String,
     pub file_count: usize,
     pub first_file: Option<String>,
+    #[serde(default)]
+    pub output_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -777,6 +795,8 @@ pub struct BatchSyncEntry {
     pub path: String,
     pub status: BatchSyncStatus,
     pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_profile_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -979,6 +999,38 @@ impl ProjectManifest {
         self.width as usize * self.height as usize * 4
     }
 
+    /// A locked group protects every descendant, including nested groups.
+    pub(crate) fn layer_locked(&self, layer: &Layer) -> bool {
+        let mut node = layer;
+        for _ in 0..self.layers.len() {
+            if node.locked {
+                return true;
+            }
+            let Some(id) = &node.parent_id else {
+                return false;
+            };
+            let Some(parent) = self.layers.iter().find(|p| p.id == *id) else {
+                return true;
+            };
+            node = parent;
+        }
+        true // Fail closed on an invalid parent cycle during a batch.
+    }
+
+    /// A material or brush may share its RGBA buffer with a raster cel.
+    pub(crate) fn auxiliary_cel_ids(&self) -> impl Iterator<Item = &str> {
+        let maps = self.material_maps.as_ref().map(|m| &m.cels);
+        let normal = maps.map_or(&self.normal_map.cels, |m| &m.normal);
+        normal
+            .values()
+            .chain(
+                maps.into_iter()
+                    .flat_map(|m| m.emission.values().chain(m.specular.values())),
+            )
+            .chain(self.custom_brushes.iter().map(|b| &b.cel_id))
+            .map(String::as_str)
+    }
+
     pub fn effective_material_maps(&self) -> Cow<'_, MaterialMapsData> {
         match &self.material_maps {
             Some(maps) => Cow::Borrowed(maps),
@@ -1111,7 +1163,7 @@ impl ProjectManifest {
             }
             if frame.id.is_empty()
                 || !frames.insert(frame.id.as_str())
-                || !(10..=10000).contains(&frame.duration_ms)
+                || !(MIN_FRAME_MS..=10000).contains(&frame.duration_ms)
             {
                 return Err("帧 ID 或时长无效。");
             }
@@ -1247,6 +1299,10 @@ impl ProjectManifest {
 
     fn validate_metadata(&self) -> Result<(), &'static str> {
         let metadata = &self.metadata;
+        let mut ids = BTreeSet::new();
+        if self.tags.iter().any(|tag| tag.id.trim().is_empty() || !ids.insert(&tag.id)) {
+            return Err("动画标签 ID 不能为空或重复。 / Animation tag IDs must be nonempty and unique.");
+        }
         let frame_count = self.frames.len();
         let valid_span = |from, to| from <= to && to < frame_count;
         if self.tags.iter().any(|tag| !valid_span(tag.from, tag.to))

@@ -5,7 +5,8 @@ import { getLocale } from "./i18n";
 import { addLayer, idAllocator } from "./layers/edit";
 import { isLayerEffectivelyVisible, layerAncestors } from "./layers/tree";
 import { isSelected } from "./selection/mask";
-import { MAX_FRAMES, MAX_LAYERS, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS, referencedCelIds } from "./types";
+import { MAX_FRAMES, MAX_LAYERS, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS } from "./types";
+import { projectPixelCount } from "./projectBudget";
 import type { PixelDocument, Pixels, Point, Rect, SelectionMask } from "./types";
 
 // Keep each frame's tight rectangle relative to a common origin, including pauses with no pixels.
@@ -139,7 +140,7 @@ export function checkPlacement(doc: PixelDocument, sprite: Sprite, sequence: Seq
   const count = sequence.filter(({ source }) => sprite.frames[source].image).length;
   if (!count) throw issue("所选帧没有像素。", "No pixels in the chosen frames.");
   if (doc.width > MAX_SIDE || doc.height > MAX_SIDE ||
-    (referencedCelIds(doc).length + count) * doc.width * doc.height > MAX_UNIQUE_CEL_PIXELS) {
+    projectPixelCount(doc) + count * doc.width * doc.height > MAX_UNIQUE_CEL_PIXELS) {
     throw issue("插入后将超出工程像素上限，请减少帧数。", "Project pixel limit exceeded. Use fewer frames.");
   }
 }

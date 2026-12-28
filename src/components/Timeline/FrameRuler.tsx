@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { PointerEvent } from "react";
-import { Flag } from "lucide-react";
+import { Flag, Pencil } from "lucide-react";
 import type { Frame } from "../../core/types";
 import type { PlaybackTag } from "../../core/timeline/playback";
 import { label } from "../../ui";
@@ -9,6 +9,7 @@ type Props = {
   frames: readonly Frame[];
   columns: number[];
   frame: number;
+  agentFrame?: number;
   column: number;
   gutter: number;
   loop?: PlaybackTag;
@@ -18,7 +19,7 @@ type Props = {
   mark(index: number): void;
 };
 
-type Scrub = { pointer: number; start: number; x: number; range: boolean; current: number };
+type Scrub = { pointer: number; start: number; x: number; range: boolean; current: number; frames: readonly Frame[] };
 
 /** One captured pointer on the ruler, independent of the frame reorder handles.
  * Coalesce motion to one seek per repaint, including during edge scrolling. */
@@ -31,6 +32,15 @@ export function FrameRuler(props: Props) {
   latest.current = props;
   const [selection, setSelection] = useState<{ from: number; to: number }>();
   const span = selection ?? loop;
+
+  // The sticky counter stays at the viewport edge while the ruler scrolls beneath it.
+  // Constrain only new gestures; captured drags can still auto-scroll at either edge.
+  function hitsTrack(x: number) {
+    const ruler = ref.current!;
+    const viewport = ruler.closest(".pp-timeline-scroll") ?? ruler;
+    return x >= viewport.getBoundingClientRect().left + gutter
+      && x < ruler.getBoundingClientRect().left + gutter + frames.length * column;
+  }
 
   function indexAt(x: number) {
     const { frames, column, gutter } = latest.current;
@@ -58,50 +68,74 @@ export function FrameRuler(props: Props) {
     animation.current = requestAnimationFrame(tick);
   }
 
+  function cancelScrub() {
+    const drag = gesture.current;
+    if (!drag) return;
+    gesture.current = null;
+    cancelAnimationFrame(animation.current);
+    setSelection(undefined);
+    if (ref.current?.hasPointerCapture(drag.pointer)) ref.current.releasePointerCapture(drag.pointer);
+  }
+
   function finish(event: PointerEvent<HTMLDivElement>, cancelled = false) {
     const drag = gesture.current;
     if (!drag || event.pointerId !== drag.pointer) return;
-    gesture.current = null;
-    cancelAnimationFrame(animation.current);
     if (!cancelled) {
       drag.x = event.clientX;
       move(drag);
       if (drag.range) props.range(Math.min(drag.start, drag.current), Math.max(drag.start, drag.current));
     }
-    setSelection(undefined);
+    cancelScrub();
   }
 
-  useEffect(() => () => cancelAnimationFrame(animation.current), []);
+  // Focusing the ruler can commit a duration input. Only changes to frame
+  // order or column geometry invalidate the indices captured on pointer-down.
+  useLayoutEffect(() => {
+    const start = gesture.current?.frames;
+    if (start && (start.length !== frames.length || start.some((f, i) => f.id !== frames[i].id))) cancelScrub();
+  }, [frames]);
+  useLayoutEffect(() => { cancelScrub(); }, [column, gutter]);
+  useLayoutEffect(() => () => cancelAnimationFrame(animation.current), []);
   return <div ref={ref} className="pp-frame-ruler" tabIndex={0} role="slider"
     aria-label={label("时间轴播放头", "Timeline playhead")} aria-valuemin={1} aria-valuemax={frames.length}
     aria-valuenow={frame + 1} aria-valuetext={String(frame + 1) + (frames[frame].marker ? " · " + frames[frame].marker : "")}
     onKeyDown={event => {
+      if (event.key === "Escape" && gesture.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelScrub();
+        return;
+      }
       if (event.key === "Home" || event.key === "End") {
         event.preventDefault();
         props.seek(event.key === "Home" ? 0 : frames.length - 1);
       }
     }}
     onPointerDown={event => {
-      if (event.button !== 0 || gesture.current || event.clientX < event.currentTarget.getBoundingClientRect().left + gutter) return;
+      if (event.button !== 0 || gesture.current || !hitsTrack(event.clientX)) return;
       props.pause();
+      event.currentTarget.focus({ preventScroll: true });
       event.currentTarget.setPointerCapture(event.pointerId);
       const start = indexAt(event.clientX);
-      gesture.current = { pointer: event.pointerId, start, x: event.clientX, range: event.shiftKey, current: -1 };
+      gesture.current = { pointer: event.pointerId, start, x: event.clientX, range: event.shiftKey, current: -1, frames };
       move(gesture.current);
       animation.current = requestAnimationFrame(tick);
     }}
     onPointerMove={event => { if (gesture.current?.pointer === event.pointerId) gesture.current.x = event.clientX; }}
     onPointerUp={event => finish(event)}
     onLostPointerCapture={event => finish(event, true)} onPointerCancel={event => finish(event, true)}
-    onDoubleClick={event => props.mark(indexAt(event.clientX))}>
+    onDoubleClick={event => { if (hitsTrack(event.clientX)) props.mark(indexAt(event.clientX)); }}>
     {span && <div className="pp-loop-span" style={{ left: gutter + span.from * column, width: (span.to - span.from + 1) * column }} />}
     {columns.map(index => {
       const note = frames[index].marker;
       return <div key={frames[index].id} className="pp-frame-tick" data-current={index === frame}
+        data-agent-target={index === props.agentFrame || undefined}
+        data-narrow={column < 48 || undefined} data-noted={note !== undefined || undefined}
         style={{ left: gutter + index * column, width: column }}
         title={note ?? label("拖动预览 · Shift 拖动循环 · 双击标记", "Drag to scrub · Shift-drag to loop · Double-click to mark")}>
         {note !== undefined && <Flag size={10} fill="currentColor" />}
         <span>{index + 1}</span>
+        {index === props.agentFrame && <Pencil className="pp-ruler-pen" aria-hidden="true" size={11} />}
         {note && column > 62 && <small>{note}</small>}
       </div>;
     })}

@@ -1,0 +1,43 @@
+/* Leave selection, search, visibility and drag feedback on the row itself. */
+.layers-card .layer-row[data-agent-drawing] .layer-thumb {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-ring);
+}
+.layer-agent-pen {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  color: var(--accent-text);
+  font: 600 10.5px var(--mono);
+}
+.live-card header:has(.preview-agent-follow) .preview-index {
+  white-space: nowrap;
+  flex: none;
+}
+.live-card .section-toggle > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.live-card .preview-agent-follow.is-waiting {
+  position: relative;
+  border-style: dashed;
+}
+.live-card .preview-agent-follow.is-waiting::after {
+  content: "";
+  position: absolute;
+  right: 5px;
+  bottom: 4px;
+  width: 2px;
+  height: 2px;
+  background: currentColor;
+  box-shadow: -3px 0, 3px 0;
+}
+.live-card header:has(.preview-agent-follow.is-tracking) .preview-index {
+  color: var(--accent-text);
+}
+@container (max-width: 242px) {
+  .live-card header:has(.preview-agent-follow) { gap: 0; }
+  .live-card header:has(.preview-agent-follow) .section-toggle { padding-right: 0; gap: 2px; font-size: 11px; }
+  .live-card header:has(.preview-agent-follow) .preview-index { font-size: 10px; letter-spacing: -.3px; }
+}

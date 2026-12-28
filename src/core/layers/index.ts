@@ -1,11 +1,11 @@
 export {
   addGroup, addLayer, addReferenceLayer, duplicateLayer, placeReferenceLayer, removeLayer,
-  reorderLayer, toggleSolo, updateLayer, updateReferenceLayer,
+  canTransformReference, reorderLayer, toggleSolo, transformReferenceLayer, updateLayer, updateReferenceLayer,
 } from "./edit";
 export type { LayerPlacement, LayerProperties, LayerSolo } from "./edit";
-export { flattenAll, mergeDown, mergeVisible } from "./merge";
+export { artMergePlan, canMergeDown, countHiddenArtLayers, flattenAll, mergeDown, mergeVisible } from "./merge";
 export {
   applyOutfitPreset, captureOutfitPreset, randomizeOutfit, removeOutfitPreset,
-  selectSlotItem, setGroupMode, toggleClippingMask,
+  selectSlotItem, setGroupMode, canToggleClippingMask, toggleClippingMask,
 } from "./slots";
-export { groupLayersByParent, isLayerEffectivelyLocked, isLayerEffectivelyVisible } from "./tree";
+export { groupLayersByParent, isLayerEffectivelyLocked, isLayerEffectivelyVisible, layerDeletionPlan } from "./tree";

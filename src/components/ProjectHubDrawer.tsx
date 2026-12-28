@@ -1,25 +1,40 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, FolderOpen, ShieldCheck, X } from "lucide-react";
 import { AssetBrowser } from "./AssetBrowser";
 import type { AssetBrowserProps } from "./AssetBrowser";
 import { defaultLintRules } from "../core/lint";
+import { pathKey } from "../core/projectAssets";
 import type { FileLintFindings, LintRules, LintViolation } from "../core/lint";
 import { ScrubNumber, SegmentedControl, ToggleSwitch } from "./ui/Controls";
 import "./panels.css";
 
+type CurrentFinding = (FileLintFindings & { tabId: string }) | null;
+
 export type ProjectHubDrawerProps = AssetBrowserProps & {
   open: boolean;
-  onLintCurrent?: (rules: LintRules) => FileLintFindings | null;
+  lintTarget?: { id: string; revision: number; frame?: number; synced: boolean };
+  onLintCurrent?: (rules: LintRules, signal: AbortSignal) => CurrentFinding | Promise<CurrentFinding>;
   onLintWorkspace?: (rules: LintRules) => Promise<FileLintFindings[]>;
-  onJumpViolation?: (path: string, violation: LintViolation) => void;
+  onJumpViolation?: (path: string, violation: LintViolation, tabId?: string) => void;
   onClose: () => void;
 };
+
+function lintMessage(issue: LintViolation, english: boolean) {
+  if (issue.rule !== "enforcePaletteOnly") return issue.message;
+  const color = issue.color ?? "";
+  const base = english ? `${color} is outside the base palette.` : `${color} 不在主色板内。`;
+  switch (issue.fixBlocked) {
+    case "tileSource": return base + (english ? ` Edit tile #${issue.tileIndex} or add the color.` : `请编辑瓦片 #${issue.tileIndex} 或补色。`);
+    case "locked": return base + (english ? " A locked layer uses this cel." : "此单元格被锁定图层引用。");
+    case "missingAlpha": return base + (english ? " No swatch matches its alpha." : "没有相同透明度的色块。");
+    default: return base;
+  }
+}
 
 export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
   const { open, rootDir, assets, onLintCurrent, onLintWorkspace, onJumpViolation, onClose, locale = "zh-CN" } = props;
   const english = locale === "en-US";
   const search = useRef<HTMLInputElement>(null);
-  const trigger = useRef<HTMLElement | null>(null);
   const panel = useRef<HTMLElement>(null);
   const latestClose = useRef(onClose);
   latestClose.current = onClose;
@@ -28,28 +43,46 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
   const [tagsText, setTagsText] = useState("");
   const [lintBusy, setLintBusy] = useState(false);
   const [lintError, setLintError] = useState<string | null>(null);
-  const [lintResults, setLintResults] = useState<FileLintFindings[] | null>(null);
+  const [findings, setLintResults] = useState<(FileLintFindings & { tabId?: string })[] | null>(null);
+  const [checked, setChecked] = useState<{ rules: string; project?: string }>();
+  const folderCheck = useRef<symbol | null>(null);
+  const currentCheck = useRef<AbortController | null>(null);
+
+  // Keep the user's rules and current-document checks, but retire even an unfinished folder check.
+  useLayoutEffect(() => {
+    if (!folderCheck.current) return;
+    folderCheck.current = null;
+    setChecked(undefined);
+    setLintBusy(false);
+    setLintResults(null);
+    setLintError(null);
+  }, [rootDir]);
 
   useEffect(() => {
     if (!open) return;
     const element = panel.current;
-    trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    if (hubTab === "assets" && search.current) search.current.focus({ preventScroll: true });
-    else element?.focus({ preventScroll: true });
-    const onWindowKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const onDocumentKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return;
       if (document.querySelector("dialog[open], .popup, .pp-select-popover, .pp-palette-backdrop")) return;
       event.preventDefault();
       event.stopPropagation();
       latestClose.current();
     };
-    window.addEventListener("keydown", onWindowKey, true);
+    // Let the focused field or popup consume Escape before the drawer, then stop editor shortcuts.
+    document.addEventListener("keydown", onDocumentKey);
     return () => {
-      window.removeEventListener("keydown", onWindowKey, true);
+      document.removeEventListener("keydown", onDocumentKey);
       if (element?.contains(document.activeElement) || document.activeElement === document.body) {
-        trigger.current?.focus({ preventScroll: true });
+        if (trigger?.isConnected) trigger.focus({ preventScroll: true });
       }
     };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const target = hubTab === "assets" && search.current ? search.current : panel.current;
+    target?.focus({ preventScroll: true });
   }, [open, rootDir, hubTab]);
 
   const parsedRules = (): LintRules => ({
@@ -57,27 +90,60 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
     requiredTags: tagsText.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean),
   });
 
-  function runCurrentLint() {
-    if (!onLintCurrent) return;
+  // Hide stale results during render, including a folder scan that finishes after a rule edit.
+  const rulesKey = JSON.stringify(parsedRules());
+  const target = props.lintTarget;
+  const projectKey = JSON.stringify([target?.id, target?.revision, props.activePath, rules.requireFreshSync && target?.synced,
+    rules.maxAtlasMemoryKb && target?.frame]);
+  const outdated = checked && (checked.rules !== rulesKey || (checked.project !== undefined && checked.project !== projectKey));
+  const lintResults = outdated ? null : findings;
+
+  useLayoutEffect(() => () => { currentCheck.current?.abort(); }, [open, hubTab, rulesKey, projectKey]);
+
+  async function runCurrentLint() {
+    if (!onLintCurrent || lintBusy) return;
+    folderCheck.current = null;
+    const request = currentCheck.current = new AbortController();
+    setLintBusy(true);
+    setChecked({ rules: rulesKey, project: projectKey });
     setLintError(null);
-    const finding = onLintCurrent(parsedRules());
-    setLintResults(finding ? [finding] : []);
+    setLintResults(null);
+    try {
+      const finding = await onLintCurrent(parsedRules(), request.signal);
+      if (!request.signal.aborted) setLintResults(finding ? [finding] : null);
+    } catch (err) {
+      if (!request.signal.aborted) setLintError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (currentCheck.current === request) {
+        currentCheck.current = null;
+        setLintBusy(false);
+      }
+    }
   }
 
   async function runWorkspaceLint() {
     if (!onLintWorkspace || !rootDir || lintBusy) return;
+    const request = Symbol();
+    folderCheck.current = request;
     setLintBusy(true);
     setLintError(null);
+    setLintResults(null);
     try {
-      setLintResults(await onLintWorkspace(parsedRules()));
+      const results = await onLintWorkspace(parsedRules());
+      if (folderCheck.current === request) setLintResults(results);
     } catch (err) {
+      if (folderCheck.current !== request) return;
+      setLintResults(null);
       setLintError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLintBusy(false);
+      if (folderCheck.current === request) setLintBusy(false);
     }
   }
 
   const totalViolations = lintResults ? lintResults.reduce((sum, item) => sum + item.violations.length, 0) : 0;
+  const folderPrefix = rootDir ? rootDir.replace(/[\\/]+$/, "") + "/" : "";
+  const truncated = lintResults?.find(file => file.truncated);
+  const countLabel = truncated ? `≥${totalViolations}` : totalViolations;
   const title = english ? "Project assets" : "项目资产";
   const closeLabel = english ? "Close project assets" : "关闭项目资产";
   const ruleLabel = (rule: string) => {
@@ -100,10 +166,15 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
     className="pp-project-hub"
     aria-label={title}
     onKeyDown={(event) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
+      if (event.key !== "Tab" || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+      const controls = [...event.currentTarget.querySelectorAll<HTMLElement>("button, input, select, textarea, [tabindex]")]
+        .filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length);
+      if (!controls.length) return;
+      const edge = event.shiftKey ? controls[0] : controls.at(-1);
+      if (event.target === edge || event.target === event.currentTarget) {
+        event.preventDefault();
+        (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
+      }
     }}
   >
     <header className="pp-panel-head pp-hub-head">
@@ -114,7 +185,7 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
         <h2>{title}</h2>
         {hubTab === "assets" && rootDir && <span className="pp-hub-count mono">{assets.length}</span>}
         {hubTab === "lint" && lintResults !== null && (
-          <span className={"pp-hub-count mono" + (totalViolations > 0 ? " is-warn" : " is-ok")}>{totalViolations}</span>
+          <span className={"pp-hub-count mono" + (totalViolations > 0 ? " is-warn" : " is-ok")}>{countLabel}</span>
         )}
       </div>
       <button type="button" className="pp-icon" aria-label={closeLabel} data-tip={closeLabel} onClick={onClose}>
@@ -131,7 +202,7 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
         {
           value: "lint",
           label: lintResults !== null
-            ? (english ? `Lint (${totalViolations})` : `质检 (${totalViolations})`)
+            ? (english ? `Lint (${countLabel})` : `质检 (${countLabel})`)
             : (english ? "Asset lint" : "资产质检"),
           icon: <ShieldCheck size={12} />,
         },
@@ -166,6 +237,9 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
           <ToggleSwitch checked={rules.enforcePaletteOnly}
             label={english ? "Enforce palette colors only" : "严格限制在调色板内"}
             onChange={(enforcePaletteOnly) => setRules((r) => ({ ...r, enforcePaletteOnly }))} />
+          {rules.enforcePaletteOnly && <small className="pp-lint-scope">{english
+            ? "All frames against the base palette, including hidden layers and placed tiles."
+            : "按主色板检查全部帧的工程源色，含隐藏层和已摆放的瓦片。"}</small>}
           <ToggleSwitch checked={rules.requireFreshSync}
             label={english ? "Require fresh engine sync" : "要求引擎同步为最新"}
             onChange={(requireFreshSync) => setRules((r) => ({ ...r, requireFreshSync }))} />
@@ -173,17 +247,30 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
         <div className="pp-lint-actions">
           <button type="button" className="primary pp-lint-run" disabled={!onLintCurrent || lintBusy} onClick={runCurrentLint}>
             <ShieldCheck size={13} aria-hidden="true" />
-            <span>{english ? "Lint current" : "检查当前工程"}</span>
+            <span>{lintBusy && checked?.project ? (english ? "Checking…" : "检查中…") : (english ? "Lint current" : "检查当前工程")}</span>
           </button>
           {onLintWorkspace && (
-            <button type="button" className="pp-button" disabled={!rootDir || lintBusy} onClick={() => void runWorkspaceLint()}>
-              {lintBusy ? (english ? "Scanning…" : "检查中…") : (english ? "Lint folder" : "检查整个目录")}
+            <button type="button" className="pp-button" disabled={!rootDir || lintBusy} onClick={() => {
+              setChecked({ rules: rulesKey });
+              setLintResults(null);
+              void runWorkspaceLint();
+            }}>
+              {lintBusy && !checked?.project ? (english ? "Scanning…" : "检查中…") : (english ? "Lint folder" : "检查整个目录")}
             </button>
           )}
         </div>
-        {lintError && <p className="pp-hub-state pp-error" role="alert">{lintError}</p>}
+        {outdated && findings && <p className="pp-hub-state" role="status">
+          {english ? "Project or rules changed. Run lint again." : "工程或规则已变化，请重新检查。"}
+        </p>}
+        {!outdated && lintError && <p className="pp-hub-state pp-error" role="alert">{lintError}</p>}
         {lintResults !== null && (
           <div className="pp-lint-results">
+            {checked?.project && target && lintResults[0] && <small className="pp-lint-scope pp-ellipsis" title={lintResults[0].path}>
+              {english ? "Revision" : "版本"} {target.revision} · {lintResults[0].path.split(/[\\/]/).at(-1)}
+            </small>}
+            {truncated && <small className="pp-lint-scope">{english
+              ? `At least ${totalViolations} issues. Showing up to ${truncated.violations.length} per project.`
+              : `至少 ${totalViolations} 项问题，每个工程最多显示 ${truncated.violations.length} 项。`}</small>}
             {totalViolations === 0 ? (
               <div className="pp-lint-pass">
                 <CheckCircle2 size={20} aria-hidden="true" />
@@ -193,20 +280,23 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
             ) : (
               <ul className="pp-hub-list" aria-label={english ? "Lint violations" : "质检问题列表"}>
                 {lintResults.flatMap((file) => {
-                  const fileName = file.path.split(/[\\/]/).at(-1) ?? file.path;
+                  const fileName = !file.tabId && folderPrefix && pathKey(file.path).startsWith(pathKey(folderPrefix))
+                    ? file.path.slice(folderPrefix.length) : file.path.split(/[\\/]/).at(-1) ?? file.path;
                   return file.violations.map((v, idx) => (
                     <li key={`${file.path}:${idx}`}>
                       <button
                         type="button"
                         className="pp-lint-item"
-                        onClick={() => onJumpViolation?.(file.path, v)}
+                        aria-description={file.path}
+                        data-tip={file.path}
+                        onClick={() => onJumpViolation?.(file.path, v, file.tabId)}
                       >
                         <div className="pp-lint-item-head">
                           <AlertTriangle size={12} aria-hidden="true" />
                           <span className="pp-lint-badge">{ruleLabel(v.rule)}</span>
                           <span className="pp-ellipsis pp-lint-file">{fileName}</span>
                         </div>
-                        <p className="pp-lint-msg">{v.message}</p>
+                        <p className="pp-lint-msg">{lintMessage(v, english)}</p>
                         {(v.frame !== undefined || v.layer || v.x !== undefined) && (
                           <div className="pp-lint-loc mono">
                             {v.frame !== undefined && <span>F{v.frame + 1}</span>}

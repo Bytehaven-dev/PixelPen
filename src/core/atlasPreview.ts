@@ -1,5 +1,10 @@
 import { compositeFrame } from "./compositor";
-import type { PackingOptions, PixelDocument, Pixels } from "./types";
+import { pixelWords } from "./drawing/pixels";
+import { MAX_ATLAS_SIDE, nextPow2, placeAtlasSlots } from "./atlasLayout";
+import { atlasMaterials, materialHash } from "./atlasMaterials";
+import { clippingBase, isLayerEffectivelyVisible, layerAncestors } from "./layers/tree";
+import { resolveAutoTileLayout } from "./tiles/autotile";
+import type { PackingOptions, PixelDocument, Pixels, Rect } from "./types";
 
 export type AtlasPreviewRect = {
   frameIndex: number;
@@ -13,6 +18,8 @@ export type AtlasPreviewRect = {
 };
 
 export type AtlasPreviewResult = {
+  tileError?: "grid" | "blob16" | "blob47" | "tsx" | "empty";
+  tiles?: { columns: number; rows: number; frame: number; w: number; h: number };
   width: number;
   height: number;
   pixels: Pixels;
@@ -22,13 +29,11 @@ export type AtlasPreviewResult = {
   deduplicatedCount: number;
   occupancyPct: number;
   vramBytes: number;
+  /** Estimated size is still reported, but no clipped canvas is returned. */
+  overLimit?: boolean;
 };
 
-function nextPow2(value: number): number {
-  let n = 1;
-  while (n < value && n < 4096) n <<= 1;
-  return n;
-}
+const MAX_ATLAS_PIXELS = MAX_ATLAS_SIDE ** 2;
 
 function hashRgba(pixels: Pixels, w: number, h: number): string {
   let h1 = 0x811c9dc5;
@@ -42,7 +47,7 @@ function hashRgba(pixels: Pixels, w: number, h: number): string {
   return `${w}x${h}:${h1.toString(16)}:${h2.toString(16)}`;
 }
 
-function trimRgba(src: Pixels, w: number, h: number): { pixels: Pixels; w: number; h: number; empty: boolean } {
+function trimRgba(src: Pixels, w: number, h: number) {
   let minX = w;
   let minY = h;
   let maxX = -1;
@@ -58,48 +63,32 @@ function trimRgba(src: Pixels, w: number, h: number): { pixels: Pixels; w: numbe
     }
   }
   if (maxX < minX || maxY < minY) {
-    return { pixels: new Uint8ClampedArray(4), w: 1, h: 1, empty: true };
+    return { pixels: new Uint8ClampedArray(4), x: 0, y: 0, w: 1, h: 1, empty: true };
   }
   const tw = maxX - minX + 1;
   const th = maxY - minY + 1;
+  if (tw === w && th === h) return { pixels: src, x: 0, y: 0, w, h, empty: false };
   const out = new Uint8ClampedArray(tw * th * 4);
   for (let y = 0; y < th; y++) {
     const srcStart = ((minY + y) * w + minX) * 4;
     out.set(src.subarray(srcStart, srcStart + tw * 4), y * tw * 4);
   }
-  return { pixels: out, w: tw, h: th, empty: false };
-}
-
-function scaleNearest(src: Pixels, w: number, h: number, scale: number): { pixels: Pixels; w: number; h: number } {
-  if (scale <= 1) return { pixels: src, w, h };
-  const sw = w * scale;
-  const sh = h * scale;
-  const out = new Uint8ClampedArray(sw * sh * 4);
-  for (let y = 0; y < sh; y++) {
-    const sy = Math.floor(y / scale);
-    for (let x = 0; x < sw; x++) {
-      const sx = Math.floor(x / scale);
-      const si = (sy * w + sx) * 4;
-      const di = (y * sw + x) * 4;
-      out[di] = src[si];
-      out[di + 1] = src[si + 1];
-      out[di + 2] = src[si + 2];
-      out[di + 3] = src[si + 3];
-    }
-  }
-  return { pixels: out, w: sw, h: sh };
+  return { pixels: out, x: minX, y: minY, w: tw, h: th, empty: false };
 }
 
 function blitWithExtrude(
-  dest: Uint8ClampedArray,
+  output: Uint32Array,
   atlasW: number,
   atlasH: number,
-  src: Pixels,
+  input: Uint32Array,
   srcW: number,
   srcH: number,
   dx: number,
   dy: number,
   extrude: number,
+  scale: number,
+  rowWidth = srcW / scale,
+  start = 0,
 ) {
   const minY = -extrude;
   const maxY = srcH + extrude;
@@ -108,17 +97,12 @@ function blitWithExtrude(
   for (let oy = minY; oy < maxY; oy++) {
     const ty = dy + oy;
     if (ty < 0 || ty >= atlasH) continue;
-    const sy = Math.max(0, Math.min(srcH - 1, oy));
+    const sy = Math.floor(Math.max(0, Math.min(srcH - 1, oy)) / scale);
     for (let ox = minX; ox < maxX; ox++) {
       const tx = dx + ox;
       if (tx < 0 || tx >= atlasW) continue;
-      const sx = Math.max(0, Math.min(srcW - 1, ox));
-      const si = (sy * srcW + sx) * 4;
-      const di = (ty * atlasW + tx) * 4;
-      dest[di] = src[si];
-      dest[di + 1] = src[si + 1];
-      dest[di + 2] = src[si + 2];
-      dest[di + 3] = src[si + 3];
+      const sx = Math.floor(Math.max(0, Math.min(srcW - 1, ox)) / scale);
+      output[ty * atlasW + tx] = input[start + sy * rowWidth + sx];
     }
   }
 }
@@ -130,19 +114,35 @@ function blitWithExtrude(
 export function buildAtlasPreview(
   doc: PixelDocument,
   options: PackingOptions,
-  extra: { frame?: number; variantId?: string | null } = {},
+  extra: { frame?: number; source?: AtlasSource; variantId?: string | null; layoutOnly?: boolean; diffuseOnly?: boolean } = {},
 ): AtlasPreviewResult {
   const scale = Math.max(1, Math.min(8, Math.round(options.scale || 1)));
-  const padding = Math.max(0, Math.min(8, Math.round(options.padding || 0)));
-  const extrude = Math.max(0, Math.min(2, Math.round(options.extrude || 0)));
+  const padding = Math.max(0, Math.min(MAX_ATLAS_SIDE, Math.round(options.padding || 0)));
+  const extrude = Math.max(0, Math.min(MAX_ATLAS_SIDE / 2, Math.round(options.extrude || 0)));
+  const selection = extra.source ?? atlasSources(doc, options.layerSplit, extra.frame ?? 0, extra.frame !== undefined)[0];
+  if (!selection) return invalidPreview("empty");
+  const view = sourceDocument(doc, selection);
+  // Slot exports override which children are visible. Use that same view for
+  // the signature while retaining the full layer stack for masks and groups.
+  const inputs = view.layers.filter((layer, index) => {
+    if (layer.kind !== "raster" && layer.kind !== "tilemap") return false;
+    if (!isLayerEffectivelyVisible(view.layers, index)) return false;
+    if (selection.rootLayerId === undefined) return true;
+    // A split output includes the selected root and its attached clipping stack.
+    const root = layerAncestors(view.layers, index).at(-1)!;
+    const base = root.clippingMask ? clippingBase(view.layers, view.layers.indexOf(root)) : root;
+    return base?.id === selection.rootLayerId;
+  });
+  const materials = extra.diffuseOnly ? [] : atlasMaterials(doc);
   const frameIndices = extra.frame !== undefined && extra.frame >= 0 && extra.frame < doc.frames.length
     ? [extra.frame]
-    : doc.frames.map((_, idx) => idx);
+    : doc.frames.map((_, idx) => idx).slice(selection.first ?? 0, (selection.last ?? doc.frames.length - 1) + 1);
 
+  type Source = Rect & { pixels?: Pixels; empty: boolean };
   type SlotEntry = {
     slot: number;
     firstFrame: number;
-    pixels: Pixels;
+    source: Source;
     w: number;
     h: number;
     empty: boolean;
@@ -151,17 +151,59 @@ export function buildAtlasPreview(
   };
 
   const slots: SlotEntry[] = [];
-  const hashToSlot = new Map<string, number>();
+  const hashToSlots = new Map<string, number[]>();
+  const linked = new Map<string, number>();
   const frameMapping: Array<{ frameIndex: number; slot: number; duplicateOf?: number; empty: boolean }> = [];
+  const full = { x: 0, y: 0, w: doc.width, h: doc.height, empty: false };
+  const render = (index: number) => {
+    const pixels = compositeFrame(view, index, {
+      forExport: true, rootLayerId: selection.rootLayerId, variantId: extra.variantId ?? null,
+    });
+    return options.trim ? trimRgba(pixels, doc.width, doc.height) : { ...full, pixels };
+  };
+  const material = (id?: string) => id ? doc.celStore.get(id) : undefined;
+  const oversizedSource = doc.width * doc.height > MAX_ATLAS_PIXELS;
+  let sourcePixels = 0;
 
   for (const frameIndex of frameIndices) {
-    const raw = compositeFrame(doc, frameIndex, { forExport: true, variantId: extra.variantId ?? null });
-    const base = options.trim
-      ? trimRgba(raw, doc.width, doc.height)
-      : { pixels: raw, w: doc.width, h: doc.height, empty: false };
-    const scaled = scaleNearest(base.pixels, base.w, base.h, scale);
-    const key = options.dedup ? hashRgba(scaled.pixels, scaled.w, scaled.h) : "";
-    const existingSlot = options.dedup ? hashToSlot.get(key) : undefined;
+    const { cels, id } = doc.frames[frameIndex];
+    const signature = JSON.stringify([
+      ...inputs.map(layer => Object.hasOwn(cels, layer.id) ? cels[layer.id] : null),
+      ...materials.map(map => map.cels[id]),
+    ]);
+    const prior = linked.get(signature);
+    let base: Source;
+    let existingSlot = options.dedup ? prior : undefined;
+    if (prior !== undefined) {
+      base = slots[prior].source;
+    } else if (!oversizedSource && (options.trim || options.dedup)) {
+      // Nearest-neighbor integer scaling preserves equality. Hash only the unscaled image.
+      const source = render(frameIndex);
+      if (options.dedup) {
+        let key = hashRgba(source.pixels, source.w, source.h);
+        for (const map of materials) key += ":" + materialHash(map.channel, doc.width, source, material(map.cels[id]));
+        const candidates = hashToSlots.get(key) ?? [];
+        existingSlot = candidates.find(index => {
+          const { source: saved, firstFrame } = slots[index];
+          const other = saved.pixels ? { ...saved, pixels: saved.pixels } : render(firstFrame);
+          const a = pixelWords(source.pixels), b = pixelWords(other.pixels);
+          for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+          return materials.every(map => materialHash(map.channel, doc.width, source, material(map.cels[id]),
+            { crop: other, rgba: material(map.cels[doc.frames[firstFrame].id]) }) !== undefined);
+        });
+        if (existingSlot === undefined) {
+          candidates.push(slots.length);
+          hashToSlots.set(key, candidates);
+        }
+      }
+      if (existingSlot === undefined) sourcePixels += source.w * source.h;
+      base = !extra.layoutOnly && sourcePixels <= MAX_ATLAS_PIXELS ? source
+        : { x: source.x, y: source.y, w: source.w, h: source.h, empty: source.empty };
+    } else {
+      // Dimensions are sufficient for the entire layout. Defer rendering until it fits.
+      base = { ...full };
+    }
+    linked.set(signature, existingSlot ?? slots.length);
     if (existingSlot !== undefined) {
       frameMapping.push({
         frameIndex,
@@ -175,106 +217,31 @@ export function buildAtlasPreview(
     slots.push({
       slot,
       firstFrame: frameIndex,
-      pixels: scaled.pixels,
-      w: scaled.w,
-      h: scaled.h,
+      source: base,
+      w: base.empty ? 1 : base.w * scale,
+      h: base.empty ? 1 : base.h * scale,
       empty: base.empty,
       x: 0,
       y: 0,
     });
-    if (options.dedup) hashToSlot.set(key, slot);
     frameMapping.push({ frameIndex, slot, empty: base.empty });
   }
 
   const border = extrude * 2;
-  let atlasW = 1;
-  let atlasH = 1;
-
-  if (slots.length > 0) {
-    if (options.layout === "stripH") {
-      let cx = padding;
-      let maxH = 0;
-      for (const s of slots) {
-        s.x = cx + extrude;
-        s.y = padding + extrude;
-        cx += s.w + border + padding;
-        if (s.h + border > maxH) maxH = s.h + border;
-      }
-      atlasW = Math.max(1, cx);
-      atlasH = Math.max(1, maxH + padding * 2);
-    } else if (options.layout === "stripV") {
-      let cy = padding;
-      let maxW = 0;
-      for (const s of slots) {
-        s.x = padding + extrude;
-        s.y = cy + extrude;
-        cy += s.h + border + padding;
-        if (s.w + border > maxW) maxW = s.w + border;
-      }
-      atlasW = Math.max(1, maxW + padding * 2);
-      atlasH = Math.max(1, cy);
-    } else if (options.layout === "grid") {
-      const cols = Math.max(1, Math.min(slots.length, options.columns ?? Math.ceil(Math.sqrt(slots.length))));
-      const rows = Math.ceil(slots.length / cols);
-      const cellW = Math.max(...slots.map((s) => s.w)) + border;
-      const cellH = Math.max(...slots.map((s) => s.h)) + border;
-      for (let i = 0; i < slots.length; i++) {
-        const col = i % cols;
-        const row = Math.floor(i / cols);
-        slots[i].x = padding + col * (cellW + padding) + extrude;
-        slots[i].y = padding + row * (cellH + padding) + extrude;
-      }
-      atlasW = Math.max(1, padding + cols * (cellW + padding));
-      atlasH = Math.max(1, padding + rows * (cellH + padding));
-    } else {
-      // Packed shelf algorithm (sorted by descending height for tight occupancy)
-      const ordered = [...slots].sort((a, b) => (b.h - a.h) || (b.w - a.w) || (a.slot - b.slot));
-      const totalArea = ordered.reduce((sum, s) => sum + (s.w + border + padding) * (s.h + border + padding), 0);
-      const maxSlotW = Math.max(...ordered.map((s) => s.w + border + padding * 2));
-      const targetW = Math.max(maxSlotW, Math.ceil(Math.sqrt(totalArea) * 1.15));
-      let cx = padding;
-      let cy = padding;
-      let rowH = 0;
-      let usedW = 0;
-      for (const s of ordered) {
-        const boxW = s.w + border;
-        const boxH = s.h + border;
-        if (cx > padding && cx + boxW + padding > targetW) {
-          cx = padding;
-          cy += rowH + padding;
-          rowH = 0;
-        }
-        s.x = cx + extrude;
-        s.y = cy + extrude;
-        cx += boxW + padding;
-        if (cx > usedW) usedW = cx;
-        if (boxH > rowH) rowH = boxH;
-      }
-      atlasW = Math.max(1, usedW);
-      atlasH = Math.max(1, cy + rowH + padding);
+  const { w: atlasW, h: atlasH, overLimit: layoutOverLimit } = placeAtlasSlots(slots, { ...options, extrude, padding });
+  const overLimit = oversizedSource || layoutOverLimit;
+  const pixels = new Uint8ClampedArray(overLimit || extra.layoutOnly ? 0 : atlasW * atlasH * 4);
+  if (pixels.length) {
+    for (const s of slots) {
+      // Linked frames share a source even if the layout explicitly keeps separate slots.
+      if (s.empty) continue;
+      const source = s.source.pixels ??= render(s.firstFrame).pixels;
+      blitWithExtrude(pixelWords(pixels), atlasW, atlasH, pixelWords(source), s.w, s.h, s.x, s.y, extrude, scale);
     }
   }
 
-  if (options.pot) {
-    atlasW = nextPow2(atlasW);
-    atlasH = nextPow2(atlasH);
-  }
-  if (options.square) {
-    const side = Math.max(atlasW, atlasH);
-    atlasW = options.pot ? nextPow2(side) : side;
-    atlasH = atlasW;
-  }
-
-  // Cap preview canvas memory safely
-  const safeW = Math.min(4096, Math.max(1, atlasW));
-  const safeH = Math.min(4096, Math.max(1, atlasH));
-  const pixels = new Uint8ClampedArray(safeW * safeH * 4);
-  for (const s of slots) {
-    blitWithExtrude(pixels, safeW, safeH, s.pixels, s.w, s.h, s.x, s.y, extrude);
-  }
-
   const usedArea = slots.reduce((sum, s) => sum + (s.w + border) * (s.h + border), 0);
-  const totalArea = safeW * safeH;
+  const totalArea = atlasW * atlasH;
   const occupancyPct = totalArea > 0 ? Math.min(100, Number(((usedArea / totalArea) * 100).toFixed(1))) : 0;
   const rects: AtlasPreviewRect[] = frameMapping.map((item) => {
     const s = slots[item.slot];
@@ -291,14 +258,116 @@ export function buildAtlasPreview(
   });
 
   return {
-    width: safeW,
-    height: safeH,
+    width: atlasW,
+    height: atlasH,
+    overLimit,
     pixels,
     rects,
     totalFrames: frameIndices.length,
     uniqueSlots: slots.length,
     deduplicatedCount: frameIndices.length - slots.length,
     occupancyPct,
-    vramBytes: safeW * safeH * 4,
+    vramBytes: totalArea * 4 * (1 + materials.length),
+  };
+}
+
+type TileSource = { frame: number; name?: string; rootLayerId?: string; itemId?: string };
+export type AtlasSource = TileSource & { first?: number; last?: number };
+
+/** Mirrors sync.rs selections + selected_frame and paperdoll::parts. */
+export function atlasSources(doc: PixelDocument, split: PackingOptions["layerSplit"], frame: number, currentOnly: boolean, mapTarget = false): AtlasSource[] {
+  const range = currentOnly ? { first: frame, last: frame } : {};
+  if (split === "byTag") {
+    const tags = doc.tags.filter(tag => !currentOnly || frame >= tag.from && frame <= tag.to);
+    if (tags.length) return tags.map(tag => ({
+      name: tag.name, frame: frame >= tag.from && frame <= tag.to ? frame : tag.from,
+      first: tag.from, last: tag.to, ...range,
+    }));
+  }
+  if (split === "byTopLevelLayer" || split === "bySlotItem") {
+    const items: AtlasSource[] = [];
+    for (const layer of doc.layers) {
+      if (layer.parentId !== null || layer.kind === "reference" || layer.clippingMask) continue;
+      if (split === "bySlotItem" && layer.kind === "group" && layer.groupMode === "slot") {
+        for (const child of doc.layers) {
+          if (child.parentId === layer.id && child.kind !== "reference" && !child.clippingMask) {
+            items.push({ frame, ...range, name: layer.name + " / " + child.name, rootLayerId: layer.id, itemId: child.id });
+          }
+        }
+      } else if (layer.visible) items.push({ frame, ...range, name: layer.name, rootLayerId: layer.id });
+    }
+    // Native map profiles only emit branches that contain a tilemap.
+    if (mapTarget) {
+      const parents = new Map(doc.layers.map(layer => [layer.id, layer.parentId]));
+      const branches = new Set<string>();
+      for (const layer of doc.layers) {
+        if (layer.kind !== "tilemap") continue;
+        for (let id: string | null | undefined = layer.id; id && !branches.has(id); id = parents.get(id)) branches.add(id);
+      }
+      return items.filter(item => item.rootLayerId && branches.has(item.rootLayerId));
+    }
+    return items;
+  }
+  return [{ frame, ...range }];
+}
+
+export function tileSources(doc: PixelDocument, split: PackingOptions["layerSplit"], frame: number, currentOnly: boolean): TileSource[] {
+  return atlasSources(doc, split, frame, currentOnly).map(({ first: _first, last: _last, ...source }) => source);
+}
+
+function sourceDocument(doc: PixelDocument, { itemId, rootLayerId }: TileSource) {
+  return itemId ? { ...doc, layers: doc.layers.map(layer =>
+    layer.id === rootLayerId || layer.parentId === rootLayerId
+      ? { ...layer, visible: layer.id === rootLayerId || layer.id === itemId } : layer) } : doc;
+}
+
+function invalidPreview(tileError: AtlasPreviewResult["tileError"]): AtlasPreviewResult {
+  return {
+    width: 0, height: 0, pixels: new Uint8ClampedArray(0), rects: [], totalFrames: 0, uniqueSlots: 0,
+    deduplicatedCount: 0, occupancyPct: 0, vramBytes: 0, tileError,
+  };
+}
+
+/** A TileSet is one source frame cut into the authored grid. See atlas::pack_tile_materials. */
+export function buildTilePreview(
+  doc: PixelDocument, options: PackingOptions, source: TileSource | undefined, variantId: string | undefined, tsx: boolean,
+  layoutOnly = false,
+): AtlasPreviewResult {
+  if (!source) return invalidPreview("empty");
+  const { gridW, gridH, autoTileMode: mode } = doc.tileConfig;
+  if (!gridW || !gridH || doc.width % gridW || doc.height % gridH) return invalidPreview("grid");
+  const columns = doc.width / gridW, rows = doc.height / gridH;
+  const layout = mode === "none" ? undefined : resolveAutoTileLayout(mode, doc.width, doc.height, gridW, gridH);
+  if (mode !== "none" && !layout) return invalidPreview(mode);
+  const count = layout?.slots.length ?? columns * rows;
+  const { frame, rootLayerId } = source;
+  const scale = Math.max(1, Math.min(8, Math.round(options.scale || 1)));
+  const padding = Math.max(0, Math.round(options.padding || 0));
+  const extrude = Math.max(0, Math.round(options.extrude || 0));
+  const w = gridW * scale, h = gridH * scale, gap = padding + extrude * 2;
+  let width = columns * (w + gap) - padding, height = rows * (h + gap) - padding;
+  if (options.square) width = height = Math.max(width, height);
+  if (options.pot) { width = nextPow2(width); height = nextPow2(height); }
+  const overLimit = width > MAX_ATLAS_SIDE || height > MAX_ATLAS_SIDE;
+  if (!overLimit && tsx && (Math.floor((width + padding) / (w + gap)) !== columns
+    || Math.floor((height + padding) / (h + gap)) !== rows)) return invalidPreview("tsx");
+  const pixels = new Uint8ClampedArray(overLimit || layoutOnly ? 0 : width * height * 4);
+  const rects: AtlasPreviewRect[] = [];
+  if (!overLimit && !layoutOnly) {
+    const view = sourceDocument(doc, source);
+    const input = pixelWords(compositeFrame(view, frame, { forExport: true, variantId, rootLayerId }));
+    const output = pixelWords(pixels);
+    for (let slot = 0; slot < count; slot++) {
+      const col = slot % columns, row = Math.floor(slot / columns);
+      const x = col * (w + gap) + extrude, y = row * (h + gap) + extrude;
+      blitWithExtrude(output, width, height, input, w, h, x, y, extrude, scale, doc.width, row * gridH * doc.width + col * gridW);
+      // Avoid creating millions of SVG nodes on dense 1px grids.
+      if (count <= 2048) rects.push({ frameIndex: frame, slot, x, y, w, h, empty: false });
+    }
+  }
+  return {
+    width, height, pixels, rects, overLimit, tiles: { columns, rows, frame, w, h },
+    totalFrames: 1, uniqueSlots: count, deduplicatedCount: 0, vramBytes: width * height * 4 * (1 + atlasMaterials(doc).length),
+    occupancyPct: Math.round(1000 * count * (w + 2 * extrude) * (h + 2 * extrude) / (width * height)) / 10,
   };
 }

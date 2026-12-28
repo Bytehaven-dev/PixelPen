@@ -102,7 +102,7 @@ fn next_frame(index: usize, duration_ms: u32) -> Frame {
     }
 }
 
-fn append_image(project: &mut Project, pixels: Vec<u8>, duration_ms: u32) -> FileResult<()> {
+fn append_image(project: &mut Project, pixels: Vec<u8>, duration_ms: u32, link_previous: bool) -> FileResult<()> {
     let index = project.manifest.frames.len();
     if index >= MAX_FRAMES {
         return Err("导入动画的帧数超出工程上限。".into());
@@ -113,7 +113,7 @@ fn append_image(project: &mut Project, pixels: Vec<u8>, duration_ms: u32) -> Fil
         .last()
         .and_then(|frame| frame.cels.get("import-layer"))
     {
-        Some(id) if project.cel_store[id] == pixels => id.clone(),
+        Some(id) if link_previous && project.cel_store[id] == pixels => id.clone(),
         _ => {
             if project.cel_store.len() >= MAX_UNIQUE_CEL_PIXELS / (pixels.len() / 4) {
                 return Err("导入动画的总像素数超出工程上限。".into());

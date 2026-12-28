@@ -2,36 +2,53 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEventHandler, RefObject, WheelEvent, MouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { Check, ChevronRight, Search, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { TEMPLATE_SIZE } from "./core/canvasSize";
 import { getLocale } from "./core/i18n";
 
 export function label(chinese: string, english: string): string {
   return getLocale() === "en-US" ? english : chinese;
 }
 
-export type TemplateKind = "sprite" | "autotile" | "dungeon" | "ui";
-export function templateOptions(): ReadonlyArray<readonly [TemplateKind, string]> {
-  return [
-    ["sprite", label("32×32 角色精灵", "32×32 Character sprite")],
-    ["autotile", label("16×16 · 47格自动瓦片", "16×16 · 47-tile autotile")],
-    ["dungeon", label("16×16 地下城瓦片地图", "16×16 Dungeon tilemap")],
-    ["ui", label("64×64 UI 九宫格", "64×64 UI nine-slice")],
-  ];
+export function syncProfilesLabel(): string {
+  return label("同步当前工程 · 全部预设", "Sync all profiles · Current project");
 }
-export const templateDescriptions: Record<TemplateKind, readonly [string, string]> = {
-  sprite: ["32×32 · 角色单帧起步", "32×32 · Character starter"],
-  autotile: ["16×16 · Blob 47 地形", "16×16 · Blob47 terrain"],
-  dungeon: ["192×128 · 含地板瓦片与大桌", "192×128 · Floor tiles and tables"],
-  ui: ["64×64 · 预设九宫格边距", "64×64 · Nine-slice margins"],
+
+export type TemplateKind = keyof typeof TEMPLATE_SIZE;
+const templateTitles: Record<TemplateKind, readonly [string, string]> = {
+  sprite: ["空白画布", "Blank canvas"],
+  autotile: ["47 格自动瓦片预设", "47-tile preset"],
+  dungeon: ["地下城瓦片地图", "Dungeon tilemap"],
+  ui: ["UI 九宫格", "UI nine-slice"],
 };
+
+export function templateInfo(kind: TemplateKind) {
+  const title = label(...templateTitles[kind]);
+  const size = TEMPLATE_SIZE[kind].join("×");
+  const detail = kind === "sprite" ? label("单帧", "One frame")
+    : kind === "ui" ? label("四边各 16 px", "16 px insets")
+    : label("单格 16×16", "16×16 tiles");
+  return { title, size, detail };
+}
+
+export function templateOptions(): ReadonlyArray<readonly [TemplateKind, string]> {
+  return (Object.keys(templateTitles) as TemplateKind[]).map(kind => {
+    const { title, size } = templateInfo(kind);
+    return [kind, kind === "autotile" ? title : `${size} ${title}`];
+  });
+}
 
 type ButtonProps = {
   icon: LucideIcon; title: string; click: (event: MouseEvent<HTMLButtonElement>) => void;
-  active?: boolean; disabled?: boolean; className?: string; tourId?: string; children?: ReactNode;
+  disabled?: boolean; className?: string; tourId?: string; children?: ReactNode;
   onContextMenu?: (event: MouseEvent<HTMLButtonElement>) => void;
-};
-export function IconButton({ icon: Icon, title, click, active, disabled, className = "", tourId, children, onContextMenu }: ButtonProps) {
+} & (
+  | { active?: boolean; popup?: never; expanded?: never }
+  | { active?: never; popup: "dialog" | "menu"; expanded: boolean }
+);
+export function IconButton({ icon: Icon, title, click, active, popup, expanded, disabled, className = "", tourId, children, onContextMenu }: ButtonProps) {
   return <button type="button" className={"icon-button " + className} aria-label={title} data-tip={title} data-tour={tourId} onClick={click}
-    onContextMenu={onContextMenu} aria-pressed={active} disabled={disabled}><Icon aria-hidden />{children}</button>;
+    onContextMenu={onContextMenu} aria-pressed={active} aria-haspopup={popup} aria-expanded={expanded}
+    disabled={disabled}><Icon aria-hidden />{children}</button>;
 }
 
 export function SearchField({ value, onChange, placeholder, ariaLabel = placeholder, disabled,
@@ -63,6 +80,10 @@ export function scrollToolbar(event: WheelEvent<HTMLElement>) {
 
 export type MenuItem = {
   text: string;
+  detail?: string;
+  description?: string;
+  commandId?: string;
+  keywords?: string;
   icon?: LucideIcon;
   action?: () => void;
   children?: MenuItem[];
@@ -70,151 +91,197 @@ export type MenuItem = {
   checked?: boolean;
   disabled?: boolean;
 } | null;
+type MenuPoint = { x: number; y: number };
 export type MenuState = {
-  x: number;
-  y: number;
   items: MenuItem[];
-  anchorRect?: { left: number; right: number; top: number; bottom: number };
   align?: "left" | "right";
   source?: "titlebar" | "control";
-};
+} & ({ anchor: HTMLElement } | (MenuPoint & { anchor?: undefined }));
 export type OpenMenu = (
-  anchor: HTMLElement | { x: number; y: number },
+  anchor: HTMLElement | MenuPoint,
   items: MenuItem[],
   source?: "titlebar" | "control",
 ) => void;
 
 type SubmenuState = {
   index: number;
-  x: number;
-  y: number;
-  anchorRight: number;
-  anchorLeft: number;
+  trigger: HTMLButtonElement;
   items: MenuItem[];
 };
 
+// Keep keyboard navigation local to the menu, even over a scrollable workspace.
+function revealMenuItem(pane: HTMLElement, button: HTMLElement) {
+  const top = button.offsetTop;
+  const bottom = top + button.offsetHeight;
+  if (top < pane.scrollTop) pane.scrollTop = top;
+  else if (bottom > pane.scrollTop + pane.clientHeight) pane.scrollTop = bottom - pane.clientHeight;
+}
+
+function positionMenu(pane: HTMLElement, anchor: HTMLElement | MenuPoint, titlebar: Element | null,
+  nested: boolean, align?: MenuState["align"]) {
+  const margin = 6;
+  // Never move a titlebar menu (including a nested pane) over a hover target.
+  const minY = titlebar ? Math.ceil(titlebar.getBoundingClientRect().bottom) : margin;
+  pane.style.maxHeight = titlebar ? Math.max(0, innerHeight - minY - margin) + "px" : "";
+  const width = pane.offsetWidth;
+  const height = pane.offsetHeight;
+  let x: number, y: number;
+  if (anchor instanceof HTMLElement) {
+    const rect = anchor.getBoundingClientRect();
+    const slot = anchor.closest(".rail .tool-family");
+    const rail = slot?.closest(".rail")?.getBoundingClientRect();
+    if (slot && rail) {
+      // Both the tool and its corner keep their own focus, but share the same flyout origin.
+      const button = slot.getBoundingClientRect();
+      x = rail.right + margin;
+      y = Math.max(rail.top, button.top + (button.height - height) / 2);
+    } else if (nested) {
+      x = rect.right - 2;
+      if (x + width + margin > innerWidth && rect.left > innerWidth - rect.right) x = rect.left - width + 2;
+      y = rect.top - 4;
+    } else {
+      x = align === "right" ? rect.right - width : rect.left;
+      y = rect.bottom + 3;
+      if (!titlebar && y + height + margin > innerHeight && rect.top - 3 > innerHeight - rect.bottom) {
+        y = rect.top - 3 - height;
+      }
+    }
+  } else {
+    ({ x, y } = anchor);
+  }
+  pane.style.left = Math.round(Math.max(margin, Math.min(x, innerWidth - width - margin))) + "px";
+  pane.style.top = Math.round(Math.max(minY, Math.min(y, innerHeight - height - margin))) + "px";
+  const focused = document.activeElement;
+  if (focused instanceof HTMLButtonElement && pane.contains(focused)) revealMenuItem(pane, focused);
+}
+
 function MenuPane({
-  items, x, y, anchorLeft, anchorRect, align, ariaLabel, focusFirst, onCloseAll, onCloseSelf, onRegisterBox,
+  items, anchor, titlebar, nested = false, align, ariaLabel, badges, onCloseAll, onCloseSelf, onRegisterBox, dismiss,
 }: {
   items: MenuItem[];
-  x: number;
-  y: number;
-  anchorLeft?: number;
-  anchorRect?: { left: number; right: number; top: number; bottom: number };
-  align?: "left" | "right";
+  badges?: ReadonlyMap<string, ReactNode>;
+  anchor: HTMLElement | MenuPoint;
+  titlebar: Element | null;
+  nested?: boolean;
+  align?: MenuState["align"];
   ariaLabel?: string;
-  focusFirst: boolean;
+  dismiss: () => void;
   onCloseAll: () => void;
   onCloseSelf: () => void;
   onRegisterBox: (el: HTMLDivElement) => () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [submenu, setSubmenu] = useState<SubmenuState | null>(null);
+  const hasBadges = !!badges;
 
   useLayoutEffect(() => {
     const element = box.current!;
     const unregister = onRegisterBox(element);
-    const fitsRight = x + element.offsetWidth + 6 <= innerWidth;
-    const rawX = align === "right" && anchorRect ? anchorRect.right - element.offsetWidth : x;
-    const left = Math.round(anchorLeft !== undefined && !fitsRight
-      ? Math.max(6, anchorLeft - element.offsetWidth + 2)
-      : Math.max(6, Math.min(rawX, innerWidth - element.offsetWidth - 6)));
-    const fitsBelow = y + element.offsetHeight + 6 <= innerHeight;
-    const preferAbove = Boolean(anchorRect && !fitsBelow && anchorRect.top - 3 > innerHeight - anchorRect.bottom);
-    const rawY = preferAbove && anchorRect ? anchorRect.top - 3 - element.offsetHeight : y;
-    const top = Math.round(Math.max(6, Math.min(rawY, innerHeight - element.offsetHeight - 6)));
-    element.style.left = left + "px";
-    element.style.top = top + "px";
-    if (focusFirst) {
-      element.focus({ preventScroll: true });
-    }
-    return unregister;
-  }, [items, x, y, anchorLeft, anchorRect, align, focusFirst, onRegisterBox]);
-
-  useEffect(() => {
+    const reposition = () => {
+      // Responsive titlebars can replace the trigger with a compact menu.
+      if (anchor instanceof HTMLElement && !anchor.getClientRects().length) {
+        dismiss();
+        return;
+      }
+      positionMenu(element, anchor, titlebar, nested, align);
+    };
     setSubmenu(null);
-  }, [items]);
+    element.scrollTop = 0;
+    element.focus({ preventScroll: true });
+    reposition();
+    const observer = new ResizeObserver(reposition);
+    if (hasBadges) observer.observe(element);
+    if (anchor instanceof HTMLElement) observer.observe(anchor);
+    const rail = anchor instanceof HTMLElement && anchor.closest(".rail");
+    if (rail) observer.observe(rail);
+    if (titlebar) observer.observe(titlebar);
+    window.addEventListener("resize", reposition);
+    return () => {
+      unregister();
+      observer.disconnect();
+      window.removeEventListener("resize", reposition);
+    };
+  }, [anchor, align, items, nested, titlebar, hasBadges, onRegisterBox, dismiss]);
 
   function openSubmenu(index: number, button: HTMLButtonElement, children: MenuItem[]) {
-    const rect = button.getBoundingClientRect();
-    setSubmenu({
-      index,
-      x: rect.right - 2,
-      y: rect.top - 4,
-      anchorLeft: rect.left,
-      anchorRight: rect.right,
-      items: children,
-    });
+    setSubmenu({ index, trigger: button, items: children });
   }
 
   const hasLeadColumn = items.some((item) => item && (item.checked !== undefined || item.icon !== undefined));
 
   return <>
     <div
-      className={"popup" + (anchorLeft !== undefined ? " popup-sub" : "")}
+      className={"popup" + (nested ? " popup-sub" : titlebar ? " popup-titlebar" : "")}
       ref={box}
       role="menu" aria-label={ariaLabel}
       tabIndex={-1}
+      onMouseMove={(event) => {
+        // Keyboard scrolling can fire mouseenter under a stationary pointer.
+        // Only actual movement should switch the highlighted command.
+        const button = (event.target as Element).closest<HTMLButtonElement>("button[data-menu-idx]");
+        if (!button) return;
+        const index = Number(button.dataset.menuIdx);
+        if (submenu?.index === index) return;
+        const children = items[index]?.children;
+        (button.disabled ? event.currentTarget : button).focus({ preventScroll: true });
+        if (children?.length && !button.disabled) openSubmenu(index, button, children);
+        else if (submenu) setSubmenu(null);
+      }}
       onMouseLeave={() => {
         if (!submenu) box.current?.focus({ preventScroll: true });
       }}
       onKeyDown={(event) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onCloseSelf();
-        return;
-      }
-      if (event.key === "ArrowLeft" && anchorLeft !== undefined) {
-        event.preventDefault();
-        event.stopPropagation();
-        onCloseSelf();
-        return;
-      }
-      if (event.key === "ArrowRight") {
-        const activeButton = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
-        const buttons = [...box.current!.querySelectorAll<HTMLButtonElement>("button[data-menu-idx]")];
-        if (activeButton && buttons.includes(activeButton)) {
-          const idx = Number(activeButton.dataset.menuIdx);
-          const item = items[idx];
+        if (event.key === "Tab") {
+          // Native Tab/Shift+Tab must continue from the invoking control.
+          event.stopPropagation();
+          onCloseAll();
+          return;
+        }
+        if (event.key === "Escape" || (event.key === "ArrowLeft" && nested)) {
+          event.preventDefault();
+          event.stopPropagation();
+          onCloseSelf();
+          return;
+        }
+        if (event.key === "ArrowRight" && event.target instanceof HTMLButtonElement) {
+          const index = Number(event.target.dataset.menuIdx);
+          const item = items[index];
           if (item?.children?.length && !item.disabled) {
             event.preventDefault();
             event.stopPropagation();
-            openSubmenu(idx, activeButton, item.children);
+            openSubmenu(index, event.target, item.children);
           }
+          return;
         }
-        return;
-      }
-      if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const buttons = [...box.current!.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
-      if (!buttons.length) return;
-      const selected = buttons.indexOf(document.activeElement as HTMLButtonElement);
-      const next = event.key === "Home" ? 0
-        : event.key === "End" ? buttons.length - 1
-          : selected < 0 ? (event.key === "ArrowUp" ? buttons.length - 1 : 0)
-            : (selected + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
-      buttons[next]?.focus({ preventScroll: true });
-    }}>
+        if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled")];
+        if (!buttons.length) return;
+        const selected = buttons.findIndex(button => button === event.target);
+        const next = event.key === "Home" ? 0
+          : event.key === "End" ? buttons.length - 1
+            : selected < 0 ? (event.key === "ArrowUp" ? buttons.length - 1 : 0)
+              : (selected + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
+        buttons[next].focus({ preventScroll: true });
+        revealMenuItem(event.currentTarget, buttons[next]);
+      }}>
       {items.map((item, i) => item ? (
         <button
           type="button"
+          tabIndex={-1}
           key={i}
           data-menu-idx={i}
           data-submenu-open={submenu?.index === i ? "true" : undefined}
           role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
           aria-checked={item.checked}
+          aria-description={item.description}
+          data-tip={item.description}
           aria-haspopup={item.children?.length ? "menu" : undefined}
           aria-expanded={item.children?.length ? submenu?.index === i : undefined}
           disabled={item.disabled}
-          onMouseEnter={(event) => {
-            if (!item.disabled) event.currentTarget.focus({ preventScroll: true });
-            if (item.children?.length && !item.disabled) {
-              openSubmenu(i, event.currentTarget, item.children);
-            } else {
-              setSubmenu(null);
-            }
+          onMouseDown={(event) => {
+            if (item.children?.length) event.preventDefault();
           }}
           onClick={(event) => {
             if (item.children?.length) {
@@ -232,23 +299,26 @@ function MenuPane({
             </span>
           )}
           <span className="menu-text">{item.text}</span>
+          {item.commandId && badges?.get(item.commandId)}
+          {item.detail && <span className="menu-detail">{item.detail}</span>}
           {item.keys && <kbd>{item.keys}</kbd>}
           {item.children?.length ? <ChevronRight size={13} className="menu-arrow" aria-hidden="true" /> : null}
         </button>
       ) : <hr key={i} />)}
     </div>
-    {submenu && (
+    {submenu && items[submenu.index]?.children === submenu.items && (
       <MenuPane
         items={submenu.items}
-        x={submenu.x}
-        y={submenu.y}
-        anchorLeft={submenu.anchorLeft}
-        focusFirst
+        anchor={submenu.trigger}
+        nested
+        titlebar={titlebar}
+        ariaLabel={items[submenu.index]?.text}
+        dismiss={dismiss}
         onCloseAll={onCloseAll}
         onCloseSelf={() => {
-          const trigger = box.current?.querySelector<HTMLButtonElement>(`button[data-menu-idx="${submenu.index}"]`);
           setSubmenu(null);
-          trigger?.focus({ preventScroll: true });
+          submenu.trigger.focus({ preventScroll: true });
+          revealMenuItem(box.current!, submenu.trigger);
         }}
         onRegisterBox={onRegisterBox}
       />
@@ -256,51 +326,84 @@ function MenuPane({
   </>;
 }
 
-export function Popup({ menu, close, ariaLabel }: { menu: MenuState; close: () => void; ariaLabel?: string }) {
+export function Popup({ menu, close, ariaLabel, badges }: {
+  menu: MenuState; close: () => void; ariaLabel?: string; badges?: ReadonlyMap<string, ReactNode>;
+}) {
   const boxes = useRef(new Set<HTMLDivElement>());
-  const previousFocus = useRef<Element | null>(null);
+  const previousFocus = useRef<HTMLElement | null>(null);
 
-  useLayoutEffect(() => {
-    previousFocus.current = document.activeElement;
-    return () => {
-      const target = previousFocus.current;
-      if (target instanceof HTMLElement && document.contains(target)) {
-        target.focus({ preventScroll: true });
-      }
-    };
-  }, [menu]);
+  // Restore before invoking a command so the command can focus a canvas or field.
+  // Outside clicks and focus changes dismiss directly and keep their own target.
+  function closeFromMenu() {
+    const target = menu.anchor ?? previousFocus.current;
+    close();
+    if (target?.isConnected) target.focus({ preventScroll: true });
+  }
 
   useEffect(() => {
-    const dismiss = (event: PointerEvent) => {
+    const dismiss = (event: Event) => {
       const target = event.target as Node;
       for (const el of boxes.current) {
         if (el.contains(target)) return;
       }
       close();
     };
-    document.addEventListener("pointerdown", dismiss);
-    return () => document.removeEventListener("pointerdown", dismiss);
+    document.addEventListener("pointerdown", dismiss, true);
+    document.addEventListener("focusin", dismiss, true);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss, true);
+      document.removeEventListener("focusin", dismiss, true);
+    };
   }, [close]);
 
   const registerBox = useRef((el: HTMLDivElement) => {
+    const active = document.activeElement;
+    if (!boxes.current.size && active instanceof HTMLElement && !active.closest(".popup")) {
+      previousFocus.current = active;
+    }
     boxes.current.add(el);
     return () => { boxes.current.delete(el); };
   });
 
   return (
     <MenuPane
-      ariaLabel={ariaLabel}
+      ariaLabel={ariaLabel ?? menu.anchor?.getAttribute("aria-label") ?? menu.anchor?.textContent ?? undefined}
       items={menu.items}
-      x={menu.x}
-      y={menu.y}
-      anchorRect={menu.anchorRect}
+      badges={badges}
+      anchor={menu.anchor ? menu.anchor : menu}
+      titlebar={menu.anchor?.closest(".titlebar") ?? null}
       align={menu.align}
-      focusFirst
-      onCloseAll={close}
-      onCloseSelf={close}
+      dismiss={close}
+      onCloseAll={closeFromMenu}
+      onCloseSelf={closeFromMenu}
       onRegisterBox={registerBox.current}
     />
   );
+}
+
+// The action row can wrap as the window, language or available commands change.
+function trackDialogFooter(form: HTMLElement, footer: HTMLElement) {
+  function revealField() {
+    const field = document.activeElement;
+    if (!(field instanceof HTMLElement) || field === form || !form.contains(field) || footer.contains(field)) return;
+    const bounds = field.getBoundingClientRect();
+    if (bounds.bottom > footer.getBoundingClientRect().top - 4 || bounds.top < form.getBoundingClientRect().top) {
+      field.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }
+  function measure() {
+    form.style.setProperty("--dialog-footer-height", `${footer.offsetHeight}px`);
+    revealField();
+  }
+  measure();
+  const observer = new ResizeObserver(measure);
+  observer.observe(footer);
+  observer.observe(form);
+  form.addEventListener("focusin", revealField);
+  return () => {
+    observer.disconnect();
+    form.removeEventListener("focusin", revealField);
+  };
 }
 
 export function Dialog({ title, icon: TitleIcon, children, close, className = "", heading = true }: {
@@ -312,12 +415,25 @@ export function Dialog({ title, icon: TitleIcon, children, close, className = ""
     const element = dialog.current!;
     element.showModal();
     // React runs autoFocus before a native dialog becomes focusable.
-    const field = element.querySelector<HTMLInputElement | HTMLTextAreaElement>("[data-initial-focus]");
+    const explicit = element.querySelector<HTMLElement>("[data-initial-focus]:not(:disabled)");
+    // Keep first focus near the top. In long forms a focused field behind the
+    // action bar would leave keyboard users editing something they cannot see.
+    const form = element.querySelector<HTMLElement>(":scope > .dialog-form");
+    const footer = form?.querySelector<HTMLElement>(":scope > .dialog-footer");
+    const stopTracking = form && footer && !form.classList.contains("pp-fixed-form")
+      ? trackDialogFooter(form, footer) : undefined;
+    const candidate = form?.querySelector<HTMLElement>(
+      ":is(input:not([type]), input[type=text], input[type=number], input[type=search], textarea):not(:disabled, [readonly], [hidden])",
+    );
+    const visible = form && candidate && candidate.offsetWidth > 0 &&
+      candidate.getBoundingClientRect().bottom <= (footer?.getBoundingClientRect().top ?? form.getBoundingClientRect().bottom) - 4;
+    const field = explicit ?? (visible ? candidate : null);
     field?.focus({ preventScroll: true });
-    field?.select();
-    return () => element.close();
+    if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) field.select();
+    return () => { stopTracking?.(); element.close(); };
   }, []);
   return <dialog ref={dialog} className={"dialog " + className} aria-labelledby={titleId}
+    onKeyDown={event => { if (event.key === "Escape" && event.repeat) event.preventDefault(); }}
     onCancel={(event) => { event.preventDefault(); close(); }}>
     {heading ? <div className="dialog-head"><h2 id={titleId}>{TitleIcon && <TitleIcon size={16} aria-hidden="true" />}{title}</h2>
       <IconButton icon={X} title={label("关闭对话框", "Close dialog")} click={close} /></div> : <span id={titleId} hidden>{title}</span>}

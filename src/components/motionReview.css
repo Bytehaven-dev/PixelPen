@@ -1,0 +1,23 @@
+.motion-review .dialog-form { grid-template-columns: minmax(0, 1fr); }
+.motion-review-summary,
+.motion-review-player {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.motion-review-summary strong { color: var(--text); }
+.motion-review-summary [title] { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.motion-review-summary .mono { margin-left: auto; }
+.motion-review-art {
+  height: clamp(80px, calc(100dvh - 295px), 280px);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.motion-review-art canvas { width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; }
+.motion-review-player input { flex: 1; width: 0; min-width: 24px; accent-color: var(--accent); }
+.motion-review-player .mono { min-width: 13ch; text-align: right; }
+.motion-review-player svg { width: 15px; height: 15px; }

@@ -9,13 +9,13 @@ export const TOOLS = {
   ellipse: ["椭圆", "O", "Ellipse"], select: ["选框", "M", "Marquee"],
   lasso: ["套索", "Q", "Lasso"], wand: ["魔棒", "W", "Magic wand"],
   move: ["移动图层", "N", "Move layers"], hand: ["平移", "H", "Pan"], metadata: ["游戏标注", "J", "Game annotations"],
+  text: ["像素文字", "Shift+T", "Pixel text"],
 } as const;
 
 const subtools = {
   stamp: ["印章笔刷", "", "Stamp", "pencil"],
   gradient: ["像素渐变", "Shift+G", "Pixel gradient", "fill"],
   bezier: ["贝塞尔曲线", "Shift+L", "Bézier curve", "line"],
-  text: ["像素文字", "Shift+T", "Pixel text", "line"],
   spray: ["喷枪", "", "Spray", "dither"],
   jumble: ["噪点涂抹", "", "Jumble", "shade"],
 } as const;
@@ -33,6 +33,12 @@ export function toolFamily(tool: Tool): ToolFamily {
 export function familyModes(tool: Tool): Tool[] {
   const family = toolFamily(tool);
   return [family, ...(Object.keys(subtools) as (keyof typeof subtools)[]).filter((mode) => subtools[mode][3] === family)];
+}
+
+/** Only a repeated family activation cycles. An explicit mode can enter stamp setup even without a brush. */
+export function cycleTool(current: Tool, hasStamp: boolean): Tool {
+  const modes = familyModes(current).filter((mode) => mode !== "stamp" || hasStamp);
+  return modes[(modes.indexOf(current) + 1) % modes.length];
 }
 
 export function toolName(tool: Tool): string {
@@ -63,7 +69,7 @@ const commands = {
   previousTab: ["上一个工程", "Previous project", "Ctrl+Shift+Tab"],
   reopen: ["重新打开关闭的标签", "Reopen closed tab", "Ctrl+Shift+T"],
   close: ["关闭标签", "Close tab", "Ctrl+W"], export: ["导出", "Export", "Ctrl+E"],
-  sync: ["同步预设", "Sync profiles", "Ctrl+Shift+E"], projectHub: ["项目抽屉", "Project assets", "Ctrl+Shift+B"],
+  sync: ["同步当前工程 · 全部预设", "Sync all profiles · Current project", "Ctrl+Shift+E"], projectHub: ["项目资产", "Project assets", "Ctrl+Shift+B"],
   selectAll: ["全选", "Select all", "Ctrl+A"], deselect: ["取消选区", "Deselect", "Ctrl+D"],
   invert: ["反选", "Invert selection", "Ctrl+Shift+I"], transform: ["自由变换", "Free transform", "Ctrl+T"],
   cut: ["剪切", "Cut", "Ctrl+X"], copy: ["复制", "Copy", "Ctrl+C"], paste: ["粘贴", "Paste", "Ctrl+V"],
@@ -186,7 +192,7 @@ export function mergeShortcuts(customKeymap: Settings["customKeymap"] = {}): Rea
 
 const displayNames: Readonly<Record<string, string>> = { ctrl: "Ctrl", alt: "Alt", shift: "Shift", escape: "Esc",
   arrowleft: "←", arrowright: "→", arrowup: "↑", arrowdown: "↓", pageup: "Page Up", pagedown: "Page Down" };
-function displayChord(value: string) {
+export function displayChord(value: string) {
   if (value === "+") return value;
   const plus = value.endsWith("++");
   const keys = (plus ? value.slice(0, -2) : value).split("+");
@@ -198,7 +204,48 @@ export function shortcutLabel(bindings: ReadonlyMap<string, ShortcutId>, command
   return [...bindings].filter(([, id]) => command === id).map(([key]) => displayChord(key)).join(" / ");
 }
 
-const defaultBindings = mergeShortcuts();
+/** A null chord restores just this command, including alternate defaults. No settings change until accepted. */
+export function planShortcut(custom: Settings["customKeymap"], id: ShortcutId, chord: string | null) {
+  const bindings = mergeShortcuts(custom);
+  const next = { ...custom };
+  if (chord === null) delete next[id];
+  else next[id] = chord;
+  const conflicts: { key: string; owner: ShortcutId }[] = [];
+  const keys = chord === null ? [...defaultBindings].filter(([, owner]) => owner === id).map(([key]) => key) : [chord];
+  for (const key of keys) {
+    const owner = bindings.get(key);
+    if (owner && owner !== id) conflicts.push({ key, owner });
+    // A custom binding wins over a default. Remove competing overrides (including old duplicate
+    // overrides) so a reassignment never depends on the order of the command definitions.
+    for (const other of definitions) {
+      if (other.id !== id && Object.hasOwn(custom, other.id) && normalizeChord(custom[other.id]) === key) {
+        next[other.id] = "";
+      }
+    }
+  }
+  return { id, next, conflicts };
+}
+
+/** Resolve typed chords against the same keymap used by the editor, including non-menu actions. */
+export function paletteShortcut(query: string, bindings: ReadonlyMap<string, ShortcutId>) {
+  const key = normalizeChord(query.trim());
+  // A cleared or reassigned default must not become an unrelated single-letter fuzzy search.
+  return key && (bindings.has(key) || defaultBindings.has(key)) ? displayChord(key) : undefined;
+}
+
+export function shortcutSearchNames(bindings: ReadonlyMap<string, ShortcutId>) {
+  const names = new Map<string, readonly string[]>();
+  for (const { id, zh, en } of definitions) {
+    const labels = [zh, en];
+    const shortcut = shortcutLabel(bindings, id);
+    if (shortcut) names.set(shortcut, labels);
+    names.set(zh, labels);
+    names.set(en, labels);
+  }
+  return names;
+}
+
+export const defaultBindings = mergeShortcuts();
 export const KEY_HELP = [
   ["Alt+点击", "临时取色"], ["Shift / Alt / Shift+Alt", "选区添加 / 减去 / 求交集"], ["Alt+点击眼睛", "图层独显"],
 ] as const;
@@ -207,8 +254,9 @@ export type ShortcutActions = Record<ShortcutCommand, () => void> & {
   blocked: () => boolean;
   available?: (id: ShortcutId) => boolean;
   floating: () => boolean; moving?: () => boolean;
-  tool: Tool; selectTool: (tool: Tool) => void;
-  restoreAfterErase: (tool: Tool) => void;
+  tool: Tool; selectTool: (tool: Tool) => number | undefined;
+  restoreAfterErase: (tool: Tool, choiceId: number) => void;
+  cancelPointer: () => boolean;
   pan: (held: boolean) => void;
   holdOnion: (held: boolean) => void;
   nudge: (dx: number, dy: number) => void;
@@ -220,13 +268,17 @@ const offsets = {
   left8: [-8, 0], right8: [8, 0], up8: [0, -8], down8: [0, 8],
 } as const;
 
+export function isNudgeCommand(id: ShortcutId): id is keyof typeof offsets {
+  return Object.hasOwn(offsets, id);
+}
+
 export function installShortcuts(
   current: () => ShortcutActions, target: Window = window,
   getBindings: () => ReadonlyMap<string, ShortcutId> = () => defaultBindings,
 ): () => void {
   let panCode: string | undefined;
   let onionCode: string | undefined;
-  let eraser: { code: string; start: number; previous: Tool } | undefined;
+  let eraser: { code: string; start: number; previous: Tool; choiceId: number } | undefined;
   const down = (event: KeyboardEvent) => {
     const actions = current();
     const element = event.target instanceof Element ? event.target : null;
@@ -237,35 +289,59 @@ export function installShortcuts(
       || element?.closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=textbox], [role=menu], [data-shortcuts-local]")
       || target.document.querySelector("dialog[open], [aria-modal=true]")) return;
     const key = eventChord(event);
-    const id = key ? getBindings().get(key) : undefined;
-    if (!id || actions.available?.(id) === false) return;
+    if (!key) return;
+    const bindings = getBindings();
+    const id = bindings.get(key);
+    if (!id) {
+      // Held Alt and Shift can change the cancel chord. An explicit binding always wins.
+      // Only dismiss the captured gesture here, never an idle selection or Agent draft.
+      const withoutAlt = key.replace(/^(ctrl\+)?alt\+/, "$1");
+      const withoutShift = (chord: string) => chord.replace(/(^|\+)shift\+/, "$1");
+      if (!event.repeat && element?.matches(".canvas-viewport")
+        && [withoutAlt, withoutShift(key), withoutShift(withoutAlt)].some(chord => bindings.get(chord) === "cancel")
+        && actions.cancelPointer()) event.preventDefault();
+      return;
+    }
+    if (actions.available?.(id) === false) return;
     const interactive = element?.closest("button, a[href], summary, [role=button]");
+    // Keep native button activation even if the user has reassigned Space or Enter.
+    if (interactive && (event.key === " " || event.key === "Enter")
+      && !event.ctrlKey && !event.metaKey && !event.altKey) return;
+    const nudge = isNudgeCommand(id);
+    if (nudge && !actions.floating() && !actions.moving?.()) return;
+    // A panel must not cut, clear or move the canvas. Preserve shortcuts when
+    // no control has focus, and keep nudging available in the selection tools.
+    if ((id === "clear" || id === "cut" || nudge)
+      && element?.closest(".shell") && !element.closest(".canvas-viewport")
+      && !(nudge && element.closest(".controls[data-selection] .control-fields, .selection-confirm"))) {
+      event.preventDefault();
+      return;
+    }
     if (id === "holdOnion") {
       event.preventDefault();
       if (!event.repeat) { onionCode = event.code || event.key; actions.holdOnion(true); }
       return;
     }
     if (id === "pan") {
-      if (interactive && event.key === " ") return;
       event.preventDefault();
       if (!event.repeat) { panCode = event.code || event.key; actions.pan(true); }
       return;
     }
-    if (Object.hasOwn(offsets, id)) {
-      if (!actions.floating() && !actions.moving?.()) return;
+    if (nudge) {
       event.preventDefault();
-      const [x, y] = offsets[id as keyof typeof offsets];
+      const [x, y] = offsets[id];
       actions.nudge(x, y);
       return;
     }
-    if (interactive && event.key === "Enter" && !actions.floating()) return;
     event.preventDefault();
     if (event.repeat && !repeated.has(id)) return;
-    if (id === "tool.eraser" && actions.tool !== "eraser") {
-      eraser = { code: event.code || event.key, start: event.timeStamp, previous: actions.tool };
-    }
-    if (id.startsWith("tool.")) actions.selectTool(id.slice(5) as Tool);
-    else actions[id as ShortcutCommand]();
+    if (id.startsWith("tool.")) {
+      const previous = actions.tool;
+      const choiceId = actions.selectTool(id.slice(5) as Tool);
+      if (id === "tool.eraser" && previous !== "eraser" && choiceId !== undefined) {
+        eraser = { code: event.code || event.key, start: event.timeStamp, previous, choiceId };
+      }
+    } else actions[id as ShortcutCommand]();
   };
   const releasePan = () => {
     if (panCode === undefined) return;
@@ -279,8 +355,9 @@ export function installShortcuts(
   }
   function releaseEraser(event?: KeyboardEvent) {
     if (!eraser || event && (event.code || event.key) !== eraser.code) return;
-    if (!event || event.timeStamp - eraser.start >= 250) current().restoreAfterErase(eraser.previous);
+    const held = eraser;
     eraser = undefined;
+    if (!event || event.timeStamp - held.start >= 250) current().restoreAfterErase(held.previous, held.choiceId);
   }
   const blur = () => { releasePan(); releaseOnion(); releaseEraser(); };
   const release = (event: KeyboardEvent) => {

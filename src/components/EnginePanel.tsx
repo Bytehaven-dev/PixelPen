@@ -15,8 +15,9 @@ import { loadSocketAttachmentAsset } from "../core/metadata/attachments";
 import type { SocketAttachmentAsset } from "../core/metadata/attachments";
 import { layoutSlice9 } from "../core/metadata/slice9";
 import { PROJECT_EXTENSION } from "../core/types";
-import type { BoxKind, FrameEvent, GameMetadata, JsonValue, MetadataBox, PixelDocument, Pixels, Slice9, SocketAttachment } from "../core/types";
-import { label as uiLabel } from "../ui";
+import type { BoxKind, FrameEvent, FrameId, GameMetadata, JsonValue, MetadataBox, PixelDocument, Pixels, Slice9, SocketAttachment } from "../core/types";
+import { parseProjectJson } from "../core/projectJson";
+import { label as uiLabel, syncProfilesLabel } from "../ui";
 import { BOX_COLORS, BOX_LABEL_PAIRS, boxKindLabel, useSocketAttachmentAssets } from "./MetadataOverlay";
 
 export type EnginePanelProps = {
@@ -30,10 +31,13 @@ export type EnginePanelProps = {
   overlayVisible?: boolean;
   syncing?: boolean;
   onSetAnnotationHidden(id: string, hidden: boolean): void;
-  onSelectAnnotation?(id: string | null): void;
+  onSelectAnnotation?(id: string, mode: BoxKind | "socket"): void;
+  /** Explicit navigation only. Adding a record or editing fields must keep focus in the inspector. */
+  onLocateAnnotation(id: string): void;
   onOverlayVisibleChange?(visible: boolean): void;
   onMetadataChange(metadata: GameMetadata, label: string): void;
-  onFrameEventsChange(frameIndex: number, events: FrameEvent[]): void;
+  onBeginFrameEdit?(): void;
+  onFrameEventsChange(frameId: FrameId, events: FrameEvent[]): void;
   onManageProfiles?(): void;
   onSyncProfiles?(): void;
   onAutoSyncChange?(profileId: string, enabled: boolean): void;
@@ -67,6 +71,7 @@ function Field({ label, value, commit, numeric = false, hint = true }: {
         if (typeof result === "number") setDraft(String(result));
       }}
       onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         if (event.key === "Escape") {
           skipBlur.current = true;
           setDraft(model);
@@ -99,10 +104,10 @@ function nameChange(commit: (value: string) => void): Commit {
   };
 }
 
-function IconAction({ label, children, action, pressed }: {
-  label: string; children: ReactNode; action(): void; pressed?: boolean;
+function IconAction({ label, children, action, pressed, disabled }: {
+  label: string; children: ReactNode; action(): void; pressed?: boolean; disabled?: boolean;
 }) {
-  return <button type="button" className="icon-button" data-tip={label} aria-label={label} aria-pressed={pressed} onClick={action}>
+  return <button type="button" className="icon-button" data-tip={label} aria-label={label} aria-pressed={pressed} disabled={disabled} onClick={action}>
     {children}
   </button>;
 }
@@ -165,10 +170,7 @@ function BoxProperties({ box, change }: { box: MetadataBox; change(props: Metada
         }} />
         <Field label={uiLabel(key + " 的 JSON 值", `JSON value for ${key}`)} value={JSON.stringify(value)} hint={false} commit={(raw) => {
           try {
-            const parsed: JsonValue = JSON.parse(raw, (_, parsedValue: unknown) => {
-              if (typeof parsedValue === "number" && !Number.isFinite(parsedValue)) throw new RangeError();
-              return parsedValue;
-            });
+            const parsed = parseProjectJson<JsonValue>(raw);
             change({ ...props, [key]: parsed });
           } catch {
             return false;
@@ -200,23 +202,30 @@ function AttachmentBinding({ attachment, asset, projectPath, change }: {
   const [feedback, setFeedback] = useState("");
   const [loading, setLoading] = useState(false);
   const alive = useRef(false);
-  const latest = useRef({ change, attachment });
-  useLayoutEffect(() => { latest.current = { change, attachment }; }, [change, attachment]);
+  const latest = useRef({ change, attachment, projectPath });
+  useLayoutEffect(() => { latest.current = { change, attachment, projectPath }; }, [change, attachment, projectPath]);
   useEffect(() => {
     alive.current = true;
     return () => { alive.current = false; };
   }, []);
 
-  async function chooseFile() {
+  async function chooseFile(reload = false) {
     setLoading(true);
     setFeedback("");
     try {
+      if (reload && attachment) {
+        await loadSocketAttachmentAsset(attachment.sourcePath, projectPath);
+        return;
+      }
       const path = await open({ multiple: false, filters: [{ name: "PixelPen / PNG", extensions: [PROJECT_EXTENSION, "png"] }] });
       if (typeof path !== "string" || !alive.current) return;
       await loadSocketAttachmentAsset(path);
       if (!alive.current) return;
-      const sourcePath = (projectPath && projectRelativeAssetPath(projectPath, path)) || path;
+      const owner = latest.current.projectPath;
+      const sourcePath = (owner && projectRelativeAssetPath(owner, path)) || path;
       const current = latest.current.attachment;
+      if (attachment && !current) return;
+      if (current?.sourcePath === sourcePath) return;
       latest.current.change({
         sourcePath, visible: true, zOrder: current?.zOrder ?? "front",
         offsetX: current?.offsetX ?? 0, offsetY: current?.offsetY ?? 0, angleOffset: current?.angleOffset ?? 0,
@@ -247,6 +256,9 @@ function AttachmentBinding({ attachment, asset, projectPath, change }: {
           onChange={(zOrder) => patch({ zOrder })}
         />
         <span className="spacer" />
+        <IconAction label={uiLabel("重新加载挂点附件", "Reload socket attachment")} disabled={loading} action={() => void chooseFile(true)}>
+          <RefreshCw />
+        </IconAction>
         <IconAction label={uiLabel("显示挂点附件", "Show socket attachment")} pressed={attachment.visible} action={() => patch({ visible: !attachment.visible })}>
           {attachment.visible ? <Eye /> : <EyeOff />}
         </IconAction>
@@ -299,7 +311,12 @@ export function EnginePanel(props: EnginePanelProps) {
   const attachmentAssets = useSocketAttachmentAssets(meta.socketAttachments, props.projectPath);
   const slice = meta.slice9;
   const boxes = getBoxesAtFrame(meta, frameIndex);
+  const [showOtherBoxes, setShowOtherBoxes] = useState(false);
+  const otherCount = meta.boxes.length - boxes.length;
   const frame = doc.frames[frameIndex];
+  // Stop the timeline before a click can cross a frame boundary, including
+  // keyboard entry into fields that would otherwise unmount on the next tick.
+  const frameEdit = { onPointerDownCapture: props.onBeginFrameEdit, onFocusCapture: props.onBeginFrameEdit };
   const [boxKind, setBoxKind] = useState<BoxKind>("hitbox");
   const pivotXAxis = [0, width / 2, width];
   const pivotYAxis = [0, height / 2, height];
@@ -325,7 +342,7 @@ export function EnginePanel(props: EnginePanelProps) {
   }
 
   return <div className="inspector-stack" aria-label={uiLabel("引擎检查器", "Engine inspector")}>
-    <section className="inspector-card" aria-label={uiLabel("锚点", "Pivot")}>
+    <section className="inspector-card" aria-label={uiLabel("锚点", "Pivot")} {...frameEdit}>
       <header>
         <h2><Crosshair />{uiLabel("锚点", "Pivot")}</h2><span className="spacer" />
         {props.onOverlayVisibleChange && <IconAction label={uiLabel("显示标注叠加层", "Show annotation overlay")} pressed={props.overlayVisible !== false}
@@ -362,7 +379,7 @@ export function EnginePanel(props: EnginePanelProps) {
       </div>
     </section>
 
-    <section className="inspector-card" aria-label={uiLabel("九宫格", "Nine-slice")}>
+    <section className="inspector-card" data-inspector-section="slice9" aria-label={uiLabel("九宫格", "Nine-slice")}>
       <header><h2><Grid2X2 />{uiLabel("九宫格", "Nine-slice")}</h2><span className="spacer" />
         <ToggleSwitch
           checked={!!slice}
@@ -383,12 +400,16 @@ export function EnginePanel(props: EnginePanelProps) {
               return next.slice9![side];
             })} />)}
         </div>
+        {(slice.l + slice.r >= width || slice.t + slice.b >= height) && <p role="alert" className="field-error">
+          {uiLabel("九宫格中心至少需要 1×1 像素。预览已临时缩小边距，请在导出前调整。",
+            "The nine-slice center needs at least 1×1 pixel. Preview borders were reduced. Adjust them before export.")}
+        </p>}
         {props.previewPixels ? <SlicePreviews pixels={props.previewPixels} width={width} height={height} slice={slice} />
           : <p style={quiet}>{uiLabel("当前帧无像素预览", "No pixel preview for this frame")}</p>}
       </>}
     </section>
 
-    <section className="inspector-card" aria-label={uiLabel("判定框", "Boxes")}>
+    <section className="inspector-card" aria-label={uiLabel("判定框", "Boxes")} {...frameEdit}>
       <header><h2><Box />{uiLabel("判定框", "Boxes")}</h2><span className="spacer" />
         <VisualSelect
           size="xs"
@@ -410,17 +431,21 @@ export function EnginePanel(props: EnginePanelProps) {
             rect: { x: Math.floor((width - w) / 2), y: Math.floor((height - h) / 2), w, h }, props: {},
           });
           edit(next, uiLabel("添加判定框", "Add box"));
-          onSelectAnnotation?.(next.boxes[next.boxes.length - 1].id);
+          onSelectAnnotation?.(next.boxes[next.boxes.length - 1].id, boxKind);
         }}><Plus /></IconAction>
       </header>
       <div style={stack}>
         {!boxes.length && <p style={quiet}>{uiLabel("当前帧无判定框", "No boxes on this frame")}</p>}
-        {boxes.map((box) => {
+        {boxes.map((box, index) => {
           const change = (patch: Partial<Omit<MetadataBox, "id">>) => edit(updateBox(meta, box.id, patch), uiLabel("编辑判定框", "Edit box"));
+          const locate = uiLabel("在画布编辑", "Edit on canvas") + " · " + boxKindLabel(box.kind) + " " + (index + 1) + " · " + box.name;
           return <div key={box.id} style={{ ...entry, borderColor: selectedId === box.id ? BOX_COLORS[box.kind] : "var(--rule)" }}>
             <div style={row}>
-              <button type="button" data-tip={uiLabel("在画布中选中", "Select on canvas")} className="pp-panel-btn" style={{ color: BOX_COLORS[box.kind] }}
-                onClick={() => onSelectAnnotation?.(box.id)} disabled={!onSelectAnnotation}>{boxKindLabel(box.kind)}</button>
+              <button type="button" data-tip={locate} aria-label={locate} className="pp-panel-btn" aria-current={selectedId === box.id}
+                onClick={() => props.onLocateAnnotation(box.id)}>
+                <span aria-hidden style={{ width: 7, height: 7, borderRadius: "50%", background: BOX_COLORS[box.kind] }} />
+                {boxKindLabel(box.kind)}
+              </button>
               <Field label={uiLabel("判定框名称", "Box name")} hint={false} value={box.name} commit={nameChange((name) => change({ name }))} />
               {toggleHidden(box.id, box.name)}
               <IconAction label={uiLabel("删除 " + box.name, "Delete " + box.name)} action={() => edit(removeBox(meta, box.id), uiLabel("删除判定框", "Delete box"))}><Trash2 /></IconAction>
@@ -440,29 +465,48 @@ export function EnginePanel(props: EnginePanelProps) {
             <BoxProperties box={box} change={(next) => change({ props: next })} />
           </div>;
         })}
+        {otherCount > 0 && <details style={quiet} open={showOtherBoxes} onToggle={event => setShowOtherBoxes(event.currentTarget.open)}>
+          <summary>{uiLabel("其他帧的判定框", "Boxes on other frames")} ({otherCount})</summary>
+          {showOtherBoxes && <div style={{ ...stack, marginTop: 4 }}>
+            {meta.boxes.map((box, index) => {
+              if (frameIndex >= box.fromFrame && frameIndex <= box.toFrame) return null;
+              const range = String(box.fromFrame + 1) + (box.toFrame === box.fromFrame ? "" : "–" + (box.toFrame + 1));
+              const locate = uiLabel("在画布编辑", "Edit on canvas") + " · " + boxKindLabel(box.kind) + " #" + (index + 1)
+                + " · " + box.name + " · " + uiLabel("帧 ", "Frame ") + range;
+              return <button type="button" key={box.id} className="pp-panel-btn" data-tip={locate} aria-label={locate}
+                style={{ minWidth: 0, justifyContent: "flex-start" }} onClick={() => props.onLocateAnnotation(box.id)}>
+                <span>{boxKindLabel(box.kind)}</span>
+                <span style={{ flex: 1, textAlign: "left", overflow: "hidden", textOverflow: "ellipsis" }}>{box.name}</span>
+                <span className="mono">{range}</span>
+              </button>;
+            })}
+          </div>}
+        </details>}
       </div>
     </section>
 
-    <section className="inspector-card" aria-label={uiLabel("挂点", "Sockets")}>
+    <section className="inspector-card" aria-label={uiLabel("挂点", "Sockets")} {...frameEdit}>
       <header><h2><MapPin />{uiLabel("挂点", "Sockets")}</h2><span className="spacer" />
         <IconAction label={uiLabel("添加挂点", "Add socket")} action={() => {
           const next = addSocket(meta, { name: "socket", keyframes: { [frameIndex]: { ...pivot, angle: 0 } } });
           edit(next, uiLabel("添加挂点", "Add socket"));
-          onSelectAnnotation?.(next.sockets[next.sockets.length - 1].id);
+          onSelectAnnotation?.(next.sockets[next.sockets.length - 1].id, "socket");
         }}><Plus /></IconAction>
       </header>
       <div style={stack}>
         {!meta.sockets.length && <p style={quiet}>{uiLabel("暂无挂点", "No sockets yet")}</p>}
-        {meta.sockets.map((socket) => {
+        {meta.sockets.map((socket, index) => {
           const pose = getSocketAtFrame(socket, frameIndex);
           const keyed = Object.hasOwn(socket.keyframes, frameIndex);
+          const canLocate = !!pose || Object.keys(socket.keyframes).length > 0;
+          const locate = uiLabel("在画布编辑 · 挂点 ", "Edit on canvas · Socket ") + (index + 1) + " · " + socket.name;
           const attachment = meta.socketAttachments?.find(({ socketId }) => socketId === socket.id);
           const setKey = (patch: Partial<{ x: number; y: number; angle: number }>) => edit(
             setSocketKeyframe(meta, socket.id, frameIndex, { ...(pose ?? { ...pivot, angle: 0 }), ...patch }), uiLabel("设置挂点关键帧", "Set socket keyframe"),
           );
           return <div key={socket.id} style={{ ...entry, borderColor: selectedId === socket.id ? "var(--accent)" : "var(--rule)" }}>
             <div style={row}>
-              {onSelectAnnotation && <IconAction label={uiLabel("选中 " + socket.name, "Select " + socket.name)} action={() => onSelectAnnotation(socket.id)}><MapPin /></IconAction>}
+              <IconAction label={locate} disabled={!canLocate} action={() => props.onLocateAnnotation(socket.id)}><MapPin /></IconAction>
               <Field label={uiLabel("挂点名称", "Socket name")} hint={false} value={socket.name} commit={nameChange((name) => {
                 edit(updateSocket(meta, socket.id, { name }), uiLabel("重命名挂点", "Rename socket"));
               })} />
@@ -491,9 +535,9 @@ export function EnginePanel(props: EnginePanelProps) {
       </div>
     </section>
 
-    <section className="inspector-card" aria-label={uiLabel("帧事件", "Frame events")}>
+    <section className="inspector-card" aria-label={uiLabel("帧事件", "Frame events")} {...frameEdit}>
       <header><h2><Flag />{uiLabel("帧事件", "Frame events")}</h2><span className="spacer" />
-        {frame && <IconAction label={uiLabel("添加帧事件", "Add frame event")} action={() => onFrameEventsChange(frameIndex, addFrameEvent(frame.events, { name: "event" }))}>
+        {frame && <IconAction key={frame.id} label={uiLabel("添加帧事件", "Add frame event")} action={() => onFrameEventsChange(frame.id, addFrameEvent(frame.events, { name: "event" }))}>
           <Plus />
         </IconAction>}
       </header>
@@ -501,11 +545,11 @@ export function EnginePanel(props: EnginePanelProps) {
         {!frame?.events.length && <p style={quiet}>{uiLabel("当前帧无事件", "No events on this frame")}</p>}
         {frame?.events.map((event, index) => <div key={index} style={row}>
           <Field label={uiLabel("事件名", "Event name")} value={event.name} commit={nameChange((name) =>
-            onFrameEventsChange(frameIndex, updateFrameEvent(frame.events, index, { name })))} />
+            onFrameEventsChange(frame.id, updateFrameEvent(frame.events, index, { name })))} />
           <Field label={uiLabel("参数", "Payload")} value={event.payload ?? ""} commit={(payload) =>
-            onFrameEventsChange(frameIndex, updateFrameEvent(frame.events, index, { payload: payload || undefined }))} />
+            onFrameEventsChange(frame.id, updateFrameEvent(frame.events, index, { payload: payload || undefined }))} />
           <IconAction label={uiLabel("删除事件 " + event.name, "Delete event " + event.name)} action={() =>
-            onFrameEventsChange(frameIndex, removeFrameEvent(frame.events, index))}><Trash2 /></IconAction>
+            onFrameEventsChange(frame.id, removeFrameEvent(frame.events, index))}><Trash2 /></IconAction>
         </div>)}
       </div>
     </section>
@@ -528,7 +572,8 @@ export function EnginePanel(props: EnginePanelProps) {
         <div style={row}>
           {props.onManageProfiles && <button type="button" className="secondary" onClick={props.onManageProfiles}>{uiLabel("管理预设", "Manage profiles")}</button>}
           {props.onSyncProfiles && <button type="button" className="secondary" onClick={props.onSyncProfiles}
-            disabled={props.syncing || !doc.exportProfiles.length}><RefreshCw />{props.syncing ? uiLabel("同步中", "Syncing") : uiLabel("立即同步", "Sync now")}</button>}
+            data-tip={syncProfilesLabel()} aria-label={syncProfilesLabel()}
+            disabled={props.syncing || !doc.exportProfiles.length}><RefreshCw />{props.syncing ? uiLabel("同步中", "Syncing") : uiLabel("同步全部预设", "Sync all profiles")}</button>}
         </div>
       </div>
     </section>

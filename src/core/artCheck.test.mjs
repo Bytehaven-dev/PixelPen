@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { inspectPixels, checkPreview } from "./artCheck.ts";
+import { findIsolatedPixels, isolatedPixelPreview, removeIsolatedPixels } from "./fx/cleanup.ts";
+import { rectangleSelection } from "./selection/mask.ts";
 import { image, red } from "./drawing/testSetup.mjs";
 import { parseColor } from "./palette/color.ts";
 import { firstReviewFrame, pairFrames, reviewPixels } from "./agentCompare.ts";
@@ -9,13 +11,48 @@ import { addRecentFile, changeRecentFile, defaultSettings, normalizeRecentFiles 
 test("inspection ignores hidden RGB, distinguishes alpha, and checks four neighbors without row wrap", () => {
   const pixels = image(["..r", "a..", "xrr"], { x: [12, 24, 36, 0], a: [255, 0, 0, 128] });
   const report = inspectPixels(pixels, 3, 3, ["#FF0000", "#fffFFF", "#ff0000ff"]);
-  assert.deepEqual(report.totals, { visible: 4, isolated: 2, translucent: 1, outside: 1 });
+  assert.deepEqual(report.totals, { visible: 4, suspect: 2, isolated: 1, translucent: 1, outside: 1 });
   assert.deepEqual(report.colors, [parseColor("ff0000"), parseColor("ff000080")]);
   assert.deepEqual(report.unused, [parseColor("ffffff")]);
-  assert.deepEqual([...checkPreview(report, "color", "isolated", false).matches], [2, 3]);
+  assert.deepEqual([...checkPreview(report, "color", "suspect", false).matches], [2, 3]);
+  assert.deepEqual([...checkPreview(report, "color", "isolated", false).matches], [2]);
   assert.deepEqual([...checkPreview(report, "color", "outside", true).matches], [3]);
   assert.deepEqual([...checkPreview(report, "color", "translucent", true).matches], [3]);
   assert.deepEqual([...checkPreview(report, "color", parseColor("ff0000"), true).matches], [2, 7, 8]);
+});
+
+test("diagonal suspects can be located but never selected or removed, even across a selection edge", () => {
+  const clip = rectangleSelection({ x: 0, y: 0, w: 2, h: 1 }, 2, 2);
+  for (const rows of [["r.", ".b"], [".b", "r."]]) {
+    const pixels = image(rows);
+    const report = inspectPixels(pixels, 2, 2, []);
+    assert.equal(report.totals.suspect, 2);
+    assert.equal(report.totals.isolated, 0);
+    assert.deepEqual([...checkPreview(report, "gray", "suspect", false).matches],
+      rows[0][0] === "r" ? [0, 3] : [1, 2]);
+    for (const selection of [null, clip]) {
+      assert.equal(findIsolatedPixels(pixels, 2, 2, selection).mask.length, 0);
+      assert.equal(removeIsolatedPixels(pixels, 2, 2, selection).dirty, null);
+    }
+  }
+});
+
+test("cleanup previews the active raster and selection, with shared locks and actual removed pixels", () => {
+  const pixels = image(["r.r.r"]);
+  const doc = { width: 5, height: 1, activeFrame: 0, activeLayer: 0,
+    layers: [{ id: "ink", kind: "raster", parentId: null }, { id: "line", kind: "raster", locked: true, parentId: null }],
+    frames: [{ cels: { ink: "a" } }, { cels: { line: "a" } }], celStore: new Map([["a", pixels]]) };
+  const clip = rectangleSelection({ x: 1, y: 0, w: 3, h: 1 }, 5, 1);
+  const preview = isolatedPixelPreview(doc, clip);
+  assert.equal(preview.links, 2);
+  assert.equal(preview.locked, true);
+  assert.equal(preview.count, 1);
+  assert.deepEqual(preview.hits.bounds, { x: 2, y: 0, w: 1, h: 1 });
+  assert.deepEqual(preview.pixels, image(["r.r.r"]));
+  assert.deepEqual(removeIsolatedPixels(pixels, 5, 1, clip).pixels, image(["r...r"]));
+  assert.equal(inspectPixels(pixels, 5, 1, []).totals.isolated, 3);
+  doc.layers[1].locked = false;
+  assert.equal(isolatedPixelPreview(doc, null).locked, false);
 });
 
 test("read-only silhouette and grayscale match native preview and preserve alpha", () => {

@@ -1,5 +1,6 @@
 
-import type { Layer, LayerId, PixelDocument } from "../types";
+import { isLayerEffectivelyVisible } from "../layers/tree";
+import type { LayerId, PixelDocument } from "../types";
 
 export type OnionSettings = {
   before: number;
@@ -32,14 +33,16 @@ function clamp(value: number, maximum: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.min(maximum, value)) : 0;
 }
 
-function isVisible(layer: Layer, layers: ReadonlyMap<LayerId, Layer>): boolean {
-  let current: Layer | undefined = layer;
-  for (let depth = 0; current && depth < layers.size; depth++) {
-    if (!current.visible || current.opacity === 0) return false;
-    if (current.parentId === null) return true;
-    current = layers.get(current.parentId);
-  }
-  return false;
+const coverage = new WeakMap<Uint8ClampedArray, boolean>();
+function hasInk(pixels: Uint8ClampedArray | undefined) {
+  if (!pixels) return false;
+  const cached = coverage.get(pixels);
+  if (cached !== undefined) return cached;
+  let at = 3;
+  while (at < pixels.length && !pixels[at]) at += 4;
+  const ink = at < pixels.length;
+  coverage.set(pixels, ink);
+  return ink;
 }
 
 export const ONION_PRESETS = {
@@ -59,7 +62,12 @@ function samePixels(a?: Uint8ClampedArray, b?: Uint8ClampedArray) {
   let same = pairs.get(b);
   if (same === undefined) {
     same = true;
-    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { same = false; break; }
+    for (let i = 0; i < a.length; i += 4) {
+      if (a[i + 3] !== b[i + 3] || (a[i + 3] && (a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2]))) {
+        same = false;
+        break;
+      }
+    }
     pairs.set(b, same);
   }
   return same;
@@ -72,24 +80,29 @@ export function getOnionFrames(
   settings: OnionSettings,
 ): OnionFrame[] {
   if (!Number.isInteger(currentFrame) || currentFrame < 0 || currentFrame >= doc.frames.length) return [];
-  const candidates = settings.layers === "active" ? doc.layers.slice(doc.activeLayer, doc.activeLayer + 1)
-    : settings.layers === "custom" ? doc.layers.filter(l => settings.layerIds?.includes(l.id)) : doc.layers;
-  const byId = new Map(doc.layers.map((layer) => [layer.id, layer]));
-  const layerIds = candidates.filter((layer) => layer.kind === "raster" && isVisible(layer, byId)).map((layer) => layer.id);
+  const layerIds = doc.layers.filter((layer, index) => layer.kind === "raster"
+    && (settings.layers !== "active" || index === doc.activeLayer)
+    && (settings.layers !== "custom" || settings.layerIds?.includes(layer.id))
+    && isLayerEffectivelyVisible(doc.layers, index)).map(layer => layer.id);
   if (!layerIds.length) return [];
 
   const ghosts: OnionFrame[] = [];
   const before = Math.floor(clamp(settings.before, 3));
   const after = Math.floor(clamp(settings.after, 3));
+  function visibleId(cels: PixelDocument["frames"][number]["cels"], layer: LayerId) {
+    if (!Object.hasOwn(cels, layer)) return;
+    const id = cels[layer];
+    return !doc.celStore || hasInk(doc.celStore.get(id)) ? id : undefined;
+  }
   function collect(side: OnionFrame["side"], count: number, direction: number, tint: string) {
     let previous = currentFrame, distance = 0;
     for (let i = currentFrame + direction; i >= 0 && i < doc.frames.length && distance < count; i += direction) {
       const current = doc.frames[i].cels, last = doc.frames[previous].cels;
       if (settings.skipLinked) {
-        if (!layerIds.some(id => Object.hasOwn(current, id))) continue;
+        if (!layerIds.some(id => visibleId(current, id) !== undefined)) continue;
         if (layerIds.every(id => {
-          const a = Object.hasOwn(current, id) ? current[id] : undefined;
-          const b = Object.hasOwn(last, id) ? last[id] : undefined;
+          const a = visibleId(current, id);
+          const b = visibleId(last, id);
           return a === b || (a !== undefined && b !== undefined && samePixels(doc.celStore?.get(a), doc.celStore?.get(b)));
         })) continue;
       }

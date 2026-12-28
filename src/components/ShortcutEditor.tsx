@@ -1,76 +1,34 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Keyboard, RefreshCw, SlidersHorizontal, X } from "lucide-react";
-import { SearchField } from "../ui";
+import { Keyboard, RefreshCw, RotateCcw, SlidersHorizontal } from "lucide-react";
+import { Dialog, SearchField } from "../ui";
+import { defaultBindings, displayChord, eventChord, mergeShortcuts, planShortcut, shortcutLabel } from "../shortcuts";
+import type { ShortcutId } from "../shortcuts";
 import { resolveControlBarPosition, resolveRightClickAction } from "../core/settings";
 import type { ControlBarPosition, RightClickAction, Settings, ThemeChecker, ThemeMode } from "../core/settings";
 import { resolveElementCenter } from "../core/themeTransition";
 import type { ThemeOrigin } from "../core/themeTransition";
 import { MAX_SIDE } from "../core/types";
+import { MAX_DEFAULT_FPS } from "../core/timeline/playback";
 import { ScrubNumber, SegmentedControl, ToggleSwitch } from "./ui/Controls";
 import { CheckerSwatch } from "./ui/PixelGlyphs";
 import "./panels.css";
 
-export type ShortcutEditorCommand = {
-  id: string;
-  label: string;
-  group: string;
-  /** Alternate default gestures, in display order. An override replaces these gestures. */
-  defaults: readonly string[];
-};
+type ShortcutEditorCommand = { id: ShortcutId; label: string; group: string };
+type ShortcutChange = ReturnType<typeof planShortcut>;
 
 export type ShortcutEditorProps = {
+  initialTab?: "general" | "keys";
   settings: Settings;
   commands: readonly ShortcutEditorCommand[];
+  bindings: ReadonlyMap<string, ShortcutId>;
   onSettingsChange: (settings: Settings, options?: { themeOrigin?: ThemeOrigin }) => void;
+  saveError?: string;
+  onRetrySave: () => void;
   onCheckUpdates?: () => void;
   onClose: () => void;
 };
 
-const MODIFIER_PREFIX = /^(ctrl|control|meta|cmd|command|alt|option|shift)\s*\+\s*/i;
-const MODIFIER_KEYS = new Set(["ctrl", "control", "alt", "altgraph", "shift", "meta", "os", "super", "unidentified", "dead", "process"]);
-const MODIFIERS = ["ctrl", "alt", "shift"] as const;
 const MAX_U32 = 0xffffffff;
-const KEY_NAMES = new Map([
-  ["esc", "escape"], ["return", "enter"], ["del", "delete"], ["spacebar", "space"],
-  ["up", "arrowup"], ["down", "arrowdown"], ["left", "arrowleft"], ["right", "arrowright"],
-]);
-const DISPLAY_KEYS = new Map([
-  ["ctrl", "Ctrl"], ["alt", "Alt"], ["shift", "Shift"], ["arrowleft", "←"],
-  ["arrowright", "→"], ["arrowup", "↑"], ["arrowdown", "↓"], ["escape", "Esc"],
-  ["pageup", "Page Up"], ["pagedown", "Page Down"],
-]);
-
-/** Keep the existing Windows gesture syntax, including Ctrl/Meta equivalence. */
-export function normalizeShortcut(chord: string): string | null {
-  let remaining = chord === " " ? "space" : chord.trim().toLowerCase();
-  const modifiers = new Set<string>();
-  for (let match = MODIFIER_PREFIX.exec(remaining); match; match = MODIFIER_PREFIX.exec(remaining)) {
-    const modifier = match[1];
-    modifiers.add(modifier === "shift" ? "shift" : modifier === "alt" || modifier === "option" ? "alt" : "ctrl");
-    remaining = remaining.slice(match[0].length);
-  }
-  const key = KEY_NAMES.get(remaining) ?? remaining;
-  if (!key || MODIFIER_KEYS.has(key) || key !== "+" && /\s|\+/.test(key)) return null;
-  return [...MODIFIERS.filter((modifier) => modifiers.has(modifier)), key].join("+");
-}
-
-export function shortcutFromKeyboardEvent(event: KeyboardEvent): string | null {
-  if (event.isComposing || event.getModifierState("AltGraph")) return null;
-  const key = event.key === " " ? "space" : event.key.toLowerCase();
-  if (MODIFIER_KEYS.has(key)) return null;
-  const modifiers = [event.ctrlKey || event.metaKey ? "ctrl" : "", event.altKey ? "alt" : "", event.shiftKey ? "shift" : ""];
-  return normalizeShortcut([...modifiers.filter(Boolean), key].join("+"));
-}
-
-function displayShortcut(value: string) {
-  const chord = normalizeShortcut(value);
-  if (!chord) return value;
-  if (chord === "+") return "+";
-  const plusKey = chord.endsWith("++");
-  const pieces = (plusKey ? chord.slice(0, -2) : chord).split("+");
-  if (plusKey) pieces.push("+");
-  return pieces.map((part) => DISPLAY_KEYS.get(part) ?? part.charAt(0).toUpperCase() + part.slice(1)).join("+");
-}
 
 function IntegerSetting({ label, unit, value, min, max, onChange }: {
   label: string; unit?: string; value: number; min: number; max: number; onChange: (value: number) => void;
@@ -80,43 +38,50 @@ function IntegerSetting({ label, unit, value, min, max, onChange }: {
   </label>;
 }
 
-export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUpdates, onClose }: ShortcutEditorProps) {
+export function ShortcutEditor({ initialTab = "general", settings, commands, bindings, onSettingsChange,
+  saveError, onRetrySave, onCheckUpdates, onClose }: ShortcutEditorProps) {
   const english = settings.locale === "en-US";
   const id = useId();
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [tab, setTab] = useState<"general" | "keys">("general");
-  const [recording, setRecording] = useState<string | null>(null);
+  const [tab, setTab] = useState(initialTab);
+  const shortcutSearch = useRef<HTMLInputElement>(null);
+  const [recording, setRecording] = useState<ShortcutId | null>(null);
+  const [pending, setPending] = useState<ShortcutChange | null>(null);
   const [shortcutQuery, setShortcutQuery] = useState("");
+  const [intervalError, setIntervalError] = useState(false);
+  const focusAfterChange = useRef<ShortcutId | null>(null);
+  const list = useRef<HTMLDivElement>(null);
   const title = english ? "Preferences" : "偏好设置";
-  const closeLabel = english ? "Close preferences" : "关闭偏好设置";
   const canvas = settings.defaultCanvas;
+  const nameOf = (key: ShortcutId) => commands.find(command => command.id === key)!.label;
 
-  const { groups, gestures, byGesture } = useMemo(() => {
-    const groups = new Map<string, ShortcutEditorCommand[]>();
-    const gestures = new Map<string, readonly string[]>();
-    const byGesture = new Map<string, ShortcutEditorCommand[]>();
-    for (const command of commands) {
-      const group = groups.get(command.group);
-      if (group) group.push(command);
-      else groups.set(command.group, [command]);
-      const custom = Object.hasOwn(settings.customKeymap, command.id) ? settings.customKeymap[command.id] : undefined;
-      const keys = custom === undefined ? command.defaults : custom ? [custom] : [];
-      gestures.set(command.id, keys);
-      for (const key of new Set(keys.map(normalizeShortcut))) {
-        if (!key) continue;
-        const bound = byGesture.get(key);
-        if (bound) bound.push(command);
-        else byGesture.set(key, [command]);
-      }
-    }
-    return { groups, gestures, byGesture };
-  }, [commands, settings.customKeymap]);
-
+  useLayoutEffect(() => { shortcutSearch.current?.focus(); }, []);
   useLayoutEffect(() => {
-    const element = dialog.current!;
-    element.showModal();
-    return () => element.close();
-  }, []);
+    const key = focusAfterChange.current;
+    if (!key) return;
+    focusAfterChange.current = null;
+    list.current?.querySelector<HTMLButtonElement>(`[data-binding="${key}"]`)?.focus();
+  }, [settings.customKeymap]);
+
+  function applyShortcut(change: ShortcutChange) {
+    const { id: key, next } = change;
+    setPending(null);
+    focusAfterChange.current = key;
+    const command = commands.find(item => item.id === key)!;
+    const keys = shortcutLabel(mergeShortcuts(next), key);
+    if (!matches(command, keys)) setShortcutQuery(command.label);
+    onSettingsChange({ ...settings, customKeymap: next });
+  }
+
+  function requestShortcut(key: ShortcutId, chord: string | null) {
+    setRecording(null);
+    const change = planShortcut(settings.customKeymap, key, chord);
+    if (change.conflicts.length) setPending(change);
+    else applyShortcut(change);
+  }
+
+  function matches(command: ShortcutEditorCommand, keys: string) {
+    return `${command.label} ${command.group} ${keys}`.toLowerCase().includes(shortcutQuery.trim().toLowerCase());
+  }
 
   function updateCanvas(key: keyof Settings["defaultCanvas"], value: number) {
     onSettingsChange({ ...settings, defaultCanvas: { ...canvas, [key]: value } });
@@ -151,33 +116,19 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
     { value: "picker", label: english ? "Quick eyedropper" : "临时吸管" },
   ];
   const filteredGroups = useMemo(() => {
-    const q = shortcutQuery.trim().toLowerCase();
-    if (!q) return [...groups];
-    const out: Array<[string, ShortcutEditorCommand[]]> = [];
-    for (const [group, members] of groups) {
-      const matched = members.filter((command) => {
-        const keys = (gestures.get(command.id) ?? []).map(displayShortcut).join(" ");
-        return `${command.label} ${group} ${keys}`.toLowerCase().includes(q);
-      });
-      if (matched.length) out.push([group, matched]);
+    const groups = new Map<string, (ShortcutEditorCommand & { keys: string })[]>();
+    for (const command of commands) {
+      const keys = shortcutLabel(bindings, command.id);
+      if (!matches(command, keys)) continue;
+      const group = groups.get(command.group) ?? [];
+      group.push({ ...command, keys });
+      groups.set(command.group, group);
     }
-    return out;
-  }, [groups, gestures, shortcutQuery]);
+    return [...groups];
+  }, [commands, bindings, shortcutQuery]);
 
-  return <dialog ref={dialog} className="dialog pp-dialog pp-preferences" aria-labelledby={id + "-title"}
-    onCancel={(event) => {
-      event.preventDefault();
-      if (recording) setRecording(null);
-      else onClose();
-    }}>
-    <div className="pp-panel-head">
-      <h2 id={id + "-title"}>
-        <SlidersHorizontal size={16} aria-hidden="true" />{title}
-      </h2>
-      <button type="button" className="pp-icon" aria-label={closeLabel} data-tip={closeLabel} onClick={onClose}>
-        <X aria-hidden="true" />
-      </button>
-    </div>
+  return <>
+    <Dialog title={title} icon={SlidersHorizontal} close={onClose} className="pp-dialog pp-preferences">
     <div className="pp-preferences-tabs">
       <SegmentedControl fullWidth size="md" ariaLabel={title} value={tab}
         options={[
@@ -270,9 +221,16 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
           label={english ? "Quick start · skip the launch animation" : "快速启动 · 跳过启动动画"}
           onChange={(fastStartup) => onSettingsChange({ ...settings, fastStartup })} />
         <div className="pp-recovery-setting" style={{ marginBlock: 0 }}>
-          <IntegerSetting label={english ? "Recovery interval" : "自动恢复间隔"} unit={english ? "s" : "秒"}
-            value={settings.recoveryIntervalSec} min={0} max={MAX_U32} onChange={(value) => onSettingsChange({ ...settings, recoveryIntervalSec: value })} />
-          <span>{english ? "0 disables scheduled snapshots" : "设为 0 关闭定时恢复快照"}</span>
+          <label className="pp-field">{english ? "Recovery interval" : "自动恢复间隔"}
+            <ScrubNumber ariaLabel={english ? "Recovery interval" : "自动恢复间隔"} unit={english ? "s" : "秒"}
+              value={settings.recoveryIntervalSec} min={0} max={MAX_U32}
+              validation={{ invalid: intervalError, description: id + "-interval", onInvalidChange: setIntervalError, explicitMin: true }}
+              onChange={(value) => onSettingsChange({ ...settings, recoveryIntervalSec: value })} />
+          </label>
+          <span id={id + "-interval"} role={intervalError ? "alert" : undefined}>
+            {intervalError ? (english ? "Enter whole seconds (0–4294967295). Previous value kept." : "请输入 0 至 4294967295 的整数秒，已保留原值。")
+              : (english ? "0 disables scheduled snapshots" : "设为 0 关闭定时恢复快照")}
+          </span>
         </div>
         <fieldset className="pp-fieldset">
           <legend>{english ? "Default canvas" : "默认新建画布"}</legend>
@@ -281,7 +239,7 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
               onChange={(value) => updateCanvas("width", value)} />
             <IntegerSetting label={english ? "Height" : "高度"} unit="px" value={canvas.height} min={1} max={MAX_SIDE}
               onChange={(value) => updateCanvas("height", value)} />
-            <IntegerSetting label={english ? "FPS" : "帧率"} unit="fps" value={canvas.fps} min={1} max={MAX_U32}
+            <IntegerSetting label={english ? `FPS (1–${MAX_DEFAULT_FPS})` : `帧率（1–${MAX_DEFAULT_FPS}）`} unit="fps" value={canvas.fps} min={1} max={MAX_DEFAULT_FPS}
               onChange={(value) => updateCanvas("fps", value)} />
           </div>
         </fieldset>
@@ -301,48 +259,36 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
       </div>
     </div>}
     {tab === "keys" && <div id={id + "-keys"} role="tabpanel" className="inspector-pane pp-preferences-pane">
-      <SearchField value={shortcutQuery} onChange={setShortcutQuery}
+      <SearchField inputRef={shortcutSearch} value={shortcutQuery} onChange={setShortcutQuery}
         placeholder={english ? "Filter commands or keys…" : "搜索命令或快捷键…"}
         ariaLabel={english ? "Filter shortcuts" : "搜索快捷键"} />
-      <div className="pp-shortcut-list">
-        {filteredGroups.map(([group, members], groupIndex) => <fieldset key={group} className="pp-fieldset">
+      <div className="pp-shortcut-list" ref={list}>
+        {!filteredGroups.length && <p className="pp-muted" role="status">{english ? "No matching shortcuts" : "没有匹配的快捷键"}</p>}
+        {filteredGroups.map(([group, members]) => <fieldset key={group} className="pp-fieldset">
           <legend>{group}</legend>
-          {members.map((command, index) => {
-            const bindings = gestures.get(command.id) ?? [];
-            const conflicts = new Set<string>();
-            for (const binding of bindings) {
-              const normalized = normalizeShortcut(binding);
-              const commands = normalized ? byGesture.get(normalized) ?? [] : [];
-              commands.forEach((other) => { if (other.id !== command.id) conflicts.add(other.label); });
-            }
-            const conflictId = id + "-conflict-" + groupIndex + "-" + index;
+          {members.map(command => {
             const active = recording === command.id;
-            return <div key={command.id} className="pp-shortcut-row" data-conflict={conflicts.size > 0}>
+            const reset = (english ? "Reset shortcut for " : "还原快捷键 · ") + command.label;
+            return <div key={command.id} className="pp-shortcut-row">
               <span>{command.label}</span>
-              <button type="button" className="pp-button pp-binding" aria-pressed={active}
+              {(Object.hasOwn(settings.customKeymap, command.id) || command.keys !== shortcutLabel(defaultBindings, command.id)) &&
+                <button type="button" className="pp-icon" aria-label={reset} data-tip={reset}
+                  onClick={() => requestShortcut(command.id, null)}><RotateCcw size={13} aria-hidden /></button>}
+              <button type="button" className="pp-button pp-binding" aria-pressed={active} data-binding={command.id}
                 aria-label={(english ? "Record shortcut for " : "录制快捷键 · ") + command.label}
-                aria-describedby={conflicts.size ? conflictId : undefined}
                 onClick={() => setRecording(active ? null : command.id)}
                 onBlur={() => setRecording((current) => current === command.id ? null : current)}
                 onKeyDown={(event) => {
                   if (!active || event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) return;
                   event.stopPropagation();
                   event.preventDefault();
-                  if (event.key === "Escape" && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
-                    setRecording(null);
-                    return;
-                  }
                   if (event.repeat) return;
-                  const shortcut = shortcutFromKeyboardEvent(event.nativeEvent);
-                  if (!shortcut) return;
-                  setRecording(null);
-                  onSettingsChange({ ...settings, customKeymap: { ...settings.customKeymap, [command.id]: shortcut } });
+                  const chord = eventChord(event.nativeEvent);
+                  if (chord === "escape") setRecording(null);
+                  else if (chord) requestShortcut(command.id, chord);
                 }}>
-                {active ? (english ? "Press keys…" : "请按键…") : bindings.length ? bindings.map(displayShortcut).join(" / ") : "—"}
+                {active ? (english ? "Press keys…" : "请按键…") : command.keys || "—"}
               </button>
-              {conflicts.size > 0 && <span id={conflictId} className="pp-shortcut-conflict">
-                {english ? "Conflicts with " : "键位冲突 · "}{[...conflicts].join(english ? ", " : "、")}
-              </span>}
             </div>;
           })}
         </fieldset>)}
@@ -354,7 +300,25 @@ export function ShortcutEditor({ settings, commands, onSettingsChange, onCheckUp
         </button>
       </div>
     </div>}
-  </dialog>;
+    {saveError && <div className="pp-settings-error">
+      <span role="alert">{english ? "Could not save preferences. Changes apply to this session only." : "偏好设置未保存，更改仅本次生效。"} {saveError}</span>
+      <button type="button" className="pp-button" onClick={onRetrySave}>{english ? "Retry" : "重试"}</button>
+    </div>}
+    </Dialog>
+    {pending && <Dialog title={english ? "Reassign shortcut?" : "替换快捷键？"} icon={Keyboard} close={() => setPending(null)}>
+      <div className="confirm-message" role="alert">
+        {pending.conflicts.map(({ key, owner }) => <p key={key}>
+          {english
+            ? `Move ${displayChord(key)} from “${nameOf(owner)}” to “${nameOf(pending.id)}”?`
+            : `将 ${displayChord(key)} 从「${nameOf(owner)}」改为「${nameOf(pending.id)}」？`}
+        </p>)}
+      </div>
+      <div className="dialog-footer">
+        <button type="button" className="secondary" data-initial-focus onClick={() => setPending(null)}>{english ? "Cancel" : "取消"}</button>
+        <button type="button" className="primary" onClick={() => applyShortcut(pending)}>{english ? "Reassign" : "确认替换"}</button>
+      </div>
+    </Dialog>}
+  </>;
 }
 
 export default ShortcutEditor;

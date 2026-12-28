@@ -1,7 +1,9 @@
+import { validSide } from "../canvasSize";
+import { getLocale } from "../i18n";
+import { MAX_SIDE } from "../types";
 import type { Color, Pixels } from "../types";
 import { pixelFonts } from "./pixelFonts";
 import type { PixelFontId } from "./pixelFonts";
-import { checkSize } from "./pixels";
 
 export type PixelTextOptions = {
   font?: PixelFontId;
@@ -17,10 +19,19 @@ export type PixelTextOptions = {
 
 const white: Color = [255, 255, 255, 255];
 
+export type PixelTextRaster = { pixels: Pixels; w: number; h: number; fill: Uint8Array };
+
+/** Validate the final scaled raster, including effects, before allocating any image buffers. */
+export function assertPixelTextSize(w: number, h: number): void {
+  if (!validSide(w) || !validSide(h)) throw new RangeError(getLocale() === "en-US"
+    ? `Text is ${w} × ${h} px. Reduce the text, scale or spacing to fit ${MAX_SIDE} px per side.`
+    : `文字尺寸为 ${w} × ${h} 像素，请减少文字、倍率或字距，每边最多 ${MAX_SIDE} 像素。`);
+}
+
 /** Rasterize monochrome bitmaps with a one-pixel outline and a hard (+1, +1) shadow. */
 export function rasterizePixelText(
   text: string, options: PixelTextOptions = {},
-): { pixels: Pixels; w: number; h: number } {
+): PixelTextRaster {
   const { font = "mini5x7", color = white, scale = 1, letterSpacing = scale,
     lineSpacing = scale, align = "left", outline, shadow } = options;
   const bitmap = pixelFonts[font];
@@ -28,7 +39,7 @@ export function rasterizePixelText(
     ![letterSpacing, lineSpacing].every((spacing) => Number.isSafeInteger(spacing) && spacing >= 0)) {
     throw new RangeError("Pixel text requires a built-in font, a scale of 1–4 and integer spacing.");
   }
-  if (!text.length) return { pixels: new Uint8ClampedArray(4), w: 1, h: 1 };
+  if (!text.length) return { pixels: new Uint8ClampedArray(4), w: 1, h: 1, fill: new Uint8Array(1) };
 
   const lines = text.replace(/\r\n?/g, "\n").replace(/\t/g, "    ").split("\n").map((line) => Array.from(line));
   const cellW = bitmap.w * scale;
@@ -39,7 +50,7 @@ export function rasterizePixelText(
   const drop = shadow?.[3] ? 1 : 0;
   const w = bodyW + border * 2 + drop;
   const h = lines.length * cellH + (lines.length - 1) * lineSpacing + border * 2 + drop;
-  checkSize(w, h);
+  assertPixelTextSize(w, h);
   const fill = new Uint8Array(w * h);
 
   for (let line = 0; line < lines.length; line++) {
@@ -59,6 +70,13 @@ export function rasterizePixelText(
     }
   }
 
+  return renderPixelTextMask(fill, w, h, { color, outline, shadow });
+}
+
+/** Both fonts supply a padded glyph mask. The shadow follows the outlined silhouette. */
+export function renderPixelTextMask(fill: Uint8Array, w: number, h: number, options: PixelTextOptions) {
+  const { color = white, outline, shadow } = options;
+  const border = outline?.[3], drop = shadow?.[3];
   const silhouette = border ? new Uint8Array(fill.length) : fill;
   if (border) {
     for (let i = 0; i < fill.length; i++) {
@@ -73,5 +91,5 @@ export function rasterizePixelText(
     else if (border && silhouette[i]) pixels.set(outline!, i * 4);
     else if (drop && i % w && i > w && silhouette[i - w - 1]) pixels.set(shadow!, i * 4);
   }
-  return { pixels, w, h };
+  return { pixels, w, h, fill };
 }

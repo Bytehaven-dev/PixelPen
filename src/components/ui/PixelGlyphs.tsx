@@ -4,75 +4,108 @@ import { computeAspectPreview } from "../../core/uiControlMath";
 import type { TemplateKind } from "../../ui";
 import { label } from "../../ui";
 
-/** Hand-crafted crisp pixel-art icons for project templates. */
+// Shared ramps for stone and paper, warm accents, turf and the nine-slice panel.
+const TEMPLATE_COLORS: Record<string, string> = {
+  "#": "#1e1c36", n: "#3f3965", s: "#5b6191", b: "#8a99c8", i: "#a1caf1", w: "#f7ffff",
+  D: "#63374b", d: "#9e5443", o: "#d87844", O: "#ffa044", y: "#ffce55", h: "#fff496",
+  r: "#e74c60", R: "#ff9581",
+  G: "#1c6059", g: "#29955b", L: "#63d65d", l: "#b5ef64",
+  v: "#5b389c", V: "#895be1", p: "#b585ff", P: "#e6c4ff",
+  T: "#20758a", t: "#23c7d3", H: "#88faff",
+};
+
+// Each character is one pixel. Skip transparent dots and batch horizontal runs into one SVG path per color.
+function templatePixels(rows: string[]) {
+  const paths = new Map<string, string>();
+  rows.forEach((row, y) => {
+    for (const run of row.matchAll(/([^.])\1*/g)) {
+      const fill = TEMPLATE_COLORS[run[1]];
+      const segment = `M${run.index} ${y}h${run[0].length}v1H${run.index}z`;
+      paths.set(fill, (paths.get(fill) ?? "") + segment);
+    }
+  });
+  return Array.from(paths, ([fill, d]) => <path key={fill} fill={fill} d={d} />);
+}
+
+const TEMPLATE_ART = {
+  sprite: templatePixels([
+    "................",
+    "............##..",
+    ".###########RR#.",
+    "#wwiiwwiiw#wRrr#",
+    "#wwiiwwii#siRrn#",
+    "#iiwwiiw#hwibn#.",
+    "#iiwwii#hyyOs#..",
+    "#wwiiw#hyyOo#...",
+    "#wwii#hyyOo##...",
+    "#iiw#hyyOo#s#...",
+    "#iiw#whhd#ib#...",
+    "#wwi#nho#iwb#...",
+    "#wwi###iiwwb#...",
+    "#ibbbbbbbbbs#...",
+    ".###########....",
+    "................",
+  ]),
+  autotile: templatePixels([
+    "............#...",
+    ".######....#h#..",
+    "#hllllL#..#hyh#.",
+    "#llLLgL#.#hywyh#",
+    "#LgLggg#..#hyh#.",
+    "#gGgGdo#...#O#..",
+    "#ooGdoO#....#...",
+    "#ddooDd########.",
+    "#hlllLlGllhlllL#",
+    "#lLLgLLGllLLLgL#",
+    "#ggLgggGgLLggGg#",
+    "#oGgdodDdGgGdoo#",
+    "#oddoOdDooDooOd#",
+    "#doDDddDddodDdD#",
+    ".##############.",
+    "................",
+  ]),
+  dungeon: templatePixels([
+    "......####......",
+    "....##wiib##....",
+    "...#inibbsnb#...",
+    "..#ibn#ss#ibs#..",
+    ".#ibn######nbs#.",
+    ".#bs#ssnnss#ns#.",
+    ".#nn#sn##ns#nn#.",
+    ".#rbnn####nnbr#.",
+    "#rOin######nbOr#",
+    "#OhO##nssn##OhO#",
+    "#hyD##bbbb##Dyh#",
+    ".#ds#nssssn#sd#.",
+    ".#ib#bbbbbb#bs#.",
+    "#ibnnsnssnsnnbs#",
+    "#bsnbbibbbibnss#",
+    ".##############.",
+  ]),
+  ui: templatePixels([
+    "................",
+    "..############..",
+    ".#wHHnPPPPnwHH#.",
+    ".#HttnppppnHtt#.",
+    ".#ttTnVVVVnttT#.",
+    ".#nnnnnnnnnnnn#.",
+    ".#PpVnVpppnpVv#.",
+    ".#PpVnppppnpVv#.",
+    ".#PpVnpppVnpVv#.",
+    ".#PpVnppVVnpVv#.",
+    ".#nnnnnnnnnnnn#.",
+    ".#wHHnppppnwHH#.",
+    ".#HttnVVVVnHtt#.",
+    ".#ttTnvvvvnttT#.",
+    "..############..",
+    "................",
+  ]),
+};
+
 export function TemplateGlyph({ kind }: { kind: TemplateKind }) {
-  if (kind === "sprite") {
-    return (
-      <svg className="pp-glyph pp-glyph-template" viewBox="0 0 16 16" shapeRendering="crispEdges" aria-hidden="true">
-        <rect x="6" y="2" width="4" height="1" fill="#30d158" />
-        <rect x="5" y="3" width="6" height="3" fill="#30d158" />
-        <rect x="6" y="4" width="1" height="1" fill="#18241d" />
-        <rect x="9" y="4" width="1" height="1" fill="#18241d" />
-        <rect x="5" y="6" width="6" height="4" fill="#82b8d9" />
-        <rect x="3" y="7" width="2" height="2" fill="#e5ae75" />
-        <rect x="11" y="7" width="2" height="2" fill="#e5ae75" />
-        <rect x="6" y="10" width="2" height="3" fill="#5e7c94" />
-        <rect x="8" y="10" width="2" height="3" fill="#4d687f" />
-        <rect x="5" y="13" width="3" height="1" fill="#d7e4ec" />
-        <rect x="8" y="13" width="3" height="1" fill="#b7c8d4" />
-      </svg>
-    );
-  }
-  if (kind === "autotile") {
-    return (
-      <svg className="pp-glyph pp-glyph-template" viewBox="0 0 16 16" shapeRendering="crispEdges" aria-hidden="true">
-        <rect x="2" y="2" width="12" height="12" fill="#2c3a47" />
-        <rect x="2" y="2" width="12" height="3" fill="#9bd87a" />
-        <rect x="3" y="5" width="2" height="1" fill="#7ab862" />
-        <rect x="8" y="5" width="3" height="1" fill="#7ab862" />
-        <rect x="2" y="6" width="12" height="8" fill="#5f4e43" />
-        <rect x="4" y="8" width="2" height="2" fill="#7a6558" />
-        <rect x="10" y="9" width="2" height="2" fill="#4a3c34" />
-        <rect x="6" y="2" width="1" height="12" fill="rgba(16,22,28,0.45)" />
-        <rect x="10" y="2" width="1" height="12" fill="rgba(16,22,28,0.45)" />
-        <rect x="2" y="6" width="12" height="1" fill="rgba(16,22,28,0.45)" />
-        <rect x="2" y="10" width="12" height="1" fill="rgba(16,22,28,0.45)" />
-      </svg>
-    );
-  }
-  if (kind === "dungeon") {
-    return (
-      <svg className="pp-glyph pp-glyph-template" viewBox="0 0 16 16" shapeRendering="crispEdges" aria-hidden="true">
-        <rect x="1" y="1" width="14" height="14" fill="#283340" />
-        <rect x="1" y="1" width="14" height="3" fill="#4f6072" />
-        <rect x="1" y="1" width="3" height="14" fill="#465668" />
-        <rect x="12" y="1" width="3" height="14" fill="#465668" />
-        <rect x="1" y="12" width="14" height="3" fill="#3b4958" />
-        <rect x="6" y="1" width="4" height="3" fill="#e5ae75" />
-        <rect x="7" y="2" width="2" height="2" fill="#4a3525" />
-        <rect x="5" y="6" width="2" height="2" fill="#3a4a59" />
-        <rect x="9" y="6" width="2" height="2" fill="#3a4a59" />
-        <rect x="7" y="8" width="2" height="2" fill="#30d158" />
-        <rect x="5" y="10" width="2" height="1" fill="#3a4a59" />
-        <rect x="9" y="10" width="2" height="1" fill="#3a4a59" />
-      </svg>
-    );
-  }
   return (
     <svg className="pp-glyph pp-glyph-template" viewBox="0 0 16 16" shapeRendering="crispEdges" aria-hidden="true">
-      <rect x="2" y="2" width="12" height="12" fill="#232327" />
-      <rect x="2" y="2" width="3" height="3" fill="#30d158" />
-      <rect x="11" y="2" width="3" height="3" fill="#30d158" />
-      <rect x="2" y="11" width="3" height="3" fill="#30d158" />
-      <rect x="11" y="11" width="3" height="3" fill="#30d158" />
-      <rect x="5" y="2" width="6" height="2" fill="#8e8e93" />
-      <rect x="5" y="12" width="6" height="2" fill="#8e8e93" />
-      <rect x="2" y="5" width="2" height="6" fill="#8e8e93" />
-      <rect x="12" y="5" width="2" height="6" fill="#8e8e93" />
-      <rect x="5" y="5" width="6" height="1" fill="rgba(48,209,88,0.45)" />
-      <rect x="5" y="10" width="6" height="1" fill="rgba(48,209,88,0.45)" />
-      <rect x="5" y="5" width="1" height="6" fill="rgba(48,209,88,0.45)" />
-      <rect x="10" y="5" width="1" height="6" fill="rgba(48,209,88,0.45)" />
+      {TEMPLATE_ART[kind]}
     </svg>
   );
 }

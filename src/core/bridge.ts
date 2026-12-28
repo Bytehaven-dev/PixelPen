@@ -1,43 +1,34 @@
 import type { DrawingInfo, DrawingOutcome, StreamSave, StreamStep } from "./agentDrawing";
+import { packAgentSnapshot, readAgentDelta } from "./agentDelta";
+import { reuseMacroResult } from "./macroResult";
+import { parseProjectJson } from "./projectJson";
+import { MAX_MANIFEST_BYTES, projectBufferLayout, projectWireManifest } from "./projectBudget";
+import type { Size, TilemapBuffer, WireManifest } from "./projectBudget";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  getMaterialMaps, materialMapsFromNormalMap, withMaterialMaps, MATERIAL_CHANNELS, MAX_CUSTOM_BRUSHES,
-  MAX_FRAMES, MAX_LAYERS, MAX_SIDE, MAX_TILEMAP_SIDE, MAX_UNIQUE_CEL_PIXELS,
-  PROJECT_EXTENSION, PROJECT_FORMAT, PROJECT_VERSION,
+  materialMapsFromNormalMap, withMaterialMaps, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION,
   TILE_FLIP_H, TILE_FLIP_V, TILE_INDEX_MASK, TILE_ROT_90,
 } from "./types";
 import type {
-  CelId, DocId, ExportTarget, LayerId, MaterialMapsData, OutlineMode, PixelDocument, ProjectManifest,
+  CelId, DocId, ExportProfile, ExportTarget, MaterialMapsData, OutlineMode, PixelDocument,
   TilemapStore, TilePixelStore, DecodedPixelDocument,
 } from "./types";
 import type { Settings } from "./settings";
 
 const PACKET_MAGIC = [0x50, 0x58, 0x50, 0x31]; // PXP1
 const PACKET_PREFIX = 8;
-const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 const NATIVE_LITTLE_ENDIAN = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-type WireManifest = Omit<ProjectManifest, "normalMap">;
 type PacketHeader = { manifest: WireManifest; destination?: string; macroDef?: MacroDef; diskVersion?: string };
 export const FILE_CHANGED = "PIXELPEN_FILE_CHANGED";
 export const FILE_MISSING = "PIXELPEN_FILE_MISSING";
-type Size = { w: number; h: number };
-type TilemapBuffer = { size: Size; tileIndices: Set<Set<number>> };
 type BufferEntry = [id: CelId, size: Size];
 const bufferBytes = ({ w, h }: Size) => w * h * 4;
-const validSide = (size: number) => Number.isInteger(size) && size >= 1 && size <= MAX_SIDE;
 
 function pixelOffset(headerLength: number): number {
   return Math.ceil((PACKET_PREFIX + headerLength) / 4) * 4;
-}
-
-function addBuffer(buffers: Map<CelId, Size>, id: CelId, size: Size) {
-  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new Error("IPC 工程的 Cel ID 无效。");
-  const previous = buffers.get(id);
-  if (previous && (previous.w !== size.w || previous.h !== size.h)) throw new Error("IPC 共享 Cel 的尺寸不一致。");
-  buffers.set(id, size);
 }
 
 function sortedBuffers(buffers: Map<CelId, Size>): BufferEntry[] {
@@ -45,89 +36,11 @@ function sortedBuffers(buffers: Map<CelId, Size>): BufferEntry[] {
 }
 
 function packetLayout(manifest: WireManifest, maps: MaterialMapsData) {
-  const { width, height, layers, frames } = manifest;
-  if (manifest.format !== PROJECT_FORMAT || manifest.version !== PROJECT_VERSION
-    || !Number.isSafeInteger(width) || !Number.isSafeInteger(height)
-    || width < 1 || height < 1
-    || !Array.isArray(layers) || layers.length < 1 || layers.length > MAX_LAYERS
-    || !Array.isArray(frames) || frames.length < 1 || frames.length > MAX_FRAMES) {
-    throw new Error("IPC 工程版本或尺寸无效。");
-  }
-  const materialRefs = MATERIAL_CHANNELS.flatMap((channel) => Object.entries(maps.cels[channel]));
-  const tileLayers = new Set(layers.filter((layer) => layer.kind === "tilemap").map((layer) => layer.id));
-  const rasterLayers = new Set(layers.filter((layer) => layer.kind === "raster").map((layer) => layer.id));
-  const needsCanvasRgba = !tileLayers.size || rasterLayers.size || materialRefs.length
-    || maps.normalEnabled || maps.emissionEnabled || maps.specularEnabled;
-  if (needsCanvasRgba && (!validSide(width) || !validSide(height))) throw new Error("画布宽高须在 1 到 1024 像素之间。");
-
-  const celSizes = new Map<CelId, Size>();
-  const tilemapSizes = new Map<CelId, Size>();
-  const tilePixelSizes = new Map<CelId, Size>();
-  const tilemapBuffers = new Map<CelId, TilemapBuffer>();
-  const tilesets = new Map<string, { size: Size; indices: Set<number> }>();
-  for (const { id, tileW, tileH, tiles } of manifest.tilesets ?? []) {
-    if (!id || tilesets.has(id) || !validSide(tileW) || !validSide(tileH)) throw new Error("IPC 瓦片集 ID 或瓦片尺寸无效。");
-    const size = { w: tileW, h: tileH };
-    const indices = new Set<number>();
-    for (const tile of tiles) {
-      if (!Number.isInteger(tile.index) || tile.index < 1 || tile.index > 65535 || indices.has(tile.index)) {
-        throw new Error("IPC 瓦片索引无效。");
-      }
-      indices.add(tile.index);
-      addBuffer(tilePixelSizes, tile.celId, size);
-    }
-    tilesets.set(id, { size, indices });
-  }
-
-  const tileGrids = new Map<LayerId, { size: Size; indices: Set<number> }>();
-  for (const layer of layers) {
-    if (layer.kind !== "tilemap") continue;
-    const tileset = layer.tilesetId === undefined ? undefined : tilesets.get(layer.tilesetId);
-    if (!tileset) throw new Error("IPC 瓦片地图图层必须关联现有瓦片集。");
-    const size = { w: Math.ceil(width / tileset.size.w), h: Math.ceil(height / tileset.size.h) };
-    if (size.w > MAX_TILEMAP_SIDE || size.h > MAX_TILEMAP_SIDE) throw new Error("瓦片地图网格宽高最多为 256 格。");
-    tileGrids.set(layer.id, { size, indices: tileset.indices });
-  }
-
-  const canvas = { w: width, h: height };
-  for (const frame of frames) {
-    if (frame.marker !== undefined && (typeof frame.marker !== "string" || frame.marker.length > 160)) {
-      throw new Error("帧标记备注最多为 160 个字符。");
-    }
-    for (const [layer, id] of Object.entries(frame.cels)) {
-      const grid = tileGrids.get(layer);
-      if (grid) {
-        addBuffer(tilemapSizes, id, grid.size);
-        let buffer = tilemapBuffers.get(id);
-        if (!buffer) {
-          buffer = { size: grid.size, tileIndices: new Set() };
-          tilemapBuffers.set(id, buffer);
-        }
-        buffer.tileIndices.add(grid.indices);
-      } else if (rasterLayers.has(layer)) {
-        addBuffer(celSizes, id, canvas);
-      } else {
-        throw new Error("IPC Cel 必须关联现有的光栅图层或瓦片地图图层。");
-      }
-    }
-  }
-  const frameIds = new Set(frames.map((frame) => frame.id));
-  for (const [frameId, id] of materialRefs) {
-    if (!frameIds.has(frameId)) throw new Error("IPC 材质 Cel 关联了不存在的帧。");
-    addBuffer(celSizes, id, canvas);
-  }
-  const brushes = manifest.customBrushes ?? [];
-  if (brushes.length > MAX_CUSTOM_BRUSHES) throw new Error("工程最多包含 16 个自定义笔刷。");
-  for (const { w, h, celId } of brushes) {
-    if (!validSide(w) || !validSide(h)) throw new Error("IPC 自定义笔刷尺寸无效。");
-    addBuffer(celSizes, celId, { w, h });
-  }
-
+  const { celSizes, tilemapSizes, tilePixelSizes, tilemapBuffers, pixels } = projectBufferLayout(manifest, maps);
   const cels = sortedBuffers(celSizes);
   const tilemaps = sortedBuffers(tilemapSizes);
   const tiles = sortedBuffers(tilePixelSizes);
-  const byteLength = [cels, tilemaps, tiles].reduce((total, entries) =>
-    entries.reduce((sum, [, size]) => sum + bufferBytes(size), total), 0);
+  const byteLength = pixels * 4;
   if (byteLength > MAX_UNIQUE_CEL_PIXELS * 4) throw new Error("IPC 工程去重后的总像素数超出上限。");
   return { cels, tilemaps, tiles, byteLength, tilemapBuffers };
 }
@@ -146,10 +59,9 @@ function validateTilemap(id: CelId, cells: Uint32Array, { size, tileIndices }: T
 
 /** PXP1 writes referenced RGBA Cels, LE u32 tilemaps, then tile RGBA, each in ASCII ID order. */
 export function encodeProjectPacket(doc: PixelDocument, destination?: string, macroDef?: MacroDef, diskVersion?: string): ArrayBuffer {
-  const { celStore, tilemapStore, tilePixelStore, normalMap: _normalView, ...fields } = doc;
-  const materialMaps = getMaterialMaps(doc);
-  const manifest = { ...fields, materialMaps };
-  const layout = packetLayout(manifest, materialMaps);
+  const { celStore, tilemapStore, tilePixelStore } = doc;
+  const manifest = projectWireManifest(doc);
+  const layout = packetLayout(manifest, manifest.materialMaps);
   const header = encoder.encode(JSON.stringify({ manifest, destination, macroDef, diskVersion } satisfies PacketHeader));
   if (header.length > MAX_MANIFEST_BYTES) throw new Error("IPC 工程描述过大。");
 
@@ -202,8 +114,9 @@ export function decodeProjectPacket(buffer: ArrayBuffer): { doc: DecodedPixelDoc
 
   let header: PacketHeader;
   try {
-    header = JSON.parse(decoder.decode(bytes.subarray(PACKET_PREFIX, headerEnd))) as PacketHeader;
+    header = parseProjectJson<PacketHeader>(decoder.decode(bytes.subarray(PACKET_PREFIX, headerEnd)), true);
   } catch (cause) {
+    if (cause instanceof RangeError) throw cause;
     throw new Error("IPC 工程描述文件 JSON 无效。", { cause });
   }
   const manifest = header?.manifest;
@@ -243,6 +156,7 @@ export function decodeProjectPacket(buffer: ArrayBuffer): { doc: DecodedPixelDoc
 }
 
 export const launchPath = (): Promise<string | null> => invoke<string | null>("launch_path");
+export const takeFinderFiles = (): Promise<string[]> => invoke<string[]>("take_finder_files");
 
 export type SampleKind = "fox" | "potion" | "harbor";
 
@@ -258,6 +172,9 @@ export async function openProject(path: string): Promise<DecodedPixelDocument> {
   return (await openProjectFile(path)).doc;
 }
 
+export type SaveTarget = { path: string; diskVersion: string };
+export const inspectProjectTarget = (path: string) => invoke<SaveTarget>("inspect_project_target", { path });
+
 export function saveProject(path: string, doc: PixelDocument, diskVersion?: string): Promise<string> {
   return invoke<string>("save_project_file", encodeProjectPacket(doc, path, undefined, diskVersion));
 }
@@ -269,9 +186,9 @@ export async function importSpriteSheet(path: string, cellW: number, cellH: numb
 export type SmartSheetOptions = { mode: "grid"; cellW: number; cellH: number } | { mode: "autoDetect" };
 export type WorkspaceProfile = {
   id: string; name: string; target: ExportTarget; autoSyncOnSave: boolean; fresh: boolean;
-  outputDir: string; fileCount: number; firstFile: string | null;
+  outputDir: string; fileCount: number; firstFile: string | null; outputFiles?: string[];
 };
-export type SyncChoice = { path: string; modifiedAtMs: number; profileIds: string[] };
+export type SyncChoice = { path: string; modifiedAtMs: number; profileIds: string[]; checkOnlyIds?: string[] };
 export type WorkspaceAsset = {
   profiles?: WorkspaceProfile[];
   path: string;
@@ -287,7 +204,7 @@ export type WorkspaceAsset = {
   thumbnailPng?: number[];
   error?: string;
 };
-export type BatchSyncEntry = { path: string; status: "synced" | "skipped" | "failed"; files: string[]; error?: string };
+export type BatchSyncEntry = { path: string; status: "synced" | "skipped" | "failed"; files: string[]; error?: string; failedProfileIds?: string[] };
 export type BatchSyncReport = { entries: BatchSyncEntry[] };
 export type MacroStep =
   | { kind: "outline"; mode: OutlineMode; connectivity: 4 | 8; inner: boolean; thickness: 1 | 2; color: string }
@@ -312,6 +229,18 @@ export async function importSmartSheet(path: string, options: SmartSheetOptions)
 export const scanWorkspace = (rootDir: string): Promise<WorkspaceAsset[]> =>
   invoke<WorkspaceAsset[]>("scan_workspace", { rootDir });
 
+export type FolderSource = { path: string; diskVersion: string };
+export type FolderMacroEntry = FolderSource & {
+  relativePath: string;
+  outputs: { profile: string; path: string; key: string; version: string | null }[];
+  error?: string | null;
+};
+export const previewFolderMacro = (rootDir: string, definition: MacroDef, approved?: FolderSource[]) =>
+  invoke<FolderMacroEntry[]>("preview_folder_macro", { rootDir, definition, approved });
+
+export const runFolderMacroFile = (entry: FolderMacroEntry, definition: MacroDef) =>
+  invoke<{ diskVersion: string; error: string | null }>("run_folder_macro_file", { entry, definition });
+
 export type ProjectThumbnail = { width: number; height: number; frameCount: number; png: number[] };
 export const recentProjectThumbnail = (path: string) =>
   invoke<ProjectThumbnail>("recent_project_thumbnail", { path });
@@ -323,13 +252,15 @@ export const batchSyncWorkspace = (rootDir: string, changedOnly: boolean, choice
   invoke<BatchSyncReport>("batch_sync_workspace", { rootDir, changedOnly, choices });
 
 /** A source project path can resolve relative export directories for sync steps. */
-export async function runMacro(doc: PixelDocument, macroDef: MacroDef, projectPath?: string): Promise<DecodedPixelDocument> {
+export async function runMacro(doc: PixelDocument, macroDef: MacroDef, projectPath?: string): Promise<PixelDocument> {
   const response = await invoke<ArrayBuffer>("run_macro", encodeProjectPacket(doc, projectPath, macroDef));
-  return decodeProjectPacket(response).doc;
+  return reuseMacroResult(doc, decodeProjectPacket(response).doc);
 }
 
 export const loadSettings = (): Promise<Settings> => invoke<Settings>("load_settings");
-export const saveSettings = (settings: Settings): Promise<void> => invoke<void>("save_settings", { settings });
+/** Returns the current settings on conflict, or null when the write committed. */
+export const saveSettings = (settings: Settings, expected: Settings): Promise<Settings | null> =>
+  invoke<Settings | null>("save_settings", { settings, expected });
 export const revealProjectFile = (path: string): Promise<void> => invoke<void>("reveal_project_file", { path });
 export const readBinaryFile = (path: string): Promise<ArrayBuffer> => invoke<ArrayBuffer>("read_binary_file", { path });
 
@@ -377,14 +308,39 @@ function enqueueRecoveryWrite(docId: DocId, write: () => Promise<void>): Promise
 }
 
 export function saveRecoverySnapshot(docId: DocId, doc: PixelDocument): Promise<void> {
-  return enqueueRecoveryWrite(docId, () => invoke<void>("save_recovery_snapshot", encodeProjectPacket(doc, docId)));
+  return enqueueRecoveryWrite(docId, async () => {
+    const packet = encodeProjectPacket(doc, docId);
+    return invoke<void>("save_recovery_snapshot", docId.startsWith("agent-") ? await packAgentSnapshot(packet) : packet);
+  });
+}
+
+/** Validate ownership after the expensive archive write and before rotating
+ * recovery versions. A discard must queue behind both phases of this step. */
+export function saveAgentDraft(docId: DocId, doc: PixelDocument, accept: () => void): Promise<void> {
+  return enqueueRecoveryWrite(docId, async () => {
+    const packet = encodeProjectPacket(doc, "stage:" + docId);
+    await invoke<void>("save_recovery_snapshot", await packAgentSnapshot(packet));
+    try {
+      accept();
+    } catch (error) {
+      await invoke<void>("resolve_agent_snapshot", { docId, accept: false });
+      throw error;
+    }
+    await invoke<void>("resolve_agent_snapshot", { docId, accept: true });
+  });
 }
 
 export const listRecoverySnapshots = (): Promise<RecoverySnapshot[]> =>
   invoke<RecoverySnapshot[]>("list_recovery_snapshots");
 
 export async function loadRecoverySnapshot(docId: DocId, version = 0): Promise<DecodedPixelDocument> {
-  return decodeProjectPacket(await invoke<ArrayBuffer>("load_recovery_snapshot", { docId, version })).doc;
+  return (await openRecoverySnapshot(docId, version, false)).doc;
+}
+
+export async function openRecoverySnapshot(docId: DocId, version: number, claim: boolean) {
+  await pendingRecoveryWrites.get(docId)?.catch(() => {});
+  const { doc, destination } = decodeProjectPacket(await invoke<ArrayBuffer>("load_recovery_snapshot", { docId, version, claim }));
+  return { doc, ownedId: claim && destination === docId ? docId : undefined };
 }
 
 export function clearRecoverySnapshot(docId: DocId): Promise<void> {
@@ -434,11 +390,16 @@ export async function completeAgentOpRequest(
   request: AgentRequest, doc: PixelDocument, snapshot: { id: string; path: string | null; revision: number }, animate: boolean,
 ) {
   const { id: tabId, path, revision } = snapshot;
-  const header = JSON.stringify({ requestId: request.requestId, tabId, path, revision, animate });
-  const response = await invoke<ArrayBuffer>("complete_agent_op_request", encodeProjectPacket(doc, header));
+  const header = JSON.stringify({ requestId: request.requestId, tabId, path, revision, animate, streamDelta: !!request.step });
+  const packet = encodeProjectPacket(doc, header);
+  const response = await invoke<ArrayBuffer>("complete_agent_op_request", request.step ? await packAgentSnapshot(packet) : packet);
   if (request.readOnly || !response.byteLength) return null;
+  if (request.step) {
+    const delta = readAgentDelta(doc, response);
+    if (delta) return delta;
+  }
   const { doc: candidate, destination: strokes } = decodeProjectPacket(response);
-  return { candidate, strokes };
+  return { candidate: request.step ? reuseMacroResult(doc, candidate) : candidate, strokes };
 }
 
 export const confirmAgentOpRequest = (requestId: string, revision: number, playback: DrawingOutcome | "instant"): Promise<void> =>
@@ -474,7 +435,45 @@ export const exportSkillFile = (path: string): Promise<string> =>
 export const exportSkillArchive = (path: string): Promise<void> =>
   invoke<void>("export_skill_archive", { path });
 
+export type OneOffExport = {
+  paletteMode?: "diffuse" | "variants" | "lut";
+  variantId?: string;
+  asepriteFormat?: "hash" | "array";
+  frame?: number;
+  tagId?: string;
+};
+
+export type PlannedOutput = {
+  path: string;
+  key?: string;
+  size: [number, number] | null;
+  firstFrame: number;
+  lastFrame: number;
+  version: string | null;
+  conflict: "duplicate" | "notFile" | "symlink" | "readOnly" | null;
+};
+
+type ProfileExportResult = {
+  profileId: string; profileName: string; success: boolean; elapsedMs: number; files: string[]; error: string | null;
+};
+
+function exportPacket(doc: PixelDocument, path: string | null, profile: ExportProfile, options: OneOffExport, approved?: PlannedOutput[]) {
+  return encodeProjectPacket({ ...doc, exportProfiles: [profile] }, JSON.stringify({ path, options, approved }));
+}
+
+export function previewExportProfile(doc: PixelDocument, path: string | null, profile: ExportProfile, options: OneOffExport) {
+  return invoke<PlannedOutput[]>("preview_export_profile", exportPacket(doc, path, profile, options));
+}
+
+export function publishExportProfile(doc: PixelDocument, path: string | null, profile: ExportProfile, options: OneOffExport, approved: PlannedOutput[]) {
+  return invoke<ProfileExportResult>("publish_export_profile", exportPacket(doc, path, profile, options, approved));
+}
+
+export const previewBmfontOutput = (outputDir: string, fontName: string) =>
+  invoke<PlannedOutput[]>("preview_bmfont_output", { outputDir, fontName });
+
 export type BmfontExportPayload = {
+  approved: PlannedOutput[];
   outputDir: string;
   options: {
     fontName: string;
@@ -532,5 +531,10 @@ export type StylePipelineReport = {
   entries: StylePipelineEntry[];
 };
 
-export const runStylePipeline = (options: StylePipelineOptions): Promise<StylePipelineReport> =>
-  invoke<StylePipelineReport>("run_style_pipeline", { options });
+export type AssetOutput = { input: string; inputKey: string; inputVersion: string; directoryKey: string; outputPxp: string; outputPng: string | null };
+
+export const previewStylePipeline = (options: StylePipelineOptions): Promise<AssetOutput[]> =>
+  invoke<AssetOutput[]>("preview_style_pipeline", { options });
+
+export const runStylePipeline = (options: StylePipelineOptions, approved?: AssetOutput[]): Promise<StylePipelineReport> =>
+  invoke<StylePipelineReport>("run_style_pipeline", { options, approved });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Brush, Check, Pencil, Plus, RotateCcw, Star, Trash2, X } from "lucide-react";
 import { Artwork } from "../Artwork";
@@ -50,6 +50,63 @@ type Props = {
 };
 type Filter = "all" | "favorites" | "recent";
 
+function placeBrushLibrary(button: HTMLElement, panel: HTMLElement, anchor: DOMRect) {
+  const gap = 6;
+  const rail = button.closest(".workspace")?.querySelector(".rail")?.getBoundingClientRect();
+  const canvas = button.closest(".stage-shell")?.querySelector(".canvas-workarea");
+  const area = canvas?.getBoundingClientRect();
+  const board = canvas?.querySelector(".sprite-board")?.getBoundingClientRect() ?? area;
+  // A zoomed or panned board can extend far outside its visible work area.
+  const visible = area && board && {
+    left: Math.max(area.left, board.left), right: Math.min(area.right, board.right),
+    top: Math.max(area.top, board.top), bottom: Math.min(area.bottom, board.bottom),
+  };
+  const art = visible && visible.left < visible.right && visible.top < visible.bottom ? visible : undefined;
+  const top = (rail?.top ?? 0) + gap, bottom = innerHeight - gap, right = innerWidth - gap;
+  const railEnd = (rail?.right ?? 0) + gap;
+  const idealWidth = panel.offsetWidth, minWidth = Math.min(256, idealWidth);
+  const list = panel.querySelector<HTMLElement>(".brush-list")!;
+  // Reserve the same space when switching filters, even if the current list is empty.
+  const fixed = panel.offsetHeight - list.offsetHeight;
+  const idealHeight = fixed + parseFloat(getComputedStyle(list).maxHeight);
+  const above = anchor.top - gap - top, below = bottom - anchor.bottom - gap;
+  const minHeight = Math.min(fixed + 46, Math.max(above, below));
+  const choices: { left: number; y: number; width: number; height: number; up: boolean; overlap: number; distance: number }[] = [];
+  function add(left: number, y: number, width: number, height: number, up: boolean) {
+    if (width < minWidth || height < minHeight) return;
+    const overlap = art ? Math.max(0, Math.min(left + width, art.right) - Math.max(left, art.left))
+      * Math.max(0, Math.min(y + height, art.bottom) - Math.max(y, art.top)) : 0;
+    const distance = Math.max(0, left - anchor.right, anchor.left - left - width, y - anchor.bottom, anchor.top - y - height);
+    choices.push({ left, y, width, height, up, overlap, distance });
+  }
+  // Try the trigger first, then the free strips around the visible board.
+  const strips = [[gap, right, top, bottom]];
+  if (art) strips.push([railEnd, art.left - gap, top, bottom], [gap, art.left - gap, top, bottom],
+    [art.right + gap, right, top, bottom], [gap, right, top, art.top - gap], [gap, right, art.bottom + gap, bottom]);
+  for (const [start, end, minY, maxY] of strips) {
+    const width = Math.min(idealWidth, end - start);
+    const upEnd = Math.min(anchor.top - gap, maxY), downStart = Math.max(anchor.bottom + gap, minY);
+    for (const x of [anchor.left, anchor.right - width]) {
+      const left = Math.max(start, Math.min(x, end - width));
+      const height = Math.min(upEnd - minY, idealHeight);
+      add(left, upEnd - height, width, height, true);
+      add(left, downStart, width, Math.min(maxY - downStart, idealHeight), false);
+    }
+  }
+  const height = Math.min(bottom - top, idealHeight);
+  const up = above > below;
+  const y = Math.max(top, Math.min(up ? anchor.bottom - height : anchor.top, bottom - height));
+  const leftWidth = Math.min(idealWidth, anchor.left - 2 * gap);
+  add(anchor.left - gap - leftWidth, y, leftWidth, height, up);
+  add(anchor.right + gap, y, Math.min(idealWidth, right - anchor.right - gap), height, up);
+  const best = choices.sort((a, b) => a.overlap - b.overlap || a.distance - b.distance || b.height - a.height
+    || Number(a.left < railEnd) - Number(b.left < railEnd) || b.width - a.width)[0];
+  panel.style.left = Math.round(best.left) + "px";
+  panel.style.width = Math.floor(best.width) + "px";
+  panel.style.maxHeight = Math.floor(best.height) + "px";
+  panel.style[best.up ? "bottom" : "top"] = Math.round(best.up ? innerHeight - best.y - best.height : best.y) + "px";
+}
+
 export function BrushPresets({ tool, select, library, setLibrary }: Props) {
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -65,19 +122,30 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
     setEditing(undefined);
     setDeleting(undefined);
   }
-  useEffect(() => {
-    if (!anchor) return;
-    panel.current?.focus({ preventScroll: true });
+  useLayoutEffect(() => {
+    if (!anchor || !trigger.current || !panel.current) return;
+    placeBrushLibrary(trigger.current, panel.current, anchor);
+    panel.current.focus({ preventScroll: true });
     function outside(event: Event) {
       const target = event.target as Node;
       if (!trigger.current?.contains(target) && !panel.current?.contains(target)) dismiss();
     }
+    function onScroll(event: Event) {
+      const button = trigger.current;
+      if (!button || !(event.target instanceof Node) || !event.target.contains(button)) return;
+      const rect = button.getBoundingClientRect();
+      if (rect.left === anchor?.left && rect.top === anchor.top) return;
+      if (panel.current?.contains(document.activeElement)) button.focus({ preventScroll: true });
+      dismiss();
+    }
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("focusin", outside);
+    document.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", dismiss);
     return () => {
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("focusin", outside);
+      document.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", dismiss);
     };
   }, [anchor]);
@@ -101,7 +169,6 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
     return item?.tool === tool && JSON.stringify(item.brush) === JSON.stringify(brush);
   });
   const presets = filter === "all" ? all : library[filter].map((id) => all.find((item) => item.id === id)!).filter(Boolean);
-  const up = anchor && anchor.top > window.innerHeight - anchor.bottom;
   return <>
     <button ref={trigger} type="button" className={"pp-chip brush-trigger" + (anchor ? " is-on" : "")}
       aria-label={title} aria-haspopup="dialog" aria-expanded={!!anchor} data-tip={title}
@@ -110,9 +177,7 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
     </button>
     {anchor && createPortal(
       <div ref={panel} role="dialog" aria-label={title} tabIndex={-1} data-shortcuts-local className="brush-library"
-        style={{ left: Math.max(6, Math.min(anchor.left, window.innerWidth - 342)),
-          maxHeight: (up ? anchor.top : window.innerHeight - anchor.bottom) - 14,
-          ...(up ? { bottom: window.innerHeight - anchor.top + 6 } : { top: anchor.bottom + 6 }) }}
+        onWheel={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
           e.preventDefault();

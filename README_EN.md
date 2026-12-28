@@ -32,7 +32,7 @@
 
 Try painting ocean tiles, animating a character or watching an Agent draw a potion. Click a preview or title below, download the `.pxp` project and drop it into PixelPen to edit it.
 
-In 1.6.2, you can also open an editable copy from the welcome screen. If recent projects are shown, choose **Samples** in the top right. Hover over a project to preview the animation.
+Select a sample on the home screen to open an editable copy. If recent projects are shown, choose **Samples** first. While editing, click the PixelPen logo to return home or press `Ctrl+K` and search for a sample by name. Your current project stays open in its tab.
 
 <table>
   <tr>
@@ -43,15 +43,24 @@ In 1.6.2, you can also open an editable copy from the welcome screen. If recent 
   <tr>
     <td valign="top"><b><a href="src-tauri/assets/harbor.pxp">Tidewatch</a></b> · 160 × 96 · 8 frames<br/>Edit the 16 × 16 ocean tiles and toggle the wave layer to see how reflected light changes the scene.</td>
     <td valign="top"><b><a href="src-tauri/assets/fox.pxp">Forest Courier</a></b> · 48 × 48 · 6 frames<br/>Play the timeline. Inspect the fox, shadow and scarf layers separately.</td>
-    <td valign="top"><b><a href="src-tauri/assets/potion.pxp">Starlight Potion</a></b> · 32 × 32<br/>Watch the desktop demo draw this item without an external model. The download is the finished sprite.</td>
+    <td valign="top"><b><a href="src-tauri/assets/potion.pxp">Starlight Potion</a></b> · 32 × 32<br/>The download contains the finished sprite. In the desktop app, choose <b>Agent → Try in new tab</b> in the top bar to watch it being drawn without an external model.</td>
   </tr>
 </table>
 
-Open Tidewatch and choose **View → Artwork inspection and color usage**. Switch to grayscale to see how the lighthouse stands out against the distant hills. Pick a color and choose **Locate on canvas** to find it. After the Starlight Potion demo, open **View → Compare Agent edits** and drag the divider to compare the two images.
+Open Tidewatch and choose **View → Artwork inspection and color usage**. Switch to grayscale to see how the lighthouse stands out against the distant hills. Pick a color and choose **Locate on canvas** to find it. After the Starlight Potion demo, open **View → Compare and set baseline → Compare Agent edits** and drag the divider to compare the two images.
 
 Samples and previews © 2026 PixelPen contributors, [CC BY 4.0](examples/LICENSE.md). The [drawing data](examples/live-drawing.json) is also available. Your own original artwork is free to use commercially.
 
 ---
+
+## Check animation and export
+
+- **Import artwork.** Use **File → Open or import** for PNG, GIF, Aseprite and PXP files. Choose **Import sprite sheet** to preview individual frames in grid or smart mode.
+- **Adjust timing.** Click the default FPS on the timeline to set the duration of new frames. To retime existing animation, choose **Selected** or **All frames**. Use preview speed to review the animation faster or slower.
+- **Export an animation clip.** Select frames on the timeline and create a tag with the desired direction and loop setting. Press `Ctrl+E`, choose GIF, APNG or WebP with merged layers, then choose **Frame range → By tag**. Scrub through the output order before exporting. This range applies only to the current export.
+- **Check for foot sliding.** Set up sockets at the soles of the feet in the Engine inspector. In **Animation → Foot slide check**, choose a socket for one or both feet. Click the first contact frame and Shift-click the last to mark at least two consecutive frames. Enter horizontal speed in source pixels per second, positive to the right. Click a result to jump to the frame. Contact marks last until you close the tab.
+- **Compare edits.** Choose **View → Compare and set baseline → Capture frame as visual diff baseline**. Open **Compare artwork** to switch between your pinned frame, the last save and the latest Agent edit. Use the slider, blend or difference view to inspect changes.
+- **Review files.** Press `Ctrl+E`, select a target and frame range, then choose **Preview output** to check paths, dimensions and conflicts before exporting. For batch asset processing, rename inputs that share a base name. Choose a different folder if files already exist.
 
 <a id="highlights"></a>
 ## Highlights
@@ -98,7 +107,7 @@ Samples and previews © 2026 PixelPen contributors, [CC BY 4.0](examples/LICENSE
         <li><b>Restore points</b> let you save named local versions with <code>Ctrl+Alt+R</code>. Search by name, compare frames and open an independent copy. Points survive saves and restarts. Copies have automatic sync disabled by default.</li>
         <li><b>Save multiple projects</b> with <code>Ctrl+Alt+S</code>. Changed files stay out of the batch until reviewed. Compare your work against the disk version, save a copy, reload or confirm an overwrite.</li>
         <li><b>Quick navigation</b> opens with <code>Ctrl+P</code>. Search layers and groups, animation tags, markers, events or projects. Enter <code>#128</code> to jump to frame 128. Use <code>Ctrl+K</code> to switch to commands.</li>
-        <li><b>Action library</b> opens with <code>Ctrl+Shift+M</code>. Edit outlines, cleanup, auto-trim, normal maps and sync steps. Preview frames and run saved actions via <code>Ctrl+K</code>. Try the <a href="examples/sprite-tools.pxpack.json">sprite tools sample pack</a> or follow the <a href="docs/action-packs.md">pack format guide (Chinese)</a>.</li>
+        <li><b>Action library</b> opens with <code>Ctrl+Shift+M</code>. Edit outlines, cleanup, auto-trim, normal maps and sync steps. The preview updates automatically. Run saved actions via <code>Ctrl+K</code>. Try the <a href="examples/sprite-tools.pxpack.json">sprite tools sample pack</a> or follow the <a href="docs/action-packs.md">pack format guide (Chinese)</a>.</li>
         <li><b>Project assets and batch sync</b> are available with <code>Ctrl+Shift+B</code>. Filter by path, preset, engine or sync status, star assets, review outputs across projects and retry failed projects. By default only changed automatic profiles run. Manual profiles are optional.</li>
         <li><b>Save-to-Sync</b> updates engine folders for profiles with auto-sync enabled when you press <code>Ctrl+S</code>. Press <code>Ctrl+Shift+E</code> to sync all profiles of the current project.</li>
       </ul>
@@ -175,6 +184,10 @@ The native Rust atlas packer supports **trimming, frame deduplication, edge extr
 | **General Media** | `png-sheet` / `png-sequence` | Packed sprite sheets or per-frame PNG sequences |
 | | `gif` / `apng` / `webp` | Animated and lossless raster image exports |
 
+Editable Tiled, Godot and LDtk maps include raster effects in the layer images. If a visible tile layer or group has live effects, the exporter identifies the affected layer. Disable the effects or choose **Omit tile and group effects** (`--omit-map-effects`) to keep the map editable. The separate `--allow-map-approximation` flag covers group opacity, blending and clipping only.
+
+Godot SpriteFrames and Unity 2D expand finite repeats into frame indices that reuse the same atlas slices. Each atlas supports 131,072 playback frames across animations with finite repeats. Split by tag if the combined count exceeds this limit. Unity exports also check that adjacent keyframes retain distinct timestamps. For either limit, reduce the repeat count or explicitly allow one cycle for affected clips (`--allow-single-cycle`).
+
 ---
 
 <a id="plugins"></a>
@@ -192,32 +205,36 @@ The Godot and Unity plugins are MIT-licensed and can be used in proprietary comm
 <a id="cli"></a>
 ## Headless CLI & Automation
 
-Right-click a project tab and choose “Assign tab to Agent”. Send drawing instructions as they are generated with `pixelpen_live_stream`, or pipe model text deltas directly into `PixelPen --cli live-stream`. Progress stays on that tab while you work in another project. Open Help → AI Agent & MCP Hub to try drawing in a new tab or copy client settings and canvas context. Agents can inspect unsaved art, simulate edits on a copy and submit undoable edits with a revision check. Use `pixelpen_art_guide` for [pixel art direction](plugins/agent-skill/SKILL.md), including character proportions, expression, joint placement and lighting. The `style` topic covers pixel rendering, costume, cape and hem silhouettes, and shoe scale. Check selective outlines in silhouette, grayscale and native-size color.
+Right-click a project tab and choose “Assign tab to Agent”. Send drawing instructions as they are generated with `pixelpen_live_stream`, or pipe model text deltas directly into `pixelpen --cli live-stream`. Progress stays on that tab while you work in another project. Open Help → AI Agent & MCP Hub to try drawing in a new tab or copy client settings and canvas context. Agents can inspect unsaved art, simulate edits on a copy and submit undoable edits with a revision check. Use `pixelpen_art_guide` for [pixel art direction](plugins/agent-skill/SKILL.md), including character proportions, expression, joint placement and lighting. The `style` topic covers pixel rendering, costume, cape and hem silhouettes, and shoe scale. Check selective outlines in silhouette, grayscale and native-size color.
 
 Choose **Export skill ZIP** in the hub to take the art guide, eight topic references and [installation instructions](plugins/agent-skill/INSTALL.md) offline. Extract the `pixelpen-studio` folder and install it in a client that supports skills.
 
-Each live drawing step saves a layered local draft before acknowledgement. Recover it after a crash from Recover workspace, or press Ctrl+S during drawing to save a separate copy. On finish, PixelPen updates a saved project only if it has no other unsaved edits and the file on disk is unchanged. Otherwise it keeps a recovery copy. Idle streams keep their progress. Esc discards the current drawing.
+Timeline and layer thumbnails update as the Agent draws. A pencil beside the frame number marks the latest stroke. Click the frame locator in the timeline toolbar to jump to it. Turn on **Follow Agent frame** in Live preview to watch another frame while keeping your editing frame in place.
 
-`PixelPen.exe` includes a full `--cli` mode that emits structured JSON and deterministic exit codes (`0` success, `1` execution error, `2` invalid arguments) for CI/CD and build scripts:
+Each live drawing step saves a layered local draft before acknowledgement. Recover it after a crash from Recover workspace, or press Ctrl+S during drawing to save a separate copy. On finish, PixelPen updates a saved project only if it has no other unsaved edits and the file on disk is unchanged. Otherwise it keeps a recovery copy. Idle streams keep their progress. While sampling a color, `Esc` cancels sampling and the Agent keeps drawing. With no canvas gesture in progress, `Esc` discards the Agent draft on the current tab.
+
+Check the `--cli` exit code first (`0` success, `1` execution failure, `2` invalid arguments). Add `--json-errors` to get JSON on standard output for argument errors and failures before export starts. By default, those errors go to standard error as text. See the [Agent integration guide (Chinese)](docs/ai-agent-integration.md) for example responses.
+
+The PowerShell examples use the portable executable in the current directory. `Out-Host` displays the result. For automation, capture the output before parsing it.
 
 ```powershell
 # 1. Export a single project with one-shot atlas flags
-PixelPen.exe --cli export .\hero.pxp --target godot-spriteframes --out .\export --trim --dedup --extrude 1
+.\PixelPen.exe --cli export .\hero.pxp --target godot-spriteframes --out .\export --trim --dedup --extrude 1 | Out-Host
 
 # 2. Run saved export profiles or incremental workspace batch sync
-PixelPen.exe --cli export .\hero.pxp --all-profiles
-PixelPen.exe --cli batch-export .\art --all-profiles --changed-only
+.\PixelPen.exe --cli export .\hero.pxp --all-profiles | Out-Host
+.\PixelPen.exe --cli batch-export .\art --all-profiles --changed-only | Out-Host
 
-# 3. Convert an Aseprite project to PixelPen .pxp
-PixelPen.exe --cli import-aseprite .\hero.aseprite --out .\hero.pxp
+# 3. Convert Aseprite to .pxp. Existing scripts can still use import-aseprite.
+.\PixelPen.exe --cli import-image .\hero.aseprite --out .\hero.pxp | Out-Host
 
 # 4. Validate assets against team rules (canvas size, atlas memory, palette, tags, hitboxes, sync freshness)
-PixelPen.exe --cli validate .\art --rules .\asset-rules.json
+.\PixelPen.exe --cli validate .\art --rules .\asset-rules.json | Out-Host
 
 # 5. Back up the target folder first. The CLI writes changes to PXP files and runs configured exports.
 # Inspect project stats & memory or execute batch macros (outline, cleanup, auto-trim, normals, sync)
-PixelPen.exe --cli inspect .\hero.pxp
-PixelPen.exe --cli run-macro .\art --macro .\build-macro.json
+.\PixelPen.exe --cli inspect .\hero.pxp | Out-Host
+.\PixelPen.exe --cli run-macro .\art --macro .\build-macro.json | Out-Host
 ```
 
 ---
@@ -235,7 +252,8 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 | **Drawing** | Pencil / Eraser / Dither / Shade | `B` / `E` / `D` / `S` |
 | | Fill / Pixel Gradient / Eyedropper | `G` / `Shift+G` / `I` |
 | | Preview Fill or Magic Wand / Adjust tolerance / Cancel | Hold / Drag sideways / `Esc` |
-| | Line / Bézier Curve / Pixel Text | `L` / `Shift+L` / `Shift+T` |
+| | Line / Bézier Curve | `L` / `Shift+L` |
+| | Pixel Text | `Shift+T` |
 | | Rectangle / Ellipse (hold `Shift` to constrain) | `U` / `O` |
 | | Rectangle or ellipse marquee / Lasso / Magic Wand / Pan / Game Annotations | `M` / `Q` / `W` / `H` / `J` |
 | | Temporary eraser / Adjust size or radius / Reset size | Hold `E` / `Alt+right drag` / Double-click the size or radius label |
@@ -274,7 +292,7 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 
 Download the latest release package for your platform from [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases):
 
-- **Windows (x64)**: **NSIS installer (`PixelPen_<version>_x64-setup.exe`)** (recommended) or **portable executable (`PixelPen.exe`)**. Runs offline using the built-in Windows WebView2 Runtime.
+- **Windows (x64)** Choose the **NSIS installer (`PixelPen_<version>_x64-setup.exe`)** (recommended) or the **portable executable (`PixelPen.exe`)**. Both require WebView2 Runtime. Make sure it is installed before going offline. The installer tries to download it if it is missing.
 - **macOS (Apple Silicon / M1+)**: **Disk image (`PixelPen_<version>_aarch64.dmg`)**. Drag `PixelPen.app` into Applications to install.
   - Because this open-source build is not notarized with a paid Apple Developer certificate, if macOS Gatekeeper warns that the app is unverified or damaged on first launch, run once in Terminal:
     ```bash
@@ -291,7 +309,7 @@ Download the latest release package for your platform from [GitHub Releases](htt
 
 - **OS**: Windows 10 / 11 (x64) + WebView2 Runtime, or macOS 11+ (Apple Silicon / M1+)
 - **Node.js**: 26 LTS (`v26.14+` recommended; `v24+` minimum)
-- **Rust**: 1.85+ (Edition 2024); on Windows, MSVC toolchain (`stable-x86_64-pc-windows-msvc`) and Visual Studio C++ Build Tools
+- **Rust 1.94+** (Edition 2024). The locked Tauri plugins require at least 1.94. Windows builds also require the MSVC toolchain (`stable-x86_64-pc-windows-msvc`) and Visual Studio C++ Build Tools.
 
 ### Develop & Bundle
 
@@ -308,11 +326,14 @@ npm run tauri -- dev
 
 # Build release binary and Windows NSIS installer
 npm run tauri -- build --bundles nsis
+
+# Build the app and disk image on an Apple Silicon Mac
+npm run tauri -- build --bundles app,dmg
 ```
 
 Build outputs are generated in `dist/` and `src-tauri/target/release/` (NSIS installer under `src-tauri/target/release/bundle/nsis/`).
 
-> **Single-source versioning & multi-platform releases**: Root `package.json` is the single source of truth (`src-tauri/tauri.conf.json` points to `../package.json`, and Vite injects the version into the UI). To cut a release, run `npm version 1.0.x` (or edit `package.json` and run `npm run version:sync` to sync `Cargo.toml`) and push the `v*` tag—[`.github/workflows/release.yml`](.github/workflows/release.yml) automatically tests and builds both **Windows x64** and **macOS Apple Silicon**, merges a unified `latest.json`, and publishes the release.
+> **Versioning and releases** Tauri reads the version from the root `package.json` and Vite injects it into the UI. After editing the version, run `npm run version:sync` to update the Cargo manifest and both lockfiles, then verify them with `npm run version:check`. Pushing the matching `v<version>` tag triggers the [release workflow](.github/workflows/release.yml). It tests and builds Windows x64 and macOS Apple Silicon releases, generates signatures and combines both platforms in `latest.json`. A rerun can only reuse an unpublished draft for the same commit.
 
 ### Tests & Cross-Runtime Verification
 
@@ -321,11 +342,10 @@ Build outputs are generated in `dist/` and `src-tauri/target/release/` (NSIS ins
 npm test
 
 # Rust unit tests and CLI / exporter E2E integration tests
-cargo test --manifest-path src-tauri/Cargo.toml
-
-# Frontend TypeScript vs Rust blend-mode pixel parity test
-node tests/blend-parity.mjs
+cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
+
+The root `tests/` directory stays local. The commands above check individual files in `tests/fixtures/` and skip only cases missing a required fixture. With the complete local suite, run `node tests/blend-parity.mjs` to compare TypeScript and Rust blend results pixel by pixel.
 
 ---
 
@@ -345,10 +365,9 @@ PixelPen/
 │   ├── agent-skill/        # Agent art guide and topic references
 │   ├── godot/              # Godot 4.3+ Runtime addon
 │   └── unity/              # Unity 2D Importer UPM package
-├── tests/                  # Cross-runtime blend parity checks, shared fixtures & benchmarks
 ├── public/                 # Static frontend assets & app icon
 ├── BRANDING.md             # PixelPen name and logo guidelines
-├── LICENSES/               # Creative Commons license texts
+├── LICENSES/               # Creative Commons terms and third-party notices
 ├── NOTICE                  # Component licenses and historical MIT notice
 └── LICENSE                 # GNU GPL version 3 for the application
 ```

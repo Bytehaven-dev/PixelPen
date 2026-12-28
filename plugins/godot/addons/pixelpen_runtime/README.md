@@ -46,6 +46,8 @@ func _on_pixelpen_frame_event(event_name: String, payload: String) -> void:
 
 事件跟随 SpriteFrames 实际帧顺序。编辑器预览可检查碰撞与挂点，事件在运行时发出。
 
+有限循环已经展开到 SpriteFrames 和 `.meta.json` 的 `frameIndices` 中。每轮都复用原图集和对应帧的挂点、碰撞框与事件。`plays` 表示已包含的轮数，0 表示无限循环。有限动画只需调用一次 `play()`。
+
 ## 换皮
 
 为 AnimatedSprite2D 创建 ShaderMaterial，选用 `pixelpen_palette_swap.gdshader`。将原始索引图集指定给 **Index Texture**，将 `{name}_lut.png` 指定给 **Lut Texture**。通过 `material.set_shader_parameter("skin_index", 1)` 选择皮肤行。只有一行时使用第 0 行，多行时第 0 行仍是原始配色。

@@ -533,10 +533,12 @@ mod tests {
     }
 
     fn fixtures() -> Fixtures {
-        serde_json::from_str(include_str!("../../tests/fixtures/blend-fixtures.json")).unwrap()
+        let bytes = std::fs::read("../tests/fixtures/blend-fixtures.json").unwrap();
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     #[test]
+    #[cfg_attr(not(local_blend), ignore = "requires blend-fixtures.json")]
     fn shared_pixel_vectors() {
         for vector in fixtures().vectors {
             assert_eq!(
@@ -553,6 +555,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(local_blend), ignore = "requires blend-fixtures.json")]
     fn shared_channel_and_alpha_sweep() {
         let mut digest = 2166136261_u32;
         let mut feed = |pixel: [u8; 4]| {
@@ -583,6 +586,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(local_blend), ignore = "requires blend-fixtures.json")]
     fn shared_render_cases_and_borrowed_cels() {
         let Scene {
             manifest,
@@ -645,10 +649,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(local_blend_v4), ignore = "requires blend-v4-fixtures.json")]
     fn v4_matrix() {
-        let input: V4Fixtures =
-            serde_json::from_str(include_str!("../../tests/fixtures/blend-v4-fixtures.json"))
-                .unwrap();
+        let bytes = std::fs::read("../tests/fixtures/blend-v4-fixtures.json").unwrap();
+        let input: V4Fixtures = serde_json::from_slice(&bytes).unwrap();
         for vector in input.vectors {
             assert_eq!(
                 blend_pixel(vector.dst, vector.src, vector.opacity, vector.mode),
@@ -718,6 +722,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(local_blend), ignore = "requires blend-fixtures.json")]
     fn clips_share_the_original_matte_and_stop_at_group_edges() {
         let mut manifest = fixtures().scene.manifest;
         manifest.width = 2;

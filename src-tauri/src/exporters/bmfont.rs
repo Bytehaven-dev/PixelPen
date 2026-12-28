@@ -1,14 +1,14 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
-use crate::atlas::{trim_rect, FrameRenderer};
+use crate::atlas::{trim_rect, FrameRenderer, MAX_ATLAS_SIDE};
 use crate::project_io::{
     copy_request_body, decode_project_packet, run_file, FileResult,
 };
 use crate::schema::Project;
+use crate::sync::{plan_pair, publish_pair, PlannedOutput};
 use tauri::ipc::Request;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -24,6 +24,8 @@ pub struct BmfontExportOptions {
     pub space_advance: u32,
     #[serde(default = "default_one_u32")]
     pub padding: u32,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 fn default_true() -> bool {
@@ -52,103 +54,8 @@ pub struct BmfontExportResult {
     pub atlas_height: u32,
 }
 
-/// Exports frames `0..N-1` of `project` mapped to `options.charset` into standard AngelCode
-/// BMFont `<font_name>.fnt` + lossless `<font_name>.png` in `output_dir`.
-pub fn export_bmfont(
-    project: &Project,
-    output_dir: &Path,
-    options: &BmfontExportOptions,
-) -> FileResult<BmfontExportResult> {
-    let chars: Vec<char> = options.charset.chars().collect();
-    if chars.is_empty() {
-        return Err("字符集不能为空。".into());
-    }
-    let count = chars.len().min(project.manifest.frames.len());
-    if count == 0 {
-        return Err("工程没有可导出的字形帧。".into());
-    }
-
-    let w = project.manifest.width;
-    let h = project.manifest.height;
-    let pad = options.padding.min(8);
-    let spacing = options.letter_spacing.clamp(-4, 32);
-    let space_adv = options.space_advance.clamp(1, w.saturating_mul(2).max(1));
-    let renderer = FrameRenderer::new(project, None, None);
-
-    struct RawGlyph {
-        code: u32,
-        frame: RgbaImage,
-        src_x: u32,
-        src_y: u32,
-        gw: u32,
-        gh: u32,
-        xoffset: i32,
-        yoffset: i32,
-        xadvance: i32,
-    }
-
-    let mut glyphs = Vec::with_capacity(count);
-    for (idx, &ch) in chars.iter().take(count).enumerate() {
-        let img = renderer.diffuse(idx)?;
-        let code = ch as u32;
-        if let Some(bounds) = trim_rect(&img) {
-            if options.auto_advance {
-                glyphs.push(RawGlyph {
-                    code,
-                    frame: img,
-                    src_x: bounds.x,
-                    src_y: bounds.y,
-                    gw: bounds.w,
-                    gh: bounds.h,
-                    xoffset: 0,
-                    yoffset: bounds.y as i32,
-                    xadvance: (bounds.w as i32 + spacing).max(1),
-                });
-            } else {
-                glyphs.push(RawGlyph {
-                    code,
-                    frame: img,
-                    src_x: 0,
-                    src_y: 0,
-                    gw: w,
-                    gh: h,
-                    xoffset: 0,
-                    yoffset: 0,
-                    xadvance: (w as i32 + spacing).max(1),
-                });
-            }
-        } else {
-            let adv = if ch == ' ' {
-                space_adv as i32
-            } else if options.auto_advance {
-                (space_adv as i32 + spacing).max(1)
-            } else {
-                (w as i32 + spacing).max(1)
-            };
-            glyphs.push(RawGlyph {
-                code,
-                frame: img,
-                src_x: 0,
-                src_y: 0,
-                gw: 0,
-                gh: 0,
-                xoffset: 0,
-                yoffset: 0,
-                xadvance: adv,
-            });
-        }
-    }
-
-    let cols = (glyphs.len() as f64).sqrt().ceil().max(1.0) as u32;
-    let rows = (glyphs.len() as u32).div_ceil(cols).max(1);
-    let cell_w = w + pad * 2;
-    let cell_h = h + pad * 2;
-    let atlas_w = (cols * cell_w).max(1);
-    let atlas_h = (rows * cell_h).max(1);
-    let mut atlas = RgbaImage::from_pixel(atlas_w, atlas_h, Rgba([0, 0, 0, 0]));
-
-    let safe_name: String = options
-        .font_name
+pub(crate) fn font_names(font_name: &str) -> (String, String, String) {
+    let safe_name: String = font_name
         .trim()
         .chars()
         .map(|c| {
@@ -167,7 +74,78 @@ pub fn export_bmfont(
     let png_name = format!("{base_name}.png");
     let fnt_name = format!("{base_name}.fnt");
 
-    let mut lines = Vec::with_capacity(glyphs.len() + 4);
+    (base_name, png_name, fnt_name)
+}
+
+#[tauri::command]
+pub(crate) async fn preview_bmfont_output(output_dir: PathBuf, font_name: String) -> Result<Vec<PlannedOutput>, String> {
+    run_file(move || {
+        let (_, png, fnt) = font_names(&font_name);
+        Ok(plan_pair(&output_dir, [&png, &fnt], true)?)
+    }).await
+}
+
+/// Exports frames `0..N-1` of `project` mapped to `options.charset` into standard AngelCode
+/// BMFont `<font_name>.fnt` + lossless `<font_name>.png` in `output_dir`.
+pub fn export_bmfont(
+    project: &Project,
+    output_dir: &Path,
+    options: &BmfontExportOptions,
+) -> FileResult<BmfontExportResult> {
+    let (_, png, fnt) = font_names(&options.font_name);
+    let approved = plan_pair(output_dir, [&png, &fnt], options.overwrite)?;
+    export_reviewed(project, output_dir, options, approved)
+}
+
+fn export_reviewed<P: AsRef<[u8]>>(
+    project: &Project<P>,
+    output_dir: &Path,
+    options: &BmfontExportOptions,
+    approved: Vec<PlannedOutput>,
+) -> FileResult<BmfontExportResult> {
+    let (base_name, png_name, fnt_name) = font_names(&options.font_name);
+    if options.charset.is_empty() {
+        return Err("字符集不能为空。".into());
+    }
+    let chars: Vec<char> = options.charset.chars().take(project.manifest.frames.len()).collect();
+    let count = chars.len();
+    if count == 0 {
+        return Err("工程没有可导出的字形帧。".into());
+    }
+    let mut mapped = std::collections::HashMap::new();
+    for (index, &ch) in chars.iter().enumerate() {
+        if let Some(first) = mapped.insert(ch, index) {
+            return Err(format!(
+                "字符重复 / Duplicate glyph U+{:04X} · 帧 / Frames {} & {}",
+                ch as u32, first + 1, index + 1
+            ).into());
+        }
+    }
+
+    let w = project.manifest.width;
+    let h = project.manifest.height;
+    let pad = options.padding.min(8);
+    let spacing = options.letter_spacing.clamp(-4, 32);
+    let space_adv = options.space_advance.clamp(1, w.saturating_mul(2).max(1));
+    // Match the dialog's one-page limit before composing even the first glyph.
+    // Only the atlas and one composited frame are live at a time.
+    let cols = (count as f64).sqrt().ceil() as u32;
+    let rows = (count as u32).div_ceil(cols);
+    let atlas_w = u64::from(cols) * (u64::from(w) + u64::from(pad) * 2);
+    let atlas_h = u64::from(rows) * (u64::from(h) + u64::from(pad) * 2);
+    const MAX_WORKING_BYTES: u64 = 128 * 1024 * 1024;
+    if atlas_w > u64::from(MAX_ATLAS_SIDE) || atlas_h > u64::from(MAX_ATLAS_SIDE)
+        || (atlas_w * atlas_h + u64::from(w) * u64::from(h)) * 4 > MAX_WORKING_BYTES
+    {
+        return Err(format!(
+            "位图字体图集 {atlas_w}×{atlas_h} 超出上限 {MAX_ATLAS_SIDE}×{MAX_ATLAS_SIDE}，请减少字符数、边距或画布尺寸。 / BMFont atlas exceeds {MAX_ATLAS_SIDE}×{MAX_ATLAS_SIDE}. Use fewer glyphs, less padding or a smaller canvas."
+        ).into());
+    }
+    let (atlas_w, atlas_h) = (atlas_w as u32, atlas_h as u32);
+    let (cell_w, cell_h) = (w + pad * 2, h + pad * 2);
+    let mut atlas = RgbaImage::new(atlas_w, atlas_h);
+    let renderer = FrameRenderer::new(project, None, None);
+    let mut lines = Vec::with_capacity(count + 4);
     lines.push(format!(
         "info face=\"{base_name}\" size={h} bold=0 italic=0 charset=\"\" unicode=1 stretchH=100 smooth=0 aa=1 padding={pad},{pad},{pad},{pad} spacing={},0 outline=0",
         spacing.max(0)
@@ -176,41 +154,54 @@ pub fn export_bmfont(
         "common lineHeight={h} base={h} scaleW={atlas_w} scaleH={atlas_h} pages=1 packed=0 alphaChnl=0 redChnl=4 greenChnl=4 blueChnl=4"
     ));
     lines.push(format!("page id=0 file=\"{png_name}\""));
-    lines.push(format!("chars count={}", glyphs.len()));
+    lines.push(format!("chars count={count}"));
 
-    for (i, g) in glyphs.iter().enumerate() {
-        let col = (i as u32) % cols;
-        let row = (i as u32) / cols;
-        let dst_x = col * cell_w + pad;
-        let dst_y = row * cell_h + pad;
-        for y in 0..g.gh {
-            for x in 0..g.gw {
-                let px = *g.frame.get_pixel(g.src_x + x, g.src_y + y);
-                atlas.put_pixel(dst_x + x, dst_y + y, px);
+    for (i, &ch) in chars.iter().enumerate() {
+        let img = renderer.diffuse(i)?;
+        let (src_x, src_y, gw, gh, advance) = match trim_rect(&img) {
+            Some(rect) if options.auto_advance => (
+                rect.x, rect.y, rect.w, rect.h, (rect.w as i32 + spacing).max(1),
+            ),
+            Some(_) => (0, 0, w, h, (w as i32 + spacing).max(1)),
+            None => {
+                let adv = if ch == ' ' {
+                    space_adv as i32
+                } else {
+                    let width = if options.auto_advance { space_adv } else { w };
+                    (width as i32 + spacing).max(1)
+                };
+                (0, 0, 0, 0, adv)
             }
+        };
+        let dst_x = i as u32 % cols * cell_w + pad;
+        let dst_y = i as u32 / cols * cell_h + pad;
+        for y in 0..gh {
+            let src = (((src_y + y) * w + src_x) * 4) as usize;
+            let dst = (((dst_y + y) * atlas_w + dst_x) * 4) as usize;
+            let bytes = gw as usize * 4;
+            atlas.as_mut()[dst..dst + bytes].copy_from_slice(&img.as_raw()[src..src + bytes]);
         }
         lines.push(format!(
-            "char id={} x={} y={} width={} height={} xoffset={} yoffset={} xadvance={} page=0 chnl=15",
-            g.code, dst_x, dst_y, g.gw, g.gh, g.xoffset, g.yoffset, g.xadvance
+            "char id={} x={dst_x} y={dst_y} width={gw} height={gh} xoffset=0 yoffset={src_y} xadvance={advance} page=0 chnl=15",
+            ch as u32
         ));
     }
 
-    fs::create_dir_all(output_dir)?;
     let png_path = output_dir.join(&png_name);
     let fnt_path = output_dir.join(&fnt_name);
-    atlas.save(&png_path)?;
-    fs::write(&fnt_path, lines.join("\n") + "\n")?;
+    let descriptor = lines.join("\n") + "\n";
+    publish_pair(output_dir, (&png_name, &atlas), (&fnt_name, descriptor.as_bytes()), approved)?;
 
     Ok(BmfontExportResult {
         fnt_path: fnt_path.to_string_lossy().into_owned(),
         png_path: png_path.to_string_lossy().into_owned(),
-        glyph_count: glyphs.len(),
+        glyph_count: count,
         atlas_width: atlas_w,
         atlas_height: atlas_h,
     })
 }
 
-/// Tauri command accepting a `PXP1` project packet whose `destination` carries JSON `{ outputDir, options }`.
+/// Tauri command accepting a `PXP1` project packet whose `destination` carries JSON `{ outputDir, options, approved }`.
 #[tauri::command]
 pub(crate) async fn export_bmfont_packet(request: Request<'_>) -> Result<BmfontExportResult, String> {
     let bytes = copy_request_body(request)?;
@@ -220,12 +211,127 @@ pub(crate) async fn export_bmfont_packet(request: Request<'_>) -> Result<BmfontE
         struct Payload {
             output_dir: PathBuf,
             options: BmfontExportOptions,
+            approved: Vec<PlannedOutput>,
         }
         let (decoded, meta_opt) = decode_project_packet(&bytes)?;
         let meta_raw = meta_opt.ok_or("缺少 BMFont 导出配置。")?;
         let payload: Payload = serde_json::from_str(&meta_raw)?;
-        let project = decoded.into_owned();
-        export_bmfont(&project, &payload.output_dir, &payload.options)
+        export_reviewed(&decoded, &payload.output_dir, &payload.options, payload.approved)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exporters::test_support::project;
+    use std::fs;
+
+    fn options() -> BmfontExportOptions {
+        serde_json::from_value(serde_json::json!({"fontName":"Demo!","charset":"A"})).unwrap()
+    }
+
+    #[test]
+    fn bmfont_checks_duplicate_code_points_only_within_mapped_frames() {
+        let temp = tempfile::tempdir().unwrap();
+        let doc = project();
+        let mut opts = options();
+        opts.charset = "𠮷A𠮷".into();
+        let error = export_bmfont(&doc, temp.path(), &opts).unwrap_err().to_string();
+        assert!(error.contains("U+20BB7") && error.contains("1 & 3"));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        opts.charset = "A𠮷BCDEA".into();
+        let out = export_bmfont(&doc, temp.path(), &opts).unwrap();
+        assert_eq!(out.glyph_count, 6);
+        assert_eq!(fs::read_to_string(out.fnt_path).unwrap().matches("char id=65 ").count(), 1);
+    }
+
+    #[test]
+    fn file_protection_bmfont_approval_must_match_both_final_names_and_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("font");
+        let doc = project();
+        let mut options = options();
+        let plan = plan_pair(&folder, ["Demo_.png", "Demo_.fnt"], true).unwrap();
+        assert!(!folder.exists());
+        export_reviewed(&doc, &folder, &options, plan).unwrap();
+        let png = folder.join("Demo_.png");
+        let fnt = folder.join("Demo_.fnt");
+        let previous = fs::read(&png).unwrap();
+        options.charset = "ABCDEF".into();
+        assert!(export_bmfont(&doc, &folder, &options).is_err());
+        let plan = plan_pair(&folder, ["Demo_.png", "Demo_.fnt"], true).unwrap();
+        fs::write(&fnt, b"external change").unwrap();
+        assert!(export_reviewed(&doc, &folder, &options, plan).is_err());
+        assert_eq!(fs::read(&png).unwrap(), previous);
+        assert_eq!(fs::read(&fnt).unwrap(), b"external change");
+        options.overwrite = true;
+        export_bmfont(&doc, &folder, &options).unwrap();
+        assert_eq!(image::image_dimensions(&png).unwrap(), (150,100));
+        assert!(fs::read_to_string(&fnt).unwrap().contains("scaleW=150 scaleH=100"));
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn file_protection_cli_and_mcp_bmfont_require_deliberate_overwrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        let path = folder.join("input.pxp");
+        crate::project_io::write_project(&path, &project()).unwrap();
+        let cli = |overwrite: bool| {
+            let mut args = vec!["--cli".into(), "export-bmfont".into(), path.as_os_str().to_owned(),
+                "--out".into(), folder.as_os_str().to_owned(), "--name".into(), "font".into(),
+                "--charset".into(), "A".into()];
+            if overwrite { args.push("--overwrite".into()); }
+            crate::cli::run(args, &mut Vec::new(), &mut Vec::new())
+        };
+        let mcp = |overwrite: bool| {
+            let request = serde_json::json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"pixelpen_export_bmfont","arguments":{
+                    "path":path, "outputDir":folder, "fontName":"font", "charset":"ABCDEF", "overwrite":overwrite
+                }}
+            });
+            crate::mcp::handle_jsonrpc_message(&request).unwrap()["result"]["isError"].as_bool().unwrap()
+        };
+        let image = folder.join("font.png");
+        assert_eq!(cli(false), 0);
+        assert_eq!(cli(false), 1);
+        assert!(mcp(false));
+        assert_eq!(image::image_dimensions(&image).unwrap(), (50,50));
+        assert!(!mcp(true));
+        assert_eq!(image::image_dimensions(&image).unwrap(), (150,100));
+        assert_eq!(cli(true), 0);
+        assert_eq!(image::image_dimensions(&image).unwrap(), (50,50));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_protection_bmfont_readonly_and_locked_descriptor_preserve_old_pair() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        let doc = project();
+        let mut options = options();
+        export_bmfont(&doc, folder, &options).unwrap();
+        let png = folder.join("Demo_.png");
+        let fnt = folder.join("Demo_.fnt");
+        let read = || (fs::read(&png).unwrap(), fs::read(&fnt).unwrap());
+        let original = read();
+        options.charset = "ABCDEF".into();
+        options.overwrite = true;
+        let permissions = fs::metadata(&fnt).unwrap().permissions();
+        let mut locked = permissions.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&fnt, locked).unwrap();
+        let result = export_bmfont(&doc, folder, &options);
+        fs::set_permissions(&fnt, permissions).unwrap();
+        assert!(result.is_err());
+        assert_eq!(original, read());
+        let _guard = fs::File::options().read(true).share_mode(1).open(&fnt).unwrap();
+        let err = export_bmfont(&doc, folder, &options).unwrap_err();
+        assert!(err.to_string().contains("Could not publish"), "{err}");
+        assert_eq!(original, read());
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 2);
+    }
 }

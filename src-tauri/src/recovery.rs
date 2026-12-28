@@ -3,19 +3,20 @@ use std::{
     fs::{self, File},
     io::{BufReader, ErrorKind},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::UNIX_EPOCH,
 };
 
 use serde::Serialize;
 use tauri::{
-    AppHandle, Manager,
+    AppHandle, Manager, State,
     ipc::{Request, Response},
 };
 
 use crate::{
     project_io::{
-        FileResult, copy_request_body, decode_project_packet, project_response, read_project,
-        run_file, write_project_archive,
+        FileResult, copy_request_body, decode_project_packet, encode_project_packet, read_project,
+        run_file, unpack_agent_snapshot, write_project_archive,
     },
     schema::{Project, valid_storage_id},
     settings::app_data_dir_override,
@@ -65,28 +66,114 @@ fn version_path(path: &Path, version: u8) -> FileResult<PathBuf> {
     }
 }
 
+// Rotation replaces the archive. Lock a stable sibling for the lifetime of the draft.
+// A crash closes the handle, so the next process can claim the surviving draft.
+struct RecoveryOwners(Mutex<BTreeMap<PathBuf, File>>);
+static OWNERS: RecoveryOwners = RecoveryOwners(Mutex::new(BTreeMap::new()));
+
+#[derive(PartialEq, Eq)]
+enum Lease {
+    Acquired,
+    Held,
+    Detached,
+}
+
+impl RecoveryOwners {
+    fn claim(&self, folder: &Path, doc_id: &str) -> FileResult<Lease> {
+        let key = snapshot_path(folder, doc_id)?.with_extension("lease");
+        let mut held = self.0.lock().map_err(|_| "Recovery lock unavailable")?;
+        if held.contains_key(&key) {
+            return Ok(Lease::Held);
+        }
+        fs::create_dir_all(folder)?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&key)?;
+        match file.try_lock() {
+            Ok(()) => {
+                held.insert(key, file);
+                Ok(Lease::Acquired)
+            }
+            Err(fs::TryLockError::WouldBlock) => Ok(Lease::Detached),
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn require(&self, folder: &Path, doc_id: &str) -> FileResult<()> {
+        if self.claim(folder, doc_id)? == Lease::Detached {
+            return Err("PIXELPEN_RECOVERY_IN_USE".into());
+        }
+        Ok(())
+    }
+
+    fn remove(&self, folder: &Path, doc_id: &str) -> FileResult<()> {
+        let path = snapshot_path(folder, doc_id)?;
+        let mut present = path.with_extension("lease").try_exists()?;
+        for version in 0..=PREVIOUS_VERSIONS {
+            present = present || version_path(&path, version)?.try_exists()?;
+        }
+        if !present {
+            return Ok(());
+        }
+        self.require(folder, doc_id)?;
+        clear(folder, doc_id)?;
+        self.release(folder, doc_id)
+    }
+
+    fn release(&self, folder: &Path, doc_id: &str) -> FileResult<()> {
+        let key = snapshot_path(folder, doc_id)?.with_extension("lease");
+        let mut held = self.0.lock().map_err(|_| "Recovery lock unavailable")?;
+        // A leftover unlocked lease is harmless and will be reused next time.
+        if held.contains_key(&key) {
+            let _ = fs::remove_file(&key);
+            held.remove(&key);
+        }
+        Ok(())
+    }
+}
+
+// Only accepted steps may enter the recovery list, including its older versions.
+// A staged archive lives outside the list and is dropped on rejection.
+#[derive(Default)]
+pub(crate) struct AgentStages(Mutex<BTreeMap<String, tempfile::TempDir>>);
+
+fn stage<P: AsRef<[u8]>>(folder: &Path, project: &Project<P>) -> FileResult<tempfile::TempDir> {
+    fs::create_dir_all(folder)?;
+    let staging = tempfile::tempdir_in(folder)?;
+    write_project_archive(&staging.path().join("next"), project)?;
+    Ok(staging)
+}
+
+fn publish(path: &Path, staging: tempfile::TempDir) -> FileResult<()> {
+    let next = staging.path().join("next");
+    if !path.try_exists()? {
+        fs::rename(next, path)?;
+        return Ok(());
+    }
+    // Keep the current file readable until the final atomic replace.
+    let old = staging.path().join("old");
+    if fs::hard_link(path, &old).is_err() {
+        fs::copy(path, &old)?;
+    }
+    let previous = version_path(path, 1)?;
+    if previous.try_exists()? {
+        fs::rename(&previous, version_path(path, 2)?)?;
+    }
+    fs::rename(old, previous)?;
+    fs::rename(next, path)?;
+    Ok(())
+}
+
 fn save<P: AsRef<[u8]>>(folder: &Path, doc_id: &str, project: &Project<P>) -> FileResult<()> {
     let path = snapshot_path(folder, doc_id)?;
     fs::create_dir_all(folder)?;
     if !path.try_exists()? {
         return write_project_archive(&path, project);
     }
-    // Finish validating and writing the new archive before rotating. Keep the
-    // current file readable until the final atomic replace, even on a crash.
-    let staging = tempfile::tempdir_in(folder)?;
-    let next = staging.path().join("next");
-    let old = staging.path().join("old");
-    write_project_archive(&next, project)?;
-    if fs::hard_link(&path, &old).is_err() {
-        fs::copy(&path, &old)?;
-    }
-    let previous = version_path(&path, 1)?;
-    if previous.try_exists()? {
-        fs::rename(&previous, version_path(&path, 2)?)?;
-    }
-    fs::rename(old, previous)?;
-    fs::rename(next, path)?;
-    Ok(())
+    publish(&path, stage(folder, project)?)
 }
 
 pub(crate) fn modified_ms(metadata: &fs::Metadata) -> FileResult<u64> {
@@ -173,14 +260,49 @@ fn clear(folder: &Path, doc_id: &str) -> FileResult<()> {
 #[tauri::command]
 pub(crate) async fn save_recovery_snapshot(
     app: AppHandle,
+    stages: State<'_, AgentStages>,
     request: Request<'_>,
 ) -> Result<(), String> {
     let folder = directory(&app)?;
     let bytes = copy_request_body(request)?;
-    run_file(move || {
+    let staged = run_file(move || {
+        let bytes = unpack_agent_snapshot(bytes)?;
         let (project, doc_id) = decode_project_packet(&bytes)?;
         let doc_id = doc_id.as_deref().ok_or("缺少恢复文档 ID。")?;
-        save(&folder, doc_id, &project)
+        // ':' is not a valid storage ID character. Ordinary saves of a recovered
+        // agent-* document must still use the normal immediate save path.
+        if let Some(id) = doc_id.strip_prefix("stage:") {
+            if !id.starts_with("agent-") || !valid_storage_id(id) {
+                return Err("Agent 草稿 ID 无效。".into());
+            }
+            return Ok(Some((id.to_owned(), stage(&folder, &project)?)));
+        }
+        OWNERS.require(&folder, doc_id)?;
+        save(&folder, doc_id, &project)?;
+        Ok(None)
+    }).await?;
+    if let Some((id, archive)) = staged {
+        stages.0.lock().map_err(|_| "Agent 草稿暂存异常。")?.insert(id, archive);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn resolve_agent_snapshot(
+    app: AppHandle,
+    stages: State<'_, AgentStages>,
+    doc_id: String,
+    accept: bool,
+) -> Result<(), String> {
+    let archive = stages.0.lock().map_err(|_| "Agent 草稿暂存异常。")?
+        .remove(&doc_id).ok_or("Agent 暂存草稿不存在。")?;
+    let folder = directory(&app)?;
+    run_file(move || {
+        if accept {
+            OWNERS.require(&folder, &doc_id)?;
+            publish(&snapshot_path(&folder, &doc_id)?, archive)?;
+        }
+        Ok(())
     })
     .await
 }
@@ -198,15 +320,32 @@ pub(crate) async fn load_recovery_snapshot(
     app: AppHandle,
     doc_id: String,
     version: Option<u8>,
+    claim: Option<bool>,
 ) -> Result<Response, String> {
     let folder = directory(&app)?;
-    run_file(move || project_response(&load(&folder, &doc_id, version.unwrap_or(0))?)).await
+    run_file(move || {
+        // Preview and older branches never acquire a lease. Another instance's
+        // active draft remains readable, but must open with a new document ID.
+        let lease = if claim == Some(true) {
+            OWNERS.claim(&folder, &doc_id).unwrap_or(Lease::Detached)
+        } else {
+            Lease::Detached
+        };
+        let id = (lease != Lease::Detached).then_some(doc_id.as_str());
+        let packet = load(&folder, &doc_id, version.unwrap_or(0))
+            .and_then(|project| encode_project_packet(&project, id));
+        if packet.is_err() && lease == Lease::Acquired {
+            OWNERS.release(&folder, &doc_id)?;
+        }
+        packet.map(Response::new)
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn clear_recovery_snapshot(app: AppHandle, doc_id: String) -> Result<(), String> {
     let folder = directory(&app)?;
-    run_file(move || clear(&folder, &doc_id)).await
+    run_file(move || OWNERS.remove(&folder, &doc_id)).await
 }
 
 #[cfg(test)]

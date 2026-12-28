@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { ChevronLeft, ChevronRight, Columns2, GitCompareArrows, Layers, X } from "lucide-react";
-import { computeFrameDiff } from "../core/timeline/frameDiff";
+import { computeFrameDiff, previousFrameIndex } from "../core/timeline/frameDiff";
 import type { Pixels } from "../core/types";
+import type { DocTab } from "../core/workspace";
+import type { HistorySnapshot } from "../core/history";
 import { Dialog, label } from "../ui";
 import { firstReviewFrame, pairFrames, reviewPixels } from "../core/agentCompare";
 import type { AgentReview } from "../core/agentCompare";
@@ -103,11 +105,11 @@ export function VisualDiffOverlay({
 
   return (
     <Dialog className="pp-vdiff-card" close={onClose} heading={false}
-      title={frameControls ? label("Agent 作画前后对比", "Compare Agent edits") : label("卷帘视觉对比", "Visual diff compare")}>
+      title={label("画面对比", "Compare artwork")}>
         <header className="pp-vdiff-head">
           <div className="pp-vdiff-title">
             <Columns2 size={15} aria-hidden="true" />
-            <strong>{frameControls ? label("Agent 作画前后对比", "Compare Agent edits") : label("卷帘视觉对比", "Visual Diff Compare")}</strong>
+            <strong>{label("画面对比", "Compare artwork")}</strong>
             <span className="pp-vdiff-stat mono">
               {changedCount
                 ? label(`变更 ${changedCount} px (${changedPct}%)`, `${changedCount} px changed (${changedPct}%)`)
@@ -196,35 +198,87 @@ export function VisualDiffOverlay({
   );
 }
 
-export function AgentCompare({ review, variant, onClose }: {
-  review: AgentReview; variant: string | null; onClose: () => void;
-}) {
-  const { before, after, name } = review;
-  const pairs = useMemo(() => pairFrames(before, after), [before, after]);
-  const [selected, setSelected] = useState<{ review: AgentReview; index: number }>();
-  const cursor = useMemo(() => selected?.review === review ? selected.index : firstReviewFrame(review, pairs),
-    [review, pairs, selected]);
-  const setCursor = (index: number) => setSelected({ review, index });
-  const pair = pairs[cursor];
-  const width = Math.max(before.width, after.width), height = Math.max(before.height, after.height);
-  const left = useMemo(() => reviewPixels(before, pair.before, width, height, variant), [before, pair, width, height, variant]);
-  const right = useMemo(() => reviewPixels(after, pair.after, width, height, variant), [after, pair, width, height, variant]);
-  const title = (i: number) => i < 0 ? "—" : label(`第 ${i + 1} 帧`, `Frame ${i + 1}`);
-  return <VisualDiffOverlay open width={width} height={height} beforePixels={left} afterPixels={right} onClose={onClose}
-    beforeLabel={label("作画前 · ", "Before · ") + title(pair.before)}
-    afterLabel={label("作画后 · ", "After · ") + title(pair.after)}
-    frameControls={<div className="pp-agent-compare">
-      <strong title={name}>{name}</strong>
-      <span>{pair.before < 0 ? label("新增帧", "New frame") : pair.after < 0 ? label("删除帧", "Removed frame")
-        : before.width !== after.width || before.height !== after.height ? label("左上角对齐", "Top-left aligned")
-        : label("最近一次作画", "Last Agent edit")}</span>
-      <button type="button" className="pp-icon" disabled={!cursor} onClick={() => setCursor(cursor - 1)} aria-label={label("上一帧", "Previous frame")}><ChevronLeft size={15} /></button>
-      <select value={cursor} aria-label={label("选择对比帧", "Compare frame")} onChange={e => setCursor(Number(e.target.value))}>
-        {pairs.map((item, i) => <option key={item.id} value={i}>{title(item.after < 0 ? item.before : item.after)}
-          {item.before < 0 ? " +" : item.after < 0 ? " −" : ""}</option>)}
-      </select>
-      <button type="button" className="pp-icon" disabled={cursor + 1 === pairs.length} onClick={() => setCursor(cursor + 1)} aria-label={label("下一帧", "Next frame")}><ChevronRight size={15} /></button>
-    </div>} />;
+function frameTitle(index: number) {
+  return index < 0 ? "—" : label(`第 ${index + 1} 帧`, `Frame ${index + 1}`);
 }
 
-export default VisualDiffOverlay;
+function padSnapshot(snapshot: HistorySnapshot, width: number, height: number) {
+  if (snapshot.width === width && snapshot.height === height) return snapshot.pixels;
+  const result = new Uint8ClampedArray(width * height * 4);
+  const stride = snapshot.width * 4;
+  for (let y = 0; y < snapshot.height; y++) {
+    result.set(snapshot.pixels.subarray(y * stride, (y + 1) * stride), y * width * 4);
+  }
+  return result;
+}
+
+type Source = { id: string; name: string; snapshot?: HistorySnapshot };
+
+export default function CompareArtwork({ tab, review, showAgent, variant, onClose }: {
+  tab: DocTab; review?: AgentReview; showAgent?: boolean; variant: string | null; onClose: () => void;
+}) {
+  const { doc, activeFrame: index, manualBaseline, savedDoc, historySnapshots } = tab;
+  const sources: Source[] = [];
+  if (manualBaseline) sources.push({ id: "manual", name: label("手动基准", "Pinned frame"), snapshot: manualBaseline });
+  if (savedDoc) sources.push({ id: "saved", name: label("上次保存", "Last saved") });
+  const previous = previousFrameIndex(index, doc.frames.length);
+  if (previous >= 0) sources.push({ id: "previous", name: index ? label("上一帧", "Previous frame")
+    : label("循环上一帧", "Previous frame (loop)") });
+  if (review) sources.push({ id: "agent", name: label("Agent 作画前后", "Agent edit") });
+  historySnapshots.forEach((snapshot, i) => {
+    if (snapshot) sources.push({ id: "snapshot" + i, name: label(`历史快照 ${i + 1}`, `Snapshot ${i + 1}`), snapshot });
+  });
+  sources.push({ id: "blank", name: label("空白画布", "Blank canvas") });
+  const [sourceId, setSourceId] = useState(showAgent ? "agent" : sources[0].id);
+  const source = sources.find(item => item.id === sourceId) ?? sources[0];
+  const { id, name, snapshot } = source;
+  const agent = id === "agent" ? review : undefined;
+  const pairs = useMemo(() => agent ? pairFrames(agent.before, agent.after) : [], [agent]);
+  const [selected, setSelected] = useState<{ review: AgentReview; index: number }>();
+  const cursor = useMemo(() => !agent ? 0 : selected?.review === agent ? selected.index : firstReviewFrame(agent, pairs),
+    [agent, pairs, selected]);
+  const pair = pairs[cursor];
+  const leftDoc = agent?.before ?? (id === "saved" ? savedDoc! : doc);
+  const rightDoc = agent?.after ?? doc;
+  const leftIndex = pair ? pair.before : id === "previous" ? previous : id === "saved"
+    ? leftDoc.frames.findIndex(f => f.id === doc.frames[index].id) : snapshot?.frameIndex ?? -1;
+  const rightIndex = pair?.after ?? index;
+  const w = snapshot?.width ?? leftDoc.width, h = snapshot?.height ?? leftDoc.height;
+  const width = Math.max(w, rightDoc.width), height = Math.max(h, rightDoc.height);
+  const left = useMemo(() => snapshot ? padSnapshot(snapshot, width, height) :
+    reviewPixels(leftDoc, leftIndex, width, height, variant), [snapshot, leftDoc, leftIndex, width, height, variant]);
+  const right = useMemo(() => reviewPixels(rightDoc, rightIndex, width, height, variant),
+    [rightDoc, rightIndex, width, height, variant]);
+  const before = (agent ? label("作画前", "Before") : name) + (id === "blank" ? "" : " · " + frameTitle(leftIndex));
+  const after = (agent ? label("作画后", "After") : label("当前", "Current")) + " · " + frameTitle(rightIndex);
+  const details = [
+    leftIndex < 0 && id !== "blank" ? label("新增帧", "New frame") : rightIndex < 0 ? label("删除帧", "Deleted frame") : "",
+    w !== rightDoc.width || h !== rightDoc.height ? label("左上角对齐", "Top-left aligned") : "",
+    snapshot || agent ? label("保留至关闭标签", "Until tab closes") : "",
+    agent ? agent.name : "",
+  ].filter(Boolean).join(" · ");
+
+  return <VisualDiffOverlay open width={width} height={height} beforePixels={left} afterPixels={right}
+    beforeLabel={before} afterLabel={after} onClose={onClose}
+    frameControls={<div className="pp-agent-compare">
+      <select aria-label={label("对比来源", "Comparison source")}
+        title={snapshot || agent ? label("保留至关闭该标签", "Kept until the tab closes") : name} value={id} onChange={e => setSourceId(e.target.value)}>
+        {sources.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+      </select>
+      <strong title={[before, after, details].filter(Boolean).join(" · ")}>
+        {id === "blank" ? after : frameTitle(leftIndex) + " → " + frameTitle(rightIndex)}
+        {details && <span> · {details}</span>}
+      </strong>
+      {agent && <>
+        <button type="button" className="pp-icon" disabled={!cursor} onClick={() => setSelected({ review: agent, index: cursor - 1 })}
+          aria-label={label("上一帧", "Previous frame")}><ChevronLeft size={15} /></button>
+        <select value={cursor} aria-label={label("选择对比帧", "Compare frame")}
+          onChange={e => setSelected({ review: agent, index: Number(e.target.value) })}>
+          {pairs.map((item, i) => <option key={item.id} value={i}>{frameTitle(item.after < 0 ? item.before : item.after)}
+            {item.before < 0 ? " +" : item.after < 0 ? " −" : ""}</option>)}
+        </select>
+        <button type="button" className="pp-icon" disabled={cursor + 1 === pairs.length} onClick={() => setSelected({ review: agent, index: cursor + 1 })}
+          aria-label={label("下一帧", "Next frame")}><ChevronRight size={15} /></button>
+      </>}
+    </div>} />;
+}

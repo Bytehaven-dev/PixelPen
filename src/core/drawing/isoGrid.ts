@@ -5,6 +5,12 @@ export type IsoGridOptions = { tileWidth?: number; origin?: Point };
 export type IsoCell = { col: number; row: number };
 export type IsoGridLine = { start: Point; end: Point };
 
+/** A 2:1 guide needs an even span. Never round the actual extraction cell. */
+export function isoGuideSize(cellWidth: number) {
+  const height = Math.max(1, Math.ceil(cellWidth / 2));
+  return { width: height * 2, height };
+}
+
 function grid({ tileWidth = 32, origin = { x: 0, y: 0 } }: IsoGridOptions) {
   if (!Number.isSafeInteger(tileWidth) || tileWidth < 2 || tileWidth % 2 ||
     !Number.isFinite(origin.x) || !Number.isFinite(origin.y)) {

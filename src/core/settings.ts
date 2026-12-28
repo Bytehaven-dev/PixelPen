@@ -1,4 +1,6 @@
 import { pathKey } from "./projectAssets";
+import { MAX_DEFAULT_FPS } from "./timeline/playback";
+import { MAX_SIDE } from "./types";
 
 export type Locale = "zh-CN" | "en-US";
 export type RecentFile = { path: string; openedAtMs: number; pinned?: boolean };
@@ -47,6 +49,34 @@ export function defaultSettings(): Settings {
   };
 }
 
+/** Apply defaults only to missing fields. Bad values must not turn into writable defaults. */
+export function startupSettings(value: unknown): Settings {
+  const record = (item: unknown) => !!item && typeof item === "object" && !Array.isArray(item);
+  const unsigned = (item: number) => Number.isInteger(item) && item >= 0 && item <= 0xffff_ffff;
+  const prefs = value as Partial<Settings>;
+  if (!record(value) || (prefs.defaultCanvas !== undefined && !record(prefs.defaultCanvas))) throw new Error("Invalid settings");
+  const defaults = defaultSettings();
+  const settings = { ...defaults, ...prefs, defaultCanvas: { ...defaults.defaultCanvas, ...prefs.defaultCanvas } };
+  const { width, height, fps } = settings.defaultCanvas;
+  if (!unsigned(width) || !width || width > MAX_SIDE || !unsigned(height) || !height || height > MAX_SIDE
+    || !unsigned(fps) || !fps || !unsigned(settings.recoveryIntervalSec)
+    || !["zh-CN", "en-US"].includes(settings.locale) || !["light", "dark", "system"].includes(settings.themeMode)
+    || !["light", "dark", "slate"].includes(settings.themeChecker)
+    || settings.controlBarPosition !== resolveControlBarPosition(settings.controlBarPosition)
+    || settings.rightClickAction !== resolveRightClickAction(settings.rightClickAction)
+    || typeof settings.lastTool !== "string" || typeof settings.fastStartup !== "boolean"
+    || typeof settings.autoCheckUpdates !== "boolean" || typeof settings.onboardingCompleted !== "boolean"
+    || !record(settings.customKeymap) || Object.values(settings.customKeymap).some(v => typeof v !== "string")
+    || !Array.isArray(settings.recentFiles) || settings.recentFiles.some(file => !file || typeof file.path !== "string"
+      || !Number.isSafeInteger(file.openedAtMs) || file.openedAtMs < 0 || (file.pinned !== undefined && typeof file.pinned !== "boolean"))) {
+    throw new Error("Invalid settings");
+  }
+  // Older releases accepted frame rates beyond the minimum frame duration.
+  // Migrate the in-memory copy without writing a settings file on startup.
+  settings.defaultCanvas.fps = Math.min(fps, MAX_DEFAULT_FPS);
+  return settings;
+}
+
 /** Resolve user appearance preference ("dark" | "light" | "system") to concrete theme. */
 export function resolveThemeMode(mode: ThemeMode | undefined, systemPrefersLight: boolean): "dark" | "light" {
   if (mode === "light") return "light";
@@ -83,11 +113,16 @@ export function normalizeRecentFiles(files: RecentFile[]): RecentFile[] {
     Number(!!b.pinned) - Number(!!a.pinned) || b.openedAtMs - a.openedAtMs).slice(0, MAX_RECENT_FILES);
 }
 
-export function changeRecentFile(settings: Settings, path: string, action: "pin" | "remove" | { relocatedTo: string }): Settings {
+export type RecentEdit =
+  | { path: string; openedAtMs: number; relocatedFrom?: string }
+  | { path: string; action: "remove" | { pinned: boolean } };
+
+export function changeRecentFile(settings: Settings, path: string, action: "pin" | "remove" | { pinned: boolean } | { relocatedTo: string }): Settings {
   const key = pathKey(path);
   const files = settings.recentFiles.flatMap(file => {
     if (pathKey(file.path) !== key) return [file];
     if (action === "remove") return [];
+    if (typeof action === "object" && "pinned" in action) return [{ ...file, pinned: action.pinned }];
     return [action === "pin" ? { ...file, pinned: !file.pinned } : { ...file, path: action.relocatedTo }];
   });
   return { ...settings, recentFiles: normalizeRecentFiles(files) };
@@ -96,4 +131,75 @@ export function changeRecentFile(settings: Settings, path: string, action: "pin"
 export function addRecentFile(settings: Settings, path: string, openedAtMs = Date.now()): Settings {
   if (!path) return settings;
   return { ...settings, recentFiles: normalizeRecentFiles([{ path, openedAtMs }, ...settings.recentFiles]) };
+}
+
+export function applyRecentEdit(settings: Settings, edit: RecentEdit): Settings {
+  if ("action" in edit) return changeRecentFile(settings, edit.path, edit.action);
+  const next = edit.relocatedFrom ? changeRecentFile(settings, edit.relocatedFrom, { relocatedTo: edit.path }) : settings;
+  return addRecentFile(next, edit.path, edit.openedAtMs);
+}
+
+function changedFields<T extends object>(before: T, next: T, stored: T): T {
+  if (before === next) return stored;
+  const result = { ...stored };
+  for (const key of Object.keys(before) as (keyof T)[]) {
+    if (!Object.hasOwn(next, key)) delete result[key];
+  }
+  for (const key of Object.keys(next) as (keyof T)[]) {
+    if (before[key] !== next[key]) result[key] = next[key];
+  }
+  return result;
+}
+
+function mergeRecentFiles(before: RecentFile[], next: RecentFile[], stored: RecentFile[]) {
+  if (before === next) return stored;
+  const byPath = (files: RecentFile[]) => new Map(files.map(file => [pathKey(file.path), file]));
+  const previous = byPath(before), updated = byPath(next), result = byPath(normalizeRecentFiles(stored));
+  const oldest = next.length === MAX_RECENT_FILES ? next.at(-1) : undefined;
+  for (const [key, file] of previous) {
+    if (updated.has(key)) continue;
+    // Entries evicted by the local limit may still fit after a remote removal.
+    if (oldest && !file.pinned && (oldest.pinned || file.openedAtMs <= oldest.openedAtMs)) continue;
+    result.delete(key);
+  }
+  for (const [key, file] of updated) {
+    const old = previous.get(key), current = result.get(key);
+    const opened = !old || file.openedAtMs !== old.openedAtMs;
+    const pinChanged = !!file.pinned !== !!old?.pinned;
+    if (!opened && !pinChanged) continue;
+    const latest = current && (!opened || current.openedAtMs > file.openedAtMs) ? current : file;
+    result.set(key, { ...latest, pinned: pinChanged ? !!file.pinned : !!current?.pinned });
+  }
+  return normalizeRecentFiles([...result.values()]);
+}
+
+/** Apply only this window's edits to the latest saved preferences. */
+export function mergeSettings(before: Settings, next: Settings, stored: Settings, recentEdits: readonly RecentEdit[] = []): Settings {
+  if (before === stored) return next;
+  return {
+    ...changedFields(before, next, stored),
+    defaultCanvas: changedFields(before.defaultCanvas, next.defaultCanvas, stored.defaultCanvas),
+    customKeymap: changedFields(before.customKeymap, next.customKeymap, stored.customKeymap),
+    // At capacity an open and a relocation can produce identical local lists.
+    // Apply the actual operations to the latest list before enforcing its limit.
+    recentFiles: recentEdits.length
+      ? recentEdits.reduce(applyRecentEdit, stored).recentFiles
+      : mergeRecentFiles(before.recentFiles, next.recentFiles, stored.recentFiles),
+  };
+}
+
+/** Keep the local baseline separate from the disk snapshot so later edits don't undo a merge. */
+export async function saveSettingsChanges(
+  saved: { local: Settings; stored: Settings }, next: Settings,
+  write: (settings: Settings, expected: Settings) => Promise<Settings | null>,
+  merge = mergeSettings,
+) {
+  let expected = saved.stored;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const stored = merge(saved.local, next, expected);
+    const conflict = await write(stored, expected);
+    if (!conflict) return { local: next, stored };
+    expected = conflict;
+  }
+  throw new Error(next.locale === "en-US" ? "Settings changed in another window. Please retry." : "其他窗口正在修改设置，请重试。");
 }

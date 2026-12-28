@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "re
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronRight } from "lucide-react";
+import { parseColor } from "../../core/palette/color";
 import { computeScrubValue, sliderFillPercent } from "../../core/uiControlMath";
 import "./controls.css";
 
@@ -87,7 +88,7 @@ export function SegmentedControl<T extends string>({
           : event.key === "End"
             ? enabledIndices[enabledIndices.length - 1]
             : enabledIndices[(pos + (event.key === "ArrowLeft" ? -1 : 1) + enabledIndices.length) % enabledIndices.length];
-        onChange(options[nextIdx].value);
+        if (options[nextIdx].value !== value) onChange(options[nextIdx].value);
         btnRefs.current[nextIdx]?.focus();
       }}
     >
@@ -203,6 +204,8 @@ export type VisualSelectOption<T extends string> = {
   group?: string;
   description?: string;
   disabled?: boolean;
+  /** A command such as reopening the custom matrix editor can run without changing the value. */
+  onReselect?: () => void;
 };
 
 /** Custom dark-styled dropdown replacing native <select>, supporting icons, glyphs, groups, and top-layer dialogs. */
@@ -216,6 +219,7 @@ export function VisualSelect<T extends string>({
   size = "sm",
   className = "",
   align = "left",
+  focusAfterSelect = "trigger",
 }: {
   value: T;
   options: readonly VisualSelectOption<T>[];
@@ -226,6 +230,7 @@ export function VisualSelect<T extends string>({
   size?: "xs" | "sm" | "md";
   className?: string;
   align?: "left" | "right";
+  focusAfterSelect?: "trigger" | "canvas";
 }) {
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(-1);
@@ -238,7 +243,7 @@ export function VisualSelect<T extends string>({
   });
   const triggerRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const lastPointerToggleRef = useRef(0);
+  const handledPointer = useRef<number | null>(null);
   const listId = useId();
 
   const current = options.find((opt) => opt.value === value);
@@ -284,6 +289,10 @@ export function VisualSelect<T extends string>({
   }
 
   function openMenu() {
+    const trigger = triggerRef.current;
+    if (!trigger || trigger.matches(":disabled")) return;
+    // Pointer down suppresses native focus. Keep all listbox keys on the combobox.
+    trigger.focus({ preventScroll: true });
     const nextPos = computeGeometry();
     if (nextPos) setPosition(nextPos);
     const currentIndex = options.findIndex((opt) => opt.value === value && !opt.disabled);
@@ -292,32 +301,61 @@ export function VisualSelect<T extends string>({
   }
 
   useLayoutEffect(() => {
-    if (!open || !triggerRef.current || !listRef.current) return;
-    const nextPos = computeGeometry(listRef.current.offsetWidth, listRef.current.offsetHeight);
-    if (!nextPos) return;
-    setPosition((prev) => (
-      prev.left === nextPos.left
-      && prev.top === nextPos.top
-      && prev.minWidth === nextPos.minWidth
-      && prev.maxHeight === nextPos.maxHeight
-      && prev.upward === nextPos.upward
-        ? prev
-        : nextPos
-    ));
+    const trigger = triggerRef.current;
+    const list = listRef.current;
+    if (!open || !trigger || !list) return;
+    const reposition = () => {
+      const nextPos = computeGeometry(list.offsetWidth, list.offsetHeight);
+      if (!nextPos) return;
+      setPosition((prev) => (
+        prev.left === nextPos.left
+        && prev.top === nextPos.top
+        && prev.minWidth === nextPos.minWidth
+        && prev.maxHeight === nextPos.maxHeight
+        && prev.upward === nextPos.upward
+          ? prev
+          : nextPos
+      ));
+    };
+    reposition();
+    const observer = new ResizeObserver(reposition);
+    observer.observe(trigger);
+    observer.observe(list);
+    return () => observer.disconnect();
   }, [open, align, options.length, groupHeaderCount]);
 
   useEffect(() => {
     if (!open) return;
-    const onPointerDown = (event: PointerEvent) => {
+    const onOutside = (event: Event) => {
       const target = event.target as Node;
       if (triggerRef.current?.contains(target) || listRef.current?.contains(target)) return;
       setOpen(false);
     };
+    const pages = triggerRef.current?.closest<HTMLElement>(".control-pages .control-fields, .pp-timeline-tools-inner");
+    const openingOffset = pages?.scrollLeft;
+    // Wheel intent still dismisses the list at the last page, where no scroll event fires.
+    const onPageWheel = (event: WheelEvent) => {
+      if ((event.deltaX || event.deltaY) && !event.ctrlKey && !event.defaultPrevented) setOpen(false);
+    };
+    const onScroll = (event: Event) => {
+      // Scroll-into-view may have queued a scroll before the trigger was pressed.
+      if (pages && event.target === pages && pages.scrollLeft === openingOffset) return;
+      // The fixed portal is detached from the trigger's scroll containers.
+      // Scrolling its own options (including keyboard navigation) must stay local.
+      const trigger = triggerRef.current;
+      if (trigger && event.target instanceof Node && event.target.contains(trigger)) setOpen(false);
+    };
     const onResize = () => setOpen(false);
-    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("pointerdown", onOutside, true);
+    document.addEventListener("focusin", onOutside, true);
+    pages?.addEventListener("wheel", onPageWheel, { passive: true });
+    document.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", onResize);
     return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("pointerdown", onOutside, true);
+      document.removeEventListener("focusin", onOutside, true);
+      pages?.removeEventListener("wheel", onPageWheel);
+      document.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onResize);
     };
   }, [open]);
@@ -347,10 +385,13 @@ export function VisualSelect<T extends string>({
 
   function selectIndex(idx: number) {
     const opt = options[idx];
-    if (!opt || opt.disabled) return;
-    onChange(opt.value);
+    if (!opt || opt.disabled || triggerRef.current?.matches(":disabled")) return;
+    const changed = opt.value !== value;
+    if (changed) onChange(opt.value);
+    else opt.onReselect?.();
     setOpen(false);
-    triggerRef.current?.focus({ preventScroll: true });
+    // pickTool focuses the active canvas only if the tool switch succeeds.
+    if (!changed || focusAfterSelect === "trigger") triggerRef.current?.focus({ preventScroll: true });
   }
 
   const portalHost = open ? (triggerRef.current?.closest("dialog") ?? document.body) : null;
@@ -363,26 +404,39 @@ export function VisualSelect<T extends string>({
         role="combobox"
         aria-label={ariaLabel}
         aria-expanded={open}
+        data-shortcuts-local={open || undefined}
         aria-controls={open ? listId : undefined}
+        aria-activedescendant={open && options[highlight] ? `${listId}-option-${highlight}` : undefined}
         aria-haspopup="listbox"
         disabled={disabled}
         className={`pp-select pp-select-${size}${open ? " is-open" : ""}${className ? " " + className : ""}`}
         onPointerDown={(event) => {
-          if (disabled || event.button !== 0) return;
+          if (disabled || event.button !== 0 || event.isPrimary === false) return;
           event.preventDefault();
-          lastPointerToggleRef.current = performance.now();
+          handledPointer.current = event.pointerId;
           if (open) setOpen(false);
           else openMenu();
         }}
+        onPointerCancel={(event) => {
+          if (handledPointer.current === event.pointerId) handledPointer.current = null;
+        }}
         onClick={(event) => {
-          if (disabled) return;
-          if (event.detail > 0 && performance.now() - lastPointerToggleRef.current < 450) return;
+          // A click following pointerdown belongs to that press, however long it lasted.
+          // Keyboard and assistive activation can also send a standalone click.
+          const pointer = handledPointer.current;
+          handledPointer.current = null;
+          const click = event.nativeEvent as MouseEvent & Partial<PointerEvent>;
+          if (disabled || (pointer !== null && (click?.pointerType ? click.pointerId === pointer : event.detail > 0))) return;
           if (open) setOpen(false);
           else openMenu();
         }}
         onKeyDown={(event) => {
           if (disabled) return;
-          if (event.key === "ArrowDown") {
+          // Native undo can refocus the last edited field even after it has blurred.
+          if (open && (event.ctrlKey || event.metaKey) && !event.altKey && /^[zy]$/i.test(event.key)) {
+            event.preventDefault();
+            event.stopPropagation();
+          } else if (event.key === "ArrowDown") {
             event.preventDefault();
             if (!open) openMenu();
             else moveHighlight(1);
@@ -398,6 +452,9 @@ export function VisualSelect<T extends string>({
             event.preventDefault();
             event.stopPropagation();
             setOpen(false);
+            triggerRef.current?.focus({ preventScroll: true });
+          } else if (event.key === "Tab" && open) {
+            setOpen(false);
           }
         }}
       >
@@ -412,6 +469,8 @@ export function VisualSelect<T extends string>({
           role="listbox"
           aria-label={ariaLabel}
           className={"pp-select-popover" + (position.upward ? " is-upward" : "")}
+          // Padding and group labels must keep keyboard focus on the combobox too.
+          onMouseDown={(event) => event.preventDefault()}
           onMouseLeave={() => setHighlight(-1)}
           style={{
             left: position.left,
@@ -431,6 +490,8 @@ export function VisualSelect<T extends string>({
                     key={option.value}
                     type="button"
                     role="option"
+                    id={`${listId}-option-${index}`}
+                    tabIndex={-1}
                     aria-selected={selected}
                     disabled={option.disabled}
                     data-vs-idx={index}
@@ -441,7 +502,6 @@ export function VisualSelect<T extends string>({
                     }
                     onMouseEnter={() => { if (!option.disabled) setHighlight(index); }}
                     onMouseMove={() => { if (!option.disabled && highlight !== index) setHighlight(index); }}
-                    onMouseDown={(event) => event.preventDefault()}
                     onClick={() => selectIndex(index)}
                   >
                     {option.icon && <span className="pp-select-opt-icon" aria-hidden="true">{option.icon}</span>}
@@ -462,6 +522,17 @@ export function VisualSelect<T extends string>({
   );
 }
 
+// React delegates wheel events passively. Prevent the browser's extra numeric step
+// for focused vertical ticks, leaving horizontal scrolling to the toolbar.
+function guardNativeWheel(input: HTMLInputElement | null) {
+  if (!input) return;
+  const guard = (event: WheelEvent) => {
+    if (event.deltaY && document.activeElement === input) event.preventDefault();
+  };
+  input.addEventListener("wheel", guard, { passive: false });
+  return () => input.removeEventListener("wheel", guard);
+}
+
 /** Scrubbable numeric capsule (drag label horizontally or wheel/type for precision). */
 export function ScrubNumber({
   label,
@@ -474,6 +545,7 @@ export function ScrubNumber({
   step = 1,
   onChange,
   resetValue,
+  validation,
   disabled = false,
   compact = false,
   className = "",
@@ -488,6 +560,8 @@ export function ScrubNumber({
   step?: number;
   onChange: (value: number) => void;
   resetValue?: number;
+  /** Opt in when clamping or rounding could change the meaning of the setting. */
+  validation?: { invalid: boolean; description: string; onInvalidChange: (invalid: boolean) => void; explicitMin?: boolean };
   disabled?: boolean;
   compact?: boolean;
   className?: string;
@@ -502,9 +576,14 @@ export function ScrubNumber({
     return Number(clamped.toFixed(precision));
   };
 
-  function commitText(raw: string) {
+  function commitText(input: HTMLInputElement) {
+    const raw = input.value;
+    if (draft === null && raw === String(value)) return;
     const parsed = Number(raw);
-    if (raw.trim() !== "" && Number.isFinite(parsed)) {
+    const invalid = raw.trim() === "" || !Number.isFinite(parsed)
+      || (!!validation && (!input.validity.valid || parsed !== clampAndRound(parsed)));
+    validation?.onInvalidChange(invalid);
+    if (!invalid) {
       const next = clampAndRound(parsed);
       if (next !== value) onChange(next);
     }
@@ -560,29 +639,36 @@ export function ScrubNumber({
       <input
         type="number"
         className="pp-scrub-input mono"
+        ref={guardNativeWheel}
         aria-label={ariaLabel ?? label ?? unit ?? "value"}
+        aria-invalid={validation?.invalid || undefined}
+        aria-describedby={validation?.description}
         min={min}
         max={max}
         step={step}
         disabled={disabled}
         value={draft ?? (Number.isFinite(value) ? value : "")}
         onChange={(event) => setDraft(event.currentTarget.value)}
-        onBlur={(event) => commitText(event.currentTarget.value)}
+        onBlur={(event) => commitText(event.currentTarget)}
         onKeyDown={(event) => {
           if (event.key === "Enter") {
             event.preventDefault();
             event.currentTarget.blur();
           } else if (event.key === "Escape") {
+            // An untouched initial field must not consume the dialog's Escape shortcut.
+            if (draft === null && event.currentTarget.closest("dialog[open]")) return;
             event.preventDefault();
+            event.stopPropagation();
             event.currentTarget.value = String(value);
             event.currentTarget.blur();
           }
         }}
         onWheel={(event) => {
-          if (disabled || document.activeElement !== event.currentTarget) return;
-          event.preventDefault();
+          if (disabled || document.activeElement !== event.currentTarget || !event.deltaY || draft !== null) return;
           const mult = event.shiftKey ? 5 : 1;
           const next = clampAndRound(value + (event.deltaY < 0 ? step : -step) * mult);
+          // Reaching the minimum can disable scheduled recovery and requires typed confirmation.
+          if (validation?.explicitMin && next === min) return;
           if (next !== value) onChange(next);
         }}
       />
@@ -643,6 +729,15 @@ export function FillSlider({
   );
 }
 
+function chipHex(value: string) {
+  try {
+    const rgba = parseColor(value).toString(16).padStart(8, "0").toUpperCase();
+    return "#" + rgba.slice(0, value.trim().replace(/^#/, "").length);
+  } catch {
+    return undefined; // An incomplete hex draft has no preview yet.
+  }
+}
+
 /** Composite color chip + mono hex field with optional quick FG/BG pickers. */
 export function ColorChipInput({
   label,
@@ -657,7 +752,7 @@ export function ColorChipInput({
   quickColors?: ReadonlyArray<{ label: string; color: string }>;
   disabled?: boolean;
 }) {
-  const safeHex = /^#[0-9a-f]{6}$/i.test(value.slice(0, 7)) ? value.slice(0, 7) : "#000000";
+  const swatch = chipHex(value);
   return (
     <div className="pp-color-field">
       <div className="pp-color-field-head">
@@ -674,20 +769,21 @@ export function ColorChipInput({
                 disabled={disabled}
                 onClick={() => onChange(item.color)}
               >
-                <span style={{ backgroundColor: item.color }} />
+                <span style={{ backgroundColor: chipHex(item.color) }} />
               </button>
             ))}
           </span>
         )}
       </div>
       <div className="pp-color-input-row">
-        <label className="pp-color-swatch checker checker-slate" aria-label={label}>
-          <span style={{ backgroundColor: safeHex }} />
+          <label className="pp-color-swatch checker checker-slate">
+          <span style={{ backgroundColor: swatch }} />
           <input
             type="color"
-            value={safeHex}
+              aria-label={label + " · RGB"}
+            value={swatch?.slice(0, 7) ?? "#000000"}
             disabled={disabled}
-            onChange={(event) => onChange(event.currentTarget.value.toUpperCase())}
+            onChange={(event) => onChange((event.currentTarget.value + (swatch?.slice(7) ?? "")).toUpperCase())}
           />
         </label>
         <input
@@ -698,9 +794,10 @@ export function ColorChipInput({
           spellCheck={false}
           disabled={disabled}
           pattern="#?[a-fA-F0-9]{6}([a-fA-F0-9]{2})?"
+          aria-invalid={!swatch}
           required
           aria-label={label}
-          onChange={(event) => onChange(event.currentTarget.value)}
+          onChange={(event) => onChange(event.currentTarget.value.trim())}
         />
       </div>
     </div>

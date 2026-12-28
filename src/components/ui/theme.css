@@ -8,11 +8,22 @@
   color-scheme: dark;
   font-synthesis: none;
   --mono: "SF Mono", ui-monospace, "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+  --font-caption: 11px;
+  --font-control: 12px;
+  --font-heading: 13px;
+  --weight-heading: 600;
 
   --control-xs: 24px;
   --control-sm: 28px;
   --control-md: 32px;
-  --panel-gap: 6px;
+  --glyph-xs: 14px;
+  --glyph-sm: 16px;
+  --icon-stroke: 1.8;
+  --icon-stroke-checked: 2.4;
+  --space-xs: 4px;
+  --space-sm: 6px;
+  --space-md: 8px;
+  --panel-gap: var(--space-sm);
   --titlebar-h: 46px;
   --docbar-h: 40px;
   --controls-h: 44px;
@@ -83,6 +94,9 @@
   --accent-soft-hover: color-mix(in srgb, var(--accent) 23%, transparent);
   --accent-border: color-mix(in srgb, var(--accent) 44%, transparent);
   --accent-ring: color-mix(in srgb, var(--accent) 35%, transparent);
+  /* Use a separate inner ring when the control already has a selection outline. */
+  --focus-ring: 2px solid var(--accent);
+  --focus-inner: 2px solid var(--text);
   --switch-on: var(--accent-fill);
   --switch-off: #7878807a;
   --seg-track: #00000029;
@@ -92,6 +106,9 @@
 
   --success: #64de89;
   --danger: #ff867f;
+  --danger-fill: #c53232;
+  --danger-hover: #b32b2b;
+  --danger-pressed: #962222;
   --danger-soft: #ff453a30;
   --danger-active: #ff453a50;
   --warning: #ffb340;
@@ -187,6 +204,10 @@
     --muted: var(--text-soft);
     --faint: var(--text-soft);
     --icon-color: var(--text);
+    --focus-ring: var(--focus-inner);
     --seg-thumb-border: var(--border-strong);
   }
+}
+@media (forced-colors: active) {
+  :root { --focus-inner: 2px dashed ButtonText; }
 }

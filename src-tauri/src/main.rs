@@ -9,6 +9,8 @@ mod atlas;
 mod blend;
 mod cli;
 mod exporters;
+#[cfg(target_os = "macos")]
+mod finder_files;
 mod importers;
 mod lint;
 mod live_bridge;
@@ -76,10 +78,14 @@ fn main() {
         std::process::exit(status);
     }
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.manage(finder_files::Pending::default());
+    builder
         .setup(|app| {
             window_frame::setup(app);
             app.manage(live_bridge::LiveBridge::start(app.handle().clone()));
+            app.manage(recovery::AgentStages::default());
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
@@ -88,11 +94,15 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             project_io::launch_path,
+            #[cfg(target_os = "macos")]
+            finder_files::take_finder_files,
             project_io::example_project,
             project_io::open_project_file,
+            project_io::inspect_project_target,
             project_io::save_project_file,
             project_io::import_sprite_sheet,
             recovery::save_recovery_snapshot,
+            recovery::resolve_agent_snapshot,
             recovery::list_recovery_snapshots,
             recovery::load_recovery_snapshot,
             recovery::clear_recovery_snapshot,
@@ -109,11 +119,16 @@ fn main() {
             importers::import_smart_sheet,
             importers::read_binary_file,
             workspace_scan::scan_workspace,
+            workspace_scan::list_workspace_projects,
             workspace_scan::recent_project_thumbnail,
             lint::validate_workspace,
             sync::batch_sync_workspace,
+            macro_runner::preview_folder_macro,
+            macro_runner::run_folder_macro_file,
             macro_runner::run_macro,
             macro_runner::save_macro_file,
+            sync::preview_export_profile,
+            sync::publish_export_profile,
             sync::run_export_profile,
             sync::sync_all_profiles,
             updater::update_install_info,
@@ -130,9 +145,17 @@ fn main() {
             live_bridge::agent_drawing_demo,
             live_bridge::export_skill_file,
             art_guide::export_skill_archive,
+            exporters::bmfont::preview_bmfont_output,
             exporters::bmfont::export_bmfont_packet,
+            style_pipeline::preview_style_pipeline,
             style_pipeline::run_style_pipeline
         ])
-        .run(tauri::generate_context!())
-        .expect("PixelPen could not start");
+        .build(tauri::generate_context!())
+        .expect("PixelPen could not start")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = _event {
+                finder_files::enqueue(_app, urls);
+            }
+        });
 }

@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek},
     path::Path,
 };
 
@@ -22,14 +22,38 @@ pub fn import(path: &Path) -> FileResult<crate::schema::Project> {
     decode(BufReader::new(file), file_name(path))
 }
 
-fn decode(reader: impl Read, name: String) -> FileResult<crate::schema::Project> {
+fn decode(mut reader: impl Read + Seek, name: String) -> FileResult<crate::schema::Project> {
     let mut options = DecodeOptions::new();
     options.set_color_output(ColorOutput::RGBA);
     options.check_frame_consistency(true);
     let error = |error: gif::DecodingError| format!("无法解析 GIF：{error}");
-    let mut gif = options.read_info(reader).map_err(error)?;
+    let mut gif = options.clone().read_info(&mut reader).map_err(error)?;
     let (width, height) = (u32::from(gif.width()), u32::from(gif.height()));
     validate_size(width, height, 1, 1)?;
+    // gif 0.14 pads our empty global table with two black entries. A third-party
+    // animation can use the same table as a real background. Check the whole
+    // sequence before applying the legacy full-frame clear, even for early frames.
+    let mut placeholder = gif.bg_color() == Some(0) && gif.global_palette() == Some(&[0; 6][..]);
+    if placeholder {
+        let mut count = 0;
+        // next_frame_info skips the compressed pixels. Only decode them on the final pass.
+        while let Some(frame) = gif.next_frame_info().map_err(error)? {
+            count += 1;
+            if count > crate::schema::MAX_FRAMES
+                || frame.palette.is_none()
+                || frame.dispose != DisposalMethod::Background
+                || frame.interlaced
+                || frame.needs_user_input
+                || (u32::from(frame.width), u32::from(frame.height)) != (width, height)
+            {
+                placeholder = false;
+                break;
+            }
+        }
+        drop(gif);
+        reader.rewind()?;
+        gif = options.read_info(&mut reader).map_err(error)?;
+    }
     let mut project = image_project(name, width, height);
     if let Some(palette) = gif.global_palette() {
         project.manifest.palette = palette
@@ -43,7 +67,7 @@ fn decode(reader: impl Read, name: String) -> FileResult<crate::schema::Project>
         .map(|rgb| Rgba([rgb[0], rgb[1], rgb[2], 255]));
     let mut canvas = RgbaImage::new(width, height);
     while let Some(frame) = gif.read_next_frame().map_err(error)? {
-        let frame_bg = if frame.transparent.is_some() {
+        let frame_bg = if placeholder || frame.transparent.is_some() {
             Rgba([0; 4])
         } else {
             background.unwrap_or(Rgba([0; 4]))
@@ -72,7 +96,7 @@ fn decode(reader: impl Read, name: String) -> FileResult<crate::schema::Project>
             )
             .into());
         }
-        append_image(&mut project, canvas.as_raw().clone(), duration_ms)?;
+        append_image(&mut project, canvas.as_raw().clone(), duration_ms, true)?;
         match frame.dispose {
             DisposalMethod::Background => {
                 for y in top..top + h {
@@ -88,6 +112,11 @@ fn decode(reader: impl Read, name: String) -> FileResult<crate::schema::Project>
             }
             DisposalMethod::Any | DisposalMethod::Keep => {}
         }
+    }
+    // GIF's finite count is the number of *additional* plays. No loop
+    // extension is decoded as Finite(0), i.e. one play.
+    if let gif::Repeat::Finite(extra) = gif.repeat() {
+        project.manifest.metadata.animation_plays = Some(u32::from(extra) + 1);
     }
     project.manifest.validated_buffers()?;
     Ok(project)

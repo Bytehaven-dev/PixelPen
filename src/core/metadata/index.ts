@@ -2,6 +2,7 @@
 import type {
   FrameEvent, GameMetadata, MetadataBox, Pivot, Point, Rect, Slice9, Socket, SocketAttachment, SocketKeyframe,
 } from "../types";
+import { fitSlice9 } from "./slice9";
 
 export const BOX_LABELS = { hitbox: "攻击框", hurtbox: "受击框", collider: "碰撞框", trigger: "触发框" } as const;
 
@@ -86,8 +87,8 @@ export function setSliceMargin(
   if (!meta.slice9 || !Number.isFinite(margin)) return meta;
   const opposite = { l: "r", r: "l", t: "b", b: "t" } as const;
   const size = side === "l" || side === "r" ? width : height;
-  const limit = Math.max(0, size - meta.slice9[opposite[side]]);
-  return setSlice9(meta, { ...meta.slice9, [side]: Math.max(0, Math.min(limit, Math.round(margin))) });
+  const limit = Math.max(0, size - 1 - meta.slice9[opposite[side]]);
+  return setSlice9(meta, fitSlice9({ ...meta.slice9, [side]: Math.max(0, Math.min(limit, Math.round(margin))) }, width, height));
 }
 
 /** A deterministic ID allocator for additions, including boxes split by a frame reorder. */
@@ -245,10 +246,10 @@ function transformSlice9(slice: Slice9, source: CanvasSize, target: Geometry): S
     x: slice.l, y: slice.t, w: Math.max(0, source.width - slice.l - slice.r), h: Math.max(0, source.height - slice.t - slice.b),
   }, target.point);
   const bound = (value: number, size: number) => Math.max(0, Math.min(size, Math.round(value)));
-  return {
+  return fitSlice9({
     l: bound(center.x, target.width), r: target.width - bound(center.x + center.w, target.width),
     t: bound(center.y, target.height), b: target.height - bound(center.y + center.h, target.height),
-  };
+  }, target.width, target.height);
 }
 
 /** Pixel-edge coordinates, origin at top left, x right and y down. Boxes may extend outside the canvas. */

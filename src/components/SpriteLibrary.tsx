@@ -13,6 +13,7 @@ import "./spriteLibrary.css";
 
 type Props = {
   doc: PixelDocument | null; title: string; capture: boolean; selection: SelectionMask;
+  target?: { name: string; path: string | null }; captureHint: string;
   layerIds: string[]; frameIds: string[]; variant: string | null;
   blank: (name: string, width: number, height: number, fps: number) => PixelDocument;
   onOpen: (project: PixelDocument) => void; onInsert: (project: PixelDocument) => void; onClose: () => void;
@@ -151,7 +152,9 @@ function Place({ doc, selection, variant, frameIds, name, sprite, onOpen, onInse
           : extra ? t("末尾补 ", "Append ") + extra + t(" 帧，沿用素材时长", " frames with sprite timing")
           : t("写入 ", "Place on ") + sequence.length + t(" 帧，保留原时长", " frame(s), keep timing"))}
       </small>
-      <button className="secondary sl-push" onClick={() => apply(true)} disabled={blocked}><FilePlus2 />{t("新建为工程", "New project")}</button>
+      <button className="secondary sl-push" onClick={() => apply(true)} disabled={blocked}
+        data-tip={t("使用完整原始素材，忽略画布放置设置", "Use the original sprite without placement changes")}>
+        <FilePlus2 />{t("用完整素材新建", "New from full sprite")}</button>
       {doc && <button className="primary" disabled={!!limit || blocked} onClick={() => apply(false)}><Layers />{t("放到新图层", "New layer")}</button>}
     </div>
   </>;
@@ -244,7 +247,7 @@ export default function SpriteLibrary(props: Props) {
       <aside>
         <div className="sl-line">
           <strong>{t("本机收藏", "Local")} · {items.length}</strong>
-          <button className="pp-button sl-push" disabled={blocked || !doc || loading} aria-pressed={creating}
+          <button className="pp-button sl-push" disabled={blocked || !doc || loading} aria-pressed={creating} data-tip={props.captureHint}
             onClick={() => { create(true); setError(""); }}><Plus />{t("收藏素材", "Capture")}</button>
         </div>
         <SearchField value={query} disabled={blocked || !items.length}
@@ -285,7 +288,9 @@ export default function SpriteLibrary(props: Props) {
                 })}>{t("确认删除", "Delete")}</button>
               </> : <>
                 <strong title={current.name}>{current.name}</strong>
-                <small title={current.project}>{current.project}</small>
+                <small title={current.project}>{t("来源 · ", "From · ")}{current.project}</small>
+                {props.target && <small title={props.target.path ?? props.target.name} aria-description={props.target.path ?? undefined}>
+                  {t("目标 · ", "To · ")}{props.target.name}</small>}
                 <button className="pp-icon sl-push" title={t("重命名素材", "Rename sprite")} disabled={busy} onClick={() => rename(current.name)}><Pencil /></button>
                 <button className="pp-icon" title={t("删除素材", "Delete sprite")} disabled={busy} onClick={() => remove(true)}><Trash2 /></button>
               </>}

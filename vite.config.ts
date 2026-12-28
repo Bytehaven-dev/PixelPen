@@ -3,7 +3,22 @@ import { defineConfig } from "vite";
 import pkg from "./package.json" with { type: "json" };
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), {
+    name: "pixelpen-frontend-notices",
+    apply: "build",
+    generateBundle(_, bundle) {
+      const chunks = Object.values(bundle).filter(chunk => chunk.type === "chunk");
+      for (const credit of [
+        "Meta Platforms, Inc. and affiliates.", "Lucide Icons and Contributors", "Cole Bemis",
+        "Tauri Apps Contributors", "The Tauri Programme in the Commons Conservancy",
+        "Microsoft Corporation.", "Arjun Barrett",
+      ]) {
+        if (!chunks.some(chunk => chunk.code.includes(credit))) {
+          this.error(`Missing bundled third-party notice for ${credit}`);
+        }
+      }
+    },
+  }],
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
@@ -20,6 +35,14 @@ export default defineConfig({
             {
               name: "icons",
               test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+            },
+            {
+              name: "drawing",
+              test: /[\\/]src[\\/]core[\\/](drawing|selection)[\\/]/,
+            },
+            {
+              name: "animation",
+              test: /[\\/]src[\\/]core[\\/](layers|timeline)[\\/]/,
             },
             {
               name: "tauri-api",

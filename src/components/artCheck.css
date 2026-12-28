@@ -4,7 +4,6 @@
 }
 .art-check .dialog-head, .art-check .dialog-footer { flex: none; }
 .art-check .dialog-footer { margin-top: 12px; padding-top: 12px; }
-.art-check .dialog-footer > span { margin-right: auto; color: var(--muted); font-size: 12px; }
 .ac-body { display: grid; grid-template-columns: minmax(0, 1fr) 310px; flex: 1; gap: 16px; min-height: 0; }
 .ac-main, .ac-report { display: flex; flex-direction: column; min-height: 0; min-width: 0; font-size: 12px; }
 .ac-report { gap: 10px; padding: 0 6px 0 4px; overflow: auto; }
@@ -19,6 +18,9 @@
   box-shadow: inset 0 0 0 1px var(--border-subtle); overflow: auto;
 }
 .ac-stage.dark { background: #171a20; }
+.ac-cleanup .ac-stage { height: min(38vh, 340px); margin: 10px 0; }
+.ac-cleanup canvas { width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; }
+.ac-cleanup p { font-size: 12px; overflow-wrap: anywhere; line-height: 1.5; }
 .ac-image { flex: none; margin: auto; position: relative; }
 .ac-image canvas { width: 100%; height: 100%; image-rendering: pixelated; cursor: crosshair; display: block; }
 .ac-marker {
@@ -40,12 +42,12 @@
 .ac-meter i { background: var(--accent); }
 .ac-meter i.over, .ac-colors em { background: #ef9953; }
 .ac-report .ac-over { color: var(--text); }
-.ac-checks { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px; }
+.ac-checks { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
 .ac-checks button, .ac-colors button {
   display: flex; background: var(--well); border: 1px solid var(--border-subtle);
   align-items: center; border-radius: var(--radius-sm); font-size: 12px; gap: 6px; box-shadow: none;
 }
-.ac-checks button { min-width: 0; justify-content: center; flex-direction: column; padding: 9px 3px; font-size: 11.5px; }
+.ac-checks button { min-width: 0; justify-content: center; flex-direction: column; padding: 6px 3px; font-size: 11.5px; }
 .ac-checks b { font: 600 14px var(--mono); }
 .ac-checks button[aria-pressed=true], .ac-colors button[aria-pressed=true] { border-color: var(--accent); color: var(--accent-text); }
 .ac-checks button:not(:disabled):hover, .ac-colors button:not(:disabled):hover { background: var(--raised); border-color: var(--accent-border); }
@@ -63,6 +65,5 @@
   .ac-body { display: block; overflow-y: auto; }
   .ac-main { height: clamp(290px, 52vh, 445px); margin-bottom: 14px; }
   .ac-report .ac-colors { max-height: 240px; flex-basis: auto; }
-  .art-check .dialog-footer > span { display: none; }
   .ac-report { overflow: visible; }
 }

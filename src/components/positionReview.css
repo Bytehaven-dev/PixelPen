@@ -1,0 +1,22 @@
+.position-review {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--well);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.position-review p { margin: 0; }
+.position-review [role="status"] { color: var(--warning, var(--text)); }
+.position-review .check-field input { flex: none; }
+.pp-timeline-tween-hint { overflow-wrap: anywhere; }
+.dialog-form .position-scope {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  margin: 0;
+}

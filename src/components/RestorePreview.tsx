@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { FrameThumbnail } from "../Artwork";
+import { ComparisonFrame } from "./ComparisonFrame";
 import { loadRecoverySnapshot, loadRestorePoint } from "../core/bridge";
 import { getLocale } from "../core/i18n";
 import type { PixelDocument } from "../core/types";
@@ -40,9 +40,7 @@ export function RestorePreview({ doc, title, current }: { doc: PixelDocument; ti
   function picture(item: PixelDocument, caption: string) {
     return <figure>
       <div className="restore-art checker checker-slate">
-        {index < item.frames.length
-          ? <FrameThumbnail doc={item} index={index} maxSide={260} />
-          : <small>{t("没有对应帧", "No matching frame")}</small>}
+        <ComparisonFrame doc={item} index={index} maxSide={260} />
       </div>
       <figcaption>{caption}</figcaption>
       <small>{item.width} × {item.height} · {item.layers.length} {t("层", "layers")} · {item.frames.length} {t("帧", "frames")}</small>

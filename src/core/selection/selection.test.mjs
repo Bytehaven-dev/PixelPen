@@ -8,7 +8,7 @@ import {
   polygonSelection, rectangleSelection,
 } from "./mask.ts";
 import { lassoSelection, simplifyLasso } from "./lasso.ts";
-import { marchingAnts } from "./marchingAnts.ts";
+import { createOutlinePath, marchingAnts } from "./marchingAnts.ts";
 import { rotateNearest, rotateRotSprite, scale2x } from "./rotsprite.ts";
 import {
   commitFloating, createFloatingSelection, extractFloating, flipFloating, rotateFloating,
@@ -96,6 +96,23 @@ test("marching ants yields coalesced outer and hole segments with correct windin
   assert.equal(edges.reduce((sum, { from, to }) => sum + Math.abs(to.x - from.x) + Math.abs(to.y - from.y), 0), 16);
   assert.equal(edges.reduce((sum, { from, to }) => sum + (from.x * to.y - to.x * from.y) / 2, 0), 8);
   assert.deepEqual(marchingAnts(null), []);
+});
+
+test("marquee paths retain winding, local coordinates and segment limits at different zooms", () => {
+  const solid = rectangleSelection(rect(7, 9, 4, 2), 16, 16);
+  assert.deepEqual(marchingAnts(solid, 3), []);
+  assert.deepEqual(marchingAnts(solid, 4), [
+    { from: point(7, 9), to: point(11, 9) }, { from: point(11, 11), to: point(7, 11) },
+    { from: point(7, 11), to: point(7, 9) }, { from: point(11, 9), to: point(11, 11) },
+  ]);
+  const path = createOutlinePath(solid);
+  assert.equal(path(0.5), "M0 0L2 0M2 1L0 1M0 1L0 0M2 0L2 1");
+  assert.equal(path(2), "M0 0L8 0M8 4L0 4M0 4L0 0M8 0L8 4");
+  assert.equal(createOutlinePath(emptySelection())(1), "");
+  const ring = createSelectionMask(rect(7, 9, 3, 3), Uint8Array.of(1, 1, 1, 1, 0, 1, 1, 1, 1));
+  assert.equal(createOutlinePath(ring)(2).split("M").length - 1, 8);
+  const mask = Uint8Array.from({ length: 10000 }, (_, i) => (i + Math.floor(i / 100)) % 2);
+  assert.equal(createOutlinePath({ bounds: rect(0, 0, 100, 100), mask })(1), "");
 });
 
 test("EPX applies each corner rule and keeps selection coverage attached to the same samples", () => {

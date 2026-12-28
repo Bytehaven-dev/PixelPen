@@ -1,95 +1,213 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { ClipboardPaste, FlipHorizontal2, FolderOpen, Minus, Pipette, Plus, X } from "lucide-react";
 import { decodeLocalImage } from "../Artwork";
-import { formatColor, packRgba } from "../core/palette/color";
-import type { Pixels } from "../core/types";
+import { sampleHex } from "../core/palette/eyedropper";
+import type { Pixels, Rect } from "../core/types";
+import type { ControlBarPosition } from "../core/settings";
+import { canvasArea, canvasMargins } from "./canvasGeometry";
+import { observeCanvasSize } from "./useCanvasLayout";
 import { label } from "../ui";
 
 export type ReferenceBoardProps = {
   open: boolean;
   onClose: () => void;
   onPickColor: (hex: string, secondary: boolean) => void;
+  readNativeImage?: () => Promise<ClipboardImage>;
+  copiedImage: () => ClipboardImage | null;
 };
 
-type RefImageData = {
-  name: string;
+type ClipboardImage = {
   width: number;
   height: number;
   pixels: Pixels;
 };
+type RefImageData = ClipboardImage & { name: string };
 
-export function ReferenceBoard({ open, onClose, onPickColor }: ReferenceBoardProps) {
+const initialBoard = { x: 0, y: 0, w: 272, h: 236 };
+const minWidth = 228, minHeight = 168;
+const compactWidth = 120, compactHeight = 108;
+
+function containBoard(rect: Rect, area: Rect): Rect {
+  const w = Math.min(rect.w, area.w), h = Math.min(rect.h, area.h);
+  return { w, h, x: Math.max(area.x, Math.min(rect.x, area.x + area.w - w)),
+    y: Math.max(area.y, Math.min(rect.y, area.y + area.h - h)) };
+}
+
+function referenceLayout(stage: HTMLElement, grid: HTMLElement) {
+  const origin = stage.getBoundingClientRect();
+  function bounds(element: Element): Rect {
+    const r = element.getBoundingClientRect();
+    return { x: r.left - origin.left, y: r.top - origin.top, w: r.width, h: r.height };
+  }
+  const dock = stage.querySelector<HTMLElement>(".controls")?.dataset.dock as ControlBarPosition | undefined;
+  const work = canvasArea(grid.clientWidth, grid.clientHeight, stage.dataset.splitDock ? undefined : dock);
+  const aux = grid.querySelector(".pp-split-area");
+  const split = aux && bounds(aux);
+  const x = grid.offsetLeft + work.x + 4;
+  // Keep the two toolbars and ruler reachable.
+  const top = Math.max(grid.offsetTop + work.y, split?.y ?? 0);
+  const bottom = grid.offsetTop + work.y + work.h - 4;
+  const y = Math.min(top + 4, bottom - 74);
+  const area = { x, y, w: work.w - 8, h: bottom - y };
+  const main = split ? { ...area, w: split.x - x - 10 } : area;
+  const side = split && { ...area, x: split.x + 4, w: split.w - 8 };
+  const artwork = grid.querySelector(".sprite-board");
+  const frame = grid.querySelector(".floating-frame");
+  const preview = grid.querySelector(".pp-split-canvas");
+  let spaces: Rect[] = [];
+  if (artwork) {
+    const art = bounds(artwork), outline = frame ? bounds(frame) : art;
+    const left = Math.min(art.x, outline.x) - 10, top = Math.min(art.y, outline.y) - 24;
+    spaces = canvasMargins(main, { x: left, y: top,
+      w: Math.max(art.x + art.w, outline.x + outline.w) - left + 10,
+      h: Math.max(art.y + art.h, outline.y + outline.h) - top + 10 });
+  }
+  if (side && preview) spaces.push(...canvasMargins(side, bounds(preview)));
+  const fits = (w: number, h: number) => spaces.find(r => r.w >= w && r.h >= h);
+  // With side tools, a 228px board can cover the west shear handle. Use the
+  // compact arrangement before overlapping a transform or auxiliary preview.
+  const space = fits(initialBoard.w, initialBoard.h) ?? fits(minWidth, minHeight)
+    ?? fits(compactWidth, compactHeight) ?? (frame && !side && fits(56, 160));
+  if (space) return { area, placement: containBoard(initialBoard, space) };
+  // If overlap is unavoidable, prefer the auxiliary pane and minimize the footprint.
+  const fallback = side && side.w >= compactWidth ? side : main.w >= minWidth ? main : area;
+  const placement = containBoard({ ...fallback, w: minWidth, h: minHeight }, fallback);
+  if (frame && fallback === main) placement.y += (fallback.h - placement.h) / 2;
+  return { area, placement };
+}
+
+export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, copiedImage }: ReferenceBoardProps) {
   const [image, setImage] = useState<RefImageData | null>(null);
-  const [pos, setPos] = useState({ x: 56, y: 52 });
-  const [box, setBox] = useState({ w: 272, h: 236 });
+  const [box, setBox] = useState(initialBoard);
+  const limits = useRef(initialBoard);
+  const preferred = useRef<Rect | null>(null);
   const [zoom, setZoom] = useState(1);
   const [opacity, setOpacity] = useState(95);
   const [flipH, setFlipH] = useState(false);
   const [pickMode, setPickMode] = useState(false);
   const [pickedHint, setPickedHint] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const board = useRef<HTMLElement>(null);
+  const request = useRef(0);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const zoomAnchor = useRef<{ x: number; y: number; u: number; v: number } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const dragRef = useRef<{ kind: "move" | "resize"; id: number; startX: number; startY: number; origX: number; origY: number; origW: number; origH: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const stage = board.current?.closest<HTMLElement>(".stage-shell");
+    const grid = stage?.querySelector<HTMLElement>(".drawing-layout");
+    if (!open || !stage || !grid) return;
+    const measure = () => {
+      const { area, placement } = referenceLayout(stage, grid);
+      limits.current = area;
+      // Keep the user's chosen overlap. A temporary resize never overwrites it.
+      const next = preferred.current ? containBoard(preferred.current, area) : placement;
+      setBox(old => old.x === next.x && old.y === next.y && old.w === next.w && old.h === next.h ? old : next);
+    };
+    let stop: (() => void) | undefined;
+    const watch = () => {
+      stop?.();
+      stop = observeCanvasSize(measure, stage, grid,
+        ...grid.querySelectorAll(".canvas-viewport, .sprite-board, .pp-split-area, .pp-split-canvas"));
+    };
+    // Only layout changes matter here. Pointer and transform updates stay local.
+    const changes = new MutationObserver(watch);
+    changes.observe(grid, { childList: true });
+    changes.observe(stage, { attributes: true, subtree: true, attributeFilter: ["data-dock", "data-split-dock"] });
+    watch();
+    return () => { changes.disconnect(); stop?.(); };
+  }, [open]);
+
+  useLayoutEffect(() => {
+    if (open && !document.querySelector("dialog[open], [aria-modal=true]") &&
+        !document.activeElement?.closest("input, textarea, [contenteditable=true], [role=textbox]")) {
+      board.current?.focus({ preventScroll: true });
+    }
+    return () => { request.current++; };
+  }, [open]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !image) return;
-    canvas.width = image.width;
-    canvas.height = image.height;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.putImageData(new ImageData(new Uint8ClampedArray(image.pixels), image.width, image.height), 0, 0);
-  }, [image]);
+  }, [image, open]);
 
-  async function loadBlob(blob: Blob, name = "Clipboard") {
-    setError(null);
-    try {
-      const decoded = await decodeLocalImage(blob);
-      setImage({ name, ...decoded });
-      setZoom(1);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+  useLayoutEffect(() => {
+    const body = bodyRef.current, canvas = canvasRef.current;
+    if (!body || !canvas) return;
+    const anchor = zoomAnchor.current;
+    zoomAnchor.current = null;
+    if (anchor) {
+      const r = canvas.getBoundingClientRect();
+      body.scrollLeft += r.left + r.width * anchor.u - anchor.x;
+      body.scrollTop += r.top + r.height * anchor.v - anchor.y;
+    } else {
+      body.scrollLeft = (body.scrollWidth - body.clientWidth) / 2;
+      body.scrollTop = (body.scrollHeight - body.clientHeight) / 2;
     }
-  }
-
-  async function pasteClipboard() {
-    setError(null);
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.read !== "function") {
-        setError(label("当前环境不支持直接读取剪贴板图片，请点击打开图片或按 Ctrl+V 粘贴。", "Clipboard read unavailable — click Open or press Ctrl+V."));
-        return;
-      }
-      const items = await navigator.clipboard.read();
-      for (const item of items) {
-        const imgType = item.types.find((type) => type.startsWith("image/"));
-        if (imgType) {
-          await loadBlob(await item.getType(imgType), label("剪贴板参考图", "Clipboard image"));
-          return;
-        }
-      }
-      setError(label("剪贴板中未找到图片。", "No image found in clipboard."));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : label("读取剪贴板失败。", "Failed to read clipboard."));
-    }
-  }
+  }, [image, open, zoom, box.w, box.h]);
 
   useEffect(() => {
-    if (!open) return;
-    const onPaste = (event: ClipboardEvent) => {
-      const files = event.clipboardData?.files;
-      const imgFile = files && [...files].find((f) => f.type.startsWith("image/"));
-      if (imgFile) {
-        event.preventDefault();
-        void loadBlob(imgFile, imgFile.name || label("剪贴板参考图", "Clipboard image"));
+    const body = bodyRef.current, canvas = canvasRef.current;
+    if (!body || !canvas) return;
+    // A passive wheel listener would also scroll the enlarged bitmap.
+    const wheel = (event: WheelEvent) => {
+      if (!event.deltaY) return;
+      event.preventDefault();
+      const next = Math.max(0.25, Math.min(8, Number((zoom * (event.deltaY < 0 ? 1.15 : 0.87)).toFixed(2))));
+      if (next === zoom) return;
+      const r = canvas.getBoundingClientRect();
+      const { clientX: x, clientY: y } = event;
+      if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+        zoomAnchor.current = { x, y, u: (x - r.left) / r.width, v: (y - r.top) / r.height };
       }
+      setZoom(next);
     };
-    window.addEventListener("paste", onPaste);
-    return () => window.removeEventListener("paste", onPaste);
-  }, [open]);
+    body.addEventListener("wheel", wheel, { passive: false });
+    return () => body.removeEventListener("wheel", wheel);
+  }, [image, open, zoom]);
+
+  async function loadImage(read: () => Promise<ClipboardImage | null>, name = label("剪贴板参考图", "Clipboard image")) {
+    const id = ++request.current;
+    setError(null);
+    try {
+      const decoded = await read();
+      if (id !== request.current) return;
+      if (!decoded) {
+        setError(label("剪贴板中未找到图片。", "No image found in clipboard."));
+        return;
+      }
+      setImage({ name, width: decoded.width, height: decoded.height, pixels: decoded.pixels });
+      setZoom(1);
+    } catch (err) {
+      if (id === request.current) setError(err instanceof Error ? err.message : label("无法读取图片。", "Could not read image."));
+    }
+  }
+
+  function loadFile(file: File) {
+    void loadImage(() => decodeLocalImage(file), file.name || undefined);
+  }
+
+  async function readClipboard() {
+    if (readNativeImage) return readNativeImage();
+    if (!navigator.clipboard?.read) return copiedImage();
+    const items = await navigator.clipboard.read();
+    for (const item of items) {
+      const imgType = item.types.find(type => type.startsWith("image/"));
+      if (imgType) return decodeLocalImage(await item.getType(imgType));
+    }
+    return items.length ? null : copiedImage();
+  }
 
   if (!open) return null;
+
+  // One shared pixel scale keeps the native aspect ratio as the board resizes.
+  const fitPixel = image && `min(1px, 100cqw / ${image.width}, 100cqh / ${image.height})`;
 
   function startDrag(kind: "move" | "resize", event: ReactPointerEvent<HTMLElement>) {
     if (event.button !== 0) return;
@@ -101,8 +219,8 @@ export function ReferenceBoard({ open, onClose, onPickColor }: ReferenceBoardPro
       id: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
-      origX: pos.x,
-      origY: pos.y,
+      origX: box.x,
+      origY: box.y,
       origW: box.w,
       origH: box.h,
     };
@@ -113,14 +231,14 @@ export function ReferenceBoard({ open, onClose, onPickColor }: ReferenceBoardPro
     if (!d || d.id !== event.pointerId) return;
     const dx = event.clientX - d.startX;
     const dy = event.clientY - d.startY;
-    if (d.kind === "move") {
-      setPos({ x: Math.max(32, d.origX + dx), y: Math.max(28, d.origY + dy) });
-    } else {
-      setBox({
-        w: Math.max(228, Math.min(560, Math.round(d.origW + dx))),
-        h: Math.max(168, Math.min(520, Math.round(d.origH + dy))),
-      });
-    }
+    const area = limits.current;
+    const next = containBoard(d.kind === "move"
+      ? { x: Math.round(d.origX + dx), y: Math.round(d.origY + dy), w: d.origW, h: d.origH }
+      : { x: d.origX, y: d.origY,
+          w: Math.max(Math.min(minWidth, d.origW), Math.min(area.x + area.w - d.origX, 560, Math.round(d.origW + dx))),
+          h: Math.max(Math.min(minHeight, d.origH), Math.min(area.y + area.h - d.origY, 520, Math.round(d.origH + dy))) }, area);
+    preferred.current = next;
+    setBox(next);
   }
 
   function endDrag(event: ReactPointerEvent<HTMLElement>) {
@@ -138,13 +256,11 @@ export function ReferenceBoard({ open, onClose, onPickColor }: ReferenceBoardPro
     event.stopPropagation();
     const rect = event.currentTarget.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    let nx = (event.clientX - rect.left) / rect.width;
-    const ny = (event.clientY - rect.top) / rect.height;
-    if (flipH) nx = 1 - nx;
-    const px = Math.max(0, Math.min(image.width - 1, Math.floor(nx * image.width)));
-    const py = Math.max(0, Math.min(image.height - 1, Math.floor(ny * image.height)));
-    const o = (py * image.width + px) * 4;
-    const hex = formatColor(packRgba(image.pixels[o], image.pixels[o + 1], image.pixels[o + 2], image.pixels[o + 3] || 255));
+    // CSS already fits the bitmap and clamps each dimension to at least 1px.
+    const x = Math.floor((event.clientX - rect.left) * image.width / rect.width);
+    const y = Math.floor((event.clientY - rect.top) * image.height / rect.height);
+    if (x < 0 || x >= image.width || y < 0 || y >= image.height) return;
+    const hex = sampleHex({ kind: "visible", pixels: image.pixels }, image.width, { x: flipH ? image.width - 1 - x : x, y });
     onPickColor(hex, event.button === 2);
     setPickedHint(hex);
     window.setTimeout(() => setPickedHint((curr) => (curr === hex ? null : curr)), 1400);
@@ -152,10 +268,40 @@ export function ReferenceBoard({ open, onClose, onPickColor }: ReferenceBoardPro
 
   return (
     <aside
+      ref={board}
+      tabIndex={0}
+      data-shortcuts-local
       className="ref-board"
+      data-compact={box.w < 176 || undefined}
+      data-tiny={box.w < compactWidth || undefined}
       aria-label={label("悬浮参考图板", "Floating reference board")}
-      style={{ left: pos.x, top: pos.y, width: box.w, height: box.h, opacity: opacity / 100 }}
+      style={{ left: box.x, top: box.y, width: box.w, height: box.h, opacity: opacity / 100 }}
+      onPointerDownCapture={event => {
+        if (!(event.target as Element).closest("button, input, textarea, select, [contenteditable]")) {
+          event.currentTarget.focus({ preventScroll: true });
+        }
+      }}
       onPointerDown={(e) => e.stopPropagation()}
+      onKeyDown={event => {
+        if (event.isDefaultPrevented() || event.nativeEvent.isComposing ||
+            (event.target as Element).closest("input:not([type=range]), textarea, select, [contenteditable], [role=textbox]")) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          onClose();
+        } else if (readNativeImage && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "v") {
+          // Desktop clipboard access uses the same native reader as the editor.
+          event.preventDefault();
+          if (!event.repeat) void loadImage(readClipboard);
+        }
+      }}
+      onPaste={event => {
+        if ((event.target as Element).closest("input:not([type=range]), textarea, select, [contenteditable], [role=textbox]")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const file = [...event.clipboardData.files].find(item => item.type.startsWith("image/"));
+        if (file) loadFile(file);
+        else void loadImage(async () => event.clipboardData.types.length ? null : copiedImage());
+      }}
     >
       <input
         ref={fileRef}
@@ -165,7 +311,7 @@ export function ReferenceBoard({ open, onClose, onPickColor }: ReferenceBoardPro
         onChange={(e) => {
           const f = e.currentTarget.files?.[0];
           e.currentTarget.value = "";
-          if (f) void loadBlob(f, f.name);
+          if (f) loadFile(f);
         }}
       />
       <header
@@ -174,16 +320,17 @@ export function ReferenceBoard({ open, onClose, onPickColor }: ReferenceBoardPro
         onPointerMove={onDragMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
+        onLostPointerCapture={endDrag}
       >
         <span className="ref-board-title pp-ellipsis">
           {image ? image.name : label("参考图板", "Reference")}
         </span>
-        {pickedHint && <span className="ref-board-picked mono">{pickedHint}</span>}
+        {pickedHint && box.w >= minWidth && <span className="ref-board-picked mono">{pickedHint}</span>}
         <div className="ref-board-actions" onPointerDown={(e) => e.stopPropagation()}>
           <button type="button" className="icon-button" data-tip={label("打开图片", "Open image")} aria-label={label("打开图片", "Open image")} onClick={() => fileRef.current?.click()}>
             <FolderOpen aria-hidden />
           </button>
-          <button type="button" className="icon-button" data-tip={label("粘贴剪贴板图片", "Paste image")} aria-label={label("粘贴剪贴板图片", "Paste image")} onClick={() => void pasteClipboard()}>
+          <button type="button" className="icon-button" data-tip={label("粘贴剪贴板图片", "Paste image")} aria-label={label("粘贴剪贴板图片", "Paste image")} onClick={() => void loadImage(readClipboard)}>
             <ClipboardPaste aria-hidden />
           </button>
           <button type="button" className="icon-button" aria-pressed={flipH} data-tip={label("水平镜像", "Flip horizontally")} aria-label={label("水平镜像", "Flip horizontally")} onClick={() => setFlipH((v) => !v)}>
@@ -198,39 +345,40 @@ export function ReferenceBoard({ open, onClose, onPickColor }: ReferenceBoardPro
         </div>
       </header>
       <div
+        ref={bodyRef}
         className="ref-board-body checker checker-slate"
-        onWheel={(e) => {
-          if (!image) return;
-          e.preventDefault();
-          setZoom((z) => Math.max(0.25, Math.min(8, Number((z * (e.deltaY < 0 ? 1.15 : 0.87)).toFixed(2)))));
-        }}
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
           const f = [...e.dataTransfer.files].find((file) => file.type.startsWith("image/"));
-          if (f) void loadBlob(f, f.name);
+          if (f) loadFile(f);
         }}
       >
         {image ? (
           <canvas
             ref={canvasRef}
+            width={image.width}
+            height={image.height}
             className="ref-board-canvas"
             style={{
-              width: zoom === 1 ? undefined : Math.round(image.width * zoom),
-              height: zoom === 1 ? undefined : Math.round(image.height * zoom),
+              width: `max(1px, ${fitPixel} * ${image.width * zoom})`,
+              height: `max(1px, ${fitPixel} * ${image.height * zoom})`,
               transform: flipH ? "scaleX(-1)" : undefined,
               cursor: pickMode ? "crosshair" : "default",
             }}
             onContextMenu={(e) => e.preventDefault()}
             onPointerDown={sampleFromCanvas}
           />
+        ) : box.w < minWidth || box.h < minHeight ? (
+          box.w >= compactWidth && box.h >= compactHeight &&
+            <span className="ref-board-empty">{label("拖入或粘贴", "Drop or paste")}</span>
         ) : (
           <div className="ref-board-empty">
             <p>{label("拖入、打开或 Ctrl+V 粘贴参考图", "Drop, open, or press Ctrl+V to paste")}</p>
             <span>{label("Alt+单击可直接吸色", "Alt+Click samples color directly")}</span>
-            {error && <p className="field-error">{error}</p>}
           </div>
         )}
+        {error && <p className="ref-board-error field-error" role="alert">{error}</p>}
       </div>
       <footer className="ref-board-foot">
         <button type="button" className="icon-button" data-tip={label("缩小参考图", "Zoom out")} aria-label={label("缩小", "Zoom out")} onClick={() => setZoom((z) => Math.max(0.25, Number((z * 0.8).toFixed(2))))}>
@@ -257,6 +405,7 @@ export function ReferenceBoard({ open, onClose, onPickColor }: ReferenceBoardPro
           onPointerMove={onDragMove}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
+          onLostPointerCapture={endDrag}
         />
       </footer>
     </aside>

@@ -1,9 +1,11 @@
 import { PixelEditor, checkPixels, checkSize, pixelWords } from "../drawing/pixels";
 import { isLayerEffectivelyLocked } from "../layers/tree";
+import { assertPixelCapacity } from "../projectBudget";
 import {
   MAX_SIDE, MAX_TILEMAP_SIDE, TILE_FLIP_H, TILE_FLIP_V, TILE_INDEX_MASK, TILE_ROT_90,
 } from "../types";
 import type { CelId, Color, Frame, Layer, Pixels, PixelDocument, Point, Rect, TileEntry, Tileset } from "../types";
+import { lockedTileError, tileProtection } from "./tileProtection";
 import { tileCellAtPixel } from "./wrap";
 
 export type TileTransform = { flipH?: boolean; flipV?: boolean; rot90?: boolean };
@@ -133,7 +135,7 @@ export function floodFillTiles(grid: TileGrid, x: number, y: number, replacement
 }
 
 /** Flips precede rotation. Rotated rectangular tiles are clipped to the top-left of the fixed cell. */
-function sourceIndex(x: number, y: number, tileW: number, tileH: number, cell: TileCell): number {
+export function tileSourceIndex(x: number, y: number, tileW: number, tileH: number, cell: TileCell): number {
   if (cell.rot90 && (x >= tileH || y >= tileW)) return -1;
   const sx = cell.rot90 ? y : x;
   const sy = cell.rot90 ? tileH - 1 - x : y;
@@ -149,7 +151,7 @@ export function transformTilePixels(pixels: Pixels, tileW: number, tileH: number
   const dest = pixelWords(output);
   for (let y = 0, index = 0; y < tileH; y++) {
     for (let x = 0; x < tileW; x++, index++) {
-      const from = sourceIndex(x, y, tileW, tileH, cell);
+      const from = tileSourceIndex(x, y, tileW, tileH, cell);
       if (from >= 0) dest[index] = source[from];
     }
   }
@@ -172,31 +174,38 @@ export function getTilemapContext(
   return context;
 }
 
-/** Keep links within this tileset, and detach when another tileset uses the same index buffer. */
+/** Keep editable links together. Locked layers and foreign sets keep their original index buffer. */
 export function replaceTilesetTilemapCells(
   doc: PixelDocument, tilesetId: string, edits: ReadonlyMap<CelId, TileGrid["cells"]>,
 ): PixelDocument {
   if (!edits.size) return doc;
-  const tileLayers = doc.layers.filter((layer) => layer.kind === "tilemap");
-  const externalLayers = tileLayers.filter((layer) => layer.tilesetId !== tilesetId);
+  const linkedLayers = new Set<string>();
+  const editable = new Set<CelId>();
   const shared = new Set<CelId>();
-  for (const frame of doc.frames) {
-    for (const { id } of externalLayers) {
-      if (Object.hasOwn(frame.cels, id) && edits.has(frame.cels[id])) shared.add(frame.cels[id]);
+  for (const [index, layer] of doc.layers.entries()) {
+    if (layer.kind !== "tilemap") continue;
+    const linked = layer.tilesetId === tilesetId && !isLayerEffectivelyLocked(doc.layers, index);
+    if (linked) linkedLayers.add(layer.id);
+    const target = linked ? editable : shared;
+    for (const frame of doc.frames) {
+      if (!Object.hasOwn(frame.cels, layer.id)) continue;
+      const id = frame.cels[layer.id];
+      if (edits.has(id)) target.add(id);
     }
   }
+  if (!editable.size) return doc;
   const tilemapStore = new Map(doc.tilemapStore);
   const detached = new Map<CelId, CelId>();
   for (const [id, cells] of edits) {
+    if (!editable.has(id)) continue;
     const newId = shared.has(id) ? "tmap_" + crypto.randomUUID() : id;
     tilemapStore.set(newId, cells);
     if (newId !== id) detached.set(id, newId);
   }
   if (!detached.size) return { ...doc, tilemapStore };
-  const linkedLayers = tileLayers.filter((layer) => layer.tilesetId === tilesetId);
   const frames = doc.frames.map((frame) => {
     let cels = frame.cels;
-    for (const { id } of linkedLayers) {
+    for (const id of linkedLayers) {
       const newId = Object.hasOwn(cels, id) ? detached.get(cels[id]) : undefined;
       if (!newId) continue;
       if (cels === frame.cels) cels = { ...cels };
@@ -223,7 +232,12 @@ export function updateTilemapCel(
     const index = raw & TILE_INDEX_MASK;
     return (raw & ~allowed) !== 0 || (index !== 0 && !indices.has(index));
   })) throw new RangeError("瓦片地图含无效的瓦片索引或标志位。");
-  if (context.celId) return replaceTilesetTilemapCells(doc, context.tileset.id, new Map([[context.celId, cells]]));
+  if (context.celId) {
+    const next = replaceTilesetTilemapCells(doc, context.tileset.id, new Map([[context.celId, cells]]));
+    if (next.frames !== doc.frames) assertPixelCapacity(next);
+    return next;
+  }
+  assertPixelCapacity(doc, cells.length);
   const celId = "tmap_" + crypto.randomUUID();
   const frames = doc.frames.slice();
   frames[frameIndex] = { ...context.frame, cels: { ...context.frame.cels, [context.layer.id]: celId } };
@@ -232,6 +246,20 @@ export function updateTilemapCel(
 
 export type TilePixelHit = { tile: TileEntry; cell: Point; x: number; y: number };
 
+// Tile entry arrays are immutable after publication. Sparse IDs need an index
+// so a loupe over a large tileset doesn't scan the list for every sample.
+const tileLookups = new WeakMap<TileEntry[], Map<number, TileEntry>>();
+function tileByIndex(tiles: TileEntry[], index: number) {
+  if (!index) return;
+  if (tiles[index - 1]?.index === index) return tiles[index - 1];
+  let lookup = tileLookups.get(tiles);
+  if (!lookup) {
+    lookup = new Map(tiles.map(tile => [tile.index, tile]));
+    tileLookups.set(tiles, lookup);
+  }
+  return lookup.get(index);
+}
+
 export function locateTilePixel(
   grid: TilemapContext, pixelWidth: number, pixelHeight: number, px: number, py: number,
 ): TilePixelHit | undefined {
@@ -239,9 +267,9 @@ export function locateTilePixel(
   const { tileW, tileH } = grid.tileset;
   const cell = tileCellAtPixel(px, py, tileW, tileH);
   const fields = unpackTileCell(pickTileAt(grid, cell.x, cell.y) ?? 0);
-  const tile = grid.tileset.tiles.find((item) => item.index === fields.index);
+  const tile = tileByIndex(grid.tileset.tiles, fields.index);
   if (!tile) return;
-  const index = sourceIndex(px % tileW, py % tileH, tileW, tileH, fields);
+  const index = tileSourceIndex(px % tileW, py % tileH, tileW, tileH, fields);
   if (index < 0) return;
   return { tile, cell, x: index % tileW, y: Math.floor(index / tileW) };
 }
@@ -257,9 +285,11 @@ export function editTilePixelInPlace(
   if (!hit) return doc;
   const source = doc.tilePixelStore?.get(hit.tile.celId);
   if (!source) throw new RangeError("工程缺少瓦片像素缓冲。");
+  const protection = tileProtection(doc);
+  if (protection.pixels.has(hit.tile.celId)) throw lockedTileError(hit.tile.index);
   const { tileW, tileH } = grid.tileset;
   const editor = new PixelEditor(source, tileW, tileH);
-  editor.write(hit.y * tileW + hit.x, color, grid.layer.alphaLock);
+  editor.write(hit.y * tileW + hit.x, color, grid.layer.alphaLock || protection.alpha.has(hit.tile.celId));
   const { pixels } = editor.finish();
   return pixels === source ? doc : { ...doc, tilePixelStore: new Map(doc.tilePixelStore).set(hit.tile.celId, pixels) };
 }

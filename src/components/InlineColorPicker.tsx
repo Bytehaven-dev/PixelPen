@@ -21,6 +21,7 @@ export type InlineColorPickerProps = {
   favorite: (hex: string) => void;
   anchor: RampAnchor;
   openRamp: (button: HTMLButtonElement) => void;
+  rampOpen: boolean;
   collapsed: boolean;
   onCollapsedChange: (collapsed: boolean) => void;
   onTargetChange: (target: ColorPickerTarget) => void;
@@ -46,7 +47,7 @@ function validColor(text: string): string | null {
 }
 
 export function InlineColorPicker({
-  foreground, background, target, recentColors, favorites, favorite, anchor, openRamp, collapsed, onCollapsedChange,
+  foreground, background, target, recentColors, favorites, favorite, anchor, openRamp, rampOpen, collapsed, onCollapsedChange,
   onTargetChange, onColorChange, onAddRamp, onOpenFullPicker, locale = "zh-CN",
 }: InlineColorPickerProps) {
   const english = locale === "en-US";
@@ -130,7 +131,7 @@ export function InlineColorPicker({
   }
 
   return <section className={"inspector-card pp-picker" + (collapsed ? " is-collapsed" : "")} aria-label={title} onKeyDown={(event) => {
-    if (event.key !== "Escape" || collapsed) return;
+    if (event.key !== "Escape" || collapsed || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     event.preventDefault();
     event.stopPropagation();
     setInput(null);
@@ -138,9 +139,10 @@ export function InlineColorPicker({
     onCollapsedChange(true);
   }}>
     <header className="pp-picker-head">
-      <button ref={heading} type="button" className="section-toggle" aria-expanded={!collapsed} aria-controls={pickerId}
+      <button ref={heading} type="button" className="section-toggle" aria-label={title} aria-expanded={!collapsed} aria-controls={pickerId}
         onClick={() => onCollapsedChange(!collapsed)}>
-        <CollapseChevron open={!collapsed} size={14} />{title}
+        <CollapseChevron open={!collapsed} size={14} />
+        {english ? <span><span className="pp-picker-prefix">Color </span>Picker</span> : title}
       </button>
       <SegmentedControl size="xs" ariaLabel={english ? "Color history" : "颜色列表"} value={view}
         options={[{ value: "recent", label: english ? "Recent" : "最近" }, { value: "favorites", label: english ? "Stars" : "收藏" }]}
@@ -218,12 +220,12 @@ export function InlineColorPicker({
                 maxLength={9} spellCheck={false} autoComplete="off" aria-invalid={validColor(text) === null}
                 onBlur={commitHex}
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing) return;
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                   if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); }
                   if (e.key === "Escape") {
                     e.preventDefault();
                     e.stopPropagation();
-                    if (input) onColorChange(target, input.original, false);
+                    if (input?.target === target) onColorChange(target, input.original, false);
                     setInput(null);
                   }
                 }}
@@ -257,8 +259,8 @@ export function InlineColorPicker({
             aria-pressed={hex === color} onClick={() => { anchor.select(hex); choose(hex); }}>
             <span aria-hidden="true" style={{ backgroundColor: hex }} />
           </button>)}
-          <button type="button" className="pp-icon" aria-haspopup="dialog" aria-label={moreLabel} data-tip={moreLabel}
-            onClick={(event) => openRamp(event.currentTarget)}><Sparkles /></button>
+          <IconButton icon={Sparkles} className="pp-icon" title={moreLabel} popup="dialog" expanded={rampOpen}
+            click={(event) => openRamp(event.currentTarget)} />
           <button type="button" className="pp-icon" aria-pressed={anchor.pinned} aria-label={pinLabel} data-tip={pinLabel}
             onClick={anchor.toggle}><Pin /></button>
           <button type="button" className="pp-icon" aria-label={addLabel} title={addLabel} onClick={() => onAddRamp([...ramp])}>

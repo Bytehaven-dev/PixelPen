@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compositeFrame } from "../compositor.ts";
+import { compositeFrame, prepareStrokeComposite } from "../compositor.ts";
 import { newRasterLayer, updateLayer } from "./edit.ts";
 import { applyLayerAction, dropLayers, layerOrder, pickLayers } from "./multi.ts";
-import { hitLayers, moveDelta, moveGeometry, movePixels } from "./move.ts";
+import { createLayerMovePreview, hitLayers, moveDelta, moveGeometry, movePixels } from "./move.ts";
 
 const ids = list => list.map(row => row.id);
 function sample() {
@@ -21,6 +21,16 @@ function sample() {
     palette: [], paletteVariants: [], tags: [],
   };
 }
+
+test("a mixed batch move does not split links or preview a translation for alpha-locked layers", () => {
+  const doc = updateLayer(sample(), "c", { alphaLock: true });
+  assert.equal(moveGeometry(doc, ["c"], false), null);
+  assert.deepEqual(hitLayers(doc, { x: 3, y: 2 }), []);
+  const moved = movePixels(doc, ["a", "c"], ["f0"], { x: 1, y: 0 });
+  assert.notEqual(moved.frames[0].cels.a, "p");
+  assert.equal(moved.frames[0].cels.c, "r");
+  assert.equal(moved.celStore.get("r"), doc.celStore.get("r"));
+});
 
 test("range selection follows visible tree order and keeps a stable anchor", () => {
   const order = ids(layerOrder(sample().layers));
@@ -111,6 +121,45 @@ test("one drag detaches outside links but preserves selected frame and layer lin
   const protectedMap = movePixels(doc, ["a"], ids(doc.frames), { x: 1, y: 0 });
   assert.equal(protectedMap.celStore.get("p"), doc.celStore.get("p"));
   assert.notEqual(protectedMap.frames[0].cels.a, "p");
+});
+
+test("local layer drag clears old pixels, handles clipping and matches a full composite after skipped previews", () => {
+  const doc = sample();
+  doc.frames = doc.frames.slice(0, 1);
+  doc.layers[2].opacity = 74;
+  doc.layers[2].liveFx = [{ id: "shadow", kind: "dropShadow", enabled: true,
+    color: "#332244FF", opacity: 50, offsetX: 1, offsetY: 1 }];
+  doc.celStore.get("r").set([1, 2, 3, 0], 0);
+  const original = doc.celStore.get("r").slice();
+  const preview = createLayerMovePreview(doc, ["c"], moveGeometry(doc, ["c"], false).bounds);
+  const compositor = prepareStrokeComposite(doc, 0, "c", {forExport: true});
+  let prior = compositor.base;
+  for (const [x, y, skip] of [[1, 1], [2, -1], [-20, 0], [3, 0], [0, 0], [-2, 2, true], [4, 1], [0, 0]]) {
+    const patch = preview({x, y});
+    const full = movePixels(doc, ["c"], ["f0"], {x, y});
+    assert.deepEqual(patch.pixels, full.celStore.get("r"));
+    if (skip) continue;
+    prior = compositor.render(patch.pixels, prior, patch.previous === prior.source ? patch.dirty : undefined);
+    assert.deepEqual(prior.pixels, compositeFrame(full, 0, {forExport: true}));
+  }
+  assert.deepEqual(doc.celStore.get("r"), original);
+});
+
+test("linked, wrapped, locked, non-active, reference and multi-layer drags keep full preview semantics", () => {
+  const doc = sample();
+  const bounds = moveGeometry(doc, ["c"], false).bounds;
+  const single = { ...doc, frames: [doc.frames[0]] };
+  assert.equal(createLayerMovePreview(doc, ["c"], bounds), null);
+  assert.equal(createLayerMovePreview(single, ["a"], bounds), null);
+  assert.equal(createLayerMovePreview(single, ["c", "a"], bounds), null);
+  for (const change of [
+    { tileConfig: { wrapX: true } }, { tileConfig: { wrapY: true } },
+    { normalMap: { enabled: true, cels: { f0: "r" } } },
+    { frames: [{ ...doc.frames[0], cels: { a: "r", c: "r" } }] },
+    { layers: [...doc.layers, { ...doc.layers[0], id: "ref", kind: "reference" }] },
+    { layers: updateLayer(single, "c", { locked: true }).layers },
+    { layers: updateLayer(single, "c", { alphaLock: true }).layers },
+  ]) assert.equal(createLayerMovePreview({ ...single, ...change }, ["c"], bounds), null);
 });
 
 test("snap uses opaque bounds, nearby edges and guides, Shift constrains the axis", () => {

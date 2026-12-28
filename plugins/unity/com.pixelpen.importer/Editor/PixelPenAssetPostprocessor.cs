@@ -26,7 +26,7 @@ namespace PixelPen.Editor
         private static readonly EditorCurveBinding OffsetYBinding = EditorCurveBinding.FloatCurve("", typeof(Transform), "m_LocalPosition.y");
         private static string activeStem;
 
-        public override uint GetVersion() => 2;
+        public override uint GetVersion() => 3;
 
         private void OnPreprocessTexture()
         {
@@ -57,7 +57,7 @@ namespace PixelPen.Editor
             foreach (var map in MaterialMaps)
             {
                 if (!TryGetCompanionStem(stem, map.Suffix, out string atlas) ||
-                    !File.Exists(atlas + PixelPenManifest.Extension))
+                    !PixelPenManifest.TryLoad(atlas, out var owner) || !owner.UsesMaterial(atlas, map.Suffix))
                     continue;
 
                 importer.textureType = map.Type;
@@ -198,7 +198,7 @@ namespace PixelPen.Editor
                  lutImporter.filterMode != FilterMode.Point || lutImporter.mipmapEnabled || lutImporter.alphaIsTransparency))
                 ForceImport(lutPath);
 
-            bool mapsChanged = ApplyMaterialMaps(importer, stem);
+            bool mapsChanged = ApplyMaterialMaps(importer, stem, manifest);
             if (mapsChanged)
                 AssetDatabase.WriteImportSettingsIfDirty(texturePath);
             if (reimport || mapsChanged)
@@ -221,7 +221,7 @@ namespace PixelPen.Editor
         private static void ForceImport(string path) =>
             AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate | ImportAssetOptions.ForceSynchronousImport);
 
-        private static bool ApplyMaterialMaps(TextureImporter importer, string stem)
+        private static bool ApplyMaterialMaps(TextureImporter importer, string stem, PixelPenManifest manifest)
         {
             var textures = (importer.secondarySpriteTextures ?? Array.Empty<SecondarySpriteTexture>()).ToList();
             bool changed = false;
@@ -229,7 +229,10 @@ namespace PixelPen.Editor
             {
                 string path = stem + map.Suffix + ".png";
                 Texture2D texture = null;
-                if (File.Exists(path) && !File.Exists(stem + map.Suffix + PixelPenManifest.Extension))
+                bool manual = textures.Any(item => item.name == map.Slot && item.texture != null &&
+                    !string.Equals(AssetDatabase.GetAssetPath(item.texture), path, StringComparison.OrdinalIgnoreCase));
+                if (!manual && manifest.UsesMaterial(stem, map.Suffix) && File.Exists(path) &&
+                    !File.Exists(stem + map.Suffix + PixelPenManifest.Extension))
                 {
                     if (AssetImporter.GetAtPath(path) is TextureImporter companion &&
                         (companion.textureType != map.Type || companion.sRGBTexture != map.Srgb ||

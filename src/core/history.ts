@@ -24,7 +24,7 @@ export type HistoryResult = { doc: PixelDocument; history: HistoryStack };
 export type HistoryEntryInfo = { label?: string; timestamp?: number };
 export type HistoryEntry = HistoryEntryInfo & { commands: readonly HistoryCommand[] };
 
-export type HistorySnapshot = HistoryEntryInfo & { width: number; height: number; pixels: Pixels };
+export type HistorySnapshot = HistoryEntryInfo & { frameIndex?: number; width: number; height: number; pixels: Pixels };
 export type HistorySnapshotSlot = 0 | 1 | 2;
 export type HistorySnapshotSlots = readonly [HistorySnapshot | null, HistorySnapshot | null, HistorySnapshot | null];
 
@@ -83,6 +83,41 @@ export function captureCelPatch(
     : { kind: "celPatch", celId, rect: { ...rect }, before: previous, after: next };
 }
 
+export function documentDiff(before: PixelDocument, after: PixelDocument): DocPatchCommand | null {
+  const diff: DocPatchCommand = { kind: "docPatch", before: {}, after: {} };
+  function include<K extends keyof DocPatch & keyof ProjectManifest>(key: K) {
+    if (before[key] !== after[key]) { diff.before[key] = before[key]; diff.after[key] = after[key]; }
+  }
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)] as (keyof PixelDocument)[])) {
+    if (key !== "celStore" && key !== "tilemapStore" && key !== "tilePixelStore" && key !== "format" && key !== "version") include(key);
+  }
+  // The user can navigate between undo and redo. Record each structural edit's
+  // cursor on both sides, even when the index did not change during the edit.
+  for (const key of ["frames", "layers"] as const) {
+    const a = before[key], b = after[key];
+    if (a === b || (a.length === b.length && a.every((item, i) => item.id === b[i].id))) continue;
+    const cursor = key === "frames" ? "activeFrame" : "activeLayer";
+    diff.before[cursor] = before[cursor];
+    diff.after[cursor] = after[cursor];
+  }
+  function storeChanges<T>(previous: ReadonlyMap<string, T> | undefined, next: ReadonlyMap<string, T> | undefined) {
+    if (previous === next) return null;
+    const removed = new Map<string, T | undefined>(), added = new Map<string, T | undefined>();
+    for (const id of new Set([...(previous?.keys() ?? []), ...(next?.keys() ?? [])])) {
+      const from = previous?.get(id), to = next?.get(id);
+      if (from !== to) { removed.set(id, from); added.set(id, to); }
+    }
+    return removed.size ? [removed, added] as const : null;
+  }
+  const cels = storeChanges(before.celStore, after.celStore);
+  if (cels) [diff.before.celStore, diff.after.celStore] = cels;
+  const maps = storeChanges(before.tilemapStore, after.tilemapStore);
+  if (maps) [diff.before.tilemapStore, diff.after.tilemapStore] = maps;
+  const tiles = storeChanges(before.tilePixelStore, after.tilePixelStore);
+  if (tiles) [diff.before.tilePixelStore, diff.after.tilePixelStore] = tiles;
+  return Object.keys(diff.after).length ? diff : null;
+}
+
 /** Treat document objects, pixel buffers and recorded patch values as immutable. */
 export function applyCommand(
   doc: PixelDocument, command: HistoryCommand, side: "before" | "after",
@@ -90,6 +125,14 @@ export function applyCommand(
   if (command.kind === "docPatch") {
     const { celStore, tilemapStore, tilePixelStore, ...fields } = command[side];
     const next = { ...doc, ...fields };
+    // Sparse commands (e.g. tools constructing patches directly) can omit the
+    // cursor. Follow the selected object when possible, otherwise its neighbour.
+    if (fields.frames && fields.activeFrame === undefined) {
+      next.activeFrame = retainedIndex(doc.frames, next.frames, doc.activeFrame);
+    }
+    if (fields.layers && fields.activeLayer === undefined) {
+      next.activeLayer = retainedIndex(doc.layers, next.layers, doc.activeLayer);
+    }
     if (celStore?.size) next.celStore = applyStorePatch(doc.celStore, celStore);
     if (tilemapStore?.size) next.tilemapStore = applyStorePatch(doc.tilemapStore, tilemapStore);
     if (tilePixelStore?.size) next.tilePixelStore = applyStorePatch(doc.tilePixelStore, tilePixelStore);
@@ -114,6 +157,13 @@ export function applyCommand(
   const celStore = new Map(doc.celStore);
   celStore.set(celId, pixels);
   return { ...doc, celStore };
+}
+
+function retainedIndex(before: readonly { id: string }[], after: readonly { id: string }[], index: number) {
+  const id = before[index]?.id;
+  if (after[index]?.id === id && id !== undefined) return index;
+  const found = after.findIndex(item => item.id === id);
+  return found >= 0 ? found : Math.max(0, Math.min(index, after.length - 1));
 }
 
 function applyStorePatch<T>(store: ReadonlyMap<CelId, T> | undefined, changes: ReadonlyMap<CelId, T | undefined>): Map<CelId, T> {
@@ -226,6 +276,22 @@ export class HistoryStack {
     const next = new HistoryStack();
     next.state = { ...this.state, ...update };
     return next;
+  }
+
+  /** Relocate document references on both sides of undo without changing saved points. */
+  mapDocumentPatches(patch: (value: DocPatch) => DocPatch): HistoryStack {
+    const mapStep = (step: Step): Step => {
+      const commands = step.commands.map(command => {
+        if (command.kind !== "docPatch") return command;
+        const before = patch(command.before), after = patch(command.after);
+        return before === command.before && after === command.after ? command : { ...command, before, after };
+      });
+      return commands.every((cmd, i) => cmd === step.commands[i]) ? step : { ...step, commands };
+    };
+    const { past, future, transaction } = this.state;
+    const a = past.map(mapStep), b = future.map(mapStep), pending = transaction && mapStep(transaction);
+    if (pending === transaction && a.every((step, i) => step === past[i]) && b.every((step, i) => step === future[i])) return this;
+    return this.with({ past: a, future: b, transaction: pending });
   }
 
   beginTransaction(info: HistoryEntryInfo = {}): HistoryStack {

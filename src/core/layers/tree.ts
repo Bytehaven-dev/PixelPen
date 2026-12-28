@@ -46,15 +46,51 @@ export function layerAncestors(layers: readonly Layer[], index: number): Layer[]
   return [];
 }
 
+/** A clipping stack is local to its parent, even when the document array interleaves branches. */
+export function clippingBase(layers: readonly Layer[], index: number): Layer | undefined {
+  const layer = layers[index];
+  if (!layer) return;
+  for (let i = index - 1; i >= 0; i--) {
+    const candidate = layers[i];
+    if (candidate.parentId !== layer.parentId || candidate.clippingMask) continue;
+    return candidate.kind === "reference" ? undefined : candidate;
+  }
+}
+
 export function isLayerEffectivelyVisible(layers: readonly Layer[], index: number): boolean {
   const chain = layerAncestors(layers, index);
   return chain.length > 0 && chain.every((layer, i) => {
+    if (!layer.visible || layer.opacity === 0) return false;
     const parent = chain[i + 1];
-    return layer.visible && (parent?.groupMode !== "slot"
-      || topVisibleLayer(layers.filter(({ parentId }) => parentId === parent.id)) === layer);
+    if (parent?.groupMode === "slot") {
+      return !layer.clippingMask && topVisibleLayer(layers.filter(({ parentId }) => parentId === parent.id)) === layer;
+    }
+    if (!layer.clippingMask) return true;
+    const base = clippingBase(layers, layers.indexOf(layer));
+    return !!base?.visible && base.opacity !== 0;
   });
 }
 
 export function isLayerEffectivelyLocked(layers: readonly Layer[], index: number): boolean {
   return layerAncestors(layers, index).some((layer) => layer.locked);
+}
+
+/** Removing or replacing a raster also replaces its alpha. */
+export function isLayerProtected(layers: readonly Layer[], index: number): boolean {
+  const layer = layers[index];
+  return isLayerEffectivelyLocked(layers, index) || (layer.kind === "raster" && layer.alphaLock);
+}
+
+export function layerDeletionPlan(layers: readonly Layer[], ids: readonly LayerId[]) {
+  const selected = new Set(ids);
+  const removed = new Set<LayerId>();
+  let locked = false, hiddenCount = 0;
+  for (const [index, layer] of layers.entries()) {
+    if (!layerAncestors(layers, index).some(parent => selected.has(parent.id))) continue;
+    removed.add(layer.id);
+    if (isLayerProtected(layers, index)) locked = true;
+    if (!isLayerEffectivelyVisible(layers, index)) hiddenCount++;
+  }
+  const allowed = !locked && removed.size > 0 && removed.size < layers.length && ids.every(id => removed.has(id));
+  return { removed, locked, hiddenCount, allowed };
 }

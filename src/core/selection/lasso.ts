@@ -2,6 +2,18 @@ import type { Point } from "../types";
 import { polygonSelection } from "./mask";
 import type { ActiveSelection } from "./mask";
 
+/** Polygon filling tests pixel centers against half-open edges. Allow vertices
+ * to reach either outside edge, including both sides of a one-pixel canvas. */
+export function lassoVertex(source: Point, width: number, height: number): Point {
+  function axis(value: number, size: number) {
+    if (size === 1) return value < 0.5 ? 0 : 1;
+    if (value <= 0.5) return 0;
+    if (value >= size - 0.5) return size;
+    return Math.round(value * 2) / 2;
+  }
+  return { x: axis(source.x, width), y: axis(source.y, height) };
+}
+
 function distanceToSegmentSquared(point: Point, a: Point, b: Point): number {
   const dx = b.x - a.x;
   const dy = b.y - a.y;

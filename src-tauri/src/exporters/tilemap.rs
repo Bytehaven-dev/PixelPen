@@ -17,7 +17,7 @@ use crate::sync::ExportBatch;
 use super::{
     godot::{quoted, resource_path},
     ldtk, media,
-    tiled::{xml_attribute as xml, PEERS},
+    tiled::{validate_tile_grid, write_wang, xml_attribute as xml, PEERS},
     under_layer,
 };
 
@@ -52,20 +52,57 @@ fn export_transform(tile: u32) -> (bool, bool, bool) {
 pub(super) struct MapTile<'a> {
     pub entry: &'a TileEntry,
     baked: u32,
+    clip: Size,
+}
+
+impl MapTile<'_> {
+    // Directions run clockwise from north. Mirror in source space, then rotate,
+    // matching sample_tile. Blob16 only stores the four cardinal directions.
+    pub(super) fn terrain(&self, mode: AutoTileMode) -> Option<u8> {
+        let mask = self.entry.terrain_mask?;
+        let count = if mode == AutoTileMode::Blob16 { 4 } else { 8 };
+        let mut result = 0;
+        for bit in 0..count {
+            if mask & (1 << bit) == 0 { continue; }
+            let mut dest = bit;
+            if self.baked & TILE_FLIP_H != 0 { dest = (count - dest) % count; }
+            if self.baked & TILE_FLIP_V != 0 { dest = (count + count / 2 - dest) % count; }
+            if self.baked & TILE_ROT_90 != 0 { dest = (dest + count / 4) % count; }
+            result |= 1 << dest;
+        }
+        Some(result)
+    }
+
+    pub(super) fn baked(&self) -> bool {
+        self.baked != 0
+    }
 }
 
 pub(super) struct MapSet<'a> {
     pub set: &'a Tileset,
     pub tiles: Vec<MapTile<'a>>,
     slots: HashMap<u32, u32>,
+    // A single source tile can occur at a full cell and several clipped edges.
+    variants: HashMap<(u32, u32, u32), u32>,
+    source: Size,
     pub image: String,
     descriptor: String,
 }
 
 impl MapSet<'_> {
-    pub fn slot(&self, raw: u32) -> Result<(u32, u32), String> {
-        if let Some(&slot) = self.slots.get(&raw).filter(|_| raw & TILE_ROT_90 != 0) {
-            return Ok((slot, 0));
+    fn placement(&self, raw: u32, offset: usize) -> (u32, u32, u32) {
+        let (w, h) = (self.set.tile_w, self.set.tile_h);
+        let columns = self.source.w.div_ceil(w);
+        let x = offset as u32 % columns * w;
+        let y = offset as u32 / columns * h;
+        (raw, w.min(self.source.w.saturating_sub(x)), h.min(self.source.h.saturating_sub(y)))
+    }
+
+    pub fn slot(&self, raw: u32, offset: usize) -> Result<(u32, u32), String> {
+        if !self.variants.is_empty() {
+            if let Some(&slot) = self.variants.get(&self.placement(raw, offset)) {
+                return Ok((slot, 0));
+            }
         }
         let index = raw & TILE_INDEX_MASK;
         Ok((
@@ -94,7 +131,11 @@ impl MapSet<'_> {
                 .ok_or_else(|| "瓦片像素尺寸无效。".into());
         }
         Ok(RgbaImage::from_fn(w, h, |x, y| {
-            sample_tile(rgba, w, h, tile.baked, x, y)
+            if x < tile.clip.w && y < tile.clip.h {
+                sample_tile(rgba, w, h, tile.baked, x, y)
+            } else {
+                Rgba([0; 4])
+            }
         }))
     }
 }
@@ -184,7 +225,9 @@ impl<'a> MapExport<'a> {
                         let mut tiles: Vec<_> = tileset
                             .tiles
                             .iter()
-                            .map(|entry| MapTile { entry, baked: 0 })
+                            .map(|entry| MapTile {
+                                entry, baked: 0, clip: Size { w: tileset.tile_w, h: tileset.tile_h },
+                            })
                             .collect();
                         tiles.sort_by_key(|tile| tile.entry.index);
                         let slots = tiles
@@ -196,6 +239,8 @@ impl<'a> MapExport<'a> {
                             set: tileset,
                             tiles,
                             slots,
+                            variants: HashMap::new(),
+                            source: Size { w: manifest.width, h: manifest.height },
                             image,
                             descriptor,
                         });
@@ -203,7 +248,7 @@ impl<'a> MapExport<'a> {
                     };
                     MapContent::Tile { set, cells }
                 }
-                LayerKind::Raster if profile.target != ExportTarget::LdtkJson => {
+                LayerKind::Raster => {
                     let Some(id) = frame.cels.get(&layer.id) else {
                         continue;
                     };
@@ -224,27 +269,75 @@ impl<'a> MapExport<'a> {
         if sets.is_empty() {
             return Err("当前导出范围没有瓦片地图图层。".into());
         }
-        for (set_index, set) in sets.iter_mut().enumerate() {
-            if set.set.tile_w == set.set.tile_h && profile.target != ExportTarget::LdtkJson {
-                continue;
+        // Raster effects are baked by stage_rasters. A shared tile image cannot
+        // encode per-layer or group effects without changing map semantics.
+        // Existing blend/opacity opt-ins do not authorize dropping these effects.
+        if profile.engine_options.omit_map_effects != Some(true) {
+            for node in &manifest.layers {
+                if !matches!(node.kind, LayerKind::Tilemap | LayerKind::Group)
+                    || !node.live_fx.iter().any(crate::live_fx::is_enabled)
+                {
+                    continue;
+                }
+                let affected = map.iter().any(|item| {
+                    item.visible && item.opacity > 0.0 && under_layer(manifest, item.layer, &node.id)
+                        && match &item.content {
+                            MapContent::Raster { .. } => true,
+                            MapContent::Tile { cells, .. } => cells.iter().any(|cell| cell & TILE_INDEX_MASK != 0),
+                        }
+                });
+                if affected {
+                    return Err(format!(
+                        "可编辑地图无法保留「{0}」的实时特效。请关闭特效，或勾选「忽略瓦片层和组的实时特效」。 / Editable maps cannot preserve live effects on “{0}”. Disable the effects or opt in to omitting tile and group effects (--omit-map-effects).",
+                        node.name
+                    ));
+                }
             }
-            let mut rotated = BTreeSet::new();
+        }
+        // Native map layers cannot apply opacity after compositing overlapping
+        // siblings. Check all export paths, including automatic and CLI sync.
+        if profile.engine_options.allow_map_approximation != Some(true) {
+            for node in &manifest.layers {
+                let visible = map.iter().filter(|item| item.visible && item.opacity > 0.0
+                    && under_layer(manifest, item.layer, &node.id)).take(2).count();
+                let isolated_group = node.kind == LayerKind::Group && node.opacity < 100 && visible > 1;
+                if visible != 0 && (isolated_group || node.blend_mode != crate::schema::BlendMode::Normal
+                    || node.clipping_mask == Some(true)) {
+                    return Err(format!(
+                        "地图无法精确还原「{0}」的组透明度、混合或剪贴。请调整图层或勾选「允许近似合成」。 / Map export cannot reproduce group opacity, blending or clipping for “{0}”. Adjust layers or enable Allow approximate compositing (--allow-map-approximation).",
+                        node.name
+                    ));
+                }
+            }
+        }
+        for (set_index, set) in sets.iter_mut().enumerate() {
+            let ldtk = profile.target == ExportTarget::LdtkJson;
+            let (tw, th) = (set.set.tile_w, set.set.tile_h);
+            let bake_rotation = tw != th || ldtk;
+            let fragment = gcd(tw, th);
+            let mut variants = BTreeSet::new();
             for layer in &map {
-                if let MapContent::Tile { set, cells } = layer.content {
-                    if set == set_index {
-                        rotated.extend(
-                            cells.iter().copied().filter(|tile| {
-                                tile & TILE_ROT_90 != 0 && tile & TILE_INDEX_MASK != 0
-                            }),
-                        );
+                if let MapContent::Tile { set: owner, cells } = layer.content {
+                    if owner == set_index {
+                        for (offset, &raw) in cells.iter().enumerate() {
+                            if raw & TILE_INDEX_MASK == 0 { continue; }
+                            let (_, w, h) = set.placement(raw, offset);
+                            // LDtk already skips whole off-canvas fragments.
+                            let clip = (w, h) != (tw, th)
+                                && (!ldtk || w % fragment != 0 || h % fragment != 0);
+                            if clip || (bake_rotation && raw & TILE_ROT_90 != 0) {
+                                variants.insert((raw, w, h));
+                            }
+                        }
                     }
                 }
             }
-            for raw in rotated {
-                let (slot, _) = set.slot(raw)?;
-                let entry = set.tiles[slot as usize].entry;
-                set.slots.insert(raw, set.tiles.len() as u32);
-                set.tiles.push(MapTile { entry, baked: raw });
+            for (raw, w, h) in variants {
+                let index = raw & TILE_INDEX_MASK;
+                let slot = set.slots.get(&index).ok_or_else(|| format!("瓦片集缺少索引 {index}。"))?;
+                let entry = set.tiles[*slot as usize].entry;
+                set.variants.insert((raw, w, h), set.tiles.len() as u32);
+                set.tiles.push(MapTile { entry, baked: raw, clip: Size { w, h } });
             }
         }
         let primary = match profile.target {
@@ -307,14 +400,43 @@ impl<'a> MapExport<'a> {
             .iter()
             .any(|layer| matches!(layer.content, MapContent::Raster { .. }))
         {
-            max = max.max(
-                u64::from(self.source.w)
-                    * u64::from(self.source.h)
-                    * u64::from(self.scale).pow(2)
-                    * 4,
-            );
+            let size = if self.target == ExportTarget::LdtkJson {
+                ldtk::RasterGrid::new(self)?.size()
+            } else {
+                media::frame_size(self.source.w, self.source.h, self.scale)?
+            };
+            max = max.max(u64::from(size.w) * u64::from(size.h) * 4);
         }
         Ok(max)
+    }
+
+    pub(super) fn stage_rasters<P: AsRef<[u8]>>(
+        &self, batch: &mut ExportBatch, project: &Project<P>,
+    ) -> Result<(), String> {
+        for layer in &self.layers {
+            let MapContent::Raster { id, ref file } = layer.content else { continue };
+            let rgba = project.cel_store.get(id).ok_or("地图的栅格图层缺少像素。")?.as_ref();
+            let size = if self.target == ExportTarget::LdtkJson {
+                ldtk::RasterGrid::new(self)?.size()
+            } else {
+                media::frame_size(self.source.w, self.source.h, self.scale)?
+            };
+            batch.stage(file, Some([size.w, size.h]), |output| {
+                let mut image = RgbaImage::from_raw(self.source.w, self.source.h, rgba.to_vec())
+                    .ok_or("地图的栅格图层像素尺寸无效。")?;
+                if !layer.layer.live_fx.is_empty() {
+                    image = crate::live_fx::apply_layer_live_fx(&image, &layer.layer.live_fx);
+                }
+                let scaled = media::scale(image, self.scale)?;
+                if scaled.dimensions() == (size.w, size.h) {
+                    return media::write_png(output, &scaled);
+                }
+                let mut padded = RgbaImage::new(size.w, size.h);
+                image::imageops::replace(&mut padded, &scaled, 0, 0);
+                media::write_png(output, &padded)
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn stage<P: AsRef<[u8]>>(
@@ -340,6 +462,9 @@ impl<'a> MapExport<'a> {
                     .map(|tile| set.pixels(project, tile)),
                 &profile.packing_options,
             )?;
+            if self.target == ExportTarget::TiledTmx {
+                validate_tile_grid(&sheet)?;
+            }
             batch.png(&set.image, &sheet.sheet)?;
             columns.push(sheet.columns);
             let descriptor = if self.target == ExportTarget::TiledTmx {
@@ -354,21 +479,7 @@ impl<'a> MapExport<'a> {
             };
             batch.bytes(&set.descriptor, &descriptor)?;
         }
-        for layer in &self.layers {
-            if let MapContent::Raster { id, ref file } = layer.content {
-                let rgba = project
-                    .cel_store
-                    .get(id)
-                    .ok_or("地图的栅格图层缺少像素。")?;
-                let mut image =
-                    RgbaImage::from_raw(self.source.w, self.source.h, rgba.as_ref().to_vec())
-                        .ok_or("地图的栅格图层像素尺寸无效。")?;
-                if !layer.layer.live_fx.is_empty() {
-                    image = crate::live_fx::apply_layer_live_fx(&image, &layer.layer.live_fx);
-                }
-                batch.png(file, &media::scale(image, self.scale)?)?;
-            }
-        }
+        self.stage_rasters(batch, project)?;
         let map = if self.target == ExportTarget::TiledTmx {
             self.tiled_map()?
         } else {
@@ -417,11 +528,11 @@ impl<'a> MapExport<'a> {
                     let offset = (th - grid_h) * self.scale;
                     writeln!(output, "  <layer id=\"{id}\" name=\"{name}\" width=\"{width}\" height=\"{height}\" visible=\"{visible}\" opacity=\"{opacity}\" offsety=\"{offset}\">\n    <data encoding=\"csv\">").unwrap();
                     let columns = self.source.w.div_ceil(tw);
-                    let encode = |raw| -> Result<u32, String> {
+                    let encode = |raw, offset| -> Result<u32, String> {
                         if raw & TILE_INDEX_MASK == 0 {
                             return Ok(0);
                         }
-                        let (slot, transform) = self.sets[*set].slot(raw)?;
+                        let (slot, transform) = self.sets[*set].slot(raw, offset)?;
                         Ok(tiled_gid(first_gids[*set] + slot, transform))
                     };
                     if sparse {
@@ -434,7 +545,7 @@ impl<'a> MapExport<'a> {
                                 cell as u32 % columns * (tw / grid_w),
                                 cell as u32 / columns * (th / grid_h),
                             );
-                            writeln!(output, "      <chunk x=\"{x}\" y=\"{y}\" width=\"1\" height=\"1\">{}</chunk>", encode(raw)?).unwrap();
+                            writeln!(output, "      <chunk x=\"{x}\" y=\"{y}\" width=\"1\" height=\"1\">{}</chunk>", encode(raw, cell)?).unwrap();
                         }
                     } else {
                         for row in 0..height {
@@ -448,7 +559,7 @@ impl<'a> MapExport<'a> {
                                 } else {
                                     ","
                                 };
-                                write!(output, "{}{comma}", encode(raw)?).unwrap();
+                                write!(output, "{}{comma}", encode(raw, (row * width + col) as usize)?).unwrap();
                             }
                             output.push('\n');
                         }
@@ -628,7 +739,7 @@ fn godot_cells(
         if bytes.is_empty() {
             bytes.extend(0u16.to_le_bytes());
         }
-        let (slot, flags) = set.slot(cell)?;
+        let (slot, flags) = set.slot(cell, i)?;
         let x = i as u32 % columns;
         let y = i as u32 / columns;
         for word in [
@@ -693,6 +804,16 @@ fn tiled_tileset(set: &MapSet<'_>, sheet: &TileSheet, scale: u32) -> Vec<u8> {
         }
         output.push_str("  </tile>\n");
     }
+    let mode = set.set.auto_tile_mode;
+    if mode != AutoTileMode::None {
+        write_wang(&mut output, mode, set.tiles.iter().enumerate().filter_map(|(slot, tile)| {
+            let mask = tile.terrain(mode)?;
+            let expanded = if mode == AutoTileMode::Blob16 {
+                (0..4).fold(0, |bits, i| bits | ((mask >> i) & 1) << (i * 2))
+            } else { mask };
+            Some((slot, expanded))
+        }));
+    }
     output.push_str("</tileset>\n");
     output.into_bytes()
 }
@@ -704,10 +825,16 @@ fn godot_tileset(set: &MapSet<'_>, sheet: &TileSheet, prefix: Option<&str>, scal
         resource_path(&set.image, prefix), margin = sheet.margin, spacing = sheet.spacing,
     );
     let mut has_physics = false;
+    let mut has_props = false;
     let terrain = set.set.auto_tile_mode;
     for (slot, tile) in set.tiles.iter().enumerate() {
         let (x, y) = (slot as u32 % sheet.columns, slot as u32 / sheet.columns);
         writeln!(output, "{x}:{y}/0 = 0").unwrap();
+        if !tile.entry.props.is_empty() {
+            has_props = true;
+            let props = serde_json::to_string(&tile.entry.props).expect("JSON tile properties");
+            writeln!(output, "{x}:{y}/0/custom_data_0 = {props}").unwrap();
+        }
         let points = collision(set.set, *tile);
         if !points.is_empty() {
             has_physics = true;
@@ -724,10 +851,7 @@ fn godot_tileset(set: &MapSet<'_>, sheet: &TileSheet, prefix: Option<&str>, scal
                 .join(", ");
             writeln!(output, "{x}:{y}/0/physics_layer_0/polygons_count = 1\n{x}:{y}/0/physics_layer_0/polygon_0/points = PackedVector2Array({points})").unwrap();
         }
-        if let Some(mask) = tile
-            .entry
-            .terrain_mask
-            .filter(|_| terrain != AutoTileMode::None && tile.baked == 0)
+        if let Some(mask) = tile.terrain(terrain).filter(|_| terrain != AutoTileMode::None)
         {
             writeln!(output, "{x}:{y}/0/terrain_set = 0\n{x}:{y}/0/terrain = 0").unwrap();
             for (index, peer) in PEERS.iter().enumerate() {
@@ -745,6 +869,10 @@ fn godot_tileset(set: &MapSet<'_>, sheet: &TileSheet, prefix: Option<&str>, scal
         }
     }
     writeln!(output, "\n[resource]\ntile_size = Vector2i({w}, {h})").unwrap();
+    if has_props {
+        // Godot Variant.Type.DICTIONARY preserves typed and nested JSON properties.
+        output.push_str("custom_data_layer_0/name = \"PixelPen\"\ncustom_data_layer_0/type = 27\n");
+    }
     if has_physics {
         output
             .push_str("physics_layer_0/collision_layer = 1\nphysics_layer_0/collision_mask = 1\n");
@@ -761,7 +889,7 @@ fn godot_tileset(set: &MapSet<'_>, sheet: &TileSheet, prefix: Option<&str>, scal
     output.into_bytes()
 }
 
-fn collision(set: &Tileset, tile: MapTile<'_>) -> Vec<(f64, f64)> {
+pub(super) fn collision(set: &Tileset, tile: MapTile<'_>) -> Vec<(f64, f64)> {
     let (w, h) = (f64::from(set.tile_w), f64::from(set.tile_h));
     let rect = |x, y, w, h| vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
     let mut points = match tile.entry.collision {
@@ -786,9 +914,9 @@ fn collision(set: &Tileset, tile: MapTile<'_>) -> Vec<(f64, f64)> {
             } else {
                 *y
             };
-            (*x, *y) = (h - fy, fx);
+            (*x, *y) = if tile.baked & TILE_ROT_90 != 0 { (h - fy, fx) } else { (fx, fy) };
         }
-        points = clip_polygon(points, 0.0..w, 0.0..h);
+        points = clip_polygon(points, 0.0..f64::from(tile.clip.w), 0.0..f64::from(tile.clip.h));
     }
     points
 }

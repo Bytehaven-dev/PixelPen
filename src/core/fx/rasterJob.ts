@@ -1,4 +1,5 @@
 import { rasterizeIsoCube } from "../drawing/isoGrid";
+import { samePixelBuffer } from "../drawing/pixels";
 import { generateHueShiftRamp } from "../palette/hueShift";
 import { shearPixels } from "../selection/shear";
 import { adjustBrightnessContrast, adjustHsv, grayscale, invertColors, replaceColor } from "./colorAdjust";
@@ -11,12 +12,60 @@ import { offsetCanvas } from "./canvasOps";
 import { removeIsolatedPixels } from "./cleanup";
 import { pixelate } from "./pixelate";
 import type { PixelateOptions } from "./pixelate";
-import type { Pixels, SelectionMask } from "../types";
+import type { CelId, PixelDocument, Pixels, SelectionMask } from "../types";
 
-export type OperationKind = "outline" | "dropShadow" | "quantize" | "shear" | "isoCube" | "hsv" | "contrast" | "replace" | "offset" | "trim" | "scale" | "template" | "slice";
+export type OperationKind = "outline" | "dropShadow" | "quantize" | "shear" | "isoCube" | "hsv" | "contrast" | "replace" | "offset" | "trim" | "scale" | "template";
 export type OperationValues = { a: number; b: number; c: number; mode: string; scope: string; source: string; color: string };
 
-export type FilterKind = Exclude<OperationKind, "trim" | "scale" | "template" | "slice"> | "gray" | "invert" | "stray";
+export type FilterKind = Exclude<OperationKind, "trim" | "scale" | "template"> | "gray" | "invert" | "stray";
+
+/** Batch shortcuts use the same solid four-neighbor outline and exact replacement
+ * as the filter dialogs. Only the selected colors and target range differ. */
+export function filterDefaults(kind: "outline" | "replace", source: string, color: string): OperationValues {
+  return { scope: "cel", a: kind === "outline" ? 4 : 0, b: 0, c: 0, mode: kind === "outline" ? "outer" : "nearest", source, color };
+}
+
+export function filterAccess(kind: FilterKind, mode?: string): "color" | "shape" {
+  switch (kind) {
+    case "gray": case "invert": case "hsv": case "contrast": case "quantize": case "replace": return "color";
+    case "outline": return mode?.endsWith("inner") ? "color" : "shape";
+    default: return "shape";
+  }
+}
+
+/** A tolerant replacement may match transparent or partially opaque pixels.
+ * Keep hidden RGB and the original coverage on protected cels, including
+ * mixed locked/unlocked results returned by the same worker batch. */
+export function keepRasterAlpha(before: Pixels, after: Pixels): Pixels {
+  if (after === before) return before;
+  const result = after.slice();
+  for (let a = 3; a < before.length; a += 4) {
+    if (!before[a]) {
+      result[a - 3] = before[a - 3];
+      result[a - 2] = before[a - 2];
+      result[a - 1] = before[a - 1];
+    }
+    result[a] = before[a];
+  }
+  return result;
+}
+
+/** Preview and commit must impose identical alpha protection after a worker reply. */
+export function filteredCels(doc: PixelDocument, kind: FilterKind, ids: readonly CelId[], output: Pixels[],
+  alphaLocked?: ReadonlySet<CelId>) {
+  let changed: Map<CelId, Pixels> | undefined;
+  for (const [i, id] of ids.entries()) {
+    const before = doc.celStore.get(id)!;
+    const after = kind === "replace" && alphaLocked?.has(id) ? keepRasterAlpha(before, output[i]) : output[i];
+    // Worker transfers lose object identity. Compare the final, protected
+    // pixels so a no-op preserves the document and the redo branch.
+    if (samePixelBuffer(before, after)) continue;
+    changed ??= new Map(doc.celStore);
+    changed.set(id, after);
+  }
+  return changed ?? doc.celStore;
+}
+
 export type RasterJob = { width: number; height: number } & (
   | { kind: FilterKind; values?: OperationValues; palette: readonly string[]; mask: SelectionMask }
   | { kind: "pixelate"; w: number; h: number; options: PixelateOptions }
@@ -52,7 +101,7 @@ export function applyRasterFilter(job: RasterJob, pixels: Pixels): Pixels {
         width,
         height,
         { skewX: a, skewY: b, anchor: mode === "top" || mode === "center" ? mode : "bottom" },
-        mask?.bounds,
+        mask,
       ).pixels;
     case "isoCube": {
       const ramp = generateHueShiftRamp(source, {
@@ -72,7 +121,7 @@ export function applyRasterFilter(job: RasterJob, pixels: Pixels): Pixels {
       }, pixels);
     }
     case "hsv": return adjustHsv(pixels, width, height, { hue: a, saturation: b / 100, value: c / 100 }, mask).pixels;
-    case "contrast": return adjustBrightnessContrast(pixels, width, height, { brightness: a, contrast: b }, mask).pixels;
+    case "contrast": return adjustBrightnessContrast(pixels, width, height, { brightness: a, contrast: b / 255 }, mask).pixels;
     case "replace": return replaceColor(pixels, width, height, unpackRgba(parseColor(source)), unpackRgba(parseColor(color)), a, mask).pixels;
     case "offset": return offsetCanvas(pixels, width, height, a, b).pixels;
   }

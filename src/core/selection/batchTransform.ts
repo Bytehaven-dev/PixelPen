@@ -1,16 +1,12 @@
-import type { CelId, CelStore, FrameId, LayerId, PixelDocument, Pixels } from "../types";
+import type { CelId, CelStore, PixelDocument, Pixels } from "../types";
 import { mod } from "../drawing/geometry";
 import { checkPixels, pixelWords } from "../drawing/pixels";
 import type { PixelEdit } from "../drawing/pixels";
-import { isLayerEffectivelyLocked, isLayerEffectivelyVisible } from "../layers/tree";
+import { rasterTargets, type BatchCelScope } from "./rasterTargets";
 import { flipRaster, rotateRasterQuarter } from "./rotsprite";
 import type { FlipAxis, PixelRaster } from "./rotsprite";
 
-export type BatchCelScope =
-  | { kind: "selection"; frameIds?: readonly FrameId[]; layerIds?: readonly LayerId[] }
-  | { kind: "cells"; cells: readonly { frameId: FrameId; layerId: LayerId }[] }
-  | { kind: "activeLayer" }
-  | { kind: "visibleLayers" };
+export type { BatchCelScope } from "./rasterTargets";
 
 export type BatchCelOperation =
   | { kind: "translate"; dx: number; dy: number; wrapX?: boolean; wrapY?: boolean }
@@ -19,33 +15,6 @@ export type BatchCelOperation =
   | { kind: "fx"; apply: (pixels: Pixels, width: number, height: number) => PixelEdit };
 
 export type BatchCelResult = { doc: PixelDocument; changedCelIds: CelId[] };
-
-function selectedCels(doc: PixelDocument, scope: BatchCelScope): Set<CelId> {
-  const layers = new Set(doc.layers.filter(({ id, kind }, index) =>
-    kind === "raster" && !isLayerEffectivelyLocked(doc.layers, index) &&
-    (scope.kind !== "visibleLayers" || isLayerEffectivelyVisible(doc.layers, index)) &&
-    (scope.kind !== "activeLayer" || index === doc.activeLayer) &&
-    (scope.kind !== "selection" || !scope.layerIds || scope.layerIds.includes(id))).map(({ id }) => id));
-  const ids = new Set<CelId>();
-
-  if (scope.kind === "cells") {
-    const frames = new Map(doc.frames.map((frame) => [frame.id, frame]));
-    for (const { frameId, layerId } of scope.cells) {
-      const frame = frames.get(frameId);
-      if (layers.has(layerId) && frame && Object.hasOwn(frame.cels, layerId)) ids.add(frame.cels[layerId]);
-    }
-    return ids;
-  }
-
-  const frames = scope.kind === "selection" && scope.frameIds ? new Set(scope.frameIds) : null;
-  for (const frame of doc.frames) {
-    if (frames && !frames.has(frame.id)) continue;
-    for (const layerId of layers) {
-      if (Object.hasOwn(frame.cels, layerId)) ids.add(frame.cels[layerId]);
-    }
-  }
-  return ids;
-}
 
 function placeRaster(
   raster: PixelRaster, width: number, height: number, dx: number, dy: number, wrapX = false, wrapY = false,
@@ -101,7 +70,7 @@ export function batchTransformCels(doc: PixelDocument, scope: BatchCelScope, op:
   }
   let store: CelStore | undefined;
   const changedCelIds: CelId[] = [];
-  for (const id of selectedCels(doc, scope)) {
+  for (const id of rasterTargets(doc, scope).ids) {
     const before = doc.celStore.get(id);
     if (!before) throw new RangeError(`Missing raster buffer for Cel ${id}.`);
     checkPixels(before, doc.width, doc.height);

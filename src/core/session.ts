@@ -3,6 +3,29 @@ import type { DocTab, Viewport, WorkspaceState } from "./workspace";
 
 export const SESSION_KEY = "pixelpen.recovery.workspace.v1";
 
+/** Settings store unsigned seconds, but a browser timer accepts only signed 32-bit milliseconds. */
+export function scheduleRecovery(seconds: number, tick: () => void) {
+  if (!seconds) return;
+  const interval = seconds * 1000;
+  const maxDelay = 2_147_483_647;
+  if (interval <= maxDelay) {
+    const timer = window.setInterval(tick, interval);
+    return () => window.clearInterval(timer);
+  }
+
+  let due = performance.now() + interval;
+  let timer = window.setTimeout(wake, maxDelay);
+  function wake() {
+    const now = performance.now();
+    const elapsed = now >= due;
+    // A suspended window should perform one snapshot on waking, never a backlog.
+    if (elapsed) due = now + interval;
+    timer = window.setTimeout(wake, Math.min(maxDelay, Math.ceil(due - now)));
+    if (elapsed) tick();
+  }
+  return () => window.clearTimeout(timer);
+}
+
 export type SessionTab = {
   id: string;
   name: string;

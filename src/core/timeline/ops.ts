@@ -1,9 +1,12 @@
 
 import { getMaterialMaps, MATERIAL_CHANNELS, MAX_FRAMES, MAX_UNIQUE_CEL_PIXELS, withMaterialMaps } from "../types";
-import type { AnimationTag, CelId, Frame, FrameId, LayerId, MetadataBox, PixelDocument, Pixels, TilemapStore } from "../types";
-import { checkPixels } from "../drawing/pixels";
-import { isLayerEffectivelyLocked } from "../layers/tree";
-import { normalizeDurationMs } from "./playback";
+import type { AnimationTag, CelId, Frame, FrameId, Layer, LayerId, MetadataBox, PixelDocument, Pixels, Rect, SocketKeyframe, TilemapStore } from "../types";
+import { BoundsAccumulator } from "../drawing/geometry";
+import { checkPixels, translateRaster, visibleBounds } from "../drawing/pixels";
+import { isLayerEffectivelyLocked, isLayerEffectivelyVisible, isLayerProtected } from "../layers/tree";
+import { getEffectivePivot, getPivotInPixels } from "../metadata/index";
+import { projectPixelCount } from "../projectBudget";
+import { MAX_DEFAULT_FPS, normalizeDurationMs } from "./playback";
 
 type IndexRange = [from: number, to: number];
 type FrameOrigins = readonly (number | null)[];
@@ -60,17 +63,8 @@ function commitFrames(
   doc: PixelDocument, next: PixelDocument, newCels: NewCels = new Map(), newTilemaps?: TilemapStore,
 ): PixelDocument {
   const used = countCelReferences(next);
-  const brushAreas = new Map(next.customBrushes?.map(({ celId, w, h }) => [celId, w * h]));
-  let area = 0;
-  for (const id of used.keys()) area += brushAreas.get(id) ?? doc.width * doc.height;
-  const tileAreas = new Map<CelId, number>();
-  for (const { tileW, tileH, tiles } of next.tilesets ?? []) {
-    for (const tile of tiles) tileAreas.set(tile.celId, tileW * tileH);
-  }
-  for (const size of tileAreas.values()) area += size;
-
   let tilemapStore = next.tilemapStore;
-  if (tilemapStore || newTilemaps) {
+  if (tilemapStore || newTilemaps?.size) {
     const tileLayers = next.layers.filter(({ kind }) => kind === "tilemap");
     const tilemaps: TilemapStore = new Map();
     for (const frame of next.frames) {
@@ -78,16 +72,21 @@ function commitFrames(
         const id = getCelId(frame, layer.id);
         if (!id || tilemaps.has(id)) continue;
         const cells = tilemapStore?.get(id) ?? newTilemaps?.get(id);
-        if (cells) {
-          tilemaps.set(id, cells);
-          area += cells.length;
-        }
+        if (cells) tilemaps.set(id, cells);
       }
     }
     if (newTilemaps?.size || tilemaps.size !== tilemapStore?.size) tilemapStore = tilemaps;
   }
-  if (area > MAX_UNIQUE_CEL_PIXELS) return doc;
-  if (tilemapStore !== next.tilemapStore) next = { ...next, tilemapStore };
+  if (projectPixelCount({ ...next, tilemapStore }) > MAX_UNIQUE_CEL_PIXELS) return doc;
+  if (tilemapStore && tilemapStore !== next.tilemapStore) {
+    // The plan borrows source grids until every referenced buffer fits the project budget.
+    if (newTilemaps) {
+      for (const [id, source] of newTilemaps) {
+        if (tilemapStore.has(id)) tilemapStore.set(id, source.slice());
+      }
+    }
+    next = { ...next, tilemapStore };
+  }
   if (!newCels.size && [...doc.celStore.keys()].every((id) => used.has(id))) return next;
   const celStore = new Map<CelId, Pixels>();
   for (const id of used.keys()) {
@@ -145,15 +144,32 @@ function replaceFrameOrder(
     const to = ranges[ranges.length - 1][1];
     return [from === tag.from && to === tag.to ? tag : { ...tag, from, to }];
   });
-  const { metadata } = doc;
+  const metadata = retainTagPlays(doc.metadata, tags);
   const boxId = idAllocator([...metadata.boxes, ...metadata.sockets].map(({ id }) => id), "box_timeline");
   const boxes = metadata.boxes.flatMap((box) => mappedRanges(origins, box.fromFrame, box.toFrame)
     .map(([fromFrame, toFrame], index): MetadataBox => {
       if (index === 0 && fromFrame === box.fromFrame && toFrame === box.toFrame) return box;
       return { ...box, fromFrame, toFrame, id: index === 0 ? box.id : boxId() };
     }));
+  const hasCopies = frames.length > doc.frames.length
+    && origins.some((origin, i) => origin !== null && doc.frames[origin].id !== frames[i].id);
   const sockets = metadata.sockets.map((socket) => {
-    const keyframes = remapFrameKeys(socket.keyframes, origins);
+    let keyframes = remapFrameKeys(socket.keyframes, origins);
+    if (hasCopies) {
+      // An unkeyed duplicate can follow a different pose, especially in a sparse selection.
+      let held: SocketKeyframe | undefined;
+      const poses = doc.frames.map((_, i) => held = socket.keyframes[i] ?? held);
+      let previous: SocketKeyframe | undefined;
+      for (const [i, origin] of origins.entries()) {
+        if (keyframes[i]) { previous = keyframes[i]; continue; }
+        if (origin === null || doc.frames[origin].id === frames[i].id) continue;
+        const pose = poses[origin];
+        if (!pose || (pose.x === previous?.x && pose.y === previous.y && pose.angle === previous.angle)) continue;
+        if (keyframes === socket.keyframes) keyframes = { ...keyframes };
+        keyframes[i] = { ...pose };
+        previous = pose;
+      }
+    }
     return keyframes === socket.keyframes ? socket : { ...socket, keyframes };
   });
   const framePivots = metadata.framePivots && remapFrameKeys(metadata.framePivots, origins);
@@ -202,7 +218,7 @@ export function duplicateFrame(doc: PixelDocument, frameIndex = doc.activeFrame)
     if (existing) return existing;
     const clone = tileIds();
     tileClones.set(sourceId, clone);
-    tilemaps.set(clone, doc.tilemapStore!.get(sourceId)!.slice());
+    tilemaps.set(clone, doc.tilemapStore!.get(sourceId)!);
     return clone;
   }
   const copy: Frame = {
@@ -351,7 +367,7 @@ export function duplicateFrames(doc: PixelDocument, indices: readonly number[]):
       if (existing) return existing;
       const clone = tileIds();
       tileClones.set(sourceId, clone);
-      tilemaps.set(clone, doc.tilemapStore!.get(sourceId)!.slice());
+      tilemaps.set(clone, doc.tilemapStore!.get(sourceId)!);
       return clone;
     };
     copies.push({
@@ -386,66 +402,24 @@ export function duplicateFrames(doc: PixelDocument, indices: readonly number[]):
   return replaceFrameOrder(doc, frames, origins, insertAt, materials, additions, tilemaps);
 }
 
-export type TweenEasing = "linear" | "easeInOut";
-
-/**
- * Generates integer-snapped position tween frames along `[fromFrame, toFrame]` for a raster layer,
- * starting from the pixel buffer on `fromFrame` and smoothly translating by `(dx, dy)` pixels.
- */
-export function tweenLayerPosition(
-  doc: PixelDocument,
-  layerId: LayerId,
-  fromFrame: number,
-  toFrame: number,
-  dx: number,
-  dy: number,
-  ease: TweenEasing = "linear",
-): PixelDocument {
-  if (!validFrame(doc, fromFrame) || !validFrame(doc, toFrame) || fromFrame >= toFrame) return doc;
-  const layerIndex = doc.layers.findIndex(({ id }) => id === layerId);
-  if (layerIndex < 0 || doc.layers[layerIndex].kind !== "raster" || isLayerEffectivelyLocked(doc.layers, layerIndex)) {
-    return doc;
-  }
-  const srcCelId = getCelId(doc.frames[fromFrame], layerId);
-  if (!srcCelId) return doc;
-  const srcPixels = doc.celStore.get(srcCelId);
-  if (!srcPixels) return doc;
-
-  const { width, height } = doc;
-  const steps = toFrame - fromFrame;
-  const writes: RasterCelWrite[] = [];
-
-  for (let frameIndex = fromFrame + 1; frameIndex <= toFrame; frameIndex++) {
-    const u = (frameIndex - fromFrame) / steps;
-    const t = ease === "easeInOut" ? u * u * (3 - 2 * u) : u;
-    const ox = Math.round(dx * t);
-    const oy = Math.round(dy * t);
-    const out = new Uint8ClampedArray(width * height * 4);
-    for (let y = 0; y < height; y++) {
-      const sy = y - oy;
-      if (sy < 0 || sy >= height) continue;
-      for (let x = 0; x < width; x++) {
-        const sx = x - ox;
-        if (sx < 0 || sx >= width) continue;
-        const si = (sy * width + sx) * 4;
-        if (srcPixels[si + 3] === 0) continue;
-        const di = (y * width + x) * 4;
-        out[di] = srcPixels[si];
-        out[di + 1] = srcPixels[si + 1];
-        out[di + 2] = srcPixels[si + 2];
-        out[di + 3] = srcPixels[si + 3];
-      }
-    }
-    writes.push({ layerId, frameIndex, pixels: out });
-  }
-  return writeRasterCels(doc, writes);
-}
-
-export function setTimelineFps(doc: PixelDocument, fps: number): PixelDocument {
-  return Number.isInteger(fps) && fps >= 1 && fps <= 0xffff_ffff && fps !== doc.fps ? { ...doc, fps } : doc;
+/** Changing the default alone preserves any authored timing. Apply an explicit
+ * frame list in this same edit, even if the requested FPS already matches. */
+export function setTimelineFps(doc: PixelDocument, fps: number, indices?: readonly number[]): PixelDocument {
+  if (!Number.isInteger(fps) || fps < 1 || fps > MAX_DEFAULT_FPS) return doc;
+  const next = fps === doc.fps ? doc : { ...doc, fps };
+  return indices?.length ? setFrameDurations(next, indices, 1000 / fps) : next;
 }
 
 export type TagDraft = Omit<AnimationTag, "id"> & { id?: string };
+
+function retainTagPlays(metadata: PixelDocument["metadata"], tags: AnimationTag[]) {
+  if (!metadata.tagPlays) return metadata;
+  const active = new Set(tags.filter(tag => tag.loop).map(tag => tag.id));
+  const entries = Object.entries(metadata.tagPlays);
+  const kept = entries.filter(([id]) => active.has(id));
+  if (kept.length === entries.length) return metadata;
+  return { ...metadata, tagPlays: kept.length ? Object.fromEntries(kept) : undefined };
+}
 
 export function saveTag(doc: PixelDocument, draft: TagDraft): PixelDocument {
   const name = draft.name.trim();
@@ -453,7 +427,7 @@ export function saveTag(doc: PixelDocument, draft: TagDraft): PixelDocument {
   if (draft.id !== undefined) {
     if (!doc.tags.some(({ id }) => id === draft.id)) return doc;
     const tags = doc.tags.map((tag) => tag.id === draft.id ? { ...tag, ...draft, id: tag.id, name } : tag);
-    return { ...doc, tags };
+    return { ...doc, tags, metadata: retainTagPlays(doc.metadata, tags) };
   }
   const id = idAllocator(doc.tags.map((tag) => tag.id), "tag_timeline")();
   return { ...doc, tags: [...doc.tags, { ...draft, id, name }] };
@@ -461,7 +435,7 @@ export function saveTag(doc: PixelDocument, draft: TagDraft): PixelDocument {
 
 export function removeTag(doc: PixelDocument, id: string): PixelDocument {
   const tags = doc.tags.filter((tag) => tag.id !== id);
-  return tags.length === doc.tags.length ? doc : { ...doc, tags };
+  return tags.length === doc.tags.length ? doc : { ...doc, tags, metadata: retainTagPlays(doc.metadata, tags) };
 }
 
 function applyCelEdits(doc: PixelDocument, edits: readonly CelEdit[], additions?: NewCels): PixelDocument {
@@ -511,9 +485,16 @@ export function writeRasterCels(doc: PixelDocument, writes: readonly RasterCelWr
   return applyCelEdits(doc, edits, additions);
 }
 
-function rasterSelection(doc: PixelDocument, cells: readonly CelAddress[], write: boolean): CelAddress[] {
-  const allowed = new Set(doc.layers.filter((layer) => layer.kind === "raster" && (!write || !layer.locked))
-    .map((layer) => layer.id));
+/** Unlink preserves every pixel. Replacing or removing a cel can change its alpha. */
+export function writableCelLayers(layers: PixelDocument["layers"], operation: "shape" | "unlink" = "shape"): ReadonlySet<LayerId> {
+  return new Set(layers.filter((layer, index) => layer.kind === "raster"
+    && !(operation === "unlink" ? isLayerEffectivelyLocked(layers, index) : isLayerProtected(layers, index)))
+    .map(layer => layer.id));
+}
+
+function rasterSelection(doc: PixelDocument, cells: readonly CelAddress[], operation: "read" | "shape" | "unlink"): CelAddress[] {
+  const allowed = operation === "read" ? new Set(doc.layers.filter(layer => layer.kind === "raster").map(layer => layer.id))
+    : writableCelLayers(doc.layers, operation);
   const seen = new Map<LayerId, Set<number>>();
   return cells.filter(({ layerId, frameIndex }) => {
     if (!allowed.has(layerId) || !validFrame(doc, frameIndex)) return false;
@@ -527,7 +508,7 @@ function rasterSelection(doc: PixelDocument, cells: readonly CelAddress[], write
 
 export function linkSelectedCels(doc: PixelDocument, cells: readonly CelAddress[]): PixelDocument {
   const rows = new Map<LayerId, CelAddress[]>();
-  for (const cell of rasterSelection(doc, cells, true)) {
+  for (const cell of rasterSelection(doc, cells, "shape")) {
     const row = rows.get(cell.layerId) ?? [];
     row.push(cell);
     rows.set(cell.layerId, row);
@@ -558,7 +539,7 @@ export function unlinkSelectedCels(doc: PixelDocument, cells: readonly CelAddres
   const allocate = idAllocator(doc.celStore.keys(), "cel_timeline");
   const additions = new Map<CelId, Pixels>();
   const edits: CelEdit[] = [];
-  for (const cell of rasterSelection(doc, cells, true)) {
+  for (const cell of rasterSelection(doc, cells, "unlink")) {
     const id = getCelId(doc.frames[cell.frameIndex], cell.layerId);
     if (!id || (references.get(id) ?? 0) < 2) continue;
     const clone = allocate();
@@ -573,11 +554,11 @@ export function unlinkCel(doc: PixelDocument, layerId: LayerId, frameIndex: numb
 }
 
 export function clearCels(doc: PixelDocument, cells: readonly CelAddress[]): PixelDocument {
-  return applyCelEdits(doc, rasterSelection(doc, cells, true).map((cell) => ({ ...cell, celId: null })));
+  return applyCelEdits(doc, rasterSelection(doc, cells, "shape").map((cell) => ({ ...cell, celId: null })));
 }
 
 export function copyCels(doc: PixelDocument, cells: readonly CelAddress[]): CelClipboard | null {
-  const selection = rasterSelection(doc, cells, false);
+  const selection = rasterSelection(doc, cells, "read");
   if (!selection.length) return null;
   const layerIndices = new Map(doc.layers.map(({ id }, index) => [id, index]));
   const firstLayer = Math.min(...selection.map(({ layerId }) => layerIndices.get(layerId)!));
@@ -595,14 +576,25 @@ function placeCels(doc: PixelDocument, clipboard: CelClipboard, target: CelAddre
   if (clipboard.width !== doc.width || clipboard.height !== doc.height) return null;
   const firstLayer = doc.layers.findIndex(({ id }) => id === target.layerId);
   if (firstLayer < 0 || !validFrame(doc, target.frameIndex)) return null;
+  const writable = writableCelLayers(doc.layers);
   const edits: CelEdit[] = [];
   for (const cell of clipboard.cells) {
     const layer = doc.layers[firstLayer + cell.layerOffset];
     const frameIndex = target.frameIndex + cell.frameOffset;
-    if (!layer || layer.kind !== "raster" || layer.locked || !validFrame(doc, frameIndex)) return null;
+    if (!layer || !writable.has(layer.id) || !validFrame(doc, frameIndex)) return null;
     edits.push({ layerId: layer.id, frameIndex, celId: cell.celId });
   }
   return edits;
+}
+
+export function canPasteCels(doc: PixelDocument, clipboard: CelClipboard, target: CelAddress): boolean {
+  return placeCels(doc, clipboard, target) !== null;
+}
+
+/** A stroke replaces the shared pixels without necessarily changing the frame list. */
+export function cutPixelsUnchanged(doc: PixelDocument, clipboard: CelClipboard): boolean {
+  for (const [id, pixels] of clipboard.pixels) if (doc.celStore.get(id) !== pixels) return false;
+  return true;
 }
 
 export function pasteCels(doc: PixelDocument, clipboard: CelClipboard, target: CelAddress): PixelDocument {
@@ -620,8 +612,8 @@ export function pasteCels(doc: PixelDocument, clipboard: CelClipboard, target: C
 }
 
 export function moveCels(doc: PixelDocument, cells: readonly CelAddress[], target: CelAddress): PixelDocument {
-  const source = rasterSelection(doc, cells, true);
-  if (source.length !== rasterSelection(doc, cells, false).length) return doc;
+  const source = rasterSelection(doc, cells, "shape");
+  if (source.length !== rasterSelection(doc, cells, "read").length) return doc;
   const clipboard = copyCels(doc, source);
   const destination = clipboard && placeCels(doc, clipboard, target);
   if (!destination) return doc;
@@ -630,98 +622,191 @@ export function moveCels(doc: PixelDocument, cells: readonly CelAddress[], targe
   ]);
 }
 
-export type GroundAlignMode = "bottom" | "pivot" | "pivotCenter";
+export type TweenEasing = "linear" | "easeInOut";
+export type GroundAlignMode = "bottom" | "pivot" | "pivotCenter" | "framePivotCenter";
+type Move = CelAddress & { pixels: Pixels; x: number; y: number };
 
-/**
- * Aligns selected frames so every frame's non-transparent sprite silhouette snaps by integer pixels
- * onto a unified ground baseline ("bottom" = lowest bottom pixel across selected frames, "pivot" =
- * document pivot Y baseline, "pivotCenter" = ground Y + horizontal center on pivot X).
- */
-export function alignFramesToGround(
-  doc: PixelDocument,
-  frameIndices: readonly number[],
-  mode: GroundAlignMode = "bottom",
-): PixelDocument {
-  const uniqueFrames = [...new Set(frameIndices)]
-    .filter((index) => validFrame(doc, index))
-    .sort((a, b) => a - b);
-  if (!uniqueFrames.length) return doc;
+/** Shape edits move alpha as well as color. A hidden ancestor or inactive slot hides its children. */
+export function positionLayerAccess(layers: PixelDocument["layers"], index: number) {
+  const layer = layers[index];
+  if (layer?.kind !== "raster" || isLayerProtected(layers, index)) return "locked";
+  return isLayerEffectivelyVisible(layers, index) ? "visible" : "hidden";
+}
 
-  const editableLayers = doc.layers.filter(
-    (layer, index) => layer.kind === "raster" && !isLayerEffectivelyLocked(doc.layers, index),
-  );
-  if (!editableLayers.length) return doc;
-
-  const visibleLayerIds = new Set(editableLayers.filter((l) => l.visible).map((l) => l.id));
-  const measureLayers = visibleLayerIds.size
-    ? editableLayers.filter((l) => visibleLayerIds.has(l.id))
-    : editableLayers;
-
+/** Describe the exact writes without allocating a new image for each target frame. */
+function positionPlan(doc: PixelDocument, includeHidden = false) {
   const { width, height } = doc;
-  const frameBounds = new Map<number, { minX: number; maxX: number; maxY: number }>();
-
-  for (const frameIndex of uniqueFrames) {
-    const frame = doc.frames[frameIndex];
-    let minX = width;
-    let maxX = -1;
-    let maxY = -1;
-    for (const layer of measureLayers) {
-      const celId = getCelId(frame, layer.id);
-      const buf = celId ? doc.celStore.get(celId) : undefined;
-      if (!buf) continue;
-      for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-          if (buf[(y * width + x) * 4 + 3] > 0) {
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y > maxY) maxY = y;
-          }
-        }
-      }
-    }
-    if (maxY >= 0) frameBounds.set(frameIndex, { minX, maxX, maxY });
+  let remaining: Map<CelId, number> | undefined;
+  let pixelsAfter = 0;
+  const moves: Move[] = [];
+  const clippedFrames = new Set<number>();
+  const bounds = new Map<Pixels, Rect | null>();
+  const plan = {
+    doc, moves, includeHidden, clippedFrames, clippedPixels: 0, overwritten: 0, overBudget: false,
+    movedLayers: new Set<string>(), hidden: [] as string[], protectedLayers: [] as string[],
+  };
+  function read(frameIndex: number, layerId: LayerId) {
+    const id = getCelId(doc.frames[frameIndex], layerId);
+    const pixels = id && doc.celStore.get(id);
+    if (!pixels) return;
+    if (!bounds.has(pixels)) bounds.set(pixels, visibleBounds(pixels, width, height));
+    const rect = bounds.get(pixels);
+    if (rect) return { pixels, rect };
   }
+  function move(frameIndex: number, layer: Layer, source: { pixels: Pixels; rect: Rect }, x: number, y: number) {
+    const original = getCelId(doc.frames[frameIndex], layer.id);
+    // A zero-offset tween can already point at the exact source. writeRasterCels skips it.
+    if (!x && !y && original && doc.celStore.get(original) === source.pixels) return;
+    if (!remaining) {
+      remaining = countCelReferences(doc);
+      pixelsAfter = projectPixelCount(doc);
+    }
+    // Each destination gets its own new cel. Only the last replaced reference
+    // releases the old one, even when a brush or another frame still uses it.
+    const references = original ? remaining.get(original) ?? 0 : 0;
+    if (original) remaining.set(original, references - 1);
+    if (references !== 1) pixelsAfter += width * height;
+    if (pixelsAfter > MAX_UNIQUE_CEL_PIXELS) {
+      plan.overBudget = true;
+      return;
+    }
+    const { pixels, rect } = source;
+    moves.push({ frameIndex, layerId: layer.id, pixels, x, y });
+    plan.movedLayers.add(layer.id);
+    const right = rect.x + rect.w, bottom = rect.y + rect.h;
+    if (rect.x + x >= 0 && rect.y + y >= 0 && right + x <= width && bottom + y <= height) return;
+    const previous = plan.clippedPixels;
+    // Scan only the strips that fall outside the canvas. Corners belong to the vertical crop.
+    const leftEnd = Math.min(right, -x);
+    const rightStart = Math.max(rect.x, width - x);
+    for (let row = rect.y; row < bottom; row++) {
+      const outside = row + y < 0 || row + y >= height;
+      const start = outside || x < 0 ? rect.x : rightStart;
+      const end = outside || x >= 0 ? right : leftEnd;
+      for (let col = start; col < end; col++) if (pixels[(row * width + col) * 4 + 3]) plan.clippedPixels++;
+    }
+    if (plan.clippedPixels !== previous) clippedFrames.add(frameIndex);
+  }
+  return { plan, read, move };
+}
 
-  if (!frameBounds.size) return doc;
+export type PositionPlan = ReturnType<typeof positionPlan>["plan"];
 
-  const pivot = doc.metadata.pivot;
-  const pivotX = Math.round(pivot.normalized ? pivot.x * width : pivot.x);
-  const pivotY = Math.max(0, Math.min(height - 1, Math.round((pivot.normalized ? pivot.y * height : pivot.y) - 1)));
-  const lowestBottom = Math.max(...[...frameBounds.values()].map((b) => b.maxY));
-  const targetBottom = mode === "bottom" ? lowestBottom : pivotY;
+/** Track movement uses the same visibility, clipping and allocation rules as alignment. */
+export function planLayerShift(
+  doc: PixelDocument, layers: readonly Layer[], frameIndex: number, dx: number, dy: number, includeHidden = false,
+): PositionPlan {
+  const { plan, read, move } = positionPlan(doc, includeHidden);
+  if (!validFrame(doc, frameIndex) || !Number.isSafeInteger(dx) || !Number.isSafeInteger(dy) || (!dx && !dy)) return plan;
+  for (const layer of layers) {
+    const access = positionLayerAccess(doc.layers, doc.layers.indexOf(layer));
+    if (access === "locked") continue;
+    const source = read(frameIndex, layer.id);
+    if (!source) continue;
+    if (access === "hidden") {
+      plan.hidden.push(layer.name);
+      if (!includeHidden) continue;
+    }
+    move(frameIndex, layer, source, dx, dy);
+    if (plan.overBudget) break;
+  }
+  return plan;
+}
 
-  const writes: RasterCelWrite[] = [];
-  for (const frameIndex of uniqueFrames) {
-    const bounds = frameBounds.get(frameIndex);
-    if (!bounds) continue;
-    const dy = targetBottom - bounds.maxY;
-    const dx = mode === "pivotCenter" ? pivotX - Math.round((bounds.minX + bounds.maxX) / 2) : 0;
-    if (dx === 0 && dy === 0) continue;
+/** Only apply the reviewed moves to their original immutable buffers. Shared cels outside the range stay intact. */
+export function applyPositionPlan(doc: PixelDocument, plan: PositionPlan, allowClipping = false): PixelDocument {
+  const base = plan.doc;
+  if (plan.overBudget || (!allowClipping && plan.clippedPixels) || !plan.moves.length
+    || base.frames !== doc.frames || base.layers !== doc.layers || base.metadata !== doc.metadata
+    || base.normalMap !== doc.normalMap || base.materialMaps !== doc.materialMaps || base.customBrushes !== doc.customBrushes
+    || base.tilesets !== doc.tilesets || base.tilemapStore !== doc.tilemapStore || base.tilePixelStore !== doc.tilePixelStore
+    || base.celStore !== doc.celStore || base.width !== doc.width || base.height !== doc.height) return doc;
+  for (const id of plan.movedLayers) {
+    const access = positionLayerAccess(doc.layers, doc.layers.findIndex(layer => layer.id === id));
+    if (access === "locked" || (access === "hidden" && !plan.includeHidden)) return doc;
+  }
+  return writeRasterCels(doc, plan.moves.map(move => ({
+    frameIndex: move.frameIndex, layerId: move.layerId, pixels: translateRaster(move.pixels, doc.width, doc.height, move),
+  })));
+}
 
-    const frame = doc.frames[frameIndex];
-    for (const layer of editableLayers) {
-      const celId = getCelId(frame, layer.id);
-      const src = celId ? doc.celStore.get(celId) : undefined;
-      if (!src) continue;
-      const dst = new Uint8ClampedArray(width * height * 4);
-      for (let y = 0; y < height; y++) {
-        const ny = y + dy;
-        if (ny < 0 || ny >= height) continue;
-        for (let x = 0; x < width; x++) {
-          const nx = x + dx;
-          if (nx < 0 || nx >= width) continue;
-          const s = (y * width + x) * 4;
-          if (src[s + 3] === 0) continue;
-          const d = (ny * width + nx) * 4;
-          dst[d] = src[s];
-          dst[d + 1] = src[s + 1];
-          dst[d + 2] = src[s + 2];
-          dst[d + 3] = src[s + 3];
-        }
-      }
-      writes.push({ frameIndex, layerId: layer.id, pixels: dst });
+export function planLayerTween(
+  doc: PixelDocument, layerId: LayerId, from: number, to: number, dx: number, dy: number, ease: TweenEasing,
+): PositionPlan {
+  const { plan, read, move } = positionPlan(doc);
+  const index = doc.layers.findIndex(layer => layer.id === layerId);
+  if (!validFrame(doc, from) || !validFrame(doc, to) || from >= to || !Number.isFinite(dx) || !Number.isFinite(dy)
+    || positionLayerAccess(doc.layers, index) !== "visible") return plan;
+  const source = read(from, layerId);
+  if (!source) return plan;
+  for (let i = from + 1; i <= to; i++) {
+    const u = (i - from) / (to - from);
+    const t = ease === "easeInOut" ? u * u * (3 - 2 * u) : u;
+    const previous = plan.moves.length;
+    move(i, doc.layers[index], source, Math.round(dx * t), Math.round(dy * t));
+    if (plan.overBudget) break;
+    if (plan.moves.length !== previous && read(i, layerId)) plan.overwritten++;
+  }
+  return plan;
+}
+
+export function tweenLayerPosition(
+  doc: PixelDocument, layerId: LayerId, from: number, to: number, dx: number, dy: number, ease: TweenEasing = "linear",
+): PixelDocument {
+  return applyPositionPlan(doc, planLayerTween(doc, layerId, from, to, dx, dy, ease));
+}
+
+/** Measure editable visible artwork. Hidden drafts can follow that movement only by explicit choice. */
+export function planFrameAlignment(
+  doc: PixelDocument, indices: readonly number[], mode: GroundAlignMode, includeHidden = false,
+): PositionPlan {
+  const { plan, read, move } = positionPlan(doc, includeHidden);
+  const visible: Layer[] = [], hidden: Layer[] = [];
+  doc.layers.forEach((layer, index) => {
+    if (layer.kind !== "raster") return;
+    switch (positionLayerAccess(doc.layers, index)) {
+      case "locked": plan.protectedLayers.push(layer.name); break;
+      case "hidden": hidden.push(layer); plan.hidden.push(layer.name); break;
+      case "visible": visible.push(layer); break;
+    }
+  });
+  const targets = includeHidden ? [...visible, ...hidden] : visible;
+  const measure = visible.length ? visible : targets;
+  const frames = new Map<number, Rect>();
+  let bottom = 0;
+  for (const index of new Set(indices)) {
+    if (!validFrame(doc, index)) continue;
+    const bounds = new BoundsAccumulator();
+    for (const layer of measure) {
+      const rect = read(index, layer.id)?.rect;
+      if (!rect) continue;
+      bounds.add(rect.x, rect.y);
+      bounds.add(rect.x + rect.w - 1, rect.y + rect.h - 1);
+    }
+    const rect = bounds.rect;
+    if (!rect) continue;
+    frames.set(index, rect);
+    bottom = Math.max(bottom, rect.y + rect.h);
+  }
+  const { width, height, metadata } = doc;
+  for (const [index, rect] of frames) {
+    const pivot = getPivotInPixels(mode === "framePivotCenter" ? getEffectivePivot(metadata, index) : metadata.pivot, width, height);
+    const target = mode === "bottom" ? bottom : Math.max(1, Math.min(height, Math.round(pivot.y)));
+    const y = target - (rect.y + rect.h);
+    const x = mode === "pivotCenter" || mode === "framePivotCenter"
+      ? Math.round(pivot.x) - Math.round(rect.x + (rect.w - 1) / 2) : 0;
+    if (!x && !y) continue;
+    for (const layer of targets) {
+      const source = read(index, layer.id);
+      if (source) move(index, layer, source, x, y);
+      if (plan.overBudget) return plan;
     }
   }
+  return plan;
+}
 
-  return writes.length ? writeRasterCels(doc, writes) : doc;
+export function alignFramesToGround(
+  doc: PixelDocument, indices: readonly number[], mode: GroundAlignMode = "bottom",
+): PixelDocument {
+  return applyPositionPlan(doc, planFrameAlignment(doc, indices, mode));
 }

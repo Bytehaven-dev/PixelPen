@@ -1,4 +1,5 @@
 import type { Pixels, Point } from "../types";
+import { getLocale } from "../i18n";
 import { mod } from "../drawing/geometry";
 import { checkPixels, checkSize, pixelWords } from "../drawing/pixels";
 
@@ -13,6 +14,22 @@ export type RotatedRaster = PixelRaster & { offset: Point };
 export type FlipAxis = "horizontal" | "vertical";
 
 type Planes = { words: Uint32Array<ArrayBuffer>; mask?: Uint8Array };
+
+// Covers a full 1024² selection, both EPX passes and the largest single-axis
+// handle shear. Check before allocating either expanded plane or the output.
+export const MAX_TRANSFORM_BYTES = 160 * 1024 * 1024;
+export function checkTransformBudget(source: Pick<PixelRaster, "width" | "height" | "mask">,
+  width: number, height: number, expand: boolean) {
+  checkSize(width, height);
+  const bytesPerPixel = source.mask ? 5 : 4;
+  const input = source.width * source.height;
+  const total = (input * (expand ? 1 + 4 + 16 : 1) + width * height) * bytesPerPixel;
+  if (!Number.isSafeInteger(total) || total > MAX_TRANSFORM_BYTES) {
+    throw new RangeError(getLocale() === "en-US"
+      ? "Transform exceeds the 160 MiB working memory limit. Reduce the selection or angle."
+      : "变换所需临时内存超过 160 MiB，请缩小选区或减小变换角度。");
+  }
+}
 
 function readPlanes(raster: PixelRaster): Planes {
   const { pixels, width, height, mask } = raster;
@@ -50,6 +67,7 @@ function readMapped(
 export function resizeNearest(raster: PixelRaster, width: number, height: number): PixelRaster {
   const source = readPlanes(raster);
   if (width === raster.width && height === raster.height) return raster;
+  checkTransformBudget(raster, width, height, false);
   return readMapped(source, width, height, (x, y) => {
     const sx = Math.floor((x + 0.5) * raster.width / width);
     const sy = Math.floor((y + 0.5) * raster.height / height);
@@ -60,6 +78,7 @@ export function resizeNearest(raster: PixelRaster, width: number, height: number
 export function flipRaster(raster: PixelRaster, axis: FlipAxis): PixelRaster {
   const { width, height } = raster;
   const source = readPlanes(raster);
+  checkTransformBudget(raster, width, height, false);
   return readMapped(source, width, height, (x, y) => axis === "horizontal"
     ? y * width + width - 1 - x
     : (height - 1 - y) * width + x);
@@ -71,6 +90,7 @@ export function rotateRasterQuarter(raster: PixelRaster, turns: number): PixelRa
   const { width, height } = raster;
   const source = readPlanes(raster);
   const quarter = mod(turns, 4);
+  if (quarter) checkTransformBudget(raster, width, height, false);
   switch (quarter) {
     case 0: return raster;
     case 1: return readMapped(source, height, width, (x, y) => (height - 1 - x) * width + y);
@@ -171,6 +191,7 @@ export function rotateNearest(raster: PixelRaster, angleDeg: number): RotatedRas
   const { turns, residual, cos, sin, width, height } = rotationPlan(raster, angleDeg);
   if (residual === 0) return withOffset(raster, rotateRasterQuarter(raster, turns));
   if (raster.width === 1 && raster.height === 1) return withOffset(raster, raster);
+  checkTransformBudget(raster, width, height, false);
   const result = readMapped(source, width, height, (x, y) => {
     const dx = x + 0.5 - width / 2;
     const dy = y + 0.5 - height / 2;
@@ -228,7 +249,7 @@ export function skewRaster(
   const offset = { x: Math.floor(left / scale) + 0, y: Math.floor(top / scale) + 0 };
   const width = Math.floor(right / scale) - offset.x + 1;
   const height = Math.floor(bottom / scale) - offset.y + 1;
-  checkSize(width, height);
+  checkTransformBudget(raster, width, height, scale === 8);
   const expanded = scale === 8 ? scale2x(scale2x(raster)) : raster;
   const source = scale === 8 ? readPlanes(expanded) : input;
   const sampleCenter = (coordinate: number, localPivot: number) => {
@@ -253,6 +274,7 @@ export function rotateRotSprite(raster: PixelRaster, angleDeg: number): RotatedR
     return withOffset(raster, rotateRasterQuarter(raster, residual === 0 ? turns : 0));
   }
 
+  checkTransformBudget(raster, width, height, true);
   const expanded = scale2x(scale2x(raster));
   const source = readPlanes(expanded);
   const highW = expanded.width * 2;

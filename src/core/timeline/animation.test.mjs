@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createPlaybackPlan, nextPlaybackFrames, resolvePreviewLoop, startPlayback, observePlayback } from "./playback.ts";
 import { getOnionFrames, ONION_PRESETS } from "./onion.ts";
-import { setFrameMarker, moveFrame } from "./ops.ts";
+import { insertFrame, setFrameDurations, setFrameMarker, setTimelineFps, moveFrame } from "./ops.ts";
 import { blendPixels, compositeFrame, compositeFrameViewport } from "../compositor.ts";
 import { createFramePool, createFrameCache } from "../frameCache.ts";
 
@@ -102,6 +102,34 @@ test("preview loop keeps endpoints by frame identity, supports reverse and ping-
   const ping = createPlaybackPlan(frames, { ...range, direction: "pingpong" });
   assert.deepEqual(nextPlaybackFrames(ping, 4), [2, 1, 4]);
   assert.deepEqual(nextPlaybackFrames({ ...ping, loop: false }, 4), [2]);
+});
+
+test("default FPS leaves authored durations intact until explicit frame indices are supplied", () => {
+  const doc = setFrameDurations({ ...sample(), fps: 10 }, [1, 3], 325);
+  const updated = setTimelineFps(doc, 4);
+  assert.equal(updated.fps, 4);
+  assert.equal(updated.frames, doc.frames);
+  assert.equal(createPlaybackPlan(updated.frames).totalMs, 1050);
+  assert.equal(insertFrame(updated, 2).frames[2].durationMs, 250);
+  const partial = setTimelineFps(updated, 4, [1, 4]);
+  assert.deepEqual(partial.frames.map(f => f.durationMs), [100, 250, 100, 325, 250, 100]);
+  assert.equal(partial.frames[3], doc.frames[3]);
+  assert.equal(setTimelineFps(partial, 4, [1, 4]), partial);
+  assert.equal(partial.celStore, doc.celStore);
+  const all = setTimelineFps(partial, 24, partial.frames.map((_, i) => i));
+  assert.equal(all.fps, 24);
+  assert.equal(createPlaybackPlan(all.frames).totalMs, 42 * all.frames.length);
+});
+
+test("FPS validation respects the 10 ms minimum and does not rewrite legacy projects on invalid input", () => {
+  const doc = { ...sample(), fps: 240 };
+  for (const fps of [0, -2, 1.5, 101, 240, Infinity, NaN]) {
+    assert.equal(setTimelineFps(doc, fps, [1]), doc);
+  }
+  assert.equal(insertFrame(doc, 0).frames[0].durationMs, 10);
+  assert.equal(setTimelineFps(doc, 100, [1]).frames[1].durationMs, 10);
+  assert.equal(setTimelineFps(doc, 1, [1]).frames[1].durationMs, 1000);
+  assert.equal(doc.frames[1].durationMs, 100);
 });
 
 test("preview rate can change mid-loop and accounts for skipped frames without changing duration", () => {

@@ -3,7 +3,9 @@ import type { PointerEvent } from "react";
 import { Contrast, Crosshair, Eye, Sun, X } from "lucide-react";
 import { SegmentedControl, VisualSelect } from "./ui/Controls";
 import type { Locale } from "../core/settings";
-import type { Pixels, Point } from "../core/types";
+import type { PixelDocument, Pixels, Point } from "../core/types";
+import type { AgentDrawing } from "../core/agentDrawing";
+import { useAgentFrame } from "./AgentDrawing";
 import type { SplitView } from "../core/workspace";
 import "./panels.css";
 
@@ -12,6 +14,7 @@ type PanDrag = { pointerId: number; start: Point; origin: Point };
 
 export type SplitViewportProps = {
   pixels: Pixels | null;
+  live?: { job: AgentDrawing; doc: PixelDocument; frame: number; variant: string | null };
   width: number;
   height: number;
   pbrPixels?: Pixels | null;
@@ -30,7 +33,7 @@ const PAN_KEYS: Partial<Record<string, Point>> = {
 };
 
 export function SplitViewport({
-  pixels, width, height, pbrPixels, pixelRevision, view, onViewChange, locale = "zh-CN",
+  pixels, width, height, pbrPixels, pixelRevision, live, view, onViewChange, locale = "zh-CN",
 }: SplitViewportProps) {
   const english = locale === "en-US";
   const area = useRef<HTMLDivElement>(null);
@@ -43,7 +46,8 @@ export function SplitViewport({
   const mode: DisplayMode = view.lightingPreview ? "pbr" : view.valueCheck ? "value" : "normal";
   const validSize = Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0;
   const lit = validSize && pbrPixels?.length === width * height * 4 ? pbrPixels : null;
-  const source = mode === "pbr" && lit ? lit : pixels;
+  const ink = useAgentFrame(live?.job, live?.doc ?? null, live?.frame ?? 0, live?.variant ?? null);
+  const source = mode === "pbr" && lit ? lit : ink?.pixels ?? pixels;
   const fit = validSize ? Math.max(0, Math.min((size.width - 12) / width, (size.height - 12) / height)) : 0;
   const scale = zoom ?? fit;
 

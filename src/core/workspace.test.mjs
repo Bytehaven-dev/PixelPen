@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createWorkspace, openTab, markDirty, markSaved, closeTab, isTabDirty } from "./workspace.ts";
+import { createWorkspace, openTab, markDirty, markSaved, closeTab, isTabDirty, setTabView } from "./workspace.ts";
 import { MAX_HISTORY_STEPS } from "./history.ts";
 import { readSession, restoreView, sessionTabs } from "./session.ts";
 
@@ -89,4 +89,21 @@ test("merged transactions have distinct save points and a single undo step", () 
   assert.equal(two.commitTransaction().point, two.point);
   assert.equal(two.undoDepth, 1);
   assert.equal(two.undo(initial).history.point, history.point);
+});
+
+test("pinned comparison and the last saved revision stay independent across pending edits and tabs", () => {
+  let workspace = openTab(createWorkspace(), { doc: initial, id: "a", path: "one.pxp" });
+  const manualBaseline = { width: 1, height: 1, frameIndex: 0, pixels: new Uint8ClampedArray(4) };
+  workspace = setTabView(workspace, "a", { manualBaseline });
+  assert.equal(dirty(workspace), false);
+  assert.equal(active(workspace).savedDoc, initial);
+  const pending = active(step(workspace));
+  workspace = step({ ...workspace, tabs: [pending] });
+  const saved = markSaved(workspace, "a", { doc: pending.doc, revision: pending.revision });
+  assert.equal(active(saved).manualBaseline, manualBaseline);
+  assert.equal(active(saved).savedDoc, pending.doc);
+  assert.equal(dirty(saved), true);
+  const opened = openTab(closeTab(saved, "a"), { doc: initial, id: "b", dirty: true });
+  assert.equal(active(opened).manualBaseline, undefined);
+  assert.equal(active(opened).savedDoc, undefined);
 });

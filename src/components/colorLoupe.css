@@ -1,6 +1,6 @@
 .canvas-viewport .pp-loupe {
   position: absolute; z-index: 12; pointer-events: none; display: flex; align-items: center;
-  width: 190px; gap: 10px; padding: 7px; border: 1px solid var(--border-control);
+  gap: 10px; padding: 7px; border: 1px solid var(--border-control);
   background: var(--dialog-bg); border-radius: 11px; box-shadow: var(--shadow-float);
 }
 .pp-loupe-grid, .pp-loupe-chip {
@@ -17,3 +17,7 @@
 .pp-loupe-info small { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
 .pp-loupe-chip { height: 19px; margin: 1px 0; }
 .pp-loupe-chip span { display: block; height: 100%; }
+.canvas-viewport .pp-loupe[data-compact] { padding: 2px 4px; border-radius: var(--radius-xs); box-shadow: none; }
+.pp-loupe[data-compact] .pp-loupe-info { display: flex; align-items: center; gap: 4px; }
+.pp-loupe[data-compact] .pp-loupe-chip { flex: none; width: 13px; height: 13px; }
+.pp-loupe[data-compact] strong { font-size: 10.5px; }

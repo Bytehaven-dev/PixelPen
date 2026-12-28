@@ -191,26 +191,20 @@ fn read(path: &Path) -> FileResult<Settings> {
     let mut bytes = Vec::new();
     file.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_SETTINGS_BYTES {
-        return Ok(Settings::default());
+        return Err("PixelPen 设置文件过大。".into());
     }
-    let Ok(mut settings) = serde_json::from_slice::<Settings>(&bytes) else {
-        return Ok(Settings::default());
-    };
+    let mut settings: Settings = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("PixelPen 设置文件格式无效：{error}"))?;
     if !settings.valid_canvas() {
-        return Ok(Settings::default());
+        return Err("默认画布宽高须在 1 到 1024 像素之间，帧率须大于 0。".into());
     }
     settings.recent_files.truncate(MAX_RECENT_FILES);
     Ok(settings)
 }
 
-fn write(path: &Path, mut settings: Settings) -> FileResult<()> {
+fn write(path: &Path, mut settings: Settings, expected: &Settings) -> FileResult<Option<Settings>> {
     if !settings.valid_canvas() {
         return Err("默认画布宽高须在 1 到 1024 像素之间，帧率须大于 0。".into());
-    }
-    settings.recent_files.truncate(MAX_RECENT_FILES);
-    let bytes = serde_json::to_vec_pretty(&settings)?;
-    if bytes.len() as u64 > MAX_SETTINGS_BYTES {
-        return Err("PixelPen 设置文件过大。".into());
     }
     if let Some(parent) = path
         .parent()
@@ -218,10 +212,29 @@ fn write(path: &Path, mut settings: Settings) -> FileResult<()> {
     {
         fs::create_dir_all(parent)?;
     }
+    // Atomic replacement changes the settings file's identity. Keep the lock on a stable
+    // sibling across the comparison and rename, including when settings.json is absent.
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let current = read(path)?;
+    if &current != expected {
+        return Ok(Some(current));
+    }
+    settings.recent_files.truncate(MAX_RECENT_FILES);
+    let bytes = serde_json::to_vec_pretty(&settings)?;
+    if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+        return Err("PixelPen 设置文件过大。".into());
+    }
     atomic_write(path, |file| {
         file.write_all(&bytes)?;
         Ok(())
-    })
+    })?;
+    Ok(None)
 }
 
 /// Match the native launch surface to the saved preference before showing the WebView.
@@ -258,9 +271,13 @@ pub(crate) async fn load_settings(app: AppHandle) -> Result<Settings, String> {
 }
 
 #[tauri::command]
-pub(crate) async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+pub(crate) async fn save_settings(
+    app: AppHandle,
+    settings: Settings,
+    expected: Settings,
+) -> Result<Option<Settings>, String> {
     let path = settings_path(&app)?;
-    run_file(move || write(&path, settings)).await
+    run_file(move || write(&path, settings, &expected)).await
 }
 
 #[cfg(test)]
@@ -312,7 +329,7 @@ mod tests {
                 })
                 .collect(),
         };
-        write(&path, settings.clone()).unwrap();
+        assert_eq!(write(&path, settings.clone(), &Settings::default()).unwrap(), None);
         settings.recent_files.truncate(15);
         assert_eq!(read(&path).unwrap(), settings);
         let old_bytes = fs::read(&path).unwrap();
@@ -323,17 +340,23 @@ mod tests {
             },
             ..settings.clone()
         };
-        assert!(write(&path, invalid).is_err());
+        assert!(write(&path, invalid, &settings).is_err());
         assert_eq!(fs::read(&path).unwrap(), old_bytes);
 
+        // A stale window gets the exact state to merge against, without touching the file.
+        let stale = Settings::default();
+        assert_eq!(write(&path, stale.clone(), &stale).unwrap(), Some(settings.clone()));
+        assert_eq!(fs::read(&path).unwrap(), old_bytes);
+        let previous = settings.clone();
         settings.locale = Locale::ZhCn;
-        write(&path, settings.clone()).unwrap();
+        assert_eq!(write(&path, settings.clone(), &previous).unwrap(), None);
         assert_eq!(read(&path).unwrap(), settings);
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        assert!(path.with_extension("lock").is_file());
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
     }
 
     #[test]
-    fn absent_truncated_or_invalid_settings_fall_back_to_defaults() {
+    fn only_missing_settings_use_defaults_and_invalid_files_are_preserved() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         assert_eq!(read(&path).unwrap(), Settings::default());
@@ -341,15 +364,30 @@ mod tests {
             r#"{"locale":"en-US"#,
             r#"{"locale":"xx-XX"}"#,
             r#"{"defaultCanvas":{"width":0}}"#,
+            r#"{"locale":"en-US","defaultCanvas":{"width":1025},"customKeymap":{"undo":"Ctrl+Y"}}"#,
+            r#"{"defaultCanvas":{"height":1025}}"#,
+            r#"{"defaultCanvas":{"fps":0}}"#,
+            r#"{"onboardingCompleted":"false"}"#,
         ] {
             atomic_write(&path, |file| {
                 file.write_all(contents.as_bytes())?;
                 Ok(())
             })
             .unwrap();
-            assert_eq!(read(&path).unwrap(), Settings::default());
+            assert!(read(&path).is_err());
+            let dismissed = Settings {
+                onboarding_completed: true,
+                ..Settings::default()
+            };
+            assert!(write(&path, dismissed, &Settings::default()).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), contents);
         }
+
+        let oversized = vec![b' '; MAX_SETTINGS_BYTES as usize + 1];
+        fs::write(&path, &oversized).unwrap();
+        assert!(read(&path).is_err());
+        assert!(write(&path, Settings::default(), &Settings::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), oversized);
 
         // Legacy settings without autoCheckUpdates default to enabled.
         atomic_write(&path, |file| {

@@ -9,17 +9,18 @@
 .inspector .layers-card { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .layers-card > header, .layers-card > .layer-batch, .layers-card > .layer-controls { flex: none; }
 .inspector .layers-card header { gap: 1px; }
-.inspector .layers-card header .icon-button svg { width: 14px; height: 14px; }
 .inspector .layers-pinned { padding-bottom: 7px; overflow: hidden; }
 .layers-pinned .inspector-pane {
   height: 100%; display: grid; gap: 0; min-height: 0;
   grid-template-rows: minmax(0, 1fr) 9px clamp(146px, var(--pp-layer-h, 190px), max(146px, 100% - 90px));
 }
 .layers-pinned[data-auto-layers] .inspector-pane {
-  grid-template-rows: minmax(0, max-content) 9px minmax(166px, 1fr);
+  /* Leave room for the header, three complete rows and the layer controls. */
+  grid-template-rows: minmax(0, max-content) 9px minmax(196px, 1fr);
 }
 .layers-pinned .inspector-colors { overflow: hidden auto; min-height: 0; overscroll-behavior: contain; }
-.layers-pinned .inspector-colors[data-scroll-more="true"] {
+/* Keep the focus ring opaque when tabbing to the edge of the scrollport. */
+.layers-pinned .inspector-colors[data-scroll-more="true"]:not(:has(:focus-visible)) {
   -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 20px), transparent 100%);
   mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 20px), transparent 100%);
 }
@@ -47,11 +48,15 @@
 .layer-list .layer-after { box-shadow: 0 2px var(--accent); }
 .layer-list .layer-drop { outline: 1px solid var(--accent); outline-offset: -2px; }
 .layer-search, .layer-batch { display: flex; align-items: center; gap: 1px; margin-bottom: 5px; }
-.layer-search .pp-search { width: 100%; height: var(--control-sm); }
+.layer-search .pp-search { flex: 1; height: var(--control-sm); }
+.layer-search-count { padding-inline: 5px 2px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.layer-search:focus-within ~ .layer-list .layer-search-hit { border-color: var(--accent); }
+.layers-card .layer-reveal { flex: none; color: var(--accent-text); font-size: 11px; }
+.layers-card > .layer-reveal { margin-bottom: 5px; }
+.layer-search .layer-reveal { display: inline-flex; width: auto; gap: 3px; padding-inline: 4px; }
 .layer-batch { color: var(--accent-text); background: var(--accent-soft); border-radius: var(--radius-sm); padding: 2px 3px; }
 .layer-batch > span { padding-inline: 4px; flex: 1; font-weight: 600; white-space: nowrap; font-size: 11px; }
-.layers-card .layer-batch .icon-button { width: 23px; height: 22px; }
-.layers-card .layer-batch .icon-button svg { width: 14px; height: 14px; }
+.layers-card .layer-batch .icon-button { width: 23px; height: 22px; --glyph-size: var(--glyph-xs); }
 .empty-layers { color: var(--muted); padding: 10px; text-align: center; font-size: 12px; }
 .move-count { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .canvas-viewport .layer-move-delta, .canvas-viewport .brush-resize-value {
@@ -60,6 +65,16 @@
   border: 1px solid var(--accent-border); background: var(--raised-solid); box-shadow: var(--shadow-card);
 }
 .canvas-viewport .brush-resize-value { top: 20%; }
+.canvas-viewport .layer-move-delta {
+  left: var(--notice-start, 32px); right: var(--notice-end, 4px); transform: none;
+  width: max-content; max-width: calc(100% - var(--notice-start, 32px) - var(--notice-end, 4px));
+  margin-inline: auto; text-align: center; overflow-wrap: anywhere;
+}
+.stage-shell:has(.controls[data-dock="left"]) .layer-move-delta { --notice-start: 196px; }
+/* In split view the right dock can be entirely outside the drawing viewport. */
+.stage-shell:has(.controls[data-dock="right"]) .layer-move-delta {
+  --notice-end: max(4px, 100% - 100cqw + 168px);
+}
 .layer-move-delta strong { color: var(--warning, #e9a052); }
 .board-vectors .layer-move-outline { fill: none; stroke: var(--accent); stroke-width: 1.5; pointer-events: none; }
 .board-vectors .layer-move-outline rect { stroke-dasharray: 5 3; }
@@ -68,19 +83,69 @@
   .shell .controls.is-horizontal .zoom-controls > .icon-button { display: none; }
 }
 @container editor (max-width: 360px) {
-  .shell .controls.is-horizontal:has(.move-count) .zoom-controls { display: none; }
   .shell .controls.is-horizontal:has(.move-count) .controls-head { display: none; }
   .shell .controls.is-horizontal:has(.move-count) { width: calc(100% - 16px); max-width: none; left: 8px; right: 8px; }
 }
+/* Keep the canvas width independent of the translated names of inspector actions. */
+.inspector-content div:has(> .secondary + .secondary) { flex-wrap: wrap; }
+
+@container (max-width: 320px) {
+  .inspector-content .pp-seg-full.pp-seg-sm .pp-seg-btn { padding-inline: 2px; }
+}
+@container (max-width: 264px) {
+  /* The sliding thumb only tracks X. Mark the selected radio itself in two-row groups. */
+  .inspector-content:lang(en) .pp-seg-full.pp-seg-sm:has(> button:nth-of-type(4):last-child) {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: var(--control-xs);
+    height: auto;
+    & > .pp-seg-pill { display: none; }
+    & > .pp-seg-btn.is-active {
+      background: var(--seg-thumb-bg);
+      border: 1px solid var(--seg-thumb-border);
+      box-shadow: var(--seg-thumb-shadow);
+    }
+    & > .pp-seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  }
+}
+@container (max-width: 224px) {
+  .inspector .pp-picker-head:lang(en) { flex-wrap: wrap; }
+  .inspector .pp-picker-head:lang(en) .section-toggle { flex-basis: 100%; }
+  .inspector .pp-picker-head:lang(en) .pp-seg { margin-inline-end: auto; }
+}
+@container (max-width: 242px) {
+  .inspector .palette-selectors { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .inspector-content .pp-select { padding-inline: 3px; gap: 2px; }
+  .inspector-content .pp-outfits { padding-inline: 5px; }
+  .inspector-content .pp-outfit-row .pp-button { padding-inline: 5px; }
+}
 @container (max-width: 266px) {
+  .inspector-content div:has(> .secondary + .secondary) > .secondary { flex: 1 0 auto; }
   .inspector .inspector-card header .icon-button { width: 19px; }
   .layers-card h2 svg { display: none; }
   .inspector .layers-card header { gap: 0; }
   .layers-card .layer-batch .icon-button { width: 19px; }
 }
+@media (min-height: 700px) {
+  .layers-pinned[data-auto-layers] .inspector-card:not(.is-collapsed) { padding-block: 4px 5px; }
+  .layers-pinned[data-auto-layers] .inspector-card:not(.is-collapsed) header { margin-bottom: 2px; }
+  .layers-pinned[data-auto-layers] .inspector-colors {
+    --picker-height: 63px; --picker-gap: 3px; gap: var(--space-xs);
+  }
+  .layers-pinned[data-auto-layers] .pp-picker-body { grid-template-rows: var(--picker-height); gap: var(--picker-gap); }
+  /* Lend the empty history row to the picker so the first swatch click never moves the palette. */
+  .layers-pinned[data-auto-layers] .pp-picker-body:not(:has(.pp-recent :is(button, small))) {
+    grid-template-rows: calc(var(--picker-height) + 16px + var(--picker-gap));
+  }
+  .layers-pinned[data-auto-layers] .pp-recent:not(:has(button, small)),
+  .layers-pinned[data-auto-layers] .pp-color-empty { display: none; }
+}
 @media (min-height: 700px) and (max-height: 746px) {
   .inspector .inspector-card { padding-block: 4px 6px; }
   .inspector .inspector-card:not(.is-collapsed) header { margin-bottom: 3px; }
+  .layers-pinned[data-auto-layers] .inspector-colors { --picker-height: 55px; --picker-gap: 2px; gap: 3px; }
+  .layers-pinned[data-auto-layers] .inspector-colors .inspector-card:not(.is-collapsed) { padding-block: 3px 4px; }
+  .layers-pinned[data-auto-layers] .palette-selectors { margin-bottom: 3px; }
 }
 /* Short windows use one scrolling inspector so no section gets trapped in a tiny viewport. */
 @media (max-height: 699px) {

@@ -6,7 +6,8 @@ import { encodeProjectPacket, decodeProjectPacket } from "./bridge.ts";
 const doc = { format: "pixel-pen", version: 1, name: "Gem", width: 1, height: 1,
   activeFrame: 0, activeLayer: 0, frames: [{ id: "f", cels: { ink: "px" }, events: [], durationMs: 125 }],
   layers: [{ id: "ink", kind: "raster", parentId: null }], normalMap: { enabled: false, cels: {} },
-  palette: [], paletteVariants: [], exportProfiles: [], tags: [], celStore: new Map([["px", Uint8ClampedArray.of(1, 2, 3, 255)]]) };
+  palette: [], paletteVariants: [], exportProfiles: [], tags: [], metadata: {},
+  celStore: new Map([["px", Uint8ClampedArray.of(1, 2, 3, 255)]]) };
 
 function workspace() {
   let state = createWorkspace();

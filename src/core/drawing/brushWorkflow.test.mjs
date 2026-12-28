@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyBrushPreset, builtins, changeToolBrush, initialBrush, readBrushLibrary, removePreset } from "./brushPresets.ts";
 import { createBrushMask, stampBrush } from "./brushes.ts";
-import { paintFreehand } from "./freehand.ts";
+import { createPencilStroke, paintFreehand } from "./freehand.ts";
+import { changedBounds } from "./pixels.ts";
 import { pixelPerfectPoints } from "./pixelPerfect.ts";
 import { StrokeInput, effectiveSize, strokeBatches } from "./strokeInput.ts";
 import { createSeededRandom } from "./random.ts";
@@ -125,5 +126,53 @@ test("coalescing samples preserves dabs, pen density, paint and the spray random
     }
     assert.deepEqual(single.pixels, pixels);
     assert.ok(source.every((v) => v === 0));
+  }
+});
+
+test("pencil shares one working copy across events and never mutates a published preview", () => {
+  let copies = 0;
+  class CountedPixels extends Uint8ClampedArray {
+    slice(...args) { copies++; return super.slice(...args); }
+  }
+  const initial = new CountedPixels(16 * 16 * 4);
+  const ink = { brush: initialBrush, options: {}, color: red, background: blue, random: () => 0, ramp: [] };
+  const live = createPencilStroke(initial, 16, 16, "pencil", ink);
+  for (let x = 1; x <= 4; x++) live.append(sample(x - 1, 3), [sample(x, 3)]);
+  assert.equal(copies, 1);
+  assert.ok(initial.every(v => v === 0));
+  const first = live.flush();
+  assert.deepEqual(first.dirty, { x: 1, y: 3, w: 4, h: 1 });
+  assert.equal(live.flush(), undefined);
+  live.append(sample(4, 3), [sample(4, 3)]);
+  assert.equal(live.flush().pixels, first.pixels);
+  assert.equal(copies, 1);
+  live.append(sample(4, 3), [sample(5, 3)]);
+  assert.deepEqual(rgba(first.pixels, 53), transparent);
+  assert.deepEqual(rgba(live.flush().pixels, 53), red);
+  assert.equal(copies, 2);
+});
+
+test("pencil and eraser preview boundaries preserve pressure, turns, alpha locks and the last sample", () => {
+  const samples = [sample(1, 1, 0.1), sample(7, 1, 0.5), sample(7, 1, 1), sample(2, 5, 0.3), sample(15, 15, 1)];
+  for (const tool of ["pencil", "eraser"]) {
+    const color = tool === "pencil" ? red : transparent;
+    const source = image(Array.from({length:16}, () => "gg.ggggggggggggg"));
+    source[7] = 80;
+    const ink = { brush: { ...initialBrush, pressure: "size", width: 5, shape: "circle" }, color,
+      options: { alphaLock: tool === "pencil", symmetry: { mode: "horizontal" }, wrapY: true },
+      background: blue, random: () => 0, ramp: [] };
+    const live = createPencilStroke(source, 16, 16, tool, ink);
+    let expected = source, previous = source;
+    for (const [i, to] of samples.entries()) {
+      const from = samples[i - 1] ?? to;
+      live.append(from, [to]);
+      expected = paintFreehand(expected, 16, 16, tool, from, [to], ink).pixels;
+      if (i === 2 || i === samples.length - 1) {
+        const result = live.flush();
+        assert.deepEqual(result.pixels, expected);
+        assert.deepEqual(result.dirty, changedBounds(previous, expected, 16, 16));
+        previous = result.pixels;
+      }
+    }
   }
 });

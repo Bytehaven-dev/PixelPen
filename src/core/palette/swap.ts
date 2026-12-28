@@ -26,6 +26,9 @@ export function upsertPaletteVariant(doc: PixelDocument, variant: PaletteVariant
   const next = { ...variant, colors };
   const paletteVariants = doc.paletteVariants.slice();
   const index = paletteVariants.findIndex((item) => item.id === variant.id);
+  const previous = paletteVariants[index];
+  if (previous && previous.name === variant.name && previous.colors.length === colors.length &&
+    colors.every((color, i) => parseColor(previous.colors[i]) === parseColor(color))) return doc;
   if (index < 0) paletteVariants.push(next);
   else paletteVariants[index] = next;
   return { ...doc, paletteVariants };

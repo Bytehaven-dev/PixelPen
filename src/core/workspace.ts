@@ -1,6 +1,7 @@
 import { createHistorySnapshotSlots, HistoryStack, setHistorySnapshot } from "./history";
 import type { HistorySnapshot, HistorySnapshotSlot, HistorySnapshotSlots } from "./history";
 import type { DocId, PixelDocument, Point, SelectionMask } from "./types";
+import { withRebasedAttachments } from "./metadata/assetPaths";
 
 export type Viewport = { zoom: number | null; pan: Point };
 export type SplitView = { enabled: boolean; ratio: number; viewport: Viewport; valueCheck: boolean; lightingPreview: boolean };
@@ -9,6 +10,9 @@ export type DocTab = {
   doc: PixelDocument;
   history: HistoryStack;
   historySnapshots: HistorySnapshotSlots;
+  /** In-memory comparison sources. The saved document shares immutable buffers with history. */
+  savedDoc?: PixelDocument;
+  manualBaseline?: HistorySnapshot;
   path: string | null;
   selection: SelectionMask;
   activeFrame: number;
@@ -27,7 +31,7 @@ export type DocTab = {
 };
 export type WorkspaceState = { tabs: readonly DocTab[]; activeTabId: DocId | null };
 export type OpenTabOptions = { id: DocId; doc: PixelDocument; path?: string | null; diskVersion?: string; dirty?: boolean };
-export type SavedSnapshot = { path?: string | null; revision: number; point?: symbol; diskVersion?: string };
+export type SavedSnapshot = { doc?: PixelDocument; path?: string | null; revision: number; point?: symbol; diskVersion?: string };
 
 export const createWorkspace = (): WorkspaceState => ({ tabs: [], activeTabId: null });
 export const isTabDirty = (tab: DocTab): boolean => tab.revision !== tab.savedRevision && tab.history.point !== tab.savedPoint;
@@ -72,6 +76,7 @@ export function openTab(state: WorkspaceState, { id, doc, path = null, diskVersi
     id, doc, path, diskVersion,
     history,
     historySnapshots: createHistorySnapshotSlots(),
+    savedDoc: path && !dirty ? doc : undefined,
     selection: null,
     activeFrame: doc.activeFrame,
     activeLayer: doc.activeLayer,
@@ -102,7 +107,7 @@ export function switchTab(state: WorkspaceState, id: DocId): WorkspaceState {
 }
 
 export function setTabView(
-  state: WorkspaceState, id: DocId, changes: Partial<Pick<DocTab, "viewport" | "splitView" | "valueCheck">>,
+  state: WorkspaceState, id: DocId, changes: Partial<Pick<DocTab, "viewport" | "splitView" | "valueCheck" | "manualBaseline">>,
 ): WorkspaceState {
   return updateTab(state, id, (tab) => ({ ...tab, ...changes }));
 }
@@ -130,7 +135,12 @@ export function markSaved(state: WorkspaceState, id: DocId, snapshot: SavedSnaps
     const path = snapshot.path === undefined ? tab.path : snapshot.path;
     const savedPoint = snapshot.point ?? (snapshot.revision === tab.revision ? tab.history.point : null);
     const diskVersion = snapshot.diskVersion ?? (path === tab.path ? tab.diskVersion : undefined);
-    return { ...tab, path, diskVersion, diskConflict: false, savedRevision: snapshot.revision, savedPoint };
+    // Intervening edits stay dirty, but they and the undo history now use the new directory.
+    const doc = withRebasedAttachments(tab.doc, tab.path, path);
+    const history = path === tab.path ? tab.history
+      : tab.history.mapDocumentPatches(patch => withRebasedAttachments(patch, tab.path, path));
+    const savedDoc = snapshot.doc ?? (snapshot.revision === tab.revision ? doc : undefined);
+    return { ...tab, doc, history, path, diskVersion, diskConflict: false, savedRevision: snapshot.revision, savedPoint, savedDoc };
   });
 }
 

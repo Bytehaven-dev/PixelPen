@@ -828,11 +828,17 @@ pub(crate) fn indexed_tiles_bytes(
     count: u32,
     options: &PackingOptions,
 ) -> Result<u64, String> {
-    Ok(indexed_geometry(input_cell, count, options)?
-        .1
-        .sheet_size
-        .area()
-        * 4)
+    Ok(indexed_tiles_layout(input_cell, count, options)?.0.area() * 4)
+}
+
+/// Plan an indexed sheet without allocating the sheet or decoding tile pixels.
+pub(crate) fn indexed_tiles_layout(
+    input_cell: Size,
+    count: u32,
+    options: &PackingOptions,
+) -> Result<(Size, u32), String> {
+    let (_, grid) = indexed_geometry(input_cell, count, options)?;
+    Ok((grid.sheet_size, grid.columns))
 }
 
 fn indexed_geometry(

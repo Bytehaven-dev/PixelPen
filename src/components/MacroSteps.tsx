@@ -52,14 +52,18 @@ function Parameters({ step, update, t }: { step: MacroStep; update: (step: Macro
   }
 }
 
-export function MacroSteps({ draft, change, t }: {
-  draft: MacroDraft; change: (draft: MacroDraft) => void; t: Translate;
-}) {
-  const names: Record<MacroStep["kind"], string> = {
-    outline: t("自动描边", "Outline"), cleanup: t("清理孤立噪点", "Clean isolated pixels"),
+export function macroStepNames(t: Translate): Record<MacroStep["kind"], string> {
+  return {
+    outline: t("自动描边", "Outline"), cleanup: t("清理八邻连通块", "Clean 8-connected islands"),
     autoTrim: t("自动裁边", "Auto-trim"), generateNormals: t("全帧生成法线", "Generate normals"),
     syncAllProfiles: t("同步全部导出预设", "Sync export profiles"),
   };
+}
+
+export function MacroSteps({ draft, change, t }: {
+  draft: MacroDraft; change: (draft: MacroDraft) => void; t: Translate;
+}) {
+  const names = macroStepNames(t);
   const enabledCount = draft.steps.filter((row) => row.enabled).length;
   function patch(index: number, update: Partial<MacroDraftStep>) {
     const steps = [...draft.steps];

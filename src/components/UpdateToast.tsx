@@ -24,9 +24,7 @@ export function UpdateToast({ version, currentVersion, locale, onView, onDismiss
         </span>
         <div className="pp-update-toast-copy">
           <strong>{english ? `PixelPen v${version} available` : `发现新版本 v${version}`}</strong>
-          <span className="mono">
-            {english ? `Current v${currentVersion} · Ready to view` : `当前 v${currentVersion} · 可查看更新内容`}
-          </span>
+          <span className="mono">{english ? `Current v${currentVersion}` : `当前 v${currentVersion}`}</span>
         </div>
         <button
           type="button"
@@ -39,9 +37,6 @@ export function UpdateToast({ version, currentVersion, locale, onView, onDismiss
         </button>
       </div>
       <div className="pp-update-toast-actions">
-        <button type="button" className="pp-update-toast-later" onClick={onDismiss}>
-          {english ? "Later" : "稍后再说"}
-        </button>
         <button type="button" className="primary pp-update-toast-view" onClick={onView}>
           {english ? "View update" : "查看更新"}
         </button>

@@ -1,5 +1,6 @@
 import type { MacroDef, MacroStep } from "./bridge";
 import type { Locale } from "./settings";
+import type { PixelDocument } from "./types";
 
 export const macroKey = "pixelpen.actions.v1";
 export const MACRO_FILE_SUFFIX = ".pxmacro.json";
@@ -16,6 +17,14 @@ export type ActionPack = {
   actions: MacroDef[];
 };
 export type MacroLibrary = { saved: MacroDef[]; packs: (ActionPack & { enabled: boolean })[] };
+export type FolderMacroOutcome = {
+  path: string;
+  relativePath: string;
+  status: "success" | "failed" | "notRun";
+  original: "saved" | "unchanged" | "unknown";
+  error?: string;
+};
+export type FolderMacroReport = { text: string; entries: FolderMacroOutcome[] };
 export type MacroDraftStep = { id: number; definition: MacroStep; enabled: boolean };
 export type MacroDraft = { name: string; steps: readonly MacroDraftStep[] };
 
@@ -63,6 +72,48 @@ export function writesFiles(action: MacroDef) {
 /** Only project transforms can cross the preview bridge, even with repeated or interleaved export steps. */
 export function previewAction(action: MacroDef): MacroDef {
   return { ...action, steps: action.steps.filter((step) => step.kind !== "syncAllProfiles") };
+}
+
+export type MacroPreview = { after: PixelDocument; error?: never } | { error: string; after?: never };
+
+/** A native call can't be interrupted. Keep only the latest edit behind it and ignore obsolete replies. */
+export function createMacroPreview(render: (doc: PixelDocument, action: MacroDef) => Promise<PixelDocument>) {
+  let running = false;
+  let waiting: (() => void) | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let revision = 0;
+
+  function cancel() {
+    revision++;
+    clearTimeout(timer);
+    waiting = undefined;
+  }
+
+  function request(doc: PixelDocument | null, action: MacroDef, publish: (result: MacroPreview) => void) {
+    cancel();
+    const effects = previewAction(action);
+    if (!doc || !effects.steps.length) return;
+    const id = revision;
+    const start = async () => {
+      running = true;
+      try {
+        const after = await render(doc, effects);
+        if (id === revision) publish({ after });
+      } catch (error) {
+        if (id === revision) publish({ error: error instanceof Error ? error.message : String(error) });
+      } finally {
+        running = false;
+        const next = waiting;
+        waiting = undefined;
+        next?.();
+      }
+    };
+    timer = setTimeout(() => {
+      if (running) waiting = start;
+      else void start();
+    }, 80);
+  }
+  return { request, cancel };
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -116,7 +167,8 @@ function readAction(raw: unknown, locale: Locale, named: boolean): MacroDef {
 
 export function parseMacroFile(contents: string, locale: Locale = "zh-CN"): MacroDef {
   // Older single-file drafts may be unnamed or contain no enabled steps.
-  return readAction(parseJson(contents, locale), locale, false);
+  const raw = parseJson(contents, locale);
+  return readAction(isObject(raw) && !Object.hasOwn(raw, "name") ? { ...raw, name: "" } : raw, locale, false);
 }
 
 function readPack(raw: unknown, locale: Locale): ActionPack {
@@ -194,7 +246,7 @@ export function actionGroups(library: MacroLibrary, locale: Locale) {
   const en = locale === "en-US";
   return [
     { key: "saved", name: en ? "My actions" : "我的动作", actions: library.saved },
-    { key: "builtins", name: en ? "Built-in actions" : "内置动作", actions: en ? templates.en : templates.zh },
+    { key: "builtins", name: en ? "Action presets" : "动作预设", actions: en ? templates.en : templates.zh },
     ...library.packs.filter((pack) => pack.enabled).map((pack) => ({ key: "pack:" + pack.id, name: pack.name, actions: pack.actions })),
   ];
 }

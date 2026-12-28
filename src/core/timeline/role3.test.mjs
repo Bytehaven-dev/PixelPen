@@ -13,7 +13,7 @@ const { defaultMetadata, defaultTileConfig } = await import("../types.ts");
 const { createPlaybackPlan, getPlaybackPosition, startPlayback } = await import("./playback.ts");
 const { DEFAULT_ONION_SETTINGS, getOnionFrames } = await import("./onion.ts");
 const {
-  clearCels, copyCels, deleteFrame, duplicateFrame, getCelId, insertFrame, linkCels,
+  canPasteCels, clearCels, copyCels, deleteFrame, duplicateFrame, getCelId, insertFrame, linkCels,
   moveCels, pasteCels, reorderFrames, reverseFrames, setFrameDurations, unlinkCel,
 } = await import("./ops.ts");
 const {
@@ -198,6 +198,46 @@ test("pasting retains internal links and moving overlapping cells is atomic", ()
   assert.equal(getCelId(moved.frames[2], "art"), "c0");
   assert.equal(moveCels(doc, [cell(0), cell(1)], cell(5)), doc);
   assert.equal(pasteCels(doc, clipboard, cell(5)), doc);
+});
+
+test("a nested group lock keeps cel references and pixels intact, including both ends of a move", () => {
+  const linked = linkCels(fixture(), "art", [0, 1]);
+  const doc = { ...linked, layers: [
+    { ...raster, id: "free" },
+    { ...raster, parentId: "inner" },
+    { ...raster, id: "inner", kind: "group", parentId: "outer" },
+    { ...raster, id: "outer", kind: "group", locked: true },
+  ] };
+  const art = frameIndex => ({ layerId: "art", frameIndex });
+  const free = frameIndex => ({ layerId: "free", frameIndex });
+  const initial = structuredClone(doc);
+  const copy = copyCels(doc, [art(0), art(1)]);
+  assert.equal(canPasteCels(doc, copy, art(3)), false);
+  assert.equal(pasteCels(doc, copy, art(3)), doc);
+  assert.equal(clearCels(doc, [art(0), art(2)]), doc);
+  assert.equal(unlinkCel(doc, "art", 1), doc);
+  assert.equal(linkCels(doc, "art", [1, 2]), doc);
+  assert.equal(moveCels(doc, [art(2)], free(0)), doc);
+  assert.equal(canPasteCels(doc, copy, free(0)), true);
+  const copied = pasteCels(doc, copy, free(0));
+  const id = copied.frames[0].cels.free;
+  assert.ok(id && id !== "c0");
+  assert.equal(copied.frames[1].cels.free, id);
+  assert.deepEqual(copied.celStore.get(id), initial.celStore.get("c0"));
+  assert.equal(moveCels(copied, [free(0)], art(2)), copied);
+  assert.equal(moveCels(copied, [free(0), art(0)], free(2)), copied);
+  // The first destination row is writable, the second one is protected.
+  const both = copyCels(copied, [free(0), art(2)]);
+  assert.equal(canPasteCels(copied, both, free(1)), false);
+  assert.equal(pasteCels(copied, both, free(1)), copied);
+  assert.equal(copied.frames[0].cels.free, id);
+  assert.deepEqual(doc.frames.map(frame => ({ ...frame.cels })), initial.frames.map(frame => frame.cels));
+  assert.deepEqual(doc.celStore, initial.celStore);
+  const unlocked = { ...copied, layers: copied.layers.map(layer => ({ ...layer, locked: false })) };
+  const moved = moveCels(unlocked, [free(0)], art(2));
+  assert.equal(getCelId(moved.frames[0], "free"), null);
+  assert.equal(moved.frames[2].cels.art, id);
+  assert.deepEqual(moved.celStore.get(id), initial.celStore.get("c0"));
 });
 
 test("onion frames are bounded, tinted, attenuated and respect group visibility", () => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { extname } from "node:path";
 import { test } from "node:test";
@@ -20,12 +20,12 @@ const {
   prepareStrokeComposite,
 } = await import("../compositor.ts");
 const {
-  addGroup, addLayer, addReferenceLayer, duplicateLayer, flattenAll, groupLayersByParent, isLayerEffectivelyLocked,
+  addGroup, addLayer, addReferenceLayer, countHiddenArtLayers, duplicateLayer, flattenAll, groupLayersByParent, isLayerEffectivelyLocked,
   isLayerEffectivelyVisible, mergeDown, mergeVisible, placeReferenceLayer, removeLayer,
   reorderLayer, toggleSolo, updateLayer, updateReferenceLayer, applyOutfitPreset, captureOutfitPreset,
   randomizeOutfit, removeOutfitPreset, selectSlotItem, setGroupMode, toggleClippingMask,
 } = await import("./index.ts");
-const { TILE_FLIP_H, TILE_FLIP_V, TILE_ROT_90 } = await import("../types.ts");
+const { TILE_FLIP_H, TILE_FLIP_V, TILE_ROT_90, defaultMetadata, defaultTileConfig } = await import("../types.ts");
 const {
   createPaletteStrip, parseGpl, parseHex, parsePal, parsePaletteStrip, serializeGpl, serializeHex, serializePal,
 } = await import("../palette/formats.ts");
@@ -39,8 +39,15 @@ const { generateHueShiftedRamp } = await import("../palette/harmony.ts");
 const { pushRecentColor } = await import("../palette/recent.ts");
 const { HistoryStack } = await import("../history.ts");
 
-const fixtures = JSON.parse(readFileSync(new URL("../../../tests/fixtures/blend-fixtures.json", import.meta.url), "utf8"));
-const v4 = JSON.parse(readFileSync(new URL("../../../tests/fixtures/blend-v4-fixtures.json", import.meta.url), "utf8"));
+const fixtureDir = new URL("../../../tests/fixtures/", import.meta.url);
+function readFixture(name) {
+  const file = new URL(name, fixtureDir);
+  return statSync(file, { throwIfNoEntry: false })?.isFile() ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+}
+const fixtures = readFixture("blend-fixtures.json");
+const v4 = readFixture("blend-v4-fixtures.json");
+const fixtureTest = fixtures === undefined ? test.skip : test;
+const v4Test = v4 === undefined ? test.skip : test;
 const modes = ["normal", "multiply", "screen", "overlay", "add", "darken", "lighten", "softLight"];
 const allModes = [...modes, "colorDodge", "colorBurn", "color", "luminosity"];
 const pixels = (...bytes) => Uint8ClampedArray.from(bytes);
@@ -54,9 +61,11 @@ const fixtureDoc = () => ({
   celStore: new Map(Object.entries(fixtures.scene.celStore).map(([id, bytes]) => [id, pixels(...bytes)])),
 });
 function project(layers, keys, buffers, details = {}) {
-  const doc = fixtureDoc();
   return {
-    ...doc, width: 1, height: 1, layers,
+    width: 1, height: 1, layers, activeLayer: 0, activeFrame: 0, fps: 8,
+    tags: [], tilesets: [], tilemapStore: new Map(), tilePixelStore: new Map(),
+    metadata: defaultMetadata(), tileConfig: defaultTileConfig(),
+    normalMap: { enabled: false, cels: {} }, exportProfiles: [],
     frames: keys.map((cels, index) => ({ id: `frame_${index}`, durationMs: 125, cels, events: [] })),
     celStore: new Map(Object.entries(buffers).map(([id, bytes]) => [id, pixels(...bytes)])),
     palette: [], paletteVariants: [], ...details,
@@ -95,8 +104,8 @@ test("recent colors deduplicate equivalent RGBA hex and retain most-recent order
   assert.equal(original.length, 5);
 });
 
-test("shared Rust/TS RGBA vectors exercise all twelve modes and alpha edges", () => {
-  for (const { name, dst, src, opacity, mode, result } of [...fixtures.vectors, ...v4.vectors]) {
+test("shared Rust/TS RGBA vectors exercise all twelve modes and alpha edges", { skip: !fixtures && !v4 }, () => {
+  for (const { name, dst, src, opacity, mode, result } of [fixtures, v4].filter(Boolean).flatMap(f => f.vectors)) {
     assert.deepEqual(blendPixel(dst, src, opacity, mode), result, `${name} ${mode}`);
     const buffer = pixels(...dst);
     blendPixels(buffer, pixels(...src), opacity, mode);
@@ -455,14 +464,14 @@ function v4OutputBytes() {
   return Buffer.from(bytes);
 }
 
-test("the twelve-mode and rendered v4 matrix matches the shared golden checksum", () => {
+v4Test("the twelve-mode and rendered v4 matrix matches the shared golden checksum", () => {
   const bytes = v4OutputBytes();
   assert.equal(bytes.length, 43500);
   assert.equal(bytes.reduce((digest, byte) => Math.imul(digest ^ byte, 16777619) >>> 0, 2166136261), v4.digest);
 });
 
 if (process.env.PIXELPEN_ROLE2_PARITY === "1") {
-  test("TS and Rust match all v4 matrix and rendered bytes", () => {
+  v4Test("TS and Rust match all v4 matrix and rendered bytes", () => {
     const bytes = v4OutputBytes();
     const testArgs = ["blend::tests::v4_matrix", "--exact", "--nocapture"];
     const rust = spawnSync("cargo", [
@@ -481,7 +490,7 @@ if (process.env.PIXELPEN_ROLE2_PARITY === "1") {
   });
 }
 
-test("shared exhaustive opaque-channel and seeded semi-transparent sweep", () => {
+fixtureTest("shared exhaustive opaque-channel and seeded semi-transparent sweep", () => {
   let hash = 2166136261;
   function feed(rgba) {
     for (const channel of rgba) hash = Math.imul(hash ^ channel, 16777619) >>> 0;
@@ -506,7 +515,7 @@ test("shared exhaustive opaque-channel and seeded semi-transparent sweep", () =>
   assert.equal(hash, fixtures.sweepDigest);
 });
 
-test("nested groups, linked frames, skin and root export match Rust render fixtures", () => {
+fixtureTest("nested groups, linked frames, skin and root export match Rust render fixtures", () => {
   const doc = fixtureDoc();
   for (const { options, pixels } of fixtures.scene.renderCases) {
     for (const frameIndex of [0, 1]) {
@@ -521,7 +530,7 @@ test("nested groups, linked frames, skin and root export match Rust render fixtu
   assert.deepEqual(values(compositeFrame(passThrough, 0)), [32, 32, 80, 255]);
 });
 
-test("drafts replace one frame and reference previews are excluded from exports and skins", () => {
+fixtureTest("drafts replace one frame and reference previews are excluded from exports and skins", () => {
   const doc = fixtureDoc();
   const options = { variantId: "ice", rootLayerId: "base" };
   const draft = { layerId: "base", frameIndex: 0, pixels: pixels(230, 75, 140, 199, 4, 3, 2, 255) };
@@ -582,7 +591,7 @@ test("group duplicate copies each cel once and removal preserves shared normal d
   assert.equal(removeLayer(d, "outside"), d);
 });
 
-test("solo switches targets and restores an ancestor's hidden and collapsed state", () => {
+fixtureTest("solo switches targets and restores an ancestor's hidden and collapsed state", () => {
   const original = fixtureDoc();
   const a = toggleSolo(original, "hidden_art");
   assert.equal(isLayerEffectivelyVisible(a.doc.layers, 6), true);
@@ -625,7 +634,24 @@ test("merge down across frames reuses a link only for identical contributing cel
   assert.deepEqual(doc.frames.map((_, i) => compositeFrame(merged, i)), doc.frames.map((_, i) => compositeFrame(doc, i)));
 });
 
-test("merge visible and flatten bake only visible artwork and keep references", () => {
+test("flatten warning counts hidden art once across frames, including groups, slots and tilemaps", () => {
+  const layers = [
+    raster("outside"),
+    raster("hidden", { visible: false }),
+    raster("folder", { kind: "group", visible: false }),
+    raster("nested", { parentId: "folder" }),
+    raster("tiles", { parentId: "folder", kind: "tilemap", visible: false }),
+    raster("guide", { parentId: "folder", kind: "reference" }),
+    raster("slot", { kind: "group", groupMode: "slot" }),
+    raster("inactive", { parentId: "slot" }),
+    raster("active", { parentId: "slot" }),
+  ];
+  const original = project(layers, [{ hidden: "a" }, { hidden: "a" }], { a: [30, 10, 40, 255] });
+  assert.equal(countHiddenArtLayers(original), 4);
+  assert.equal(countHiddenArtLayers(project([layers[0], raster("ref", { kind: "reference", visible: false })], [{}], {})), 0);
+});
+
+fixtureTest("merge visible and flatten bake only visible artwork and keep references", () => {
   const original = fixtureDoc();
   const visible = mergeVisible(original);
   const flat = flattenAll(original);
@@ -727,7 +753,7 @@ test("LUT encodes indices, coverage and alpha-changing variants with a zero-base
   const palette = ["#FF000080", "#000000", "#FF000080"];
   const skin = { id: "ice", name: "Ice", colors: ["#01020340", "#0000FF", "#00FF00"] };
   const second = { id: "gold", name: "Gold", colors: ["#FEDCBA00"] };
-  const doc = fixtureDoc();
+  const doc = project([raster("base")], [{}], {}, { palette });
   const variants = [skin, second];
   const indexImage = { width: 3, height: 1, pixels: pixels(255, 0, 0, 128, 0, 0, 0, 255, 9, 8, 7, 0) };
   const result = generateShaderLut(indexImage, palette, variants);

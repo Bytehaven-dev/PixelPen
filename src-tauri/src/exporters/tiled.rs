@@ -66,12 +66,7 @@ fn legal_blob47(mask: u8) -> bool {
     })
 }
 
-pub fn serialize(
-    base: &str,
-    tiles: &TileSheet,
-    topology: &TileTopology,
-    has_lut: bool,
-) -> Result<Vec<u8>, String> {
+pub(super) fn validate_tile_grid(tiles: &TileSheet) -> Result<(), String> {
     let Size { w, h } = tiles.cell;
     let image_width = tiles.sheet.width();
     let image_height = tiles.sheet.height();
@@ -79,8 +74,21 @@ pub fn serialize(
     let expected_rows = (image_height - 2 * tiles.margin + tiles.spacing) / (h + tiles.spacing);
     let rows = tiles.count.div_ceil(tiles.columns);
     if expected_columns != tiles.columns || expected_rows != rows {
-        return Err("This Tiled sheet's size constraint adds extra cells. Use free size or a compatible tile grid.".into());
+        return Err("Tiled 图集尺寸约束产生了额外格子，请使用自由尺寸或匹配的网格。 / This Tiled sheet's size constraint adds extra cells. Use free size or a compatible tile grid.".into());
     }
+    Ok(())
+}
+
+pub fn serialize(
+    base: &str,
+    tiles: &TileSheet,
+    topology: &TileTopology,
+    has_lut: bool,
+) -> Result<Vec<u8>, String> {
+    validate_tile_grid(tiles)?;
+    let Size { w, h } = tiles.cell;
+    let image_width = tiles.sheet.width();
+    let image_height = tiles.sheet.height();
     let base = xml_attribute(base);
     let mut xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -119,8 +127,15 @@ pub fn serialize(
         "  <image source=\"{base}.png\" width=\"{image_width}\" height=\"{image_height}\"/>"
     )
     .unwrap();
-    if !topology.masks.is_empty() {
-        let kind = if topology.mode == AutoTileMode::Blob16 {
+    write_wang(&mut xml, topology.mode, topology.masks.iter().copied().enumerate());
+    xml.push_str("</tileset>\n");
+    Ok(xml.into_bytes())
+}
+
+pub(super) fn write_wang(xml: &mut String, mode: AutoTileMode, masks: impl Iterator<Item = (usize, u8)>) {
+    let masks: Vec<_> = masks.collect();
+    if let Some(&(first, _)) = masks.first() {
+        let kind = if mode == AutoTileMode::Blob16 {
             "edge"
         } else {
             "mixed"
@@ -134,10 +149,11 @@ pub fn serialize(
         writeln!(
             xml,
             "      <wangcolor name=\"Terrain\" color=\"#60945e\" tile=\"{}\" probability=\"1\"/>",
-            topology.count - 1
+            masks.iter().find(|&&(_, mask)| mask == if mode == AutoTileMode::Blob16 { 0x55 } else { 0xff })
+                .map_or(first, |&(slot, _)| slot)
         )
         .unwrap();
-        for (slot, &mask) in topology.masks.iter().enumerate() {
+        for (slot, mask) in masks {
             let wan = (0..8)
                 .map(|index| if mask & (1 << index) == 0 { "0" } else { "1" })
                 .collect::<Vec<_>>()
@@ -146,8 +162,6 @@ pub fn serialize(
         }
         xml.push_str("    </wangset>\n  </wangsets>\n");
     }
-    xml.push_str("</tileset>\n");
-    Ok(xml.into_bytes())
 }
 
 pub(super) fn xml_attribute(text: &str) -> String {

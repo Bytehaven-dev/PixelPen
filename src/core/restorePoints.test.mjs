@@ -60,3 +60,11 @@ test("deferring recovery preserves only unhandled items through a clean quit and
   assert.deepEqual(sessionWithPending([], previous, []), []);
   assert.equal(saved.active, true);
 });
+
+test("an ordinary recovered copy keeps its name and settings but cannot sync over the original", () => {
+  const original = { name: "draft", exportProfiles: [{ id: "build", outputDir: "C:/game", baseName: "hero", autoSyncOnSave: true }] };
+  const draft = pointCopy(original, "");
+  assert.equal(draft.name, "draft");
+  assert.deepEqual(draft.exportProfiles, [{ ...original.exportProfiles[0], autoSyncOnSave: false }]);
+  assert.equal(original.exportProfiles[0].autoSyncOnSave, true);
+});

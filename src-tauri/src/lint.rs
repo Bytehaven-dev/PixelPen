@@ -9,14 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    agent_ops::{self, AgentOp},
+    agent_ops::{format_rgba, nearest_color},
     agent_preview,
     atlas::parse_color,
     exporters::{tilemap::sample_tile, ExportOptions},
     importers::{extension, read_limited},
-    project_io::{open_project, write_project, FileResult},
+    project_io::{open_project, FileResult, ProjectTarget},
     schema::{
-        BoxKind, LayerKind, Project, WorkspaceAssetKind, WorkspaceSyncStatus, TILE_INDEX_MASK,
+        BoxKind, LayerKind, Project, ProjectManifest, WorkspaceAssetKind, WorkspaceSyncStatus, TILE_INDEX_MASK,
     },
     sync::{max_atlas_memory, run_profiles, workspace_sync_status},
     workspace_scan::asset_paths,
@@ -55,6 +55,8 @@ pub struct FileFindings {
     pub path: String,
     pub violations: Vec<Value>,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub palette_scope: Option<&'static str>,
 }
 
 pub fn read_rules(path: &Path) -> FileResult<Rules> {
@@ -89,6 +91,7 @@ pub fn validate(path: &Path, rules: &Rules) -> Result<Vec<FileFindings>, String>
                 Err(error) => FileFindings {
                     path: display,
                     truncated: false,
+                    palette_scope: None,
                     violations: vec![json!({"rule":"projectRead", "message":error.to_string()})],
                 },
             }
@@ -104,30 +107,25 @@ pub fn validate_and_fix(
     let mut applied_fixes = Vec::new();
     for file_path in project_paths(path)? {
         let display = file_path.to_string_lossy().into_owned();
-        let mut project = match open_project(&file_path) {
+        let (mut project, target) = match ProjectTarget::open(&file_path) {
             Ok(p) => p,
             Err(error) => {
                 findings.push(FileFindings {
                     path: display,
                     truncated: false,
+                    palette_scope: None,
                     violations: vec![json!({"rule":"projectRead", "message":error.to_string()})],
                 });
                 continue;
             }
         };
         let initial = check(&project, &file_path, rules);
-        let mut ops_to_run = Vec::new();
         let mut actions = Vec::new();
-        let has_palette_issue = initial
-            .violations
-            .iter()
-            .any(|v| v["rule"] == "enforcePaletteOnly");
-        if has_palette_issue && !project.manifest.palette.is_empty() {
-            ops_to_run.push(AgentOp::QuantizeToPalette {
-                frame: None,
-                layer: None,
-                snap_alpha: false,
-            });
+        // Scan the sources, not just the first page of findings. Do not touch the file
+        // or claim an action when all affected pixels are protected or unsupported.
+        let check_sources = rules.enforce_palette_only && (initial.truncated
+            || initial.violations.iter().any(|issue| issue["rule"] == "enforcePaletteOnly" && issue.get("fixBlocked").is_none()));
+        if check_sources && quantize_raster_violations(&mut project) {
             actions.push("quantizeToPalette");
         }
         if rules.forbid_out_of_bounds_hitbox {
@@ -153,17 +151,22 @@ pub fn validate_and_fix(
                 actions.push("clampOutOfBoundsHitboxes");
             }
         }
-        if !ops_to_run.is_empty() {
-            agent_ops::apply_ops(&mut project, &ops_to_run, false).map_err(|e| e.to_string())?;
-        }
-        if !actions.is_empty() {
-            write_project(&file_path, &project).map_err(|e| e.to_string())?;
-        }
         let needs_sync = initial
             .violations
             .iter()
             .any(|v| v["rule"] == "requireFreshSync")
             || (!actions.is_empty() && rules.require_fresh_sync);
+        if actions.is_empty() && !needs_sync {
+            findings.push(initial);
+            continue;
+        }
+        let saved = if actions.is_empty() { target.verify() } else { target.write(&project) };
+        if let Err(error) = saved {
+            let mut failed = initial;
+            failed.violations.push(json!({"rule":"projectWrite", "message": error.to_string()}));
+            findings.push(failed);
+            continue;
+        }
         if needs_sync && !project.manifest.export_profiles.is_empty() {
             let results = run_profiles(
                 &project,
@@ -245,7 +248,8 @@ fn check(project: &Project, path: &Path, rules: &Rules) -> FileFindings {
     let tags: HashSet<_> = manifest.tags.iter().map(|tag| tag.name.as_str()).collect();
     let max_frame = manifest.frames.len().saturating_sub(1);
     for name in &rules.required_tags {
-        if !tags.contains(name.as_str()) {
+        let name = name.trim();
+        if !name.is_empty() && !tags.contains(name) {
             violations.push(json!({
                 "rule":"requiredTags",
                 "message":"缺少必需的动画标签。",
@@ -272,7 +276,7 @@ fn check(project: &Project, path: &Path, rules: &Rules) -> FileFindings {
                 violations.push(json!({
                     "rule":"forbidOutOfBoundsHitbox",
                     "message":"判定框超出画布范围。",
-                    "hitboxId":hitbox.id,"name":hitbox.name,"fromFrame":hitbox.from_frame,"toFrame":hitbox.to_frame,"rect":r,
+                    "hitboxId":hitbox.id,"name":hitbox.name,"fromFrame":hitbox.from_frame,"toFrame":hitbox.to_frame,"frame":hitbox.from_frame,"rect":r,
                     "suggestedOp":{"op":"upsertBox","id":hitbox.id,"kind":hitbox.kind,"name":hitbox.name,"fromFrame":hitbox.from_frame,"toFrame":hitbox.to_frame,"rect":{"x":cx,"y":cy,"w":cw,"h":ch}}
                 }));
             }
@@ -292,39 +296,121 @@ fn check(project: &Project, path: &Path, rules: &Rules) -> FileFindings {
             }));
         }
     }
-    let truncated = rules.enforce_palette_only && !check_palette(project, &mut violations);
+    let truncated = violations.len() > MAX_FINDINGS
+        || (rules.enforce_palette_only && !check_palette(project, &mut violations));
+    violations.truncate(MAX_FINDINGS);
     FileFindings {
         path: path.to_string_lossy().into_owned(),
         violations,
         truncated,
+        palette_scope: rules.enforce_palette_only.then_some("allFrameSources"),
     }
+}
+
+// A write to a linked cel would also edit its locked references, including locked groups.
+fn locked_raster_cels(manifest: &ProjectManifest) -> HashSet<&str> {
+    let mut protected: HashSet<_> = manifest.auxiliary_cel_ids().collect();
+    for layer in manifest.layers.iter().filter(|l| l.kind == LayerKind::Raster) {
+        if manifest.layer_locked(layer) {
+            protected.extend(
+                manifest.frames.iter().filter_map(|f| f.cels.get(&layer.id).map(String::as_str)),
+            );
+        }
+    }
+    protected
+}
+
+struct SourcePalette {
+    allowed: HashSet<[u8; 4]>,
+    by_alpha: HashMap<u8, Vec<[u8; 4]>>,
+}
+
+impl SourcePalette {
+    fn new(manifest: &ProjectManifest) -> Self {
+        let mut allowed = HashSet::new();
+        let mut by_alpha = HashMap::<u8, Vec<[u8; 4]>>::new();
+        for rgba in manifest.palette.iter().filter_map(|hex| parse_color(hex).ok()) {
+            if rgba[3] != 0 && allowed.insert(rgba) {
+                by_alpha.entry(rgba[3]).or_default().push(rgba);
+            }
+        }
+        Self { allowed, by_alpha }
+    }
+
+    // Preserving alpha only fixes a strict RGBA violation if the chosen slot has that alpha.
+    fn replacement(&self, [r, g, b, a]: [u8; 4]) -> Option<[u8; 4]> {
+        self.by_alpha.get(&a).map(|colors| nearest_color([r, g, b], colors))
+    }
+}
+
+fn quantize_raster_violations(project: &mut Project) -> bool {
+    let manifest = &project.manifest;
+    let palette = SourcePalette::new(manifest);
+    if palette.allowed.is_empty() {
+        return false;
+    }
+    let mut seen = locked_raster_cels(manifest);
+    let mut changed = false;
+    for layer in manifest.layers.iter().filter(|l| l.kind == LayerKind::Raster) {
+        for id in manifest.frames.iter().filter_map(|f| f.cels.get(&layer.id)) {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(pixels) = project.cel_store.get_mut(id) else { continue };
+            for pixel in pixels.chunks_exact_mut(4) {
+                if pixel[3] == 0 || palette.allowed.contains(&*pixel) {
+                    continue;
+                }
+                if let Some(next) = palette.replacement([pixel[0], pixel[1], pixel[2], pixel[3]]) {
+                    pixel.copy_from_slice(&next);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 fn check_palette(project: &Project, violations: &mut Vec<Value>) -> bool {
     let manifest = &project.manifest;
-    let palette: HashSet<_> = manifest
-        .palette
-        .iter()
-        .filter_map(|color| parse_color(color).ok())
-        .collect();
+    let palette = SourcePalette::new(manifest);
+    let locked = locked_raster_cels(manifest);
+    let mut tile_cache = HashMap::new();
     for (index, frame) in manifest.frames.iter().enumerate() {
         for layer in &manifest.layers {
             let Some(id) = frame.cels.get(&layer.id) else {
                 continue;
             };
-            let mut check = |x, y, color: [u8; 4]| {
-                if color[3] == 0 || palette.contains(&color) {
+            let mut check = |x, y, color: [u8; 4], tile: Option<u32>| {
+                if color[3] == 0 || palette.allowed.contains(&color) {
                     return true;
                 }
                 if violations.len() >= MAX_FINDINGS {
                     return false;
                 }
-                violations.push(json!({
+                let mut issue = json!({
                     "rule":"enforcePaletteOnly","message":"像素不在工程调色板内。","frame":index,"frameId":frame.id,
                     "layerId":layer.id,"layer":layer.name,"x":x,"y":y,
-                    "color":format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3]),
-                    "suggestedOp":{"op":"quantizeToPalette","frame":index,"layer":layer.id}
-                }));
+                    "color":format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3])
+                });
+                if let Some(tile_index) = tile {
+                    issue["tilesetId"] = json!(layer.tileset_id);
+                    issue["tileIndex"] = json!(tile_index);
+                    issue["fixBlocked"] = json!("tileSource");
+                    issue["message"] = json!("瓦片源色不在主色板内。请编辑对应瓦片或补色，自动修复不会改写共享瓦片。");
+                } else if locked.contains(id.as_str()) {
+                    issue["fixBlocked"] = json!("locked");
+                    issue["message"] = json!("色板外像素被锁定图层、材质或笔刷引用，无法自动修复。");
+                } else if let Some(next) = palette.replacement(color) {
+                    // A scoped remap changes just this RGBA, including when other colors
+                    // in the same cel have no safe alpha-preserving replacement.
+                    issue["suggestedOp"] = json!({"op":"remapPalette","frame":index,"layer":layer.id,
+                        "mapping":{(format_rgba(color)):format_rgba(next)}});
+                } else {
+                    issue["fixBlocked"] = json!("missingAlpha");
+                    issue["message"] = json!("主色板没有相同透明度的色块，无法保留透明度并自动修复。");
+                }
+                violations.push(issue);
                 true
             };
             match layer.kind {
@@ -334,7 +420,7 @@ fn check_palette(project: &Project, violations: &mut Vec<Value>) -> bool {
                             offset as u32 % manifest.width,
                             offset as u32 / manifest.width,
                         );
-                        if !check(x, y, [pixel[0], pixel[1], pixel[2], pixel[3]]) {
+                        if !check(x, y, [pixel[0], pixel[1], pixel[2], pixel[3]], None) {
                             return false;
                         }
                     }
@@ -347,17 +433,17 @@ fn check_palette(project: &Project, violations: &mut Vec<Value>) -> bool {
                     else {
                         continue;
                     };
-                    let tiles: HashMap<_, _> = set
-                        .tiles
-                        .iter()
-                        .filter_map(|tile| {
+                    let tiles = tile_cache.entry(&set.id).or_insert_with(|| {
+                        set.tiles.iter().filter_map(|tile| {
                             let bytes = project.tile_pixel_store.get(&tile.cel_id)?;
-                            bytes
-                                .chunks_exact(4)
-                                .any(|pixel| pixel[3] != 0 && !palette.contains(pixel))
+                            bytes.chunks_exact(4)
+                                .any(|pixel| pixel[3] != 0 && !palette.allowed.contains(pixel))
                                 .then_some((tile.index, bytes))
-                        })
-                        .collect();
+                        }).collect::<HashMap<_, _>>()
+                    });
+                    if tiles.is_empty() {
+                        continue;
+                    }
                     let cols = manifest.width.div_ceil(set.tile_w);
                     for (offset, &raw) in project.tilemap_store[id].iter().enumerate() {
                         let Some(tile) = tiles.get(&(raw & TILE_INDEX_MASK)) else {
@@ -370,7 +456,7 @@ fn check_palette(project: &Project, violations: &mut Vec<Value>) -> bool {
                         for y in 0..set.tile_h.min(manifest.height - top) {
                             for x in 0..set.tile_w.min(manifest.width - left) {
                                 let color = sample_tile(tile, set.tile_w, set.tile_h, raw, x, y);
-                                if !check(left + x, top + y, color.0) {
+                                if !check(left + x, top + y, color.0, Some(raw & TILE_INDEX_MASK)) {
                                     return false;
                                 }
                             }
@@ -387,7 +473,109 @@ fn check_palette(project: &Project, violations: &mut Vec<Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::Layer;
+    use crate::project_io::write_project;
+    use crate::schema::{Layer, PaletteVariant};
+
+    fn palette_rules() -> Rules {
+        Rules { enforce_palette_only: true, ..Rules::default() }
+    }
+
+    #[test]
+    fn tidewatch_tile_only_violation_matches_editor_cli_and_mcp_without_an_empty_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("harbor.pxp");
+        let rules = dir.path().join("rules.json");
+        fs::write(&rules, br#"{"enforcePaletteOnly":true}"#).unwrap();
+        let mut project = crate::project_io::read_project(std::io::Cursor::new(
+            include_bytes!("../assets/harbor.pxp"),
+        )).unwrap();
+        assert!(check(&project, &path, &palette_rules()).violations.is_empty());
+        project.manifest.palette.retain(|color| color != "#21405a");
+        let deep = agent_preview::inspect_deep(&project, None).unwrap();
+        assert_eq!(deep["frameDiagnosticScope"], "visibleComposite");
+        assert_eq!(deep["frameDiagnostics"][0]["offPalettePixels"], 1244);
+        write_project(&path, &project).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let native = serde_json::to_value(validate(&path, &palette_rules()).unwrap()).unwrap();
+        assert_eq!(native[0]["truncated"], true);
+        assert_eq!(native[0]["paletteScope"], "allFrameSources");
+        let issues = native[0]["violations"].as_array().unwrap();
+        assert_eq!(issues.len(), MAX_FINDINGS);
+        for (n, x, y, tile) in [(0, 0, 80, 3), (255, 17, 81, 4)] {
+            assert_eq!(issues[n]["frame"], 0);
+            assert_eq!(issues[n]["layer"], "潮汐瓦片");
+            assert_eq!(issues[n]["tilesetId"], "ocean");
+            assert_eq!(issues[n]["color"], "#21405aff");
+            assert_eq!(issues[n]["x"], x);
+            assert_eq!(issues[n]["y"], y);
+            assert_eq!(issues[n]["tileIndex"], tile);
+            assert_eq!(issues[n]["fixBlocked"], "tileSource");
+            assert!(issues[n].get("suggestedOp").is_none());
+        }
+        let mut out = Vec::new();
+        let args = ["--cli".into(), "validate".into(), path.clone().into_os_string(),
+            "--rules".into(), rules.into_os_string(), "--fix".into()];
+        assert_eq!(crate::cli::run(args, &mut out, &mut Vec::new()), 1);
+        let cli: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(cli["success"], false);
+        assert_eq!(cli["fixes"], json!([]));
+        assert!(cli["projects"] == native);
+
+        let reply = crate::mcp::handle_jsonrpc_message(&json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"pixelpen_validate","arguments":{
+                "path":path,"rules":{"enforcePaletteOnly":true},"autoFix":true
+            }}
+        })).unwrap();
+        let mcp: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(mcp["ok"], false);
+        assert_eq!(mcp["fixes"], json!([]));
+        assert!(mcp["projects"] == native);
+        assert!(fs::read(&path).unwrap() == bytes);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+    }
+
+    #[test]
+    fn hidden_sources_use_the_base_palette_and_only_same_alpha_repairs_reach_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hidden.pxp");
+        let mut project = crate::agent_ops::create_project(serde_json::from_value(json!({
+            "width":3, "height":1, "palette":["#ff0000", "#00004480"]
+        })).unwrap()).unwrap();
+        project.manifest.layers[0].visible = false;
+        project.manifest.palette_variants.push(PaletteVariant {
+            id: "night".into(), name: "Night".into(), colors: vec!["#0000ff".into(), "#abcdef80".into()],
+        });
+        let id = project.manifest.frames[0].cels["layer-1"].clone();
+        project.cel_store.insert(id.clone(), vec![0,0,255,255, 255,0,0,128, 0,2,0,1]);
+        let deep = agent_preview::inspect_deep(&project, None).unwrap();
+        assert_eq!(deep["frameDiagnostics"][0]["opaquePixels"], 0);
+        let issues = check(&project, &path, &palette_rules()).violations;
+        assert_eq!(issues.len(), 3);
+        assert_eq!(issues[0]["suggestedOp"]["mapping"]["#0000ff"], "#ff0000");
+        assert_eq!(issues[1]["suggestedOp"]["mapping"]["#ff000080"], "#00004480");
+        assert_eq!(issues[2]["fixBlocked"], "missingAlpha");
+        write_project(&path, &project).unwrap();
+        let (report, fixes) = validate_and_fix(&path, &palette_rules()).unwrap();
+        assert_eq!(fixes[0]["actions"], json!(["quantizeToPalette"]));
+        assert_eq!(report[0].violations.len(), 1);
+        assert_eq!(report[0].violations[0]["x"], 2);
+        let saved = open_project(&path).unwrap();
+        assert_eq!(saved.cel_store[&id], [255,0,0,255, 0,0,68,128, 0,2,0,1]);
+        assert_eq!(saved.manifest.palette_variants, project.manifest.palette_variants);
+        assert!(validate_and_fix(&path, &palette_rules()).unwrap().1.is_empty());
+
+        project.manifest.layers.push(Layer {
+            id: "locked".into(), locked: true, ..Layer::default()
+        });
+        project.manifest.frames[0].cels.insert("locked".into(), id);
+        assert!(!quantize_raster_violations(&mut project));
+        assert!(check(&project, &path, &palette_rules()).violations.iter()
+            .all(|issue| issue["fixBlocked"] == "locked" && issue.get("suggestedOp").is_none()));
+        project.manifest.palette = vec!["#ffffffff00".into(), "#00000000".into()];
+        assert!(!quantize_raster_violations(&mut project));
+    }
 
     #[test]
     fn one_exact_palette_violation_and_one_missing_tag() {

@@ -7,12 +7,14 @@
 
 1. 在 Unity 的 Package Manager 中选择 **Add package from disk**，打开此目录的 `package.json`。
 2. 在 PixelPen 创建 `unity-2d` 导出预设，将输出目录指向 Unity 工程里的 `Assets` 子目录，并启用保存时同步。保存工程后，Unity 会读取同目录的 `{name}.png` 和 `{name}.pixelpen.json`。已有图集可在 Unity 中执行一次 Reimport。
-3. 首次导入会设置 Point、无压缩、无 mipmap、PPU、多精灵切片、各帧 Pivot 和九宫格。缺省逐帧 Pivot 时使用文档 Pivot。把 `{name}_n.png`、`{name}_e.png` 和 `{name}_s.png` 放在图集旁，导入器会自动绑定 `_NormalMap`、`_EmissionMap` 和 `_MaskTex`。
+3. 首次导入会设置 Point、无压缩、无 mipmap、PPU、多精灵切片、各帧 Pivot 和九宫格。缺省逐帧 Pivot 时使用文档 Pivot。需要材质贴图时，请在 PixelPen 中随图集导出对应通道，保留同目录的贴图和清单。
 4. 把生成的 `{name}_{tag}.anim` 加入 Animator Controller。使用与 Animator 同一对象上的 SpriteRenderer。若裁切后的 Pivot 超出切片，片段会逐帧补偿精灵对象的本地 X/Y。用父对象控制角色移动和缩放，以使游戏逻辑和精灵偏移各自生效。
 
 再次保存会在原路径更新片段和 `{name}_Data.asset` 并保留 GUID。同名精灵切片保留本地文件 ID。标签改名产生新路径，旧片段会保留以保护引用。标签内的文件名非法字符会转义，Tag 查询仍使用原名。生成文件带有源纹理的所有者标签，若生成路径已被其他资产占用，Unity 会保留现有文件并报告该路径。
 
 帧事件使用事件名作为 `AnimationEvent.functionName`。在 Animator 对象上添加同名方法，例如 `public void sfx_step(string payload)`。
+
+有限循环已展开到 `.pixelpen.json` 的 `frameIndices` 中，每轮复用原切片。导入器按这个顺序生成关键帧和事件，有限动画的 Loop Time 关闭。`plays` 表示序列已包含的轮数，0 表示无限循环。不要再按该数字重复播放片段。
 
 ## 运行时元数据
 
@@ -52,6 +54,16 @@ if (data.PaperDoll is PaperDollManifest doll &&
 `item.TryGetExport(outfit.variantId, out var files)` 查询已导出的独立变体，传 `null` 可查询原色。套装将槽位显式设空时，`outfit.GetItemId(slot)` 返回 `null`。
 
 ## 材质、自发光和换皮
+
+PixelPen 1.7.0 导出的 `.pixelpen.json` 会写入 `materialMapsDeclared: true`。导入器按清单声明的文件名绑定以下贴图。
+
+| 清单字段 | 同目录文件 | Unity 槽位 |
+| --- | --- | --- |
+| `normalImage` | `{name}_n.png` | `_NormalMap` |
+| `emissionImage` | `{name}_e.png` | `_EmissionMap` |
+| `specularImage` | `{name}_s.png` | `_MaskTex` |
+
+字段为 `null` 时，后续单独放入同名文件也不会自动绑定。仅当旧清单未声明材质贴图且省略了对应字段时，导入器才按文件名后缀查找。若要手动绑定其他贴图，请选用不同的文件名或路径，重新导入时会保留该绑定。
 
 使用 PixelPen 的 LUT 导出模式。在 SpriteRenderer 上使用 **PixelPen/Palette Swap** 材质，将 `{name}_lut.png` 赋给 `_PaletteLut`，通过 `_SkinIndex` 选择行。第 0 行是原始配色，只有一行的 LUT 可直接使用。导入器会将索引图按线性数据导入，图集和 LUT 都使用 Point、无压缩、无 mipmap。为保持精确索引，将它们排除在二次压缩、重采样和 Unity Sprite Atlas 之外。
 

@@ -13,6 +13,7 @@
     "core:window:allow-toggle-maximize",
     "dialog:allow-open",
     "dialog:allow-save",
+    "dialog:allow-message",
     "clipboard-manager:allow-read-image",
     "clipboard-manager:allow-write-image",
     "updater:allow-check",

@@ -50,6 +50,17 @@ test("command filters keep number-named macros and suppress disabled items", () 
   assert.deepEqual(filterPalette(actions, "command", "", "commands"), []);
 });
 
+test("unavailable bindings and exact matches outside a scope never activate unrelated results", () => {
+  const menu = { kind: "command", title: "Grayscale value check", shortcut: "V", category: "View" };
+  const tool = { kind: "tool", title: "Move layers", shortcut: "N", category: "Tools" };
+  const entries = [menu, tool, { kind: "tool", title: "Grayscale value checker", category: "Tools" }];
+  assert.deepEqual(filterPalette(entries, "tool", "v", "commands"), []);
+  assert.deepEqual(filterPalette(entries, "tool", menu.title, "commands"), []);
+  assert.deepEqual(filterPalette(entries, "all", "r", "commands", { boundShortcut: "R" }), []);
+  assert.deepEqual(filterPalette(entries, "tool", "n", "commands"), [tool]);
+  assert.equal(find("w", "tag")[0].title, "Walk");
+});
+
 test("a 512-frame list windows its visible entries, including first, last and empty results", () => {
   const height = RESULT_HEIGHT * 8;
   for (const i of [0, 10, 120, 504]) {

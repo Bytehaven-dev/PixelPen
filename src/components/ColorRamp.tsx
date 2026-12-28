@@ -57,12 +57,18 @@ export function ColorRamp(props: Props) {
       const target = event.target as Node;
       if (!trigger?.contains(target) && !node?.contains(target)) dismiss();
     }
+    function onScroll(event: Event) {
+      // Only a scrolling ancestor of the trigger moves it away from the fixed portal.
+      if (event.target instanceof Node && event.target.contains(trigger)) dismiss();
+    }
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("focusin", outside);
+    document.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", dismiss);
     return () => {
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("focusin", outside);
+      document.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", dismiss);
     };
   }, [trigger, dismiss]);

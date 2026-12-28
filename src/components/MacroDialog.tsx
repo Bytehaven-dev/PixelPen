@@ -1,17 +1,19 @@
-import { useLayoutEffect, useRef, useState } from "react";
-import { ArrowRight, ChevronLeft, ChevronRight, CircleOff, Download, Eye, Folder, Package, Play, Plus, Power, Save, Trash2, Upload, X } from "lucide-react";
+import { useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
+import type { Ref } from "react";
+import { ArrowRight, ChevronLeft, ChevronRight, CircleOff, Download, Folder, FolderOpen, Package, Play, Plus, Power, Save, Trash2, Upload, X } from "lucide-react";
 import { SearchField } from "../ui";
 import { Artwork, FrameThumbnail } from "../Artwork";
 import { runMacro } from "../core/bridge";
-import type { MacroDef } from "../core/bridge";
+import type { FolderMacroEntry, MacroDef } from "../core/bridge";
+import { FolderMacroResults, FolderMacroReview } from "./FolderMacroReview";
 import {
-  createMacroDraft, installPack, macroFromDraft, MACRO_FILE_SUFFIX, MAX_IMPORT_BYTES, PACK_FILE_SUFFIX,
+  createMacroDraft, createMacroPreview, installPack, macroFromDraft, MACRO_FILE_SUFFIX, MAX_IMPORT_BYTES, PACK_FILE_SUFFIX,
   parseActionPack, parseMacroFile, previewAction, saveAction, writesFiles,
 } from "../core/macros";
-import type { actionGroups, ActionPack, MacroDraft, MacroLibrary } from "../core/macros";
+import type { actionGroups, ActionPack, FolderMacroReport, MacroDraft, MacroLibrary, MacroPreview } from "../core/macros";
 import type { Locale } from "../core/settings";
 import type { PixelDocument } from "../core/types";
-import { MacroSteps } from "./MacroSteps";
+import { macroStepNames, MacroSteps } from "./MacroSteps";
 import "./panels.css";
 import "./macroLibrary.css";
 
@@ -24,7 +26,11 @@ type MacroDialogProps = {
   variant: string | null;
   onRunCurrent: (definition: MacroDef, preview?: PixelDocument) => Promise<void>;
   onChooseFolder: () => Promise<string | null>;
-  onRunFolder: (folder: string, definition: MacroDef) => Promise<string>;
+  onReviewFolder: (folder: string, definition: MacroDef) => Promise<FolderMacroEntry[]>;
+  onRunFolder: (folder: string, definition: MacroDef, selected: FolderMacroEntry[], signal: AbortSignal,
+    onReport: (report: FolderMacroReport) => void) => Promise<string>;
+  closeRequest?: Ref<() => void>;
+  onOrganizeAssets?: () => void;
   onSaveFile: (definition: MacroDef) => Promise<boolean>;
   onClose: () => void;
   locale: Locale;
@@ -39,16 +45,18 @@ function Preview({ doc, variant, after, normals, t }: {
   const frame = Math.min(index, doc.frames.length - 1);
   const map = normals && after && after.celStore.get(after.normalMap.cels[after.frames[frame].id]);
   const thumbnail = (project: PixelDocument) => <FrameThumbnail doc={project} index={frame} variantId={variant} maxSide={192} />;
-  return <section className="macro-preview">
+  return <section className="macro-preview" data-normals={normals}>
     <figure>
       <div className="checker checker-slate">{thumbnail(doc)}</div>
       <figcaption>{t("原图", "Before")} · {doc.width} × {doc.height}</figcaption>
     </figure>
-    <ArrowRight size={15} />
-    <figure>
-      <div className="checker checker-slate">{after ? thumbnail(after) : <Eye size={20} />}</div>
-      <figcaption>{after ? t("效果", "After") + " · " + after.width + " × " + after.height : t("等待预览", "Preview")}</figcaption>
-    </figure>
+    {after && <>
+      <ArrowRight size={15} />
+      <figure>
+        <div className="checker checker-slate">{thumbnail(after)}</div>
+        <figcaption>{t("效果", "After")} · {after.width} × {after.height}</figcaption>
+      </figure>
+    </>}
     {map && after && <figure>
       <div className="checker checker-slate"><Artwork width={after.width} height={after.height} pixels={map} maxSide={192} /></div>
       <figcaption>{t("法线", "Normals")}</figcaption>
@@ -63,20 +71,25 @@ function Preview({ doc, variant, after, normals, t }: {
 
 export function MacroDialog({
   initial, library, groups, onLibraryChange, doc, variant, onRunCurrent, onChooseFolder, onRunFolder,
-  onSaveFile, onClose, locale,
+  onOrganizeAssets, onSaveFile, onReviewFolder, onClose, closeRequest, locale,
 }: MacroDialogProps) {
   const t: Translate = (zh, en) => locale === "en-US" ? en : zh;
   const dialog = useRef<HTMLDialogElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const batchButton = useRef<HTMLButtonElement>(null);
   const job = useRef(false);
+  const folderJob = useRef<AbortController | null>(null);
+  const [stopping, setStopping] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ text: string; error?: boolean } | null>(null);
+  const [result, setResult] = useState<{ text: string; error?: boolean; entries?: FolderMacroReport["entries"] } | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
+  const [folderReview, setFolderReview] = useState<{ root: string; entries: FolderMacroEntry[] }>();
   const [query, setQuery] = useState("");
   const [source, setSource] = useState(initial);
   const [draft, setDraft] = useState(() => createMacroDraft(initial));
-  const [preview, setPreview] = useState<{ before: PixelDocument; after: PixelDocument }>();
-  const after = preview?.before === doc ? preview.after : undefined;
+  const [renderer] = useState(() => createMacroPreview(runMacro));
+  const [preview, setPreview] = useState<MacroPreview & { before: PixelDocument; steps: MacroDraft["steps"] }>();
+  const current = preview?.before === doc && preview.steps === draft.steps ? preview : undefined;
   const definition = macroFromDraft(draft);
   const transforms = previewAction(definition);
   const hasExport = writesFiles(definition);
@@ -84,23 +97,31 @@ export function MacroDialog({
   const dirty = JSON.stringify(definition) !== JSON.stringify(source);
   const canRun = definition.steps.length > 0;
   const closeLabel = t("关闭动作扩展库", "Close action library");
+  const names = macroStepNames(t);
 
   useLayoutEffect(() => {
     const element = dialog.current!;
     element.showModal();
-    return () => element.close();
+    return () => { folderJob.current?.abort(); element.close(); };
   }, []);
+
+  useLayoutEffect(() => {
+    const steps = draft.steps;
+    setPreview(undefined);
+    if (!doc) return;
+    // Renaming a preset or switching the displayed frame doesn't change the processed pixels.
+    renderer.request(doc, macroFromDraft({ name: "", steps }), (value) => setPreview({ before: doc, steps, ...value }));
+    return renderer.cancel;
+  }, [renderer, doc, draft.steps]);
 
   function select(action: MacroDef) {
     setSource(action);
     setDraft(createMacroDraft(action));
-    setPreview(undefined);
     setResult(null);
   }
 
   function change(next: MacroDraft) {
     setDraft(next);
-    setPreview(undefined);
     setResult(null);
   }
 
@@ -112,9 +133,18 @@ export function MacroDialog({
   }
 
   function close() {
-    if (prompt) setPrompt(null);
-    else leave(onClose);
+    if (folderJob.current) {
+      folderJob.current.abort();
+      setStopping(true);
+    } else if (folderReview) setFolderReview(undefined);
+    else if (prompt) setPrompt(null);
+    else if (result?.entries) {
+      setResult(null);
+      requestAnimationFrame(() => batchButton.current?.focus());
+    } else leave(onClose);
   }
+
+  useImperativeHandle(closeRequest, () => close);
 
   async function run(action: () => string | null | Promise<string | null>) {
     if (job.current) return;
@@ -184,9 +214,9 @@ export function MacroDialog({
   }
 
   function runCurrent() {
+    if (current?.error || (transforms.steps.length && !current?.after)) return;
     const apply = () => void run(async () => {
-      await onRunCurrent(definition, hasExport ? undefined : after);
-      setPreview(undefined);
+      await onRunCurrent(definition, hasExport ? undefined : current?.after);
       return t("动作已完成", "Action complete");
     });
     if (hasExport) setPrompt({
@@ -201,10 +231,8 @@ export function MacroDialog({
     void run(async () => {
       const folder = await onChooseFolder();
       if (!folder) return null;
-      const warning = (transforms.steps.length ? t("将改写目录中的 PXP 工程，请先备份。", "Project files will be overwritten. Back up this folder first. ") : "")
-        + (hasExport ? t("将同步全部预设并覆盖同名导出文件。", "All export profiles will run and matching files will be overwritten.") : "");
-      setPrompt({ message: folder + " · " + warning, confirm: t("确认批处理", "Confirm batch"),
-        accept: () => void run(() => onRunFolder(folder, definition)) });
+      const entries = await onReviewFolder(folder, definition);
+      setFolderReview({ root: folder, entries });
       return null;
     });
   }
@@ -212,7 +240,7 @@ export function MacroDialog({
   const search = query.trim().toLowerCase();
   function list(name: string, actions: MacroDef[], pack?: MacroLibrary["packs"][number]) {
     const matches = actions.filter((item) => (name + " " + item.name).toLowerCase().includes(search));
-    if (search && !matches.length) return null;
+    if (!matches.length && (search || !pack)) return null;
     return <section key={pack ? "pack:" + pack.id : name} className="macro-group">
       <div className="macro-group-title">
         {pack && <Package size={13} />}
@@ -226,10 +254,11 @@ export function MacroDialog({
         </>}
       </div>
       {pack && <small>{pack.version} · {pack.enabled ? t("已启用", "Enabled") : t("已停用", "Disabled")}</small>}
-      {!matches.length && <small>{t("保存后可用 Ctrl+K 搜索", "Save to search via Ctrl+K")}</small>}
       {pack?.enabled !== false && matches.map((action) => <button key={action.name} className="macro-item"
-        aria-pressed={source === action} title={action.name} onClick={() => leave(() => select(action))}>
-        <span>{action.name}</span>{writesFiles(action) && <Upload size={12} aria-label={t("包含导出", "Exports files")} />}
+        aria-pressed={source === action} title={action.steps.map((step) => names[step.kind]).join(" → ")} onClick={() => leave(() => select(action))}>
+        <span className="macro-item-title"><span>{action.name}</span>
+          {actions === groups[1].actions && <small aria-hidden="true" className="macro-recipe">{action.steps.map(step => names[step.kind]).join(" → ")}</small>}
+        </span>{writesFiles(action) && <Upload size={12} aria-label={t("包含导出", "Exports files")} />}
         <small>{action.steps.length}</small>
       </button>)}
     </section>;
@@ -241,6 +270,19 @@ export function MacroDialog({
       <h2 id="macro-title"><Package size={17} />{t("动作扩展库", "Action library")}</h2>
       <button type="button" className="pp-icon" disabled={busy} aria-label={closeLabel} onClick={close}><X /></button>
     </div>
+    {folderReview ? <FolderMacroReview {...folderReview} t={t} modifies={!!transforms.steps.length} exportsFiles={hasExport}
+      onCancel={() => setFolderReview(undefined)} onConfirm={(selected) => {
+        setFolderReview(undefined);
+        void run(async () => {
+          const controller = new AbortController();
+          folderJob.current = controller;
+          setStopping(false);
+          try {
+            await onRunFolder(folderReview.root, definition, selected, controller.signal, setResult);
+            return null;
+          } finally { folderJob.current = null; }
+        });
+      }} /> : <>
     <div className="macro-layout" inert={busy || !!prompt}>
       <aside className="macro-library">
         <SearchField value={query} onChange={setQuery} placeholder={t("搜索动作或扩展包", "Search actions and packs")} />
@@ -250,6 +292,9 @@ export function MacroDialog({
           {library.packs.map((pack) => list(pack.name, pack.actions, pack))}
           {list(groups[1].name, groups[1].actions)}
         </div>
+        {onOrganizeAssets && <button className="pp-button macro-organize" onClick={() => leave(onOrganizeAssets)}>
+          <FolderOpen />{t("批量整理素材…", "Batch process assets…")}
+        </button>}
         <div className="macro-tools">
           <button className="pp-button" onClick={() => leave(() => select({ name: "", steps: [] }))}><Plus />{t("新建", "New")}</button>
           <button className="pp-button" title={t("导入动作宏或动作包", "Import a macro or pack")}
@@ -262,7 +307,7 @@ export function MacroDialog({
             }} />
         </div>
       </aside>
-      <div className="macro-editor">
+      {result?.entries ? <FolderMacroResults entries={result.entries} t={t} /> : <div className="macro-editor">
         <div className="macro-name">
           <input type="text" maxLength={100} aria-label={t("动作名称", "Action name")} placeholder={t("输入动作名称", "Action name")}
             value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.currentTarget.value })} />
@@ -285,12 +330,15 @@ export function MacroDialog({
         </div>
         <div className="macro-subhead">
           <b>{t("执行步骤", "Steps")} · {definition.steps.length}</b>
-          <span>{t("自上而下处理整个工程", "Runs top to bottom across the project")}</span>
+          <span>{t("范围 · 整个工程", "Scope · Entire project")}</span>
         </div>
         <MacroSteps draft={draft} change={change} t={t} />
-        {doc && <Preview doc={doc} variant={variant} after={after} t={t}
-          normals={definition.steps.some((step) => step.kind === "generateNormals")} />}
-      </div>
+        {doc && transforms.steps.length > 0 && <Preview doc={doc} variant={variant} after={current?.after} t={t}
+          normals={transforms.steps.some((step) => step.kind === "generateNormals")} />}
+        {current?.error && <div className="macro-status" role="alert" data-error>
+          {t("预览失败", "Preview failed")} · {current.error}
+        </div>}
+      </div>}
     </div>
     <div className="macro-footer">
       {prompt ? <div className="macro-confirm" role="alertdialog" aria-label={prompt.message}>
@@ -306,18 +354,20 @@ export function MacroDialog({
           <button className="primary" onClick={() => { setPrompt(null); prompt.accept(); }}>{prompt.confirm}</button>
         </div>
       </div> : <>
-        <div className="macro-status" role={result?.error ? "alert" : "status"} data-error={result?.error}>
-          {busy ? t("处理中…", "Working…") : result?.text ?? (hasExport ? t("预览会跳过文件导出", "Preview skips exports") : t("预览不会修改工程", "Preview leaves your project unchanged"))}
-        </div>
-        <button className="pp-button" disabled={busy || !doc || !transforms.steps.length} onClick={() => void run(async () => {
-          if (!doc) return null;
-          setPreview({ before: doc, after: await runMacro(doc, transforms) });
-          return hasExport ? t("预览已跳过文件导出", "Exports skipped in preview") : t("预览完成，工程未修改", "Preview ready. Project unchanged.");
-        })}><Eye />{t("预览", "Preview")}</button>
-        <button className="pp-button" disabled={busy || !canRun} onClick={chooseFolder}><Folder />{t("文件夹批处理…", "Batch folder…")}</button>
-        <button className="primary" disabled={busy || !canRun || !doc} onClick={runCurrent}><Play size={14} />{t("对当前工程运行", "Run on project")}</button>
+        {(busy || result) && <div className="macro-status" role={result?.error ? "alert" : "status"} data-error={result?.error}>
+          {busy ? t("处理中…", "Working…") : result?.text}
+        </div>}
+        {result?.entries ? <button type="button" className="primary" autoFocus onClick={close}>{t("完成", "Done")}</button> : <>
+          {busy && folderJob.current
+            ? <button className="pp-button" disabled={stopping} onClick={close}>{stopping
+              ? t("正在完成当前文件…", "Finishing current file…") : t("停止批处理", "Stop batch")}</button>
+            : <button ref={batchButton} className="pp-button" disabled={busy || !canRun} onClick={chooseFolder}><Folder />{t("文件夹批处理…", "Batch folder…")}</button>}
+          <button className="primary" disabled={busy || !canRun || !doc || (!!transforms.steps.length && !current?.after)}
+            onClick={runCurrent}><Play size={14} />{t("对当前工程运行", "Run on project")}</button>
+        </>}
       </>}
     </div>
+    </>}
   </dialog>;
 }
 

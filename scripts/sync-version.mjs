@@ -26,11 +26,13 @@ export function syncCargoToml(toml, version) {
   return toml.slice(0, match.index) + lead + header + nextBody + toml.slice(match.index + full.length);
 }
 
-export function syncCargoLock(lock, packageName, version) {
+function cargoLockEntry(packageName) {
   const escaped = packageName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const entryRe = new RegExp(`(\\[\\[package\\]\\]\\r?\\nname = "${escaped}"\\r?\\nversion = )"[^"]+"`);
-  if (!entryRe.test(lock)) return lock;
-  return lock.replace(entryRe, `$1"${version}"`);
+  return new RegExp(`^(\\[\\[package\\]\\]\\r?\\nname = "${escaped}"\\r?\\nversion = )"([^"]+)"`, "gm");
+}
+
+export function syncCargoLock(lock, packageName, version) {
+  return lock.replace(cargoLockEntry(packageName), `$1"${version}"`);
 }
 
 export function syncPackageLock(rawJson, version) {
@@ -80,19 +82,48 @@ function runCli(argv) {
   const cargoToml = fs.readFileSync(cargoTomlPath, "utf8");
   const tauriConf = JSON.parse(fs.readFileSync(tauriConfPath, "utf8"));
 
+  // A version sync can update existing entries, but cannot rebuild a missing lockfile.
+  const pkgLock = fs.existsSync(pkgLockPath) ? fs.readFileSync(pkgLockPath, "utf8") : null;
+  const lock = pkgLock === null ? null : JSON.parse(pkgLock);
+  const rootEntry = lock?.packages?.[""];
+  const cargoLock = fs.existsSync(cargoLockPath) ? fs.readFileSync(cargoLockPath, "utf8") : null;
+  const entries = [...(cargoLock ?? "").matchAll(cargoLockEntry("pixelpen"))];
+  const lockErrors = [];
+  if (pkgLock === null) lockErrors.push("Missing package-lock.json");
+  else if (!rootEntry || typeof rootEntry !== "object" || Array.isArray(rootEntry)) {
+    lockErrors.push('Invalid or missing package-lock.json packages[""] entry');
+  }
+  if (cargoLock === null) lockErrors.push("Missing src-tauri/Cargo.lock");
+  else if (!entries.length) lockErrors.push("Missing pixelpen entry in src-tauri/Cargo.lock");
+  else if (entries.length > 1) lockErrors.push("Duplicate pixelpen entries in src-tauri/Cargo.lock");
+  if (lockErrors.length) {
+    console.error("Restore the affected lockfiles before syncing versions:\n - " + lockErrors.join("\n - "));
+    process.exitCode = 1;
+    return;
+  }
+
   if (checkOnly) {
     const problems = [];
-    const cargoVersion = extractCargoPackageVersion(cargoToml);
-    if (cargoVersion !== targetVersion) {
-      problems.push(`src-tauri/Cargo.toml (${cargoVersion ?? "missing"}) != package.json (${targetVersion})`);
+    if (pkg.version !== targetVersion) {
+      problems.push(`package.json (${pkg.version}) != requested version (${targetVersion})`);
     }
+    const checkVersion = (label, actual) => {
+      if (actual !== pkg.version) problems.push(`${label} (${actual ?? "missing"}) != package.json (${pkg.version})`);
+    };
+    checkVersion("package-lock.json version", lock.version);
+    checkVersion('package-lock.json packages[""].version', rootEntry.version);
+    checkVersion("src-tauri/Cargo.lock pixelpen", entries[0][2]);
+    const cargoVersion = extractCargoPackageVersion(cargoToml);
+    checkVersion("src-tauri/Cargo.toml", cargoVersion);
     const tauriVersion = tauriConf.version;
-    if (tauriVersion !== "../package.json" && tauriVersion !== targetVersion) {
-      problems.push(`src-tauri/tauri.conf.json (${tauriVersion ?? "missing"}) != "../package.json" or ${targetVersion}`);
+    if (tauriVersion !== "../package.json" && tauriVersion !== pkg.version) {
+      problems.push(`src-tauri/tauri.conf.json (${tauriVersion ?? "missing"}) != "../package.json" or ${pkg.version}`);
     }
     if (problems.length > 0) {
       console.error("Version mismatch detected:\n - " + problems.join("\n - "));
-      console.error("Run 'npm run version:sync' to synchronize from package.json.");
+      console.error(pkg.version !== targetVersion
+        ? "Check the requested version and the version in package.json."
+        : "Run 'npm run version:sync' to synchronize from package.json.");
       process.exitCode = 1;
       return;
     }
@@ -113,17 +144,10 @@ function runCli(argv) {
   const nextCargoToml = syncCargoToml(cargoToml, targetVersion);
   if (writeIfChanged(cargoTomlPath, nextCargoToml)) updated.push("src-tauri/Cargo.toml");
 
-  if (fs.existsSync(cargoLockPath)) {
-    const cargoLock = fs.readFileSync(cargoLockPath, "utf8");
-    const nextCargoLock = syncCargoLock(cargoLock, "pixelpen", targetVersion);
-    if (writeIfChanged(cargoLockPath, nextCargoLock)) updated.push("src-tauri/Cargo.lock");
-  }
-
-  if (fs.existsSync(pkgLockPath)) {
-    const pkgLock = fs.readFileSync(pkgLockPath, "utf8");
-    const nextPkgLock = syncPackageLock(pkgLock, targetVersion);
-    if (writeIfChanged(pkgLockPath, nextPkgLock)) updated.push("package-lock.json");
-  }
+  const nextCargoLock = syncCargoLock(cargoLock, "pixelpen", targetVersion);
+  if (writeIfChanged(cargoLockPath, nextCargoLock)) updated.push("src-tauri/Cargo.lock");
+  const nextPkgLock = syncPackageLock(pkgLock, targetVersion);
+  if (writeIfChanged(pkgLockPath, nextPkgLock)) updated.push("package-lock.json");
 
   if (tauriConf.version !== "../package.json") {
     const rawTauri = fs.readFileSync(tauriConfPath, "utf8");
@@ -141,6 +165,9 @@ function runCli(argv) {
   );
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Node resolves junctions and symlinks in the module URL but can leave them in argv.
+const entry = process.argv[1] && path.resolve(process.argv[1]);
+const script = fileURLToPath(import.meta.url);
+if (entry && (entry === script || (fs.existsSync(entry) && fs.realpathSync(entry) === script))) {
   runCli(process.argv);
 }

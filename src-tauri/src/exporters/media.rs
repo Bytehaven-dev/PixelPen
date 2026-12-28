@@ -3,13 +3,18 @@ use std::io::{Seek, SeekFrom, Write};
 use gif::{DisposalMethod, Encoder, Frame, Repeat};
 use image::{codecs::png, imageops, ExtendedColorType, ImageEncoder, RgbaImage};
 
-use crate::atlas::{scaled_size, MAX_ATLAS_SIDE};
+use crate::atlas::{scaled_size, Size, MAX_ATLAS_SIDE};
 
-pub fn scale(image: RgbaImage, scale: u32) -> Result<RgbaImage, String> {
-    let size = scaled_size(image.width(), image.height(), scale)?;
+pub(crate) fn frame_size(width: u32, height: u32, scale: u32) -> Result<Size, String> {
+    let size = scaled_size(width, height, scale)?;
     if size.w > MAX_ATLAS_SIDE || size.h > MAX_ATLAS_SIDE {
         return Err("The scaled frame exceeds 4096 × 4096 pixels.".into());
     }
+    Ok(size)
+}
+
+pub fn scale(image: RgbaImage, scale: u32) -> Result<RgbaImage, String> {
+    let size = frame_size(image.width(), image.height(), scale)?;
     if scale == 1 {
         return Ok(image);
     }
@@ -61,12 +66,82 @@ pub fn gif_delays(durations_ms: &[u32]) -> Result<Vec<u16>, String> {
         .collect()
 }
 
+/// Total plays, with zero denoting infinite playback (APNG and WebP).
+pub struct PlayCount(pub u32);
+
+impl PlayCount {
+    pub(crate) fn gif(&self) -> Result<Option<Repeat>, String> {
+        match self.0 {
+            0 => Ok(Some(Repeat::Infinite)),
+            1 => Ok(None),
+            count => u16::try_from(count - 1)
+                .map(|extra| Some(Repeat::Finite(extra)))
+                .map_err(|_| "GIF 最多可播放 65536 次。 / GIF supports up to 65536 plays.".into()),
+        }
+    }
+
+    pub(crate) fn webp(&self) -> Result<u16, String> {
+        u16::try_from(self.0)
+            .map_err(|_| "WebP 最多可播放 65535 次。 / WebP supports up to 65535 plays.".into())
+    }
+}
+
+impl From<bool> for PlayCount {
+    fn from(looping: bool) -> Self {
+        Self(u32::from(!looping))
+    }
+}
+
+fn unused_gif_index(indices: &[u8]) -> Option<u8> {
+    let mut used = [false; 256];
+    for &index in indices {
+        used[usize::from(index)] = true;
+    }
+    used.iter().position(|&taken| !taken).map(|i| i as u8)
+}
+
+fn preserve_gif_mask(frame: &mut Frame<'_>, rgba: &[u8]) {
+    let (Some(clear), Some(palette)) = (frame.transparent, &mut frame.palette) else {
+        return;
+    };
+    // NeuQuant can assign the transparent index to visible pixels, too.
+    // Exact palettes never collide, including 255 colors plus transparency.
+    let collides = |(&index, pixel): (&u8, &[u8])| index == clear && pixel[3] != 0;
+    if palette.len() != 256 * 3 || !frame.buffer.iter().zip(rgba.chunks_exact(4)).any(collides) {
+        return;
+    }
+    let start = usize::from(clear) * 3;
+    let opaque = if let Some(spare) = unused_gif_index(&frame.buffer) {
+        // Keep the quantized RGB exactly when there is room for both alpha values.
+        palette.copy_within(start..start + 3, usize::from(spare) * 3);
+        spare
+    } else {
+        // More than 255 visible colors and no spare entry. Only the colliding
+        // pixels need the nearest other opaque color in this frame's palette.
+        (0..=u8::MAX)
+            .filter(|&i| i != clear)
+            .min_by_key(|&i| {
+                (0..3).map(|c| {
+                    let delta = palette[start + c].abs_diff(palette[usize::from(i) * 3 + c]);
+                    u32::from(delta).pow(2)
+                }).sum::<u32>()
+            })
+            .unwrap()
+    };
+    for (index, pixel) in frame.buffer.to_mut().iter_mut().zip(rgba.chunks_exact(4)) {
+        if *index == clear && pixel[3] != 0 {
+            *index = opaque;
+        }
+    }
+}
+
 pub fn write_gif(
     output: impl Write,
     durations_ms: &[u32],
     frames: impl IntoIterator<Item = Result<RgbaImage, String>>,
-    looping: bool,
+    plays: impl Into<PlayCount>,
 ) -> Result<(), String> {
+    let repeat = plays.into().gif()?;
     let delays = gif_delays(durations_ms)?;
     let mut images = frames.into_iter();
     let first = images
@@ -82,28 +157,57 @@ pub fn write_gif(
     let w = valid_side(width)?;
     let h = valid_side(height)?;
     let mut encoder = Encoder::new(output, w, h, &[]).map_err(|error| error.to_string())?;
-    if looping {
+    if let Some(repeat) = repeat {
         encoder
-            .set_repeat(Repeat::Infinite)
+            .set_repeat(repeat)
             .map_err(|error| error.to_string())?;
     }
 
+    // Keep just the indexed frame until we know whether the next frame needs a clear.
+    let mut pending = None;
+    let mut first_transparent = false;
+    let mut emit = |mut frame: Frame<'static>, clear: bool| {
+        // Background disposal on an opaque frame can expose the global background.
+        // Signal transparency with an unused entry, never sacrificing a real color.
+        if clear && frame.transparent.is_none()
+            && let Some(palette) = &mut frame.palette
+        {
+            if let Ok(index) = u8::try_from(palette.len() / 3) {
+                palette.extend_from_slice(&[0; 3]);
+                frame.transparent = Some(index);
+            } else {
+                // The quantizer allocates 256 entries even when some are unused.
+                frame.transparent = unused_gif_index(&frame.buffer);
+            }
+        }
+        encoder.write_frame(&frame).map_err(|error| error.to_string())
+    };
     let mut images = std::iter::once(Ok(first)).chain(images);
-    for delay in delays {
+    for (index, delay) in delays.into_iter().enumerate() {
         let image = images.next().ok_or("Missing GIF frame.")??;
         if image.dimensions() != (width, height) {
             return Err("GIF frames must have equal dimensions.".into());
         }
         let mut raw = image.into_raw();
         let mut frame = Frame::from_rgba_speed(w, h, &mut raw, 10);
+        preserve_gif_mask(&mut frame, &raw);
         frame.delay = delay;
         frame.dispose = DisposalMethod::Background;
-        encoder
-            .write_frame(&frame)
-            .map_err(|error| error.to_string())?;
+        let transparent = frame.transparent.is_some();
+        if let Some(previous) = pending.replace(frame) {
+            // Some readers choose RGB or RGBA from frame one. When streaming
+            // longer clips, a transparent frame may still be beyond the lookahead.
+            let may_need_alpha = index == 1 && durations_ms.len() > 2;
+            emit(previous, transparent || may_need_alpha)?;
+        } else {
+            first_transparent = transparent;
+        }
     }
     if images.next().is_some() {
         return Err("Missing GIF frame duration.".into());
+    }
+    if let Some(last) = pending {
+        emit(last, repeat.is_some() && first_transparent)?;
     }
     encoder.into_inner().map_err(|error| error.to_string())?;
     Ok(())
@@ -113,7 +217,7 @@ pub fn write_apng(
     output: impl Write,
     durations_ms: &[u32],
     frames: impl IntoIterator<Item = Result<RgbaImage, String>>,
-    looping: bool,
+    plays: impl Into<PlayCount>,
 ) -> Result<(), String> {
     let (size, mut frames) = animation_frames(frames)?;
     let encode = |error: ::png::EncodingError| error.to_string();
@@ -126,7 +230,7 @@ pub fn write_apng(
                 .len()
                 .try_into()
                 .map_err(|_| "Too many APNG frames.")?,
-            u32::from(!looping),
+            plays.into().0,
         )
         .map_err(encode)?;
     let mut writer = encoder.write_header().map_err(encode)?;
@@ -157,8 +261,9 @@ pub fn write_webp(
     mut output: impl Write + Seek,
     durations_ms: &[u32],
     frames: impl IntoIterator<Item = Result<RgbaImage, String>>,
-    looping: bool,
+    plays: impl Into<PlayCount>,
 ) -> Result<(), String> {
+    let plays = plays.into().webp()?;
     let (size, mut frames) = animation_frames(frames)?;
     if durations_ms.is_empty() {
         return Err("No frame durations were supplied for the WebP animation.".into());
@@ -172,7 +277,7 @@ pub fn write_webp(
     extended[7..10].copy_from_slice(&uint24(size.1 - 1)?);
     write_chunk(&mut output, b"VP8X", &extended)?;
     let mut anim = [0; 6];
-    anim[4..].copy_from_slice(&u16::from(!looping).to_le_bytes());
+    anim[4..].copy_from_slice(&plays.to_le_bytes());
     write_chunk(&mut output, b"ANIM", &anim)?;
 
     let mut has_alpha = false;

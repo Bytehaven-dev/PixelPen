@@ -56,7 +56,10 @@
 .sl-controls span { min-width: 54px; text-align: end; }
 .sl-controls input[type=range] { flex: 1; min-width: 0; margin: 0 8px; }
 .sl-position .pp-scrub { width: 74px; flex-shrink: 1; }
-.sl-actions { flex: none; }
+.sl-actions {
+  flex: none; position: sticky; bottom: 0; z-index: 1; background: var(--dialog-bg);
+}
+.sl-layout > section { scroll-padding-bottom: 82px; overscroll-behavior: contain; }
 .sl-layout .sl-warning { color: var(--warning); }
 @media (max-width: 770px) {
   .sl-layout > section { padding-left: 9px; }
@@ -64,4 +67,19 @@
   .sl-line { gap: 5px; flex-wrap: wrap; }
   .sl-line > span:first-child { min-width: 32px; }
   .sl-actions small { width: 100%; }
+}
+
+@media (max-width: 660px) {
+  .dialog.sprite-library[open] { padding: 10px 12px; }
+  .sl-layout { grid-template-columns: minmax(135px, 33%) minmax(0, 1fr); }
+  .sl-layout > :is(aside, section) { gap: 6px; padding-top: 8px; }
+  .sl-list .sl-empty { padding: 7px; }
+  .sl-item { padding: 5px; gap: 6px; }
+  .sl-thumb { width: 36px; height: 36px; }
+  .sl-line, .sl-controls { flex-wrap: wrap; }
+  .sl-controls { padding: 4px; gap: 2px; }
+  .sl-controls span { min-width: 0; }
+  .sl-controls input[type=range] { margin: 0 4px; }
+  .sl-line.sl-actions { padding-top: 7px; }
+  .sl-stage { padding: 5px; }
 }

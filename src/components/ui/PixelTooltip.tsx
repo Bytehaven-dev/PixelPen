@@ -139,15 +139,27 @@ export function PixelTooltipHost() {
     if (tip.portalHost !== document.body && typeof tip.portalHost.getAnimations === "function") {
       for (const anim of tip.portalHost.getAnimations()) anim.finish();
     }
-    const anchor = tip.target.getBoundingClientRect();
-    const box = tipRef.current.getBoundingClientRect();
-    const placed = computeTooltipPlacement(
-      { left: anchor.left, top: anchor.top, width: anchor.width, height: anchor.height },
-      { width: box.width, height: box.height },
-      { width: window.innerWidth, height: window.innerHeight },
-      tip.preferred,
-    );
-    setCoords({ left: placed.left, top: placed.top, side: placed.side, ready: true });
+    const tooltip = tipRef.current;
+    const rail = tip.target.closest(".rail");
+    const place = () => {
+      const anchor = tip.target.getBoundingClientRect();
+      // Clear both tool columns and the overlapping swatches, keeping the trigger's vertical center.
+      const bounds = rail?.getBoundingClientRect() ?? anchor;
+      const box = rail ? { width: tooltip.offsetWidth, height: tooltip.offsetHeight } : tooltip.getBoundingClientRect();
+      const placed = computeTooltipPlacement(
+        { left: bounds.left, top: anchor.top, width: bounds.width, height: anchor.height },
+        box,
+        { width: window.innerWidth, height: window.innerHeight },
+        tip.preferred,
+      );
+      setCoords({ ...placed, ready: true });
+    };
+    place();
+    if (!rail) return;
+    // The rail can cross its compact breakpoint after the window resize event.
+    const observer = new ResizeObserver(place);
+    observer.observe(rail);
+    return () => observer.disconnect();
   }, [tip]);
 
   if (!tip) return null;

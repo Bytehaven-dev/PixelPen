@@ -9,10 +9,15 @@ namespace PixelPen.Editor
     internal sealed class PixelPenManifest
     {
         internal const string Extension = ".pixelpen.json";
+        private const string Unspecified = "<unspecified>";
 
         #pragma warning disable CS0649 // Populated by JsonUtility.
         public string schemaVersion;
         public string image;
+        public bool materialMapsDeclared;
+        public string normalImage = Unspecified;
+        public string emissionImage = Unspecified;
+        public string specularImage = Unspecified;
         public string lutImage;
         public ImageSize size;
         public float ppu;
@@ -122,6 +127,15 @@ namespace PixelPen.Editor
 
         private static bool HasSourceRect(Frame frame) => frame.spriteSourceSize.w > 0f && frame.spriteSourceSize.h > 0f;
 
+        internal bool UsesMaterial(string stem, string suffix)
+        {
+            string file = suffix == "_n" ? normalImage : suffix == "_e" ? emissionImage : specularImage;
+            // Only older manifests that omit this property may discover companions by suffix.
+            if (!materialMapsDeclared && file == Unspecified)
+                return true;
+            return string.Equals(file, Path.GetFileName(stem) + suffix + ".png", StringComparison.OrdinalIgnoreCase);
+        }
+
         internal static bool TryLoad(string stem, out PixelPenManifest manifest)
         {
             string path = stem + Extension;
@@ -131,8 +145,9 @@ namespace PixelPen.Editor
 
             try
             {
-                var parsed = JsonUtility.FromJson<PixelPenManifest>(File.ReadAllText(path));
-                if (parsed == null || !parsed.IsValid(stem))
+                var parsed = new PixelPenManifest();
+                JsonUtility.FromJsonOverwrite(File.ReadAllText(path), parsed);
+                if (!parsed.IsValid(stem))
                 {
                     Debug.LogWarning($"PixelPen: invalid version 1.0 sprite manifest at {path}.");
                     return false;

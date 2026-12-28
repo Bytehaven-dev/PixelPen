@@ -15,6 +15,8 @@ export type FloatingSelection = {
   pivot: Point;
   /** Repeated size edits sample the original planes until the next flip, skew or rotation. */
   scaleSource?: PixelRaster;
+  /** Keep a single raster across rotation gestures, never a chain of previous previews. */
+  rotationSource?: { raster: PixelRaster; degrees: number };
 };
 export type RotationMethod = "nearest" | "rotsprite";
 export type FloatingCommit = PixelEdit & { selection: ActiveSelection };
@@ -96,15 +98,22 @@ function placeRotation(floating: FloatingSelection, result: PixelRaster): Floati
 }
 
 export function rotateFloatingQuarter(floating: FloatingSelection, clockwiseTurns: number): FloatingSelection {
-  return placeRotation(floating, rotateRasterQuarter(raster(floating), clockwiseTurns));
+  const next = placeRotation(floating, rotateRasterQuarter(raster(floating), clockwiseTurns));
+  const source = floating.rotationSource;
+  return !source || next === floating ? next : {
+    ...next, rotationSource: { raster: source.raster, degrees: (source.degrees + (clockwiseTurns % 4) * 90) % 360 },
+  };
 }
 
 export function rotateFloating(
   floating: FloatingSelection, angleDeg: number, method: RotationMethod = "rotsprite",
 ): FloatingSelection {
-  const image = raster(floating);
-  const result = method === "nearest" ? rotateNearest(image, angleDeg) : rotateRotSprite(image, angleDeg);
-  return placeRotation(floating, result);
+  if (angleDeg % 360 === 0) return floating;
+  const image = floating.rotationSource?.raster ?? raster(floating);
+  const degrees = ((floating.rotationSource?.degrees ?? 0) + angleDeg) % 360;
+  const result = method === "nearest" ? rotateNearest(image, degrees) : rotateRotSprite(image, degrees);
+  const next = placeRotation(floating, result);
+  return degrees % 90 === 0 || next === floating ? next : { ...next, rotationSource: { raster: image, degrees } };
 }
 
 export function flipFloating(floating: FloatingSelection, axis: FlipAxis): FloatingSelection {

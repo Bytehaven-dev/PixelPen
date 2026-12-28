@@ -2,11 +2,15 @@ import { useLayoutEffect, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { autoTileMaskAt, getAutoTileSlot, resolveAutoTileLayout } from "../core/tiles/autotile";
 import type { AutoTileKind } from "../core/tiles/autotile";
+import { mapViewportBounds } from "../core/tiles/mapViewport";
 import { createSandboxIsland, paintSandboxTerrain, SANDBOX_SIDE } from "../core/tiles/sandbox";
 import type { Pixels, Point } from "../core/types";
 import { label } from "../ui";
 
+export type SandboxSession = { current: { terrain: boolean[]; zoom: 1 | 2 } | null };
+
 export type AutoTileSandboxProps = {
+  session?: SandboxSession;
   mode: AutoTileKind;
   pixels: Pixels;
   width: number;
@@ -21,17 +25,21 @@ const side = SANDBOX_SIDE;
 const cellCount = side * side;
 
 function pointerCell(event: PointerEvent<HTMLCanvasElement>): Point | null {
-  const rect = event.currentTarget.getBoundingClientRect();
+  // The canvas covers just the visible portion of the full, scrollable grid.
+  const rect = event.currentTarget.parentElement!.getBoundingClientRect();
   const x = Math.floor((event.clientX - rect.left) / rect.width * side);
   const y = Math.floor((event.clientY - rect.top) / rect.height * side);
   return x >= 0 && x < side && y >= 0 && y < side ? { x, y } : null;
 }
 
-export function AutoTileSandbox({ mode, pixels, width, height, tileWidth, tileHeight }: AutoTileSandboxProps) {
-  const [terrain, setTerrain] = useState(() => Array<boolean>(cellCount).fill(false));
-  const [zoom, setZoom] = useState<1 | 2>(1);
+export function AutoTileSandbox({ session, mode, pixels, width, height, tileWidth, tileHeight }: AutoTileSandboxProps) {
+  const [terrain, setTerrain] = useState(() => session?.current?.terrain ?? Array<boolean>(cellCount).fill(false));
+  const [zoom, setZoom] = useState<1 | 2>(() => session?.current?.zoom ?? 1);
+  useLayoutEffect(() => {
+    if (session) session.current = { terrain, zoom };
+  }, [session, terrain, zoom]);
   const canvas = useRef<HTMLCanvasElement>(null);
-  const atlasCanvas = useRef<HTMLCanvasElement | null>(null);
+  const viewport = useRef<HTMLDivElement>(null);
   const stroke = useRef<Stroke | null>(null);
   const layout = pixels.length === width * height * 4
     ? resolveAutoTileLayout(mode, width, height, tileWidth, tileHeight) : undefined;
@@ -39,34 +47,43 @@ export function AutoTileSandbox({ mode, pixels, width, height, tileWidth, tileHe
   const outputHeight = tileHeight * side;
 
   useLayoutEffect(() => {
-    if (!layout) return;
-    const atlas = atlasCanvas.current ?? document.createElement("canvas");
-    if (atlas.width !== width) atlas.width = width;
-    if (atlas.height !== height) atlas.height = height;
-    atlas.getContext("2d")?.putImageData(new ImageData(pixels, width, height), 0, 0);
-    atlasCanvas.current = atlas;
-  }, [layout, pixels, width, height]);
-
-  useLayoutEffect(() => {
-    const context = canvas.current?.getContext("2d");
-    const atlas = atlasCanvas.current;
-    if (!layout || !context || !atlas) return;
-    context.clearRect(0, 0, outputWidth, outputHeight);
-    context.imageSmoothingEnabled = false;
-    context.fillStyle = "#384844";
-    for (let y = 0; y < side; y++) {
-      for (let x = 0; x < side; x++) {
-        const mask = autoTileMaskAt(mode, terrain, side, side, x, y);
-        if (mask === null) continue;
-        const slot = getAutoTileSlot(layout, mask);
-        const targetX = x * tileWidth;
-        const targetY = y * tileHeight;
-        context.fillRect(targetX, targetY, tileWidth, tileHeight);
-        context.drawImage(atlas, slot.x * tileWidth, slot.y * tileHeight, tileWidth, tileHeight,
-          targetX, targetY, tileWidth, tileHeight);
+    const area = viewport.current, output = canvas.current;
+    const context = output?.getContext("2d");
+    if (!layout || !area || !output || !context) return;
+    const atlas = new ImageData(pixels, width, height);
+    // A 1024px cell would otherwise allocate an 8192² backing canvas beside the atlas.
+    const render = () => {
+      const view = mapViewportBounds({ width: outputWidth, height: outputHeight },
+        area.scrollLeft, area.scrollTop, area.clientWidth, area.clientHeight, zoom);
+      if (!view.w || !view.h) return;
+      if (output.width !== view.w) output.width = view.w;
+      if (output.height !== view.h) output.height = view.h;
+      Object.assign(output.style, {
+        left: view.x * zoom + "px", top: view.y * zoom + "px",
+        width: view.w * zoom + "px", height: view.h * zoom + "px",
+        backgroundPosition: -view.x * zoom + "px " + -view.y * zoom + "px",
+      });
+      context.clearRect(0, 0, view.w, view.h);
+      context.globalCompositeOperation = "destination-over";
+      context.fillStyle = "#384844";
+      for (let y = Math.floor(view.y / tileHeight); y * tileHeight < view.y + view.h; y++) {
+        for (let x = Math.floor(view.x / tileWidth); x * tileWidth < view.x + view.w; x++) {
+          const mask = autoTileMaskAt(mode, terrain, side, side, x, y);
+          if (mask === null) continue;
+          const slot = getAutoTileSlot(layout, mask);
+          const dx = x * tileWidth - view.x, dy = y * tileHeight - view.y;
+          const sx = slot.x * tileWidth, sy = slot.y * tileHeight;
+          context.putImageData(atlas, dx - sx, dy - sy, sx, sy, tileWidth, tileHeight);
+          context.fillRect(dx, dy, tileWidth, tileHeight);
+        }
       }
-    }
-  }, [layout, pixels, mode, terrain, tileWidth, tileHeight, outputWidth, outputHeight]);
+    };
+    const observer = new ResizeObserver(render);
+    observer.observe(area);
+    area.addEventListener("scroll", render);
+    render();
+    return () => { observer.disconnect(); area.removeEventListener("scroll", render); };
+  }, [layout, pixels, width, height, mode, terrain, tileWidth, tileHeight, outputWidth, outputHeight, zoom]);
 
   function paintCells(from: Point, to: Point, paint: boolean) {
     setTerrain((previous) => paintSandboxTerrain(previous, from, to, paint));
@@ -112,21 +129,23 @@ export function AutoTileSandbox({ mode, pixels, width, height, tileWidth, tileHe
       {[1, 2].map((value) => <button key={value} type="button" className="pp-chip-btn mono" aria-pressed={zoom === value}
         onClick={() => setZoom(value === 1 ? 1 : 2)}>{value}×</button>)}
     </div>
-    <div style={{
+    <div ref={viewport} style={{
       overflow: "auto", maxHeight: 250, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--well)",
     }}>
-      <canvas
-        ref={canvas} width={outputWidth} height={outputHeight}
-        aria-label={label("8×8 地形沙盒", "8×8 terrain sandbox")} title={label("左键绘制，右键擦除", "Left-click to paint, right-click to erase")}
-        onPointerDown={start} onPointerMove={move} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end}
-        onContextMenu={(event) => event.preventDefault()}
-        style={{
-          display: "block", width: outputWidth * zoom, height: outputHeight * zoom,
-          imageRendering: "pixelated", touchAction: "none", cursor: "crosshair",
-          backgroundImage: "linear-gradient(to right, #34414e 1px, transparent 1px), linear-gradient(to bottom, #34414e 1px, transparent 1px)",
-          backgroundSize: (tileWidth * zoom) + "px " + (tileHeight * zoom) + "px",
-        }}
-      />
+      <div style={{ width: outputWidth * zoom, height: outputHeight * zoom, position: "relative" }}>
+        <canvas
+          ref={canvas}
+          aria-label={label("8×8 地形沙盒", "8×8 terrain sandbox")} title={label("左键绘制，右键擦除", "Left-click to paint, right-click to erase")}
+          onPointerDown={start} onPointerMove={move} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end}
+          onContextMenu={(event) => event.preventDefault()}
+          style={{
+            display: "block", position: "absolute",
+            imageRendering: "pixelated", touchAction: "none", cursor: "crosshair",
+            backgroundImage: "linear-gradient(to right, #34414e 1px, transparent 1px), linear-gradient(to bottom, #34414e 1px, transparent 1px)",
+            backgroundSize: (tileWidth * zoom) + "px " + (tileHeight * zoom) + "px",
+          }}
+        />
+      </div>
     </div>
   </div>;
 }

@@ -38,6 +38,7 @@ export type BrushPreset = { id: string; name: string; english?: string; tool: Fr
 export type BrushLibrary = {
   tools: Partial<Record<Tool, BrushSettings>>;
   saved: BrushPreset[]; recent: string[]; favorites: string[];
+  customDither?: Extract<DitherPattern, { kind: "custom" }>;
 };
 function builtin(id: string, name: string, english: string, tool: FreehandTool, options: Partial<BrushSettings>): BrushPreset {
   return { id, name, english, tool, brush: { ...initialBrush, ...options } };
@@ -54,7 +55,16 @@ export const builtins = [
 
 export function changeToolBrush(library: BrushLibrary, tool: Tool, patch: Partial<BrushSettings>): BrushLibrary {
   const brush = { ...(library.tools[tool] ?? initialBrush), ...patch };
-  return { ...library, tools: { ...library.tools, [tool]: brush } };
+  return { ...library, tools: { ...library.tools, [tool]: brush },
+    ...(tool === "dither" && brush.pattern.kind === "custom" ? { customDither: brush.pattern } : {}) };
+}
+
+/** Accept both the generated comma-separated ramp and hand-entered HEX colors. */
+export function parseBrushRamp(text: string) {
+  const tokens = text.trim().split(/[\s,]+/).filter(Boolean);
+  const invalid = tokens.find(value => !/^#?[a-f\d]{6}([a-f\d]{2})?$/i.test(value));
+  const colors = invalid ? [] : tokens.map(value => "#" + value.replace(/^#/, "").toUpperCase());
+  return { colors, invalid: invalid ?? (text.trim() && !tokens.length ? text.trim() : null) };
 }
 export function applyBrushPreset(library: BrushLibrary, preset: BrushPreset): BrushLibrary {
   return { ...changeToolBrush(library, preset.tool, preset.brush),
@@ -118,6 +128,11 @@ export function readBrushLibrary(raw: string | null): BrushLibrary {
       const entry = data.tools[tool];
       if (record(entry)) library.tools[tool] = readBrush(entry);
     }
+  }
+  const pattern = library.tools.dither?.pattern;
+  if (pattern?.kind === "custom") library.customDither = pattern;
+  else if (record(data.customDither) && data.customDither.kind === "custom" && validPattern(data.customDither)) {
+    library.customDither = data.customDither as BrushLibrary["customDither"];
   }
   const ids = new Set(builtins.map((preset) => preset.id));
   if (Array.isArray(data.saved)) {

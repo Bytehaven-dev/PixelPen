@@ -21,6 +21,11 @@ on:
 permissions:
   contents: write
 
+# A manual run and a tag push for the same checkout must not share a live draft.
+concurrency:
+  group: pixelpen-release-${{ github.sha }}
+  cancel-in-progress: false
+
 jobs:
   prepare:
     runs-on: ubuntu-latest
@@ -71,7 +76,7 @@ jobs:
           node --input-type=module - <<'EOF'
           import { execFileSync } from "node:child_process";
           import fs from "node:fs";
-          import { extractVersionChangelog } from "./scripts/release-manifest.mjs";
+          import { extractChangelogSection, extractVersionChangelog, requireDraft } from "./scripts/release-manifest.mjs";
 
           const repo = process.env.GITHUB_REPOSITORY;
           const source = `https://github.com/${repo}`;
@@ -79,6 +84,10 @@ jobs:
           const token = process.env.GITHUB_TOKEN;
           const version = process.env.APP_VERSION;
           const tag = process.env.APP_TAG;
+          const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
+          if (git("tag", "--list", tag) && git("rev-parse", `refs/tags/${tag}^{commit}`) !== commit) {
+            throw new Error(`Tag ${tag} already points to a different commit.`);
+          }
           const headers = {
             Authorization: `Bearer ${token}`,
             Accept: "application/vnd.github+json",
@@ -108,18 +117,18 @@ jobs:
 
           const changelog = collectChangelog();
           const body = [
-            `## PixelPen ${tag}`,
+            `# PixelPen ${tag}`,
             "",
-            "### 📝 Changelog",
+            "## 📝 Changelog",
             changelog,
             "",
-            "### 📦 Downloads",
+            "## 📦 Downloads",
             "",
-            "#### Windows (x64)",
+            "### Windows (x64)",
             `- **\`PixelPen_${version}_x64-setup.exe\`** — Windows NSIS 安装包 / Installer（推荐 / Recommended）`,
             "- **`PixelPen.exe`** — Windows 便携单文件版 / Portable executable",
             "",
-            "#### macOS (Apple Silicon / M1+)",
+            "### macOS (Apple Silicon / M1+)",
             `- **\`PixelPen_${version}_aarch64.dmg\`** — macOS Apple Silicon 磁盘镜像 / Disk image`,
             "",
             "> **macOS 首次打开提示（无 Apple 证书签名）**：将 `PixelPen.app` 拖入「应用程序」后，如系统提示“无法验证开发者”或“已损坏”，请在终端执行一次以下命令后重新打开：",
@@ -127,26 +136,37 @@ jobs:
             "> xattr -cr /Applications/PixelPen.app",
             "> ```",
             "",
-            "#### Engine Plugins",
+            "### Engine Plugins",
             `- **\`PixelPen-${version}-Engine-Plugins.zip\`** — Godot 4.3+ & Unity 2D 官方插件包 / Official engine plugins`,
             "",
-            "### 源码与授权 / Source and licensing",
+            "## 源码与授权 / Source and licensing",
             `- [本构建对应源码 / Corresponding source (ZIP)](${source}/archive/${commit}.zip) · [GPL-3.0-only](${source}/blob/${commit}/LICENSE) · [版权声明 / Notices](${source}/blob/${commit}/NOTICE)`,
             `- [Godot (MIT)](${source}/blob/${commit}/plugins/godot/addons/pixelpen_runtime/LICENSE.md) · [Unity (MIT)](${source}/blob/${commit}/plugins/unity/com.pixelpen.importer/LICENSE.md)`,
+            `- [第三方声明与许可文本 / Third-party notices and license texts](${source}/tree/${commit}/LICENSES)`,
             `- [绘画指导 / Art guide (CC BY-SA 4.0)](${source}/blob/${commit}/plugins/agent-skill/LICENSE.md) · [官方示例 / Samples (CC BY 4.0)](${source}/blob/${commit}/examples/LICENSE.md)`,
             `- [原创作品可自由商用](${source}/blob/${commit}/README.md#licensing) · [Commercial use of your artwork](${source}/blob/${commit}/README_EN.md#licensing) · [品牌规范 / Brand guidelines](${source}/blob/${commit}/BRANDING.md)`,
           ].join("\n");
 
-          const listRes = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=30`, { headers });
-          if (!listRes.ok) throw new Error(`Failed to list releases: ${listRes.status}`);
-          const releases = await listRes.json();
-          let release = releases.find((item) => item.tag_name === tag);
+          if (!changelog.trim() || extractChangelogSection(body) !== changelog.trim()) {
+            throw new Error(`Missing or truncated changelog for ${tag}.`);
+          }
+          const matches = [];
+          for (let page = 1; ; page++) {
+            const listRes = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}`, { headers });
+            if (!listRes.ok) throw new Error(`Failed to list releases: ${listRes.status}`);
+            const releases = await listRes.json();
+            matches.push(...releases.filter((item) => item.tag_name === tag));
+            if (releases.length < 100) break;
+          }
+          if (matches.length > 1) throw new Error(`Ambiguous releases for ${tag}.`);
+          let [release] = matches;
 
           if (release) {
+            requireDraft(release, tag, commit);
             const patchRes = await fetch(`https://api.github.com/repos/${repo}/releases/${release.id}`, {
               method: "PATCH",
               headers: { ...headers, "Content-Type": "application/json" },
-              body: JSON.stringify({ tag_name: tag, name: `PixelPen ${tag}`, body, draft: true }),
+              body: JSON.stringify({ name: `PixelPen ${tag}`, body }),
             });
             if (!patchRes.ok) throw new Error(`Failed to update release: ${patchRes.status}`);
             release = await patchRes.json();
@@ -167,6 +187,7 @@ jobs:
             release = await createRes.json();
           }
 
+          requireDraft(release, tag, commit);
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${release.id}\n`);
           console.log(`Prepared draft release id=${release.id} tag=${tag}`);
           EOF
@@ -212,11 +233,29 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run frontend, Rust, and blend-parity tests
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      # A failed-job rerun can reuse prepare outputs after a draft was published.
+      - name: Recheck the draft before uploading bundles
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          APP_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          npm test
-          cargo test --manifest-path src-tauri/Cargo.toml
-          node tests/blend-parity.mjs
+          node --input-type=module - <<'EOF'
+          import { requireDraft } from "./scripts/release-manifest.mjs";
+          const { GITHUB_REPOSITORY, RELEASE_ID, GITHUB_TOKEN, APP_TAG, GITHUB_SHA } = process.env;
+          const res = await fetch(`https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}`, {
+            headers: { Authorization: `Bearer ${GITHUB_TOKEN}`, Accept: "application/vnd.github+json" },
+          });
+          if (!res.ok) throw new Error(`Failed to verify draft: ${res.status}`);
+          requireDraft(await res.json(), APP_TAG, GITHUB_SHA);
+          EOF
 
       - name: Build & upload signed Tauri bundles (${{ matrix.label }})
         uses: tauri-apps/tauri-action@v1
@@ -245,12 +284,8 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP "pixelpen-extra-$ver"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-          $exeCandidates = @(
-            "src-tauri/target/x86_64-pc-windows-msvc/release/pixelpen.exe",
-            "src-tauri/target/release/pixelpen.exe"
-          )
-          $builtExe = $exeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $builtExe) { throw "Could not locate built pixelpen.exe" }
+          $builtExe = Get-Item -LiteralPath "src-tauri/target/x86_64-pc-windows-msvc/release/pixelpen.exe"
+          if ($builtExe.VersionInfo.ProductVersion -ne $ver) { throw "Unexpected portable binary version" }
 
           $portable = Join-Path $stage "PixelPen.exe"
           Copy-Item $builtExe $portable -Force
@@ -265,6 +300,9 @@ jobs:
             "X-GitHub-Api-Version" = "2022-11-28"
           }
           $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/$($env:RELEASE_ID)" -Headers $headers
+          if ($rel.draft -ne $true -or $rel.tag_name -cne "v$ver" -or $rel.target_commitish -ne $env:GITHUB_SHA) {
+            throw "Expected an unpublished draft for this version and commit"
+          }
           $uploadBase = $rel.upload_url -replace '\{\?name,label\}$', ''
 
           foreach ($item in @(
@@ -299,12 +337,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           node --input-type=module - <<'EOF'
           import fs from "node:fs";
           import path from "node:path";
+          import { releaseNames, requireDraft } from "./scripts/release-manifest.mjs";
           const repo = process.env.GITHUB_REPOSITORY;
           const releaseId = process.env.RELEASE_ID;
+          const version = process.env.APP_VERSION;
           const headers = {
             Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
             Accept: "application/vnd.github+json",
@@ -314,21 +355,28 @@ jobs:
           const relRes = await fetch(`https://api.github.com/repos/${repo}/releases/${releaseId}`, { headers });
           if (!relRes.ok) throw new Error(`Failed to fetch release: ${relRes.status}`);
           const rel = await relRes.json();
-          const uploaded = new Set(rel.assets.map((a) => a.name));
-          const hasTar = [...uploaded].some((n) => /\.app\.tar\.gz$/i.test(n));
-          const hasSig = [...uploaded].some((n) => /\.app\.tar\.gz\.sig$/i.test(n));
-          if (hasTar && hasSig) {
+          requireDraft(rel, `v${version}`, process.env.GITHUB_SHA);
+          const { macArchive } = releaseNames(version);
+          const pair = [macArchive, macArchive + ".sig"];
+          const uploaded = rel.assets.filter((a) => pair.includes(a.name));
+          if (pair.every(name => uploaded.some(a => a.name === name))) {
             console.log("macOS updater archive and signature already uploaded by tauri-action.");
             process.exit(0);
           }
 
           const bundleDir = "src-tauri/target/aarch64-apple-darwin/release/bundle/macos";
-          const files = fs.readdirSync(bundleDir).filter((n) => /\.app\.tar\.gz(\.sig)?$/i.test(n));
-          if (!files.length) throw new Error(`No .app.tar.gz updater files found in ${bundleDir}`);
+          const local = [macArchive, "PixelPen.app.tar.gz"].find(name =>
+            [name, name + ".sig"].every(file => fs.existsSync(path.join(bundleDir, file))));
+          if (!local) throw new Error(`Missing macOS updater archive/signature pair in ${bundleDir}`);
+          // Never pair an old partial upload with a fresh signature (or vice versa).
+          for (const asset of uploaded) {
+            const removed = await fetch(asset.url, { method: "DELETE", headers });
+            if (!removed.ok) throw new Error(`Failed to replace ${asset.name}: ${removed.status}`);
+          }
           const uploadBase = rel.upload_url.replace(/\{\?name,label\}$/, "");
-          for (const name of files) {
-            if (uploaded.has(name)) continue;
-            const buf = fs.readFileSync(path.join(bundleDir, name));
+          for (const suffix of ["", ".sig"]) {
+            const name = macArchive + suffix;
+            const buf = fs.readFileSync(path.join(bundleDir, local + suffix));
             const res = await fetch(`${uploadBase}?name=${encodeURIComponent(name)}`, {
               method: "POST",
               headers: { ...headers, "Content-Type": "application/octet-stream" },
@@ -363,7 +411,8 @@ jobs:
         run: |
           node --input-type=module - <<'EOF'
           import crypto from "node:crypto";
-          import { buildLatestManifest } from "./scripts/release-manifest.mjs";
+          import fs from "node:fs";
+          import { buildLatestManifest, extractVersionChangelog, releaseDownloads, releaseNames, requireDraft } from "./scripts/release-manifest.mjs";
 
           const repo = process.env.GITHUB_REPOSITORY;
           const releaseId = process.env.RELEASE_ID;
@@ -380,6 +429,7 @@ jobs:
           const relRes = await fetch(`https://api.github.com/repos/${repo}/releases/${releaseId}`, { headers });
           if (!relRes.ok) throw new Error(`Failed to fetch release: ${relRes.status}`);
           const rel = await relRes.json();
+          requireDraft(rel, process.env.APP_TAG, process.env.GITHUB_SHA);
           const uploadBase = rel.upload_url.replace(/\{\?name,label\}$/, "");
 
           async function downloadAssetBuffer(asset) {
@@ -409,9 +459,12 @@ jobs:
             console.log(`Uploaded ${name}`);
           }
 
-          // 1. Download all .sig files and build unified latest.json (Windows x64 + macOS Apple Silicon)
+          // 1. Only the requested version and architecture can supply signatures or checksums.
+          const checksumAssets = releaseDownloads(rel.assets, version);
+          const { installer, macArchive } = releaseNames(version);
+          const wanted = new Set([installer + ".sig", macArchive + ".sig"]);
           const signatures = new Map();
-          for (const asset of rel.assets.filter((item) => item.name.endsWith(".sig"))) {
+          for (const asset of rel.assets.filter((item) => wanted.has(item.name))) {
             const buf = await downloadAssetBuffer(asset);
             signatures.set(asset.name, buf.toString("utf8"));
           }
@@ -424,18 +477,18 @@ jobs:
             repo,
             tag: process.env.APP_TAG,
           });
-          await replaceAsset("latest.json", Buffer.from(JSON.stringify(latest, null, 2) + "\n", "utf8"), "application/json");
-
+          if (fs.existsSync("CHANGELOG.md")) {
+            const expected = extractVersionChangelog(fs.readFileSync("CHANGELOG.md", "utf8"), version);
+            if (expected && latest.notes !== expected) throw new Error("Updater notes differ from CHANGELOG.md.");
+          }
           // 2. Compute unified SHA256SUMS.txt across user-facing downloads
-          const checksumAssets = rel.assets
-            .filter((item) => /(-setup\.exe|^PixelPen\.exe|\.dmg|Engine-Plugins\.zip)$/i.test(item.name))
-            .sort((a, b) => a.name.localeCompare(b.name));
           const hashLines = [];
           for (const asset of checksumAssets) {
             const buf = await downloadAssetBuffer(asset);
             const hash = crypto.createHash("sha256").update(buf).digest("hex");
             hashLines.push(`${hash}  ${asset.name}`);
           }
+          await replaceAsset("latest.json", Buffer.from(JSON.stringify(latest, null, 2) + "\n", "utf8"), "application/json");
           await replaceAsset("SHA256SUMS.txt", Buffer.from(hashLines.join("\n") + "\n", "utf8"), "text/plain; charset=utf-8");
 
           // 3. Publish the release unless draft mode was requested

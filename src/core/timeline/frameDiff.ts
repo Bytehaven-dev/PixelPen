@@ -1,5 +1,10 @@
 import type { Pixels } from "../types";
 
+/** The last frame precedes frame zero in a looping animation. */
+export function previousFrameIndex(index: number, count: number) {
+  return count > 1 ? (index + count - 1) % count : -1;
+}
+
 export type FrameDiffResult = {
   overlay: Pixels;
   changedCount: number;

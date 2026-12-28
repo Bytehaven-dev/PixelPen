@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,20 +18,32 @@ use tauri::{AppHandle, Emitter, State};
 use crate::agent_ops::{self, AgentOp};
 use crate::agent_preview::{self, PixelRegion, PreviewOptions};
 use crate::lint;
-use crate::project_io::{copy_request_body, decode_project_packet, encode_project_packet, project_response, FileResult};
+use crate::project_io::{
+    copy_request_body, decode_project_packet, encode_project_packet, file_time_ns, project_response,
+    unpack_agent_snapshot, FileResult,
+};
 
+mod delta;
 pub(crate) mod stream;
 
 const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
 const LIVE_OP_TIMEOUT_SECS: u64 = 12;
 const MAX_DRAW_MS: u32 = 12_000;
 
-fn timeout_secs(endpoint: &str) -> u64 {
+fn edit_timeout_secs(endpoint: &str) -> u64 {
     if matches!(endpoint, "/apply-ops" | "/apply-ops-checked") {
         LIVE_OP_TIMEOUT_SECS + u64::from(MAX_DRAW_MS / 1000)
     } else {
         LIVE_OP_TIMEOUT_SECS
     }
+}
+
+// Keep the original deadline for accepting new edits. A stream finish may
+// already have committed and still be flushing the project or recovery file.
+// Leave a separate bounded window for that acknowledgement on both sockets.
+fn reply_timeout_secs(endpoint: &str) -> u64 {
+    let grace = if endpoint == "/stream" { LIVE_OP_TIMEOUT_SECS } else { 0 };
+    edit_timeout_secs(endpoint) + grace
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,20 +197,47 @@ fn parse_request(endpoint: &str, body: &[u8]) -> FileResult<(LiveRequest, LiveAc
 
 struct PendingOpEntry {
     action: Option<LiveAction>,
+    deadline: Instant,
     awaiting_commit: Option<Value>,
     tx: mpsc::Sender<Result<Value, String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
-    modified_ms: u64,
+    modified_ns: i128,
     len: u64,
+}
+
+#[derive(Clone, Copy)]
+struct WatchedFile {
+    stamp: Option<FileStamp>,
+    missing_once: bool,
+}
+
+impl WatchedFile {
+    fn new(path: &Path) -> Self {
+        let stamp = read_file_stamp(path);
+        Self { stamp, missing_once: stamp.is_none() }
+    }
+
+    fn observe(&mut self, current: Option<FileStamp>) -> bool {
+        // Replacement by another editor may briefly remove the old name.
+        // Report a sustained disappearance once, then watch for its return.
+        if current.is_none() && self.stamp.is_some() && !self.missing_once {
+            self.missing_once = true;
+            return false;
+        }
+        let changed = current != self.stamp || (self.missing_once && current.is_none());
+        self.stamp = current;
+        self.missing_once = false;
+        changed
+    }
 }
 
 pub struct LiveBridge {
     snapshot: Arc<Mutex<LiveSessionSnapshot>>,
     pending: Arc<Mutex<HashMap<String, PendingOpEntry>>>,
-    watched: Arc<Mutex<HashMap<PathBuf, Option<FileStamp>>>>,
+    watched: Arc<Mutex<HashMap<PathBuf, WatchedFile>>>,
     shutdown: Arc<AtomicBool>,
     discovery_path: PathBuf,
     discovery: Option<SessionDiscovery>,
@@ -275,14 +314,9 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 fn read_file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::metadata(path).ok()?;
-    let modified_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let modified_ns = meta.modified().map(file_time_ns).unwrap_or(0);
     Some(FileStamp {
-        modified_ms,
+        modified_ns,
         len: meta.len(),
     })
 }
@@ -292,7 +326,7 @@ impl LiveBridge {
     pub fn start(app: AppHandle) -> Self {
         let snapshot = Arc::new(Mutex::new(LiveSessionSnapshot::default()));
         let pending = Arc::new(Mutex::new(HashMap::new()));
-        let watched: Arc<Mutex<HashMap<PathBuf, Option<FileStamp>>>> =
+        let watched: Arc<Mutex<HashMap<PathBuf, WatchedFile>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let req_counter = Arc::new(AtomicU64::new(1));
@@ -366,17 +400,13 @@ impl LiveBridge {
                 thread::sleep(Duration::from_millis(1200));
                 let mut changed = Vec::new();
                 if let Ok(mut guard) = watched_bg.lock() {
-                    for (path, stamp) in guard.iter_mut() {
+                    for (path, watch) in guard.iter_mut() {
                         let current = read_file_stamp(path);
-                        if current.is_some() && current != *stamp {
-                            let prev_was_known = stamp.is_some();
-                            *stamp = current;
-                            if prev_was_known {
-                                changed.push((
-                                    path.to_string_lossy().into_owned(),
-                                    current.map(|s| s.modified_ms).unwrap_or_else(now_ms),
-                                ));
-                            }
+                        if watch.observe(current) {
+                            changed.push((
+                                path.to_string_lossy().into_owned(),
+                                current.map(|s| (s.modified_ns.max(0) / 1_000_000) as u64).unwrap_or_else(now_ms),
+                            ));
                         }
                     }
                 }
@@ -510,7 +540,7 @@ fn handle_http_client(
                 LiveAction::Stream(args) => (false, args.label.clone(), None, Some(args.step())),
                 _ => (true, None, None, None),
             };
-            let timeout = timeout_secs(path);
+            let timeout = edit_timeout_secs(path);
             let request_id = format!(
                 "req-{}-{}",
                 std::process::id(),
@@ -522,6 +552,7 @@ fn handle_http_client(
                     request_id.clone(),
                     PendingOpEntry {
                         action: Some(action),
+                        deadline: Instant::now() + Duration::from_secs(timeout),
                         awaiting_commit: None,
                         tx,
                     },
@@ -553,7 +584,7 @@ fn handle_http_client(
                 );
                 return;
             }
-            match rx.recv_timeout(Duration::from_secs(timeout)) {
+            match rx.recv_timeout(Duration::from_secs(reply_timeout_secs(path))) {
                 Ok(Ok(report)) => {
                     write_http_json(&mut writer, 200, &report);
                 }
@@ -665,7 +696,8 @@ pub(crate) async fn agent_drawing_demo(
             Ok(())
         };
         let result = draw();
-        if result.is_err() { let _ = client.cancel(); }
+        // A failed demo is an interruption, not a request to discard accepted strokes.
+        if result.is_err() { let _ = client.interrupt(); }
         result
     }).await
 }
@@ -707,7 +739,7 @@ pub(crate) fn update_live_session_state(
 #[tauri::command]
 pub(crate) fn watch_open_paths(bridge: State<'_, LiveBridge>, paths: Vec<String>) {
     if let Ok(mut guard) = bridge.watched.lock() {
-        let next_set: HashMap<PathBuf, Option<FileStamp>> = paths
+        let next_set: HashMap<PathBuf, WatchedFile> = paths
             .into_iter()
             .filter(|p| !p.trim().is_empty())
             .map(|p| {
@@ -715,7 +747,7 @@ pub(crate) fn watch_open_paths(bridge: State<'_, LiveBridge>, paths: Vec<String>
                 let existing = guard
                     .get(&pb)
                     .copied()
-                    .unwrap_or_else(|| read_file_stamp(&pb));
+                    .unwrap_or_else(|| WatchedFile::new(&pb));
                 (pb, existing)
             })
             .collect();
@@ -726,7 +758,7 @@ pub(crate) fn watch_open_paths(bridge: State<'_, LiveBridge>, paths: Vec<String>
 #[tauri::command]
 pub(crate) fn mark_self_saved_path(bridge: State<'_, LiveBridge>, path: String) {
     let pb = PathBuf::from(path);
-    let stamp = read_file_stamp(&pb);
+    let stamp = WatchedFile::new(&pb);
     if let Ok(mut guard) = bridge.watched.lock() {
         guard.insert(pb, stamp);
     }
@@ -753,6 +785,8 @@ struct SnapshotInfo {
     revision: u64,
     path: Option<PathBuf>,
     animate: bool,
+    #[serde(default)]
+    stream_delta: bool,
 }
 
 /// Reads use the committed in-memory document, or a particular draft when streamId is provided.
@@ -762,15 +796,27 @@ pub(crate) async fn complete_agent_op_request(
     bridge: State<'_, LiveBridge>,
     request: Request<'_>,
 ) -> Result<Response, String> {
-    let bytes = copy_request_body(request)?;
+    let bytes = unpack_agent_snapshot(copy_request_body(request)?).map_err(|e| e.to_string())?;
     let (decoded, header) = decode_project_packet(&bytes).map_err(|e| e.to_string())?;
     let snapshot: SnapshotInfo = serde_json::from_str(&header.ok_or("缺少画布快照信息。")?)
         .map_err(|e| e.to_string())?;
     let id = snapshot.request_id;
     let lock = || bridge.pending.lock().map_err(|_| "实时桥接状态锁异常。");
     let expired = "找不到对应的实时代理操作请求（可能已超时）。";
-    let action = lock()?.get_mut(&id).and_then(|entry| entry.action.take()).ok_or(expired)?;
-    let project = decoded.into_owned();
+    let (action, deadline) = lock()?.get_mut(&id)
+        .and_then(|entry| Some((entry.action.take()?, entry.deadline))).ok_or(expired)?;
+    if Instant::now() >= deadline {
+        return Err("EXPIRED: Agent request timed out.".into());
+    }
+    // Only stream::parse's raster-only operations can use the compact reply.
+    let (project, original) = if snapshot.stream_delta && matches!(action, LiveAction::Stream(_)) {
+        let cels = decoded.cel_store.clone();
+        (decoded.into_owned(), Some(cels))
+    } else {
+        let project = decoded.into_owned();
+        drop(bytes);
+        (project, None)
+    };
     let result: FileResult<(Value, Option<Response>)> = (|| {
         let mut reply = json!({"ok": true, "tabId": snapshot.tab_id, "revision": snapshot.revision});
         match action {
@@ -779,7 +825,9 @@ pub(crate) async fn complete_agent_op_request(
                     args.deep, args.ascii_frame, args.region.as_ref())?;
             }
             LiveAction::Preview(options, ops) => {
-                let (image, report) = agent_preview::preview_plan(&project, &options, &ops)?;
+                let (image, report) = agent_preview::preview_plan_with_trace(
+                    &project, &options, &ops, agent_ops::StrokeTrace::default().until(deadline),
+                )?;
                 if image.png_bytes.len() > 11 * 1024 * 1024 {
                     return Err("预览 PNG 过大，请减小 scale 或仅预览单帧。".into());
                 }
@@ -792,16 +840,20 @@ pub(crate) async fn complete_agent_op_request(
                 reply["report"] = json!(report);
             }
             LiveAction::Stream(args) => {
-                let mut tip = agent_ops::StrokeTrace::tip_only();
-                let (candidate, _) = agent_ops::plan_with_strokes(&project, &args.ops, &mut tip)?;
-                let packet = encode_project_packet(&candidate, tip.packet_metadata().as_deref())?;
+                let mut tip = agent_ops::StrokeTrace::tip_only().until(deadline);
+                let (candidate, _) = agent_ops::plan_with_strokes(project, &args.ops, &mut tip)?;
+                let cursor = tip.packet_metadata();
+                let packet = match original {
+                    Some(base) => delta::encode(&base, &candidate, cursor.as_deref())?,
+                    None => encode_project_packet(&candidate, cursor.as_deref())?,
+                };
                 return Ok((reply, Some(Response::new(packet))));
             }
             LiveAction::Apply(args) => {
                 let mut trace = agent_ops::StrokeTrace::new(
                     snapshot.animate && !args.dry_run && args.duration_ms != Some(0),
-                );
-                let (candidate, mut report) = agent_ops::plan_with_strokes(&project, &args.ops, &mut trace)?;
+                ).until(deadline);
+                let (candidate, mut report) = agent_ops::plan_with_strokes(project, &args.ops, &mut trace)?;
                 report.dry_run = args.dry_run;
                 reply["report"] = json!(report);
                 if !args.dry_run {
@@ -901,10 +953,15 @@ fn http_request(
     path: &str,
     body: Option<&[u8]>,
 ) -> FileResult<Value> {
+    // The caller and the running desktop can be different versions. Reject a
+    // misspelled write scope here even when an older desktop would ignore it.
+    if matches!(path, "/stream" | "/apply-ops" | "/apply-ops-checked") {
+        parse_request(path, body.unwrap_or_default())?;
+    }
     let mut stream = TcpStream::connect(("127.0.0.1", disc.port))
         .map_err(|e| format!("无法连接到运行中的 PixelPen 窗口（端口 {}）：{e}", disc.port))?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs(path) + 3)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(reply_timeout_secs(path) + 3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let body_bytes = body.unwrap_or(&[]);
@@ -940,6 +997,15 @@ fn http_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_has_a_bounded_save_window_without_extending_edit_validity() {
+        assert_eq!(edit_timeout_secs("/stream"), LIVE_OP_TIMEOUT_SECS);
+        assert_eq!(reply_timeout_secs("/stream"), LIVE_OP_TIMEOUT_SECS * 2);
+        for path in ["/inspect", "/preview", "/apply-ops", "/apply-ops-checked"] {
+            assert_eq!(reply_timeout_secs(path), edit_timeout_secs(path));
+        }
+    }
 
     #[test]
     fn token_generation_and_constant_time_compare_work() {

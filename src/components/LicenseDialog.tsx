@@ -1,9 +1,16 @@
-import { ExternalLink, FileText } from "lucide-react";
+import { FileText } from "lucide-react";
+import { ReleaseButton } from "./ReleaseButton";
+import type { ReleaseOpener } from "./ReleaseButton";
 import gpl from "../../LICENSE?raw";
 import artGuideLicense from "../../LICENSES/CC-BY-SA-4.0.txt?raw";
 import sampleLicense from "../../LICENSES/CC-BY-4.0.txt?raw";
 import notice from "../../NOTICE?raw";
 import fflateLicense from "../../LICENSES/fflate-MIT.txt?raw";
+import reactLicense from "../../LICENSES/react-MIT.txt?raw";
+import lucideLicense from "../../LICENSES/lucide-react.txt?raw";
+import tauriLicense from "../../LICENSES/tauri-MIT.txt?raw";
+import tauriPlugins from "../../LICENSES/tauri-plugins.spdx?raw";
+import tslibLicense from "../../LICENSES/tslib.txt?raw";
 import { OFFICIAL_RELEASES_BASE, releaseTagUrl } from "../core/updater";
 import { Dialog, label } from "../ui";
 
@@ -11,7 +18,7 @@ import { Dialog, label } from "../ui";
 const releaseUrl = releaseTagUrl(import.meta.env.VITE_RELEASE_TAG ?? "", OFFICIAL_RELEASES_BASE);
 
 export default function LicenseDialog({ onOpenRelease, onClose }: {
-  onOpenRelease: (url: string) => void;
+  onOpenRelease: ReleaseOpener;
   onClose: () => void;
 }) {
   return <Dialog title={label("作品商用与开源协议", "Artwork and licensing")} icon={FileText} close={onClose} className="license-dialog">
@@ -60,15 +67,22 @@ export default function LicenseDialog({ onOpenRelease, onClose }: {
         <summary>{label("官方示例 · CC BY 4.0 全文", "Official samples · CC BY 4.0 full text")}</summary>
         <pre lang="en">{sampleLicense}</pre>
       </details>
-      <details>
-        <summary>fflate · MIT</summary>
-        <pre lang="en">{fflateLicense}</pre>
-      </details>
+      <h3>{label("第三方组件", "Third-party components")}</h3>
+      {[
+        ["React, React DOM & Scheduler · MIT", reactLicense],
+        ["Lucide React & Feather · ISC / MIT", lucideLicense],
+        ["Tauri API · MIT", tauriLicense],
+        ["Tauri · Clipboard Manager, Dialog, Process & Updater", tauriPlugins],
+        ["tslib", tslibLicense],
+        ["fflate · MIT", fflateLicense],
+      ].map(([name, terms]) => <details key={name}>
+        <summary>{name}</summary>
+        <pre lang="en">{terms}</pre>
+      </details>)}
     </div>
     <div className="dialog-footer">
-      <button type="button" className="secondary" onClick={() => onOpenRelease(releaseUrl)}>
-        <ExternalLink size={14} />{label("官方发布页与源码", "Releases and source")}
-      </button>
+      <ReleaseButton className="secondary" open={onOpenRelease} url={releaseUrl}
+        text={label("官方发布页与源码", "Releases and source")} />
       <button type="button" className="primary" onClick={onClose}>{label("关闭", "Close")}</button>
     </div>
   </Dialog>;

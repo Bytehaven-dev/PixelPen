@@ -1,6 +1,9 @@
-import { buildAtlasPreview } from "./atlasPreview";
-import { parseColor } from "./palette/color";
-import type { LayerId, PixelDocument } from "./types";
+import { maxAtlasMemory } from "./atlasMemory";
+import { isLayerEffectivelyLocked } from "./layers/tree";
+import { parseColor, readColor } from "./palette/color";
+import { getTilemapContext, tileSourceIndex, unpackTileCell } from "./tiles/tilemap";
+import { TILE_INDEX_MASK } from "./types";
+import type { LayerId, PixelDocument, Pixels } from "./types";
 
 export type LintRules = {
   maxCanvasSide?: number;
@@ -21,6 +24,9 @@ export type LintViolation = {
   x?: number;
   y?: number;
   color?: string;
+  tilesetId?: string;
+  tileIndex?: number;
+  fixBlocked?: "tileSource" | "locked" | "missingAlpha";
   tag?: string;
   hitboxId?: string;
   name?: string;
@@ -38,6 +44,7 @@ export type FileLintFindings = {
   path: string;
   violations: LintViolation[];
   truncated: boolean;
+  paletteScope?: "allFrameSources";
 };
 
 export function defaultLintRules(): LintRules {
@@ -52,6 +59,112 @@ export function defaultLintRules(): LintRules {
 }
 
 const MAX_VIOLATIONS = 256;
+
+/** Match the native report order: frame, layer, cell, then pixels within the clipped cell. */
+function checkPalette(doc: PixelDocument, violations: LintViolation[]): boolean {
+  const { width, height } = doc;
+  const allowed = new Set<number>();
+  for (const hex of doc.palette) {
+    try { allowed.add(parseColor(hex)); } catch { /* Invalid swatches cannot match any RGBA. */ }
+  }
+  const alphas = new Set([...allowed].map(color => color & 255));
+  const locked = new Set<string>();
+  doc.layers.forEach((layer, index) => {
+    if (layer.kind !== "raster" || !isLayerEffectivelyLocked(doc.layers, index)) return;
+    for (const frame of doc.frames) if (Object.hasOwn(frame.cels, layer.id)) locked.add(frame.cels[layer.id]);
+  });
+  const tileCache = new Map<string, Map<number, Pixels>>();
+  const tileErrors = new Map<string, boolean>();
+  const rasters = new Map<string, LintViolation[]>();
+  const grids = new Map<string, Map<string, LintViolation[]>>();
+  for (const [frameIndex, frame] of doc.frames.entries()) {
+    for (const layer of doc.layers) {
+      if (!Object.hasOwn(frame.cels, layer.id)) continue;
+      const id = frame.cels[layer.id];
+      // A linked grid can resolve to different artwork in two tilesets. Keep
+      // these caches local to this palette and replay even hidden frame uses.
+      let cache = rasters;
+      if (layer.kind === "tilemap") {
+        const setId = layer.tilesetId ?? "";
+        cache = grids.get(setId) ?? new Map();
+        grids.set(setId, cache);
+      } else if (layer.kind !== "raster") continue;
+      const previous = cache.get(id);
+      if (previous) {
+        for (const issue of previous) {
+          if (violations.length >= MAX_VIOLATIONS) return false;
+          violations.push({ ...issue, frame: frameIndex, frameId: frame.id, layerId: layer.id, layer: layer.name });
+        }
+        continue;
+      }
+      const findings: LintViolation[] = [];
+      cache.set(id, findings);
+      const check = (x: number, y: number, color: number, tileIndex?: number) => {
+        if (!(color & 255) || allowed.has(color)) return true;
+        if (violations.length >= MAX_VIOLATIONS) return false;
+        const hex = "#" + color.toString(16).padStart(8, "0");
+        const issue: LintViolation = {
+          rule: "enforcePaletteOnly", message: `像素 (${x}, ${y}) 颜色 ${hex} 不在工程调色板内。`,
+          frame: frameIndex, frameId: frame.id, layerId: layer.id, layer: layer.name, x, y, color: hex,
+        };
+        if (tileIndex !== undefined) {
+          issue.tilesetId = layer.tilesetId;
+          issue.tileIndex = tileIndex;
+          issue.fixBlocked = "tileSource";
+        } else if (locked.has(id)) issue.fixBlocked = "locked";
+        else if (!alphas.has(color & 255)) issue.fixBlocked = "missingAlpha";
+        findings.push(issue);
+        violations.push(issue);
+        return true;
+      };
+      if (layer.kind === "raster") {
+        const pixels = doc.celStore.get(id);
+        if (!pixels) throw new RangeError("图层 Cel 像素缺失。");
+        for (let i = 0; i < pixels.length; i += 4) {
+          if (pixels[i + 3] && !check(i / 4 % width, Math.floor(i / 4 / width), readColor(pixels, i))) return false;
+        }
+      } else if (layer.kind === "tilemap") {
+        const grid = getTilemapContext(doc, layer.id, frameIndex);
+        if (!grid) throw new RangeError("瓦片图层的瓦片库无效。");
+        const { tileset, cells } = grid;
+        const { tileW, tileH } = tileset;
+        // No full-canvas allocation for large tile-only maps. Skip clean tiles on every placement.
+        let tiles = tileCache.get(tileset.id);
+        if (!tiles) {
+          tiles = new Map();
+          for (const { index, celId } of tileset.tiles) {
+            const pixels = doc.tilePixelStore?.get(celId);
+            if (!pixels) throw new RangeError("工程瓦片像素缺失。");
+            let invalid = tileErrors.get(celId);
+            if (invalid === undefined) {
+              invalid = false;
+              for (let i = 0; i < pixels.length; i += 4) {
+                if (pixels[i + 3] && !allowed.has(readColor(pixels, i))) { invalid = true; break; }
+              }
+              tileErrors.set(celId, invalid);
+            }
+            if (invalid) tiles.set(index, pixels);
+          }
+          tileCache.set(tileset.id, tiles);
+        }
+        if (!tiles.size) continue;
+        for (const [offset, raw] of cells.entries()) {
+          const tile = tiles.get(raw & TILE_INDEX_MASK);
+          if (!tile) continue;
+          const cell = unpackTileCell(raw);
+          const left = offset % grid.width * tileW, top = Math.floor(offset / grid.width) * tileH;
+          for (let y = 0; y < Math.min(tileH, height - top); y++) {
+            for (let x = 0; x < Math.min(tileW, width - left); x++) {
+              const source = tileSourceIndex(x, y, tileW, tileH, cell);
+              if (source >= 0 && !check(left + x, top + y, readColor(tile, source * 4), cell.index)) return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
 
 /**
  * Pure TypeScript document linter mirroring `src-tauri/src/lint.rs` so users can
@@ -77,14 +190,7 @@ export function lintDocument(
   }
 
   if (rules.maxAtlasMemoryKb) {
-    const profiles = doc.exportProfiles.length
-      ? doc.exportProfiles.map((p) => p.packingOptions)
-      : [{ layout: "packed" as const, padding: 1, extrude: 0, trim: true, dedup: true, pot: false, square: false, scale: 1, layerSplit: "merged" as const }];
-    let maxBytes = 0;
-    for (const opts of profiles) {
-      const preview = buildAtlasPreview(doc, opts);
-      if (preview.vramBytes > maxBytes) maxBytes = preview.vramBytes;
-    }
+    const maxBytes = maxAtlasMemory(doc);
     if (maxBytes > rules.maxAtlasMemoryKb * 1024) {
       violations.push({
         rule: "maxAtlasMemoryKb",
@@ -133,48 +239,7 @@ export function lintDocument(
     });
   }
 
-  let truncated = false;
-  if (rules.enforcePaletteOnly) {
-    const allowed = new Set<number>();
-    for (const hex of doc.palette) {
-      try { allowed.add(parseColor(hex)); } catch { /* ignore */ }
-    }
-    outer: for (let frameIndex = 0; frameIndex < doc.frames.length; frameIndex++) {
-      const frame = doc.frames[frameIndex];
-      for (const layer of doc.layers) {
-        if (layer.kind !== "raster") continue;
-        const celId = frame.cels[layer.id];
-        const pixels = celId ? doc.celStore.get(celId) : undefined;
-        if (!pixels) continue;
-        for (let y = 0; y < height; y++) {
-          for (let x = 0; x < width; x++) {
-            const o = (y * width + x) * 4;
-            const a = pixels[o + 3];
-            if (a === 0) continue;
-            const packed = ((pixels[o] << 24) | (pixels[o + 1] << 16) | (pixels[o + 2] << 8) | a) >>> 0;
-            if (!allowed.has(packed)) {
-              if (violations.length >= MAX_VIOLATIONS) {
-                truncated = true;
-                break outer;
-              }
-              const hex = "#" + [pixels[o], pixels[o + 1], pixels[o + 2], a].map((n) => n.toString(16).padStart(2, "0")).join("");
-              violations.push({
-                rule: "enforcePaletteOnly",
-                message: `像素 (${x}, ${y}) 颜色 ${hex} 不在工程调色板内。`,
-                frame: frameIndex,
-                frameId: frame.id,
-                layerId: layer.id,
-                layer: layer.name,
-                x,
-                y,
-                color: hex,
-              });
-            }
-          }
-        }
-      }
-    }
-  }
-
-  return { path: displayPath, violations, truncated };
+  const truncated = violations.length > MAX_VIOLATIONS || (rules.enforcePaletteOnly && !checkPalette(doc, violations));
+  if (truncated) violations.length = MAX_VIOLATIONS;
+  return { path: displayPath, violations, truncated, ...(rules.enforcePaletteOnly && { paletteScope: "allFrameSources" as const }) };
 }

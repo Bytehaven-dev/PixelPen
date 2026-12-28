@@ -1,9 +1,11 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
-import { FlipHorizontal, FlipVertical, Grid2X2, RotateCw, Shield } from "lucide-react";
+import { Crosshair, FlipHorizontal, FlipVertical, Grid2X2, Layers, RotateCw, Shield } from "lucide-react";
 import { SegmentedControl, VisualSelect } from "./ui/Controls";
 import type { VisualSelectOption } from "./ui/Controls";
-import { isLayerEffectivelyLocked } from "../core/layers/tree";
+import { isLayerEffectivelyLocked, isLayerEffectivelyVisible } from "../core/layers/tree";
+import { selectTileset, supportsTerrain, tileStampPage } from "../core/tiles/palette";
+import type { TilemapEditMode, TilemapPaletteView } from "../core/tiles/palette";
 import { getAutoTileLayout } from "../core/tiles/autotile";
 import { packTileCell, transformTileStamp, unpackTileCell } from "../core/tiles/tilemap";
 import type { TileStamp } from "../core/tiles/tilemap";
@@ -11,15 +13,16 @@ import {
   addTile, addTilemapLayer, addTilesetAsset, createTilesetAsset, deleteTiles, duplicateTile, updateTileMetadata,
 } from "../core/tiles/tilesetOps";
 import type { JsonValue, PixelDocument, Pixels, TileCollision, TileEntry, Tileset } from "../core/types";
+import { parseProjectJson } from "../core/projectJson";
 import { label as uiLabel } from "../ui";
 
-export type TilemapEditMode = "stamp" | "pixel" | "terrain";
-export type TilemapPaletteView = { tilesetId: string | null; stamp: TileStamp | null; mode: TilemapEditMode };
+export type { TilemapEditMode, TilemapPaletteView } from "../core/tiles/palette";
 export const createTilemapPaletteView = (): TilemapPaletteView => ({ tilesetId: null, stamp: null, mode: "stamp" });
 
 export type TilemapPaletteProps = {
   doc: PixelDocument;
   view: TilemapPaletteView;
+  onSelectLayer: (id: string) => void;
   onViewChange: (view: TilemapPaletteView) => void;
   onDocumentChange: (doc: PixelDocument, label: string) => void;
 };
@@ -94,10 +97,7 @@ function TileProperties({ tileset, tile, change }: {
     if (!key.trim()) return;
     let data: JsonValue = value;
     try {
-      data = JSON.parse(value, (_key, item: JsonValue) => {
-        if (typeof item === "number" && !Number.isFinite(item)) throw new RangeError("Finite number required.");
-        return item;
-      }) as JsonValue;
+      data = parseProjectJson<JsonValue>(value);
     } catch { /* A plain string is also valid. */ }
     change({ props: { ...tile.props, [key.trim()]: data } });
     setKey("");
@@ -166,7 +166,7 @@ function TileProperties({ tileset, tile, change }: {
   </div>;
 }
 
-export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: TilemapPaletteProps) {
+export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocumentChange }: TilemapPaletteProps) {
   const active = doc.layers[doc.activeLayer];
   const tileset = doc.tilesets?.find(({ id }) => id === view.tilesetId)
     ?? doc.tilesets?.find(({ id }) => id === active?.tilesetId) ?? doc.tilesets?.[0];
@@ -175,8 +175,18 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
   const columns = tileset?.autoTileMode === "blob16" ? 4 : tileset?.autoTileMode === "blob47" ? 8 : 6;
   const pageSize = columns * 6;
   const pageCount = Math.max(1, Math.ceil(tiles.length / pageSize));
-  const [pageView, setPageView] = useState({ id: "", number: 0 });
-  const page = pageView.id === tileset?.id ? Math.min(pageView.number, pageCount - 1) : 0;
+  const brushPage = useMemo(() => tileStampPage(tiles, stamp, pageSize), [tiles, stamp, pageSize]);
+  // A manual page belongs to this brush. Resampling or remounting reveals the current selection.
+  const [manualPage, setManualPage] = useState<number>();
+  const grid = useRef<HTMLDivElement>(null);
+  const page = manualPage === undefined ? brushPage : Math.min(manualPage, pageCount - 1);
+  function revealSelection() {
+    grid.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  useLayoutEffect(() => setManualPage(undefined), [stamp, tileset?.id]);
+  useLayoutEffect(() => {
+    if (stamp && manualPage === undefined) revealSelection();
+  }, [stamp, manualPage]);
   const visibleTiles = tiles.slice(page * pageSize, (page + 1) * pageSize);
   const selected = new Set<number>();
   if (stamp) for (const raw of stamp.cells) if (raw) selected.add(unpackTileCell(raw).index);
@@ -184,9 +194,18 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
   const pointer = useRef<Drag | null>(null);
   const [drag, setDrag] = useState<Drag | null>(null);
   const [error, setError] = useState("");
-  const activeMap = active?.kind === "tilemap" && active.tilesetId === tileset?.id
-    && !isLayerEffectivelyLocked(doc.layers, doc.activeLayer);
-  const terrain = tileset && tileset.autoTileMode !== "none" && tiles.some(({ terrainMask }) => terrainMask !== undefined);
+  const maps = doc.layers.flatMap((layer, i) => {
+    if (layer.kind !== "tilemap" || layer.tilesetId !== tileset?.id) return [];
+    const reason = isLayerEffectivelyLocked(doc.layers, i) ? uiLabel("锁定", "Locked")
+      : !isLayerEffectivelyVisible(doc.layers, i) ? uiLabel("隐藏", "Hidden") : "";
+    const duplicate = doc.layers.some(other => other.id !== layer.id && other.tilesetId === layer.tilesetId && other.name === layer.name);
+    const name = duplicate ? layer.name + " #" + (i + 1) : layer.name;
+    return [{ value: layer.id, disabled: !!reason, label: reason ? name + " · " + reason : name }];
+  });
+  const target = maps.find(item => item.value === active?.id);
+  const activeMap = target && !target.disabled;
+  const terrain = tileset && supportsTerrain(tileset);
+  const offPage = selected.size !== visibleTiles.filter(tile => selected.has(tile.index)).length;
 
   function commit(label: string, change: () => PixelDocument, select?: (next: PixelDocument) => void) {
     try {
@@ -239,13 +258,17 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
     const set = next.tilesets?.find(({ id }) => id === tileset?.id);
     const entry = set?.tiles.at(-1);
     if (!set || !entry) return;
-    const before = set.tiles.filter((tile) => tile.index < entry.index).length;
-    setPageView({ id: set.id, number: Math.floor(before / pageSize) });
     onViewChange({ ...view, tilesetId: set.id, stamp: { width: 1, height: 1, cells: Uint32Array.of(entry.index) } });
   }
 
   return <section className="inspector-card">
-    <header><h2><Grid2X2 aria-hidden="true" />{uiLabel("瓦片集", "Tilesets")}</h2></header>
+    <header><h2><Grid2X2 aria-hidden="true" />{uiLabel("瓦片集", "Tilesets")}</h2>
+      <span className="spacer" />
+      {stamp && <button type="button" className="pp-panel-btn mono" onClick={() => manualPage === undefined ? revealSelection() : setManualPage(undefined)}
+        data-tip={uiLabel("定位当前瓦片", "Locate current tile")} aria-label={uiLabel("定位当前瓦片", "Locate current tile")}>
+        <Crosshair size={13} aria-hidden="true" />{single ? "#" + single.index : uiLabel(selected.size + " 块", selected.size + " tiles")}
+      </button>}
+    </header>
     <div style={rows}>
       <div style={row}>
         <div style={{ flex: 1, minWidth: 0, display: "grid" }}>
@@ -263,16 +286,36 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
                   }))
                 : [{ value: "", label: uiLabel("无瓦片集", "No tileset"), icon: <Grid2X2 size={13} /> }]
             }
-            onChange={(val) => onViewChange({ tilesetId: val, stamp: null, mode: "stamp" })}
+            onChange={(val) => {
+              const set = doc.tilesets?.find(item => item.id === val);
+              if (set && val !== view.tilesetId) onViewChange(selectTileset(view, set));
+            }}
           />
         </div>
         <button type="button" className="pp-panel-btn" onClick={() => commit(uiLabel("新建瓦片集", "New tileset"),
           () => addTilesetAsset(doc, createTilesetAsset(uiLabel("瓦片集 ", "Tileset ") + ((doc.tilesets?.length ?? 0) + 1),
             doc.tileConfig.gridW, doc.tileConfig.gridH), new Map()),
-          (next) => onViewChange({ tilesetId: next.tilesets?.at(-1)?.id ?? null, stamp: null, mode: "stamp" }))}>{uiLabel("新建瓦片集", "New tileset")}</button>
+          (next) => {
+            const set = next.tilesets?.at(-1);
+            if (set) onViewChange(selectTileset(view, set));
+          })}>{uiLabel("新建瓦片集", "New tileset")}</button>
       </div>
       {tileset && <>
-        {tiles.length > 0 && <div role="group" aria-label={uiLabel("瓦片缩略图。拖动可框选", "Tile thumbnails. Drag to select a multi-tile stamp")}
+        <div style={{ ...row, flexWrap: "nowrap" }}>
+          {maps.length > 0 && <div style={{ flex: 1, minWidth: 0, display: "grid" }}>
+            {!target && maps.length === 1 && !maps[0].disabled
+              ? <button type="button" className="pp-panel-btn" onClick={() => onSelectLayer(maps[0].value)}>
+                <Layers size={13} aria-hidden="true" />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{uiLabel("切到 ", "Use ") + maps[0].label}</span>
+              </button>
+              : <VisualSelect size="sm" ariaLabel={uiLabel("地图图层", "Map layer")}
+                value={target?.value ?? ""} options={maps} disabled={!!target && maps.length === 1}
+                placeholder={uiLabel("选择地图图层", "Select map layer")} onChange={onSelectLayer} />}
+          </div>}
+          <button type="button" className="pp-panel-btn" onClick={() => commit(uiLabel("新建瓦片地图图层", "New tilemap layer"),
+            () => addTilemapLayer(doc, tileset.id))}>{uiLabel("新建地图图层", "New map layer")}</button>
+        </div>
+        {tiles.length > 0 && <div ref={grid} role="group" aria-label={uiLabel("瓦片缩略图。拖动可框选", "Tile thumbnails. Drag to select a multi-tile stamp")}
           onPointerDown={start} onPointerMove={move} onPointerUp={(event) => end(event, true)}
           onPointerCancel={(event) => end(event, false)} onLostPointerCapture={(event) => end(event, false)}
           style={{ display: "grid", gridTemplateColumns: "repeat(" + columns + ", minmax(0, 1fr))", gap: 3, touchAction: "none" }}>
@@ -286,22 +329,19 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
           </button>)}
         </div>}
         {pageCount > 1 && <div style={row}>
-          <button type="button" className="pp-panel-btn" disabled={page === 0} onClick={() => setPageView({ id: tileset.id, number: page - 1 })}>{uiLabel("上一页", "Prev")}</button>
+          <button type="button" className="pp-panel-btn" disabled={page === 0} onClick={() => setManualPage(page - 1)}>{uiLabel("上一页", "Prev")}</button>
           <output className="mono">{page + 1} / {pageCount}</output>
-          <button type="button" className="pp-panel-btn" disabled={page === pageCount - 1} onClick={() => setPageView({ id: tileset.id, number: page + 1 })}>{uiLabel("下一页", "Next")}</button>
+          <button type="button" className="pp-panel-btn" disabled={page === pageCount - 1} onClick={() => setManualPage(page + 1)}>{uiLabel("下一页", "Next")}</button>
         </div>}
         <div style={row}>
           <button type="button" className="pp-panel-btn" onClick={() => commit(uiLabel("新增瓦片", "Add tile"), () => addTile(doc, tileset.id), selectAddedTile)}>{uiLabel("新增瓦片", "Add tile")}</button>
-          <button type="button" className="pp-panel-btn" disabled={!single} onClick={() => {
+          <button type="button" className="pp-panel-btn" disabled={!single || offPage} onClick={() => {
             if (single) commit(uiLabel("复制瓦片", "Duplicate tile"), () => duplicateTile(doc, tileset.id, single.index), selectAddedTile);
           }}>{uiLabel("复制", "Duplicate")}</button>
-          <button type="button" className="pp-panel-btn" disabled={selected.size === 0} data-tip={uiLabel("同时清除引用这些瓦片的地图格", "Also clears map cells referencing these tiles")}
-            onClick={() => commit(uiLabel("删除瓦片", "Delete tiles"), () => deleteTiles(doc, tileset.id, selected),
-              () => onViewChange({ ...view, stamp: null }))}>{uiLabel("删除", "Delete")}</button>
+          <button type="button" className="pp-panel-btn" disabled={selected.size === 0 || offPage} data-tip={uiLabel("同时清除引用这些瓦片的地图格", "Also clears map cells referencing these tiles")}
+            onClick={() => commit(uiLabel("删除瓦片", "Delete tiles"), () => deleteTiles(doc, tileset.id, selected))}>{uiLabel("删除", "Delete")}</button>
         </div>
         <div style={row}>
-          <button type="button" className="pp-panel-btn" onClick={() => commit(uiLabel("新建瓦片地图图层", "New tilemap layer"), () => addTilemapLayer(doc, tileset.id),
-            () => onViewChange({ ...view, tilesetId: tileset.id }))}>{uiLabel("新建地图图层", "New map layer")}</button>
           <SegmentedControl
             size="xs"
             ariaLabel={uiLabel("瓦片编辑模式", "Tilemap edit mode")}
@@ -327,7 +367,7 @@ export function TilemapPalette({ doc, view, onViewChange, onDocumentChange }: Ti
             <FlipVertical size={14} aria-hidden="true" />
           </button>
         </div>}
-        {single && <TileProperties key={tileset.id + "-" + single.index} tileset={tileset} tile={single}
+        {single && !offPage && <TileProperties key={tileset.id + "-" + single.index} tileset={tileset} tile={single}
           change={(edit) => commit(uiLabel("编辑瓦片属性", "Edit tile metadata"), () => updateTileMetadata(doc, tileset.id, single.index, edit))} />}
       </>}
       {error && <div role="alert">{error}</div>}

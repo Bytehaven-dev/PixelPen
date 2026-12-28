@@ -1,12 +1,14 @@
+import { t } from "../i18n";
 import type { GroupMode, LayerId, PixelDocument } from "../types";
 import { idAllocator } from "./edit";
-import { assignSlotVisibility, groupLayersByParent, topVisibleLayer } from "./tree";
+import { assignSlotVisibility, clippingBase, groupLayersByParent, topVisibleLayer } from "./tree";
 
 export function setGroupMode(doc: PixelDocument, groupId: LayerId, mode: GroupMode): PixelDocument {
   const group = doc.layers.find((layer) => layer.id === groupId);
-  if (group?.kind !== "group") throw new RangeError("目标图层组不存在。");
+  if (group?.kind !== "group") throw new RangeError(t("layer.missingGroup"));
   let layers = doc.layers;
   if (mode === "slot") {
+    if (group.parentId !== null) throw new RangeError(t("layer.slotRoot"));
     const items = doc.layers.filter((layer) => layer.parentId === groupId);
     const selected = topVisibleLayer(items)?.id ?? null;
     layers = assignSlotVisibility(layers, new Map([[groupId, selected]]));
@@ -24,9 +26,9 @@ export function setGroupMode(doc: PixelDocument, groupId: LayerId, mode: GroupMo
 
 export function selectSlotItem(doc: PixelDocument, groupId: LayerId, itemId: LayerId | null): PixelDocument {
   const group = doc.layers.find((layer) => layer.id === groupId);
-  if (group?.kind !== "group" || group.groupMode !== "slot") throw new RangeError("目标装备槽不存在。");
+  if (group?.kind !== "group" || group.groupMode !== "slot") throw new RangeError(t("layer.missingSlot"));
   if (itemId !== null && !doc.layers.some((layer) => layer.id === itemId && layer.parentId === groupId)) {
-    throw new RangeError("目标部件必须是装备槽的直接子层。");
+    throw new RangeError(t("layer.slotChild"));
   }
   return selectItems(doc, new Map([[groupId, itemId]]));
 }
@@ -42,7 +44,7 @@ function validVariant(doc: PixelDocument, variantId: string | null): string | nu
 
 export function captureOutfitPreset(doc: PixelDocument, name: string, variantId: string | null): PixelDocument {
   const title = name.trim();
-  if (!title) throw new RangeError("套装名称不能为空。");
+  if (!title) throw new RangeError(t("layer.outfitName"));
   const presets = doc.outfitPresets ?? [];
   const id = idAllocator("outfit", presets.map((preset) => preset.id))();
   const children = groupLayersByParent(doc.layers);
@@ -54,7 +56,7 @@ export function captureOutfitPreset(doc: PixelDocument, name: string, variantId:
 /** Return the variant separately so the caller can update its tab's preview state. */
 export function applyOutfitPreset(doc: PixelDocument, presetId: string): { doc: PixelDocument; variantId: string | null } {
   const preset = doc.outfitPresets?.find((item) => item.id === presetId);
-  if (!preset) throw new RangeError("目标套装预设不存在。");
+  if (!preset) throw new RangeError(t("layer.missingOutfit"));
   const children = groupLayersByParent(doc.layers);
   const selections = new Map<LayerId, LayerId | null>();
   for (const slot of doc.layers) {
@@ -66,7 +68,7 @@ export function applyOutfitPreset(doc: PixelDocument, presetId: string): { doc: 
 }
 
 export function randomizeOutfit(doc: PixelDocument, seed?: number): PixelDocument {
-  if (seed !== undefined && !Number.isSafeInteger(seed)) throw new RangeError("随机种子必须为整数。");
+  if (seed !== undefined && !Number.isSafeInteger(seed)) throw new RangeError(t("layer.seed"));
   let state = (seed ?? Math.floor(Math.random() * 0x100000000)) >>> 0;
   const children = groupLayersByParent(doc.layers);
   const selections = new Map<LayerId, LayerId | null>();
@@ -84,17 +86,20 @@ export function removeOutfitPreset(doc: PixelDocument, presetId: string): PixelD
   return { ...doc, outfitPresets: doc.outfitPresets.filter(({ id }) => id !== presetId) };
 }
 
+export function canToggleClippingMask(doc: PixelDocument, layerId: LayerId): boolean {
+  const index = doc.layers.findIndex(candidate => candidate.id === layerId);
+  const layer = doc.layers[index];
+  // Allow repairing old or orphaned masks even on a layer that cannot create a new one.
+  return !!layer?.clippingMask || (layer?.kind === "raster"
+    && !doc.layers.some(parent => parent.id === layer.parentId && parent.groupMode === "slot")
+    && !!clippingBase(doc.layers, index));
+}
+
 export function toggleClippingMask(doc: PixelDocument, layerId: LayerId): PixelDocument {
   const layer = doc.layers.find((candidate) => candidate.id === layerId);
-  if (!layer) throw new RangeError("图层不存在。");
-  if (!layer.clippingMask) {
-    const parent = doc.layers.find(({ id }) => id === layer.parentId);
-    const siblings = doc.layers.filter(({ parentId }) => parentId === layer.parentId);
-    let below = siblings.indexOf(layer) - 1;
-    while (siblings[below]?.clippingMask) below--;
-    if (layer.kind === "reference" || parent?.groupMode === "slot" || !siblings[below] || siblings[below].kind === "reference") {
-      throw new RangeError("剪贴蒙版需要同级的非参考图基底图层，装备槽的直接子层不能互相剪贴。");
-    }
+  if (!layer) throw new RangeError(t("layer.missing"));
+  if (!canToggleClippingMask(doc, layerId)) {
+    throw new RangeError(t("layer.clipBase"));
   }
   return { ...doc, layers: doc.layers.map((candidate) => candidate === layer
     ? { ...candidate, clippingMask: !layer.clippingMask } : candidate) };

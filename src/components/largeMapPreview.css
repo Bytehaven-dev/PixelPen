@@ -1,0 +1,35 @@
+.dialog.large-map-preview[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(960px, calc(100vw - 32px));
+  height: min(720px, calc(100vh - 32px));
+  overflow: hidden;
+}
+.large-map-preview .map-preview-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.large-map-preview .map-preview-tools strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-right: auto;
+}
+.large-map-preview .map-preview-tools svg { width: 16px; height: 16px; }
+.large-map-preview .map-preview-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  cursor: grab;
+  touch-action: none;
+}
+.large-map-preview .map-preview-stage:active { cursor: grabbing; }
+.large-map-preview .map-preview-stage canvas { position: absolute; image-rendering: pixelated; }
+.large-map-preview .dialog-footer small { margin-right: auto; color: var(--muted); }

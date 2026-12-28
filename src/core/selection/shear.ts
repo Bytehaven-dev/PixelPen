@@ -1,4 +1,5 @@
-import type { Pixels, Rect } from "../types";
+import type { Pixels, Rect, SelectionMask } from "../types";
+import { isSelected } from "./mask";
 
 export type ShearAnchor = "bottom" | "center" | "top";
 
@@ -27,8 +28,10 @@ export function shearPixels(
   width: number,
   height: number,
   options: ShearOptions,
-  region?: Rect,
+  clip?: Rect | SelectionMask,
 ): ShearResult {
+  const selection = clip && "mask" in clip ? clip : null;
+  const region = clip && "bounds" in clip ? clip.bounds : clip;
   const sx = Math.round(options.skewX);
   const sy = Math.round(options.skewY);
   const anchor = options.anchor ?? "bottom";
@@ -48,7 +51,7 @@ export function shearPixels(
   let maxY = ry0 - 1;
   for (let y = ry0; y < ry1; y++) {
     for (let x = rx0; x < rx1; x++) {
-      if (source[(y * width + x) * 4 + 3] > 0) {
+      if (source[(y * width + x) * 4 + 3] > 0 && isSelected(selection, x, y)) {
         if (x < minX) minX = x;
         if (y < minY) minY = y;
         if (x > maxX) maxX = x;
@@ -69,6 +72,7 @@ export function shearPixels(
   // Clear source pixels inside the active region first so sheared pixels move cleanly
   for (let y = ry0; y < ry1; y++) {
     for (let x = rx0; x < rx1; x++) {
+      if (!isSelected(selection, x, y)) continue;
       const o = (y * width + x) * 4;
       out[o] = 0;
       out[o + 1] = 0;
@@ -88,10 +92,11 @@ export function shearPixels(
 
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
+      if (!isSelected(selection, x, y)) continue;
       // Undo Y shear then X shear cleanly around anchor
       const srcY = Math.round(y + (x - anchorX) * shearSlopeY);
       const srcX = Math.round(x - (anchorY - srcY) * shearSlopeX);
-      if (srcX >= rx0 && srcX < rx1 && srcY >= ry0 && srcY < ry1) {
+      if (srcX >= rx0 && srcX < rx1 && srcY >= ry0 && srcY < ry1 && isSelected(selection, srcX, srcY)) {
         const s = (srcY * width + srcX) * 4;
         if (source[s + 3] > 0) {
           const d = (y * width + x) * 4;

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { actionGroups, createMacroDraft, installPack, macroFromDraft, parseActionPack, parseMacroFile,
+import { actionGroups, createMacroDraft, createMacroPreview, installPack, macroFromDraft, parseActionPack, parseMacroFile,
   previewAction, readMacroLibrary, saveAction, writesFiles } from "./macros.ts";
 
 const pack = parseActionPack(readFileSync(new URL("../../examples/sprite-tools.pxpack.json", import.meta.url), "utf8"));
@@ -49,6 +49,67 @@ test("preview drops every export without mutating the runnable action", () => {
   assert.equal(writesFiles(work), true);
   assert.equal(writesFiles(preview), false);
   assert.deepEqual(previewAction({ name: "Sync", steps: [sync] }).steps, []);
+});
+
+test("automatic previews coalesce edits, serialize native work and publish only the latest project", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls = [], results = [];
+  const preview = createMacroPreview((doc, effects, path) => {
+    const work = Promise.withResolvers();
+    calls.push({ doc, effects, path, ...work });
+    return work.promise;
+  });
+  const first = { id: 1 }, second = { id: 2 };
+  const request = (doc, steps) => preview.request(doc, { name: "test", steps }, (value) => results.push(value));
+  request(first, [trim]);
+  request(first, [sync, trim, sync]);
+  t.mock.timers.tick(150);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].effects.steps, [trim]);
+  assert.equal(calls[0].path, undefined);
+  request(first, [{ ...trim, margin: 3 }]);
+  t.mock.timers.tick(150);
+  request(second, [sync, { ...trim, margin: 4 }, sync, trim]);
+  t.mock.timers.tick(150);
+  assert.equal(calls.length, 1);
+  calls[0].resolve(first);
+  await Promise.resolve();
+  assert.deepEqual(results, []);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].doc, second);
+  assert.deepEqual(calls[1].effects.steps, [{ ...trim, margin: 4 }, trim]);
+  calls[1].resolve(second);
+  await Promise.resolve();
+  assert.deepEqual(results, [{ after: second }]);
+});
+
+test("disabled, export-only and closed previews neither run nor publish stale errors", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls = [], results = [];
+  const preview = createMacroPreview(() => {
+    const work = Promise.withResolvers();
+    calls.push(work);
+    return work.promise;
+  });
+  const request = (doc, steps) => {
+    preview.request(doc, { name: "", steps }, (value) => results.push(value));
+    t.mock.timers.tick(150);
+  };
+  request(null, [trim]);
+  request({}, []);
+  request({}, [sync, sync]);
+  assert.equal(calls.length, 0);
+  request({}, [trim]);
+  request({}, [trim, trim]);
+  preview.cancel();
+  calls[0].reject(new Error("closed"));
+  await Promise.resolve();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(results, []);
+  request({}, [trim]);
+  calls[1].reject(new Error("bad step"));
+  await Promise.resolve();
+  assert.deepEqual(results, [{ error: "bad step" }]);
 });
 
 test("disabling packs removes their commands, replacement keeps them disabled and leaves local copies alone", () => {

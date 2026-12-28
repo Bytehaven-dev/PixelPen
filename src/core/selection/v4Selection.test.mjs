@@ -4,9 +4,11 @@ import { decodeProjectPacket, encodeProjectPacket } from "../bridge.ts";
 import { captureCustomBrush, stampCustomBrush } from "../drawing/customBrush.ts";
 import { blue, green, image, maskGrid, point, rect, red, rgba, transparent } from "../drawing/testSetup.mjs";
 import { removeIsolatedPixels } from "../fx/cleanup.ts";
+import { applyRasterFilter, filterAccess, filterDefaults, keepRasterAlpha } from "../fx/rasterJob.ts";
 import { HistoryStack } from "../history.ts";
 import { defaultMetadata, defaultTileConfig } from "../types.ts";
 import { batchTransformCels } from "./batchTransform.ts";
+import { rasterScope, rasterTargets } from "./rasterTargets.ts";
 import { createSelectionMask, emptySelection, rectangleSelection } from "./mask.ts";
 import { borderSelection, contractSelection, expandSelection, strokeSelection } from "./modify.ts";
 import { commitFloating, createFloatingSelection, extractFloating, skewFloating } from "./transform.ts";
@@ -137,6 +139,64 @@ test("batch transforms three linked frames once, preserves CelIds and can use on
   assert.deepEqual(batchTransformCels(doc, selection, { kind: "translate", dx: 0, dy: 0 }), {
     doc, changedCelIds: [],
   });
+});
+
+test("filters and batch share linked targets, including hidden alpha locks and locked ancestors outside the range", () => {
+  const doc = document(3, 1, [
+    { ink: "a" }, { ink: "a", other: "b" }, { ink: "b", hidden: "a" },
+  ], [layer("ink"), layer("other", { parentId: "group" }), layer("group", { kind: "group", locked: true }),
+    layer("hidden", { visible: false, alphaLock: true })], [["a", image([".r."])], ["b", image(["..g"])]]);
+  const range = { kind: "selection", frameIds: ["f0"], layerIds: ["ink"] };
+  const batch = rasterTargets(doc, range);
+  assert.equal(batch.skippedAlpha, 1);
+  assert.equal(batch.references, 3);
+  assert.equal(batch.linkedOutside, 0);
+  assert.deepEqual(batch.ids, []);
+  assert.deepEqual(rasterTargets(doc, rasterScope("cel")), batch);
+  assert.deepEqual(rasterTargets(doc, rasterScope("layer")).ids, []);
+  assert.deepEqual(rasterTargets(doc, { kind: "visibleLayers" }).ids, []);
+  assert.deepEqual(rasterTargets(doc, rasterScope("doc"), "color").ids, ["a"]);
+  assert.equal(batchTransformCels(doc, range, { kind: "fx", apply: removeIsolatedPixels }).doc, doc);
+  assert.equal(batchTransformCels(doc, { kind: "activeLayer" }, { kind: "translate", dx: 1, dy: 0 }).doc, doc);
+
+  doc.layers[3].alphaLock = false;
+  const one = rasterTargets(doc, range);
+  assert.deepEqual(one.ids, ["a"]);
+  assert.equal(one.linkedOutside, 2);
+  const all = rasterTargets(doc, { kind: "activeLayer" });
+  assert.deepEqual(all.ids, ["a"]);
+  assert.equal(all.skipped, 1);
+  assert.equal(all.linkedOutside, 1);
+  const cleaned = batchTransformCels(doc, { kind: "activeLayer" }, { kind: "fx", apply: removeIsolatedPixels });
+  assert.deepEqual(cleaned.changedCelIds, ["a"]);
+  assert.equal(cleaned.doc.frames, doc.frames);
+  assert.deepEqual(cleaned.doc.celStore.get("a"), blank(3, 1));
+  assert.equal(cleaned.doc.celStore.get("b"), doc.celStore.get("b"));
+});
+
+test("color filters preserve locked alpha, outer outlines and cleanup skip protected cels, linked materials stay untouched", () => {
+  const source = image([".a."], { a: [255, 0, 0, 89] });
+  const doc = document(3, 1, [{ ink: "a" }, { ink: "b" }], [layer("ink", { alphaLock: true })],
+    [["a", source], ["b", image([".b."])]]);
+  doc.normalMap.cels.f1 = "b";
+  const values = filterDefaults("outline", "#00ff00", "#00ff00");
+  const scope = rasterScope("layer");
+  const job = { kind: "outline", width: 3, height: 1, values, mask: null, palette: [] };
+  assert.deepEqual(rasterTargets(doc, scope, filterAccess("outline", values.mode)).ids, []);
+  assert.deepEqual(rasterTargets(doc, scope, filterAccess("stray")).ids, []);
+  assert.deepEqual(rasterTargets(doc, scope, filterAccess("gray")).ids, ["a"]);
+  assert.deepEqual(rasterTargets(doc, scope, filterAccess("outline", "inner")).ids, ["a"]);
+  assert.deepEqual(applyRasterFilter({ ...job, values: { ...values, mode: "inner" } }, source),
+    image([".a."], { a: [0, 255, 0, 89] }));
+  const replacement = { ...filterDefaults("replace", "#FF0000", "#0000FF"), a: 255 };
+  const result = applyRasterFilter({ ...job, kind: "replace", values: replacement }, source);
+  assert.deepEqual(keepRasterAlpha(source, result), image([".a."], { a: [0, 0, 255, 89] }));
+  assert.deepEqual(result, image(["bbb"]));
+  doc.layers[0].alphaLock = false;
+  assert.deepEqual(rasterTargets(doc, scope).ids, ["a"]);
+  assert.deepEqual(applyRasterFilter(job, source), image(["gag"], { a: [255, 0, 0, 89] }));
+  doc.customBrushes = [{ celId: "a" }];
+  assert.deepEqual(rasterTargets(doc, scope, "color").ids, []);
 });
 
 test("batch selection chooses raster addresses and visible editable layers, with in-place rotation or wrapping", () => {

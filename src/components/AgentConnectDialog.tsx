@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, Copy, Cpu, Download, Play, RefreshCw, Square, Wifi, WifiOff } from "lucide-react";
+import { Check, ChevronRight, Copy, Cpu, Download, Play, RefreshCw, Wifi, WifiOff } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import * as bridge from "../core/bridge";
@@ -10,7 +10,8 @@ import { tabTitle } from "../native";
 import { Dialog, label } from "../ui";
 import type { DocTab } from "../core/workspace";
 import type { AgentDrawing, DrawingSpeed } from "../core/agentDrawing";
-import { agentHandoff, DrawingBadge } from "./AgentDrawing";
+import { agentHandoff, DrawingActions, DrawingBadge } from "./AgentDrawing";
+import type { DrawingAction } from "./AgentDrawing";
 import { SegmentedControl, ToggleSwitch, VisualSelect } from "./ui/Controls";
 
 type ClientTab = "antigravity" | "claude" | "cursor" | "codex" | "cli";
@@ -20,7 +21,7 @@ export type AgentConnectDialogProps = {
   onDemo: () => void;
   drawings: ReadonlyMap<string, AgentDrawing>;
   onReveal: (id: string) => void;
-  onStop: (id: string) => void;
+  drawingActions: (id: string, job: AgentDrawing) => DrawingAction[];
   active?: DocTab;
   tabs: readonly DocTab[];
   assigned: string | null;
@@ -39,18 +40,20 @@ function dirname(fullPath: string): string {
 }
 
 export function AgentConnectDialog({
-  onClose, onDemo, active, tabs, drawings, onReveal, onStop, assigned, onAssign, speed, onChangeSpeed, readOnly, onReadOnlyChange,
+  onClose, onDemo, active, tabs, drawings, onReveal, drawingActions, assigned, onAssign, speed, onChangeSpeed, readOnly, onReadOnlyChange,
 }: AgentConnectDialogProps) {
   const [info, setInfo] = useState<AgentConnectInfo | null>(null);
   const [tab, setTab] = useState<ClientTab>("codex");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [skillFormat, setSkillFormat] = useState("zip");
   const [checking, setChecking] = useState(false);
   const [checkedAt, setCheckedAt] = useState<number | null>(null);
   const checkingRef = useRef(false);
   const runtime = isTauri();
 
-  const refreshInfo = useCallback(async (silent = false) => {
+  const refreshInfo = useCallback(async () => {
     if (checkingRef.current) return;
     checkingRef.current = true;
     setChecking(true);
@@ -73,9 +76,9 @@ export function AgentConnectDialog({
       const next = await bridge.agentConnectInfo();
       setInfo(next);
       setCheckedAt(Date.now());
-      if (!silent) setStatusMsg(null);
+      setConnectionError(null);
     } catch (err) {
-      if (!silent) setStatusMsg(String(err));
+      setConnectionError((err instanceof Error ? err.message : String(err)) || label("检查连接失败。", "Connection check failed."));
     } finally {
       checkingRef.current = false;
       setChecking(false);
@@ -85,11 +88,12 @@ export function AgentConnectDialog({
   useEffect(() => {
     void refreshInfo();
     if (!runtime) return;
-    const timer = window.setInterval(() => void refreshInfo(true), 5000);
+    const timer = window.setInterval(() => void refreshInfo(), 5000);
     return () => window.clearInterval(timer);
   }, [refreshInfo, runtime]);
 
   const exePath = info?.executablePath ?? "PixelPen.exe";
+  const live = info?.liveBridgeActive && !connectionError;
   const exeJson = exePath.replace(/\\/g, "/");
   const exeDir = dirname(exePath);
   const isWin = (info?.platform ?? "windows").toLowerCase().includes("win");
@@ -129,6 +133,7 @@ export function AgentConnectDialog({
   async function copyText(key: string, text: string) {
     try {
       await navigator.clipboard.writeText(text);
+      setStatusMsg(null);
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1800);
     } catch {
@@ -179,17 +184,17 @@ export function AgentConnectDialog({
         <div className="pp-agent-body">
           <div className="pp-agent-status-card">
             <div className="pp-agent-section-head">
-              <div className={"pp-agent-badge" + (info?.liveBridgeActive ? " is-live" : "")} role="status">
-                {info?.liveBridgeActive ? <Wifi size={15} aria-hidden /> : <WifiOff size={15} aria-hidden />}
-                {info?.liveBridgeActive
-                  ? label("本地实时连接已就绪", "Live bridge ready")
-                  : !info && !statusMsg ? label("正在检查连接…", "Checking connection…")
+              <div className={"pp-agent-badge" + (live ? " is-live" : connectionError ? " is-unknown" : "")} role="status">
+                {live ? <Wifi size={15} aria-hidden /> : <WifiOff size={15} aria-hidden />}
+                {live ? label("本地实时连接已就绪", "Live bridge ready")
+                  : connectionError ? label("连接状态未知", "Connection status unknown")
+                  : !info ? label("正在检查连接…", "Checking connection…")
                   : runtime ? label("无法连接本地服务", "Desktop bridge unavailable")
                   : label("浏览器模式 · 实时作画请使用桌面版", "Browser mode · Live drawing requires the desktop app")}
               </div>
               <div className="pp-agent-status-actions">
-                {info?.liveBridgeActive && <button type="button" className="secondary" onClick={onDemo} disabled={readOnly}
-                  data-tip={label("在 32×32 新草稿中试画《星糖药水》（CC BY 4.0），不会修改当前工程", "Try Starlight Potion (CC BY 4.0) in a new 32×32 draft. Existing projects stay unchanged.")}>
+                {live && <button type="button" className="secondary" onClick={onDemo} disabled={readOnly}
+                  data-tip={label("在 32×32 新草稿中试画《星糖药水》（CC BY 4.0）", "Try Starlight Potion (CC BY 4.0) in a new 32×32 draft.")}>
                   <Play aria-hidden />{label("在新标签试画", "Try in new tab")}
                 </button>}
                 <button type="button" className={"icon-button pp-agent-refresh" + (checking ? " is-spinning" : "")}
@@ -200,27 +205,23 @@ export function AgentConnectDialog({
                 </button>
               </div>
             </div>
-            {info?.liveBridgeActive && <>
+            {connectionError && <p className="pp-agent-status-error" role="alert">
+              {checkedAt && <>{label("上次检查成功", "Last successful check")} {new Date(checkedAt).toLocaleTimeString()} · </>}
+              {connectionError}
+            </p>}
+            {(info?.liveBridgeActive || drawings.size > 0) && <>
               {drawings.size > 0 && <div className="pp-agent-jobs">
                 {tabs.map(item => {
                   const job = drawings.get(item.id);
                   if (!job) return null;
-                  return <div className="pp-agent-job" key={item.id}>
+                  return <div className="pp-agent-job" key={item.id} role="group" aria-label={tabTitle(item)}>
                     <button type="button" className="pp-agent-job-open"
                       data-tip={label("查看作画标签", "View drawing tab")} onClick={() => onReveal(item.id)}>
                       <span>{tabTitle(item)}</span>
                       <DrawingBadge job={job} assigned={false} unseen={false} />
                       <ChevronRight size={14} aria-hidden />
                     </button>
-                    <button type="button" className="icon-button pp-agent-job-stop" onClick={() => onStop(item.id)}
-                      aria-label={job.kind === "stream"
-                        ? label("停止任务并保留已画草稿", "Stop and keep the current draft")
-                        : label("取消此 Agent 作画任务", "Cancel this Agent drawing job")}
-                      data-tip={job.kind === "stream"
-                        ? label("停止任务并保留已画草稿", "Stop and keep the current draft")
-                        : label("取消任务并保留原图", "Cancel and keep the original")}>
-                      <Square size={13} aria-hidden />
-                    </button>
+                    <DrawingActions actions={drawingActions(item.id, job)} />
                   </div>;
                 })}
               </div>}
@@ -248,8 +249,8 @@ export function AgentConnectDialog({
                     { value: "normal", label: "1×" }, { value: "fast", label: "2×" },
                   ]} />
               </div>
-              <p className="pp-agent-hint">{label("每段笔画实时保存到本地草稿，切换标签后继续。完成时自动保存无冲突、无其他待保存更改的工程。中断草稿可从工程还原点恢复。",
-                "Live strokes are saved locally across tabs. Clean projects save automatically on completion. Find interrupted drafts in Restore points.")}</p>
+              <p className="pp-agent-hint">{label("已有工程无冲突且无其他待保存改动时，正常完成后自动保存。中断草稿见「工程还原点 → 待恢复」。",
+                "Files auto-save on completion if free of conflicts and other edits. Recover drafts in Restore points → Pending recovery.")}</p>
               <ToggleSwitch checked={readOnly} onChange={onReadOnlyChange}
                 label={label("本次会话只读", "Read-only live session")}
                 hint={drawings.size
@@ -261,7 +262,7 @@ export function AgentConnectDialog({
           <div className="pp-agent-section">
             <div className="pp-agent-section-head">
               <span>{label("MCP 客户端配置", "MCP client configuration")}</span>
-              <button type="button" className="pp-panel-btn" onClick={() => void copyText("snippet", snippet)}>
+              <button type="button" className="pp-panel-btn" disabled={!info} onClick={() => void copyText("snippet", snippet)}>
                 {copiedKey === "snippet" ? <Check size={12} /> : <Copy size={12} />}
                 <span>{copiedKey === "snippet" ? label("已复制", "Copied") : label("复制配置", "Copy config")}</span>
               </button>
@@ -286,14 +287,14 @@ export function AgentConnectDialog({
           <details className="pp-agent-advanced">
             <summary>{label("终端与连接信息", "Terminal and connection details")}</summary>
             {info && <div className="pp-agent-runtime mono">
-              <span>{info.liveBridgeActive ? `127.0.0.1:${info.liveBridgePort}` : label("本地桥接未启动", "Live bridge inactive")}</span>
+              {!connectionError && <span>{live ? `127.0.0.1:${info.liveBridgePort}` : label("本地桥接未启动", "Live bridge inactive")}</span>}
               <span>v{info.version}</span>
-              {checkedAt && <span>{label("检查于", "Checked")} {new Date(checkedAt).toLocaleTimeString()}</span>}
+              {checkedAt && !connectionError && <span>{label("检查于", "Checked")} {new Date(checkedAt).toLocaleTimeString()}</span>}
             </div>}
             {info && <p className="mono pp-agent-session-path">{info.sessionFilePath}</p>}
             <div className="pp-agent-section-head">
               <span>{label("将命令行工具添加到 PATH", "Add PixelPen CLI to PATH")}</span>
-              <button type="button" className="pp-panel-btn" onClick={() => void copyText("path", pathCommand)}>
+              <button type="button" className="pp-panel-btn" disabled={!info} onClick={() => void copyText("path", pathCommand)}>
                 {copiedKey === "path" ? <Check size={12} /> : <Copy size={12} />}
                 <span>{copiedKey === "path" ? label("已复制", "Copied") : label("复制命令", "Copy command")}</span>
               </button>
@@ -304,23 +305,23 @@ export function AgentConnectDialog({
 
         <div className="dialog-footer">
           {statusMsg && <p className="pp-agent-feedback" role="status">{statusMsg}</p>}
-          <button
-            type="button"
-            className="secondary"
-            data-tip={label("复制绘画指导及署名（CC BY-SA 4.0）", "Copy the art guide with attribution (CC BY-SA 4.0)")}
-            onClick={() => info && void copyText("skill", info.skillMarkdown)}
-          >
+          <div className="pp-skill-format">
+            <VisualSelect value={skillFormat} ariaLabel={label("绘画指导获取方式", "Art guide format")} onChange={setSkillFormat}
+              options={[
+                { value: "zip", label: label("完整技能包 · ZIP", "Full skill · ZIP"),
+                  description: label("含八篇专题、安装说明和许可", "Includes eight topics, installation notes and license") },
+                { value: "md", label: label("主指导 · SKILL.md", "Guide · SKILL.md") },
+                { value: "copy", label: label("复制到剪贴板", "Copy to clipboard"), description: "SKILL.md · CC BY-SA 4.0" },
+              ]} />
+          </div>
+          {skillFormat === "copy" ? <button type="button" className="secondary" disabled={!info}
+            onClick={() => info && void copyText("skill", info.skillMarkdown)}>
             {copiedKey === "skill" ? <Check size={14} /> : <Copy size={14} />}
-            <span>{copiedKey === "skill" ? label("已复制 SKILL.md", "Copied SKILL.md") : label("复制 Agent Skill", "Copy SKILL.md")}</span>
-          </button>
-          <button type="button" className="secondary" onClick={() => void exportSkill()}>
-            <Download size={14} />
-            <span>{label("导出 SKILL.md", "Export SKILL.md")}</span>
-          </button>
-          <button type="button" className="secondary" onClick={() => void exportSkill(true)}
-            data-tip={label("ZIP 包含主指导、八篇专题、安装说明及许可", "ZIP with the guide, eight topics, installation instructions and license")}>
-            <Download size={14} />{label("导出完整技能包", "Export skill ZIP")}
-          </button>
+            {copiedKey === "skill" ? label("已复制", "Copied") : label("复制绘画指导", "Copy art guide")}
+          </button> : <button type="button" className="secondary" disabled={!info}
+            onClick={() => void exportSkill(skillFormat === "zip")}>
+            <Download size={14} />{skillFormat === "zip" ? label("导出完整技能包", "Export skill ZIP") : label("导出 SKILL.md", "Export SKILL.md")}
+          </button>}
           <span className="spacer" />
           <button type="button" className="primary" onClick={onClose}>{label("完成", "Done")}</button>
         </div>

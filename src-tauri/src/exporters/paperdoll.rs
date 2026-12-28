@@ -21,19 +21,29 @@ pub struct PartExport<'a> {
     pub files: Vec<String>,
 }
 
-pub fn parts(manifest: &ProjectManifest) -> Vec<Part<'_>> {
+pub fn parts(manifest: &ProjectManifest) -> Result<Vec<Part<'_>>, String> {
+    if let Some(slot) = manifest.layers.iter().find(|layer| {
+        layer.kind == LayerKind::Group && layer.group_mode == Some(GroupMode::Slot)
+            && (layer.parent_id.is_some() || layer.clipping_mask == Some(true))
+    }) {
+        return Err(format!(
+            "装备槽「{0}」必须是顶层非剪贴组才能分件导出。 / Move equipment slot “{0}” to the top level and remove clipping before exporting parts.",
+            slot.name
+        ));
+    }
     let mut parts = Vec::new();
     let mut names = Vec::new();
     for (z_order, layer) in manifest
         .layers
         .iter()
         .enumerate()
-        .filter(|(_, layer)| layer.parent_id.is_none())
+        .filter(|(_, layer)| layer.parent_id.is_none() && layer.clipping_mask != Some(true))
     {
         if layer.kind == LayerKind::Group && layer.group_mode == Some(GroupMode::Slot) {
             for item in manifest.layers.iter().filter(|item| {
                 item.parent_id.as_deref() == Some(layer.id.as_str())
                     && item.kind != LayerKind::Reference
+                    && item.clipping_mask != Some(true)
             }) {
                 parts.push(Part {
                     layer: item,
@@ -59,7 +69,7 @@ pub fn parts(manifest: &ProjectManifest) -> Vec<Part<'_>> {
     {
         part.label = label;
     }
-    parts
+    Ok(parts)
 }
 
 pub fn serialize(

@@ -24,9 +24,6 @@ use quick_xml::{events::Event, Reader};
 use serde_json::{json, Value};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
-const V1: &[u8] = include_bytes!("../../tests/fixtures/fox-v1.pxloom");
-const V2: &[u8] = include_bytes!("../../tests/fixtures/fox-3.0-v2.pxloom");
-
 fn cli(args: &[&OsStr]) -> Output {
     let binary = std::env::var_os("PIXELPEN_QA_EXE")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_pixelpen").into());
@@ -126,14 +123,6 @@ fn only_pxp_ext_and_new_project_header_are_accepted() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains(".pxp"));
 
-    for (generation, bytes) in [(1, V1), (2, V2)] {
-        let renamed = temp.path().join(format!("old-{generation}.pxp"));
-        fs::write(&renamed, bytes).unwrap();
-        assert!(project_io::open_project(&renamed).unwrap_err().to_string().contains("工程格式"));
-        let result = report(cli(&[OsStr::new("inspect"), renamed.as_os_str()]), 1);
-        assert!(result["error"].as_str().unwrap().contains("工程格式"));
-    }
-
     let mut entries = zip_data(Cursor::new(fox));
     let mut header: Value = serde_json::from_slice(&entries.remove("project.json").unwrap()).unwrap();
     header["format"] = json!("pixel-loom");
@@ -148,6 +137,20 @@ fn only_pxp_ext_and_new_project_header_are_accepted() {
     write_zip(&future, &header, entries);
     let output = report(cli(&[OsStr::new("inspect"), future.as_os_str()]), 1);
     assert!(output["error"].as_str().unwrap().contains("工程版本"));
+}
+
+#[test]
+#[cfg_attr(not(local_legacy), ignore = "requires fox-v1.pxloom and fox-3.0-v2.pxloom")]
+fn rejects_renamed_legacy_projects() {
+    let temp = tempfile::tempdir().unwrap();
+    for (generation, name) in [(1, "fox-v1.pxloom"), (2, "fox-3.0-v2.pxloom")] {
+        let bytes = fs::read(Path::new("../tests/fixtures").join(name)).unwrap();
+        let renamed = temp.path().join(format!("old-{generation}.pxp"));
+        fs::write(&renamed, bytes).unwrap();
+        assert!(project_io::open_project(&renamed).unwrap_err().to_string().contains("工程格式"));
+        let result = report(cli(&[OsStr::new("inspect"), renamed.as_os_str()]), 1);
+        assert!(result["error"].as_str().unwrap().contains("工程格式"));
+    }
 }
 
 const COLORS: [[u8; 4]; 6] = [

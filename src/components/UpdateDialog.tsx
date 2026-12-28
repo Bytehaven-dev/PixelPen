@@ -1,5 +1,8 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Download, ExternalLink, RefreshCw, X } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Download, RefreshCw } from "lucide-react";
+import { Dialog } from "../ui";
+import { ReleaseButton } from "./ReleaseButton";
+import type { ReleaseOpener } from "./ReleaseButton";
 import changelogMarkdown from "../../CHANGELOG.md?raw";
 import type { InstallInfo } from "../core/bridge";
 import { t } from "../core/i18n";
@@ -37,7 +40,7 @@ export type UpdateDialogProps = {
   state: UpdateDialogState;
   onCheck: () => void;
   onInstall: () => void;
-  onOpenRelease: (url?: string) => void;
+  onOpenRelease: ReleaseOpener;
   onClose: () => void;
 };
 
@@ -110,16 +113,8 @@ export function UpdateDialog({
   onClose,
 }: UpdateDialogProps) {
   const english = locale === "en-US";
-  const id = useId();
-  const dialog = useRef<HTMLDialogElement>(null);
   const locked = state.kind === "downloading" || state.kind === "installing";
   const [selection, setSelection] = useState<{ scope: string; key: string } | null>(null);
-
-  useLayoutEffect(() => {
-    const element = dialog.current!;
-    element.showModal();
-    return () => element.close();
-  }, []);
 
   const fallbackVersion = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.0.0";
   const currentVersion = installInfo?.currentVersion ?? (state.kind === "available" ? state.currentVersion : fallbackVersion);
@@ -169,18 +164,9 @@ export function UpdateDialog({
     : defaultKey;
   const selectedItem = changelogItems.find((item) => item.key === activeKey) ?? null;
 
-  return <dialog ref={dialog} className="dialog pp-dialog pp-update-dialog" aria-labelledby={id + "-title"}
-    onCancel={(event) => {
-      event.preventDefault();
-      if (!locked) onClose();
-    }}>
-    <div className="pp-panel-head">
-      <h2 id={id + "-title"}><RefreshCw size={16} aria-hidden="true" />{t("update.title")}</h2>
-      <button type="button" className="pp-icon" aria-label={t("common.close")} title={t("common.close")}
-        disabled={locked} onClick={onClose}>
-        <X aria-hidden="true" />
-      </button>
-    </div>
+  return <Dialog title={t("update.title")} icon={RefreshCw} className="pp-dialog pp-update-dialog"
+    heading={!locked} close={() => { if (!locked) onClose(); }}>
+    {locked && <div className="dialog-head"><h2><RefreshCw size={16} aria-hidden />{t("update.title")}</h2></div>}
 
     <div className="pp-update-layout">
       <div className="pp-update-main">
@@ -265,9 +251,8 @@ export function UpdateDialog({
     </div>
 
     <div className="pp-dialog-actions">
-      <button type="button" className="pp-button" disabled={locked} onClick={() => onOpenRelease(releaseUrl)}>
-        <ExternalLink size={13} aria-hidden="true" /> {t("update.openRelease")}
-      </button>
+      <ReleaseButton key={releaseUrl} className="pp-button" disabled={locked} open={onOpenRelease}
+        url={releaseUrl} text={t("update.openRelease")} />
 
       {(state.kind === "upToDate" || state.kind === "error") && <button type="button" className="pp-button" onClick={onCheck}>
         <RefreshCw size={13} aria-hidden="true" /> {state.kind === "error" ? t("update.retry") : t("update.check")}
@@ -281,7 +266,7 @@ export function UpdateDialog({
         <Download size={13} aria-hidden="true" /> {t("update.installNow")}
       </button>}
     </div>
-  </dialog>;
+  </Dialog>;
 }
 
 export default UpdateDialog;

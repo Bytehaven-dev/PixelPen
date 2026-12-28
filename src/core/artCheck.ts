@@ -1,20 +1,20 @@
 import type { Pixels } from "./types";
+import { isolationAt } from "./fx/cleanup";
 import { parseColor, readColor } from "./palette/color";
 
-export const issues = ["isolated", "translucent", "outside"] as const;
+export const issues = ["suspect", "isolated", "translucent", "outside"] as const;
 export type Issue = typeof issues[number];
 export type Highlight = Issue | number | null;
 export type CheckView = "color" | "silhouette" | "gray";
-const flag = { isolated: 1, translucent: 2, outside: 4 };
+const flag = { isolated: 1, translucent: 2, outside: 4, suspect: 8 };
 
-// Inspect the composited RGBA image, using the same four neighbors as MCP inspect_deep.
+// As in MCP inspect_deep, the eight-neighbor count is a subset of the four-neighbor suspects.
 export function inspectPixels(pixels: Pixels, width: number, height: number, palette: readonly string[]) {
   if (pixels.length !== width * height * 4) throw new RangeError("Invalid RGBA dimensions");
   const allowed = new Set(palette.map(parseColor));
   const counts = new Map<number, number>();
   const flags = new Uint8Array(width * height);
-  const totals = { visible: 0, isolated: 0, translucent: 0, outside: 0 };
-  const stride = width * 4;
+  const totals = { visible: 0, suspect: 0, isolated: 0, translucent: 0, outside: 0 };
   for (let i = 0; i < flags.length; i++) {
     const a = i * 4 + 3;
     if (!pixels[a]) continue;
@@ -23,8 +23,9 @@ export function inspectPixels(pixels: Pixels, width: number, height: number, pal
     counts.set(color, (counts.get(color) ?? 0) + 1);
     if (pixels[a] < 255) { flags[i] |= flag.translucent; totals.translucent++; }
     if (allowed.size && !allowed.has(color)) { flags[i] |= flag.outside; totals.outside++; }
-    if (!((i % width && pixels[a - 4]) || (i % width < width - 1 && pixels[a + 4])
-        || pixels[a - stride] || pixels[a + stride])) {
+    const isolation = isolationAt(pixels, width, i);
+    if (isolation) { flags[i] |= flag.suspect; totals.suspect++; }
+    if (isolation === 8) {
       flags[i] |= flag.isolated;
       totals.isolated++;
     }

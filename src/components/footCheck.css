@@ -1,0 +1,51 @@
+.dialog.foot-check[open] {
+  display: flex; flex-direction: column; gap: 12px; width: min(820px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px); overflow: hidden; font-size: 12px;
+}
+.fc-content {
+  display: flex; flex-direction: column; gap: inherit; min-height: 0; overflow: auto;
+  overscroll-behavior: contain; padding: 3px 4px; margin: -3px -4px;
+}
+.fc-content > * { flex: none; }
+.foot-check .dialog-head, .foot-check .dialog-footer { margin: 0; flex: none; }
+.fc-settings { display: grid; grid-template-columns: 1fr 1fr .72fr .65fr; gap: 10px; }
+.foot-check .fc-settings label { display: grid; min-width: 0; gap: 5px; font-size: 12px; color: var(--muted); }
+.fc-settings :is(select, input) { min-width: 0; width: 100%; }
+.fc-left { --foot: #2898dd; }
+.fc-right { --foot: #c48035; }
+.fc-settings span::before, .fc-row b::before { content: ""; display: inline-block; width: 8px; height: 8px; background: var(--foot); border-radius: 50%; margin-right: 5px; }
+.fc-body { flex: none; display: grid; grid-template-columns: 35% minmax(0, 1fr); gap: 14px; height: clamp(185px, 35vh, 280px); }
+.fc-stage, .fc-report { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); overflow: hidden; }
+.fc-stage { position: relative; container-type: size; display: grid; place-items: center; }
+.fc-image { position: relative; }
+.fc-image canvas { display: block; width: 100% !important; height: 100% !important; image-rendering: pixelated; }
+.fc-mark { position: absolute; width: 13px; height: 13px; transform: translate(-50%,-50%); border-radius: 50%; border: 3px solid var(--foot); box-shadow: 0 0 0 1px white, 0 0 3px 1px #1118; }
+.fc-stage small { position: absolute; bottom: 6px; left: 6px; font-size: 11px; background: #111b; color: white; border-radius: 4px; padding: 3px 6px; }
+.fc-report { display: flex; flex-direction: column; }
+.fc-report p { margin: auto; padding: 16px; line-height: 1.7; text-align: center; color: var(--muted); }
+.fc-summary, .fc-heading { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.fc-summary { padding: 8px 10px; border-bottom: 1px solid var(--border-subtle); }
+.foot-check .fc-summary label, .fc-heading button { margin-left: auto; display: flex; align-items: center; gap: 5px; }
+.fc-heading span, .fc-vector { color: var(--muted); }
+.fc-results { overflow: auto; min-height: 0; font-variant-numeric: tabular-nums; }
+.fc-row { display: grid; grid-template-columns: 68px 65px auto 1fr 68px 15px; width: 100%; align-items: center; text-align: left; padding: 9px; gap: 5px; font-size: inherit; color: var(--text); }
+.fc-row strong { text-align: right; }
+.fc-meter { height: 4px; border-radius: 4px; overflow: hidden; background: var(--border-subtle); }
+.fc-meter i { display: block; height: 100%; background: var(--foot); }
+.fc-row[data-issue=true] strong { color: var(--danger, #db694c); }
+.fc-row[data-issue=true] i { background: var(--danger, #db694c); }
+.fc-scroll { flex: none; overflow-x: auto; padding-bottom: 5px; }
+.fc-grid { user-select: none; display: grid; gap: 3px; align-items: center; min-width: min-content; }
+.fc-track { display: contents; }
+.fc-track b { position: sticky; left: 0; z-index: 1; padding: 5px 10px 5px 0; font-weight: 500; background: var(--dialog-bg); }
+.fc-grid button { font-size: 12px; color: var(--muted); border-radius: 4px; min-width: 0; padding: 4px 2px; }
+.fc-number[aria-current=true] { color: var(--accent); font-weight: 700; box-shadow: inset 0 -2px var(--accent); }
+.fc-track button { background: var(--border-subtle); }
+.fc-track button[aria-pressed=true] { background: color-mix(in srgb,var(--foot) 22%,transparent); color: var(--foot); box-shadow: inset 0 0 0 1px var(--foot); }
+.fc-track button[data-issue=true] { color: var(--danger, #db694c); font-weight: 800; box-shadow: inset 0 0 0 1px currentColor; }
+.fc-row:hover, .fc-grid button:not(:disabled):hover { background: var(--accent-ring); }
+@media (max-width: 680px) {
+  .fc-settings { grid-template-columns: 1fr 1fr; }
+  .fc-vector { display: none; }
+  .fc-row { grid-template-columns: 60px 58px 1fr 52px 14px; }
+}

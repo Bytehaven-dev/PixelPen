@@ -71,7 +71,7 @@ export function HistoryPanel({
     current.current?.focus({ preventScroll: true });
     return () => {
       if (element.contains(document.activeElement)) {
-        const restore = anchor ?? previous;
+        const restore = anchor?.getClientRects().length && !anchor.matches(":disabled") ? anchor : previous;
         if (restore instanceof HTMLElement) restore.focus({ preventScroll: true });
       }
     };
@@ -84,30 +84,48 @@ export function HistoryPanel({
   useLayoutEffect(() => {
     if (!anchor) return;
     const element = panel.current!;
-    function place() {
-      const bounds = anchor!.getBoundingClientRect();
+    const titlebar = anchor.closest(".titlebar");
+    const place = () => {
+      if (!anchor.getClientRects().length) {
+        latestClose.current();
+        return;
+      }
+      const bounds = anchor.getBoundingClientRect();
+      const bottom = titlebar?.getBoundingClientRect().bottom ?? bounds.bottom;
       const width = element.offsetWidth;
       const height = element.offsetHeight;
       const right = Math.min(window.innerWidth - width - 6, bounds.right - width);
-      const y = bounds.bottom + height + 6 <= window.innerHeight || bounds.top < height + 6
-        ? bounds.bottom + 4 : bounds.top - height - 4;
+      const y = bottom + height + 10 <= window.innerHeight || bounds.top < height + 10
+        ? bottom + 4 : bounds.top - height - 4;
       element.style.left = `${Math.max(6, right)}px`;
       element.style.top = `${Math.max(6, Math.min(y, window.innerHeight - height - 6))}px`;
-    }
+    };
     place();
+    // Menu and action labels can collapse after the window resize event has fired.
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(place) : null;
+    observer?.observe(anchor);
+    if (anchor.parentElement) observer?.observe(anchor.parentElement);
+    const left = titlebar?.querySelector(".titlebar-left");
+    if (left) observer?.observe(left);
+    observer?.observe(element);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [anchor, entries.length]);
+  }, [anchor, entries.length, locale]);
 
   useEffect(() => {
     function clickOutside(event: PointerEvent) {
-      if (event.target instanceof Node && !panel.current?.contains(event.target) && !anchor?.contains(event.target)) {
-        latestClose.current();
+      if (!(event.target instanceof Node) || panel.current?.contains(event.target)) return;
+      if (anchor?.contains(event.target)) {
+        // Only a completed click toggles the panel. Keep focus here if the press is cancelled.
+        event.preventDefault();
+        return;
       }
+      latestClose.current();
     }
     document.addEventListener("pointerdown", clickOutside);
     return () => document.removeEventListener("pointerdown", clickOutside);
@@ -122,12 +140,26 @@ export function HistoryPanel({
   }
 
   const title = english ? "History" : "历史记录";
-  return <section ref={panel} className="pp-history" role="dialog" aria-label={title} onKeyDown={(event) => {
-    if (event.key !== "Escape") return;
-    event.preventDefault();
-    event.stopPropagation();
-    dismiss();
-  }}>
+  return <section ref={panel} className="pp-history" role="dialog" aria-label={title} tabIndex={-1}
+    onBlur={event => {
+      // A blur to the document body has no following focusin.
+      if (document.hasFocus() && !event.currentTarget.contains(event.relatedTarget)) dismiss();
+    }}
+    onKeyDown={event => {
+      if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) dismiss();
+      } else if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled");
+        const first = buttons[0], last = buttons[buttons.length - 1];
+        if (event.target === event.currentTarget || event.target === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first)?.focus();
+        }
+      }
+    }}>
     <header className="pp-panel-head">
       <h2>{title}</h2>
       {onRestorePoints && <button type="button" className="pp-button" style={{ marginLeft: "auto" }} onClick={onRestorePoints}>

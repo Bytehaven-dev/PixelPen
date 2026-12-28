@@ -1,10 +1,12 @@
 import { compositeFrame } from "../compositor";
-import { checkPixels } from "../drawing/pixels";
+import { checkPixels, samePixelBuffer } from "../drawing/pixels";
+import { isLayerEffectivelyVisible } from "../layers/tree";
 import { DEFAULT_NORMAL_GENERATION, generateNormalMap } from "../normal/generator";
 import type { NormalGenerationOptions } from "../normal/generator";
 import { packRgba, parseColor, unpackRgba } from "../palette/color";
 import { getTilemapContext, rasterizeTilemap } from "../tiles/tilemap";
-import { MAX_SIDE, MAX_UNIQUE_CEL_PIXELS, getMaterialMaps, referencedCelIds, withMaterialMaps } from "../types";
+import { MAX_SIDE, getMaterialMaps, referencedCelIds, withMaterialMaps } from "../types";
+import { assertPixelCapacity, assertPixelCount, projectPixelCount } from "../projectBudget";
 import type { CelId, Color, FrameId, MaterialChannel, PixelDocument, Pixels } from "../types";
 
 export { DEFAULT_SPECULAR_COLOR } from "./multiLight";
@@ -54,29 +56,22 @@ function checkMaterialCanvas(doc: PixelDocument): void {
   if (doc.width > MAX_SIDE || doc.height > MAX_SIDE) throw new RangeError("材质画布宽高最多为 1024 像素。");
 }
 
-function areaOfDocumentBuffers(doc: PixelDocument, rgbaIds: ReadonlySet<CelId>): number {
-  let area = rgbaIds.size * doc.width * doc.height;
-  const brushes = new Set<CelId>();
-  for (const { celId, w, h } of doc.customBrushes ?? []) {
-    if (rgbaIds.has(celId) || brushes.has(celId)) continue;
-    brushes.add(celId);
-    area += w * h;
+// Repeating a bake must keep redo intact. Compare each shared buffer once
+// and retain real changes to which frames share a material cel.
+function sameMaterialFrames(doc: PixelDocument, cels: Record<FrameId, CelId>, updates: ReadonlyMap<FrameId, Pixels | null>) {
+  const links = new Map<Pixels, CelId>();
+  const seen = new Set<CelId>();
+  for (const [frame, pixels] of updates) {
+    const id = Object.hasOwn(cels, frame) ? cels[frame] : undefined;
+    if (!pixels && !id) continue;
+    if (!pixels || !id) return false;
+    if (links.get(pixels) === id) continue;
+    const previous = doc.celStore.get(id);
+    if (links.has(pixels) || seen.has(id) || !previous || !samePixelBuffer(previous, pixels)) return false;
+    links.set(pixels, id);
+    seen.add(id);
   }
-  const mapLayers = new Set(doc.layers.filter(({ kind }) => kind === "tilemap").map(({ id }) => id));
-  const mapIds = new Set<CelId>();
-  for (const frame of doc.frames) {
-    for (const [layer, id] of Object.entries(frame.cels)) if (mapLayers.has(layer)) mapIds.add(id);
-  }
-  for (const id of mapIds) area += doc.tilemapStore?.get(id)?.length ?? 0;
-  const tileIds = new Set<CelId>();
-  for (const tileset of doc.tilesets ?? []) {
-    for (const { celId } of tileset.tiles) {
-      if (tileIds.has(celId)) continue;
-      tileIds.add(celId);
-      area += tileset.tileW * tileset.tileH;
-    }
-  }
-  return area;
+  return true;
 }
 
 function writeMaterialFrames(
@@ -85,6 +80,7 @@ function writeMaterialFrames(
   if (!updates.size) return doc;
   checkMaterialCanvas(doc);
   const maps = getMaterialMaps(doc);
+  if (maps[enabledKey[channel]] && sameMaterialFrames(doc, maps.cels[channel], updates)) return doc;
   const cels = { ...maps.cels[channel] };
   const celStore = new Map(doc.celStore);
   const replaced = new Set<CelId>();
@@ -109,7 +105,7 @@ function writeMaterialFrames(
   const next = withMaterialMaps({ ...doc, celStore },
     { ...maps, [enabledKey[channel]]: true, cels: { ...maps.cels, [channel]: cels } });
   const references = new Set(referencedCelIds(next));
-  if (areaOfDocumentBuffers(next, references) > MAX_UNIQUE_CEL_PIXELS) throw new RangeError("工程总像素数超出上限。");
+  assertPixelCapacity(next);
   const brushIds = new Set(doc.customBrushes?.map(({ celId }) => celId));
   for (const id of replaced) if (!references.has(id) && !brushIds.has(id)) celStore.delete(id);
   return next;
@@ -185,16 +181,21 @@ function bakeFrames(
   checkMaterialCanvas(doc);
   const cache = new Map<string, Pixels | null>();
   const updates = new Map<FrameId, Pixels | null>();
-  const visible = doc.layers.filter(({ visible, kind }) => visible && (kind === "raster" || kind === "tilemap"));
-  let bakedPixels = 0;
+  const visible = doc.layers.filter(({ kind }, index) => (kind === "raster" || kind === "tilemap")
+    && isLayerEffectivelyVisible(doc.layers, index));
+  // The whole channel is being replaced. Other channels and brushes can keep its old cels alive.
+  const maps = getMaterialMaps(doc);
+  let pixelsAfter = projectPixelCount(withMaterialMaps(doc, { ...maps, cels: { ...maps.cels, [channel]: {} } }));
   for (const [frameIndex, frame] of doc.frames.entries()) {
     const key = JSON.stringify(visible.map(({ id }) => Object.hasOwn(frame.cels, id) ? frame.cels[id] : null));
     if (!cache.has(key)) {
       const diffuse = compositeFrame(doc, frameIndex, { forExport: true });
       const pixels = bake(diffuse, frameIndex);
       const hasCoverage = pixels.some((byte, offset) => (offset & 3) === 3 && byte !== 0);
-      if (hasCoverage) bakedPixels += doc.width * doc.height;
-      if (bakedPixels > MAX_UNIQUE_CEL_PIXELS) throw new RangeError("生成的材质超出工程像素上限。");
+      if (hasCoverage) {
+        pixelsAfter += doc.width * doc.height;
+        assertPixelCount(pixelsAfter);
+      }
       cache.set(key, hasCoverage ? pixels : null);
     }
     updates.set(frame.id, cache.get(key) ?? null);

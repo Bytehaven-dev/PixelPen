@@ -78,3 +78,30 @@ test("a partial result counts written files and targets only failed projects for
   ] });
   assert.deepEqual(summary, { synced: 1, skipped: 1, files: 2, failed: new Set(["b"]) });
 });
+
+test("incremental sync reserves fresh companions until the profile is deselected", () => {
+  const fresh = { ...project, profiles: [{ ...godot, autoSyncOnSave: true, fresh: true,
+    outputDir: "c:/BUILD/", outputFiles: ["hero.png", "hero_n.png", "hero.tres"] }] };
+  const next = { ...other, profiles: [{ ...png, firstFile: "Hero_N.PNG" }] };
+  for (const changedOnly of [false, true]) {
+    const plan = planSync([fresh, next], new Set(), changedOnly, false);
+    assert.equal(plan.duplicate, pathKey("C:/build/hero_n.png"));
+    assert.equal(plan.conflicts.size, 2);
+    if (changedOnly) {
+      assert.equal(plan.count, 1);
+      assert.deepEqual(plan.checks, [{ path: fresh.path, modifiedAtMs: 301, profileIds: [], checkOnlyIds: ["b"] }]);
+    }
+    const resolved = planSync([fresh, next], new Set(), changedOnly, false, new Set([profileKey(fresh.path, "b")]));
+    assert.equal(resolved.duplicate, null);
+    assert.equal(resolved.choices.length, 1);
+    assert.equal(resolved.checks.length, 0);
+  }
+});
+
+test("fresh and stale profiles in a single project keep separate write permissions", () => {
+  const mixed = { ...project, profiles: [png, { ...godot, fresh: true }] };
+  const plan = planSync([mixed], new Set(), true, true);
+  assert.deepEqual(plan.choices, [{ path: project.path, modifiedAtMs: 301, profileIds: ["a"], checkOnlyIds: ["b"] }]);
+  assert.equal(plan.fresh, 1);
+  assert.equal(plan.count, 1);
+});

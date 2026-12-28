@@ -1,6 +1,7 @@
 import type { RecoverySnapshot, RestorePoint } from "./bridge";
 import type { SessionTab } from "./session";
 import type { PixelDocument } from "./types";
+import { withRebasedAttachments } from "./metadata/assetPaths";
 import { pathKey } from "./projectAssets";
 
 export function belongsToTab(point: RestorePoint, id: string, path: string | null) {
@@ -18,12 +19,12 @@ export function filterPoints(points: RestorePoint[], query: string, current?: { 
 }
 
 /** Opening a point must not overwrite engine assets the first time the new copy is saved. */
-export function pointCopy(doc: PixelDocument, suffix: string): PixelDocument {
-  return { ...doc, name: doc.name + suffix,
+export function pointCopy(doc: PixelDocument, suffix: string, sourcePath: string | null = null): PixelDocument {
+  return { ...withRebasedAttachments(doc, sourcePath, null), name: doc.name + suffix,
     exportProfiles: doc.exportProfiles.map((profile) => profile.autoSyncOnSave ? { ...profile, autoSyncOnSave: false } : profile) };
 }
 
-/** A previous path is informative only for an archived draft. Only clean tabs reopen by path. */
+/** An archive's old path can locate assets, never the save target. Only clean tabs reopen by path. */
 export function recoveryItems(archives: RecoverySnapshot[], session: SessionTab[]): RecoverySnapshot[] {
   const pending = new Map(archives.map((item) => [item.docId, item]));
   const seen = new Set<string>();
@@ -32,7 +33,7 @@ export function recoveryItems(archives: RecoverySnapshot[], session: SessionTab[
     if (seen.has(saved.id)) continue;
     seen.add(saved.id);
     const archived = pending.get(saved.id);
-    if (archived) items.push({ ...archived, name: saved.name, sourcePath: saved.path ?? undefined });
+    if (archived) items.push({ ...archived, name: saved.name, sourcePath: archived.sourcePath ?? saved.path ?? undefined });
     else if (saved.path) items.push({ docId: saved.id, modifiedAtMs: 0, path: saved.path, name: saved.name });
     pending.delete(saved.id);
   }

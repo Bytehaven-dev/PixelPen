@@ -1,0 +1,36 @@
+.dialog.creation-dialog[open]:has(> .creation-preview) {
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  column-gap: 18px;
+  width: min(682px, calc(100vw - 24px));
+  align-items: start;
+}
+.creation-dialog .dialog-head { grid-column: 1 / -1; }
+.creation-dialog .dialog-form { min-width: 0; }
+.creation-preview + .dialog-form { display: flex; flex-direction: column; align-self: stretch; }
+.creation-preview + .dialog-form > * { flex-shrink: 0; }
+.creation-preview + .dialog-form .dialog-footer { margin-top: auto; }
+.creation-preview { display: grid; gap: 10px; align-self: center; }
+.creation-preview figure { margin: 0; min-width: 0; }
+.creation-preview figcaption { margin-bottom: 4px; color: var(--muted); font-size: 12px; }
+.creation-preview figure > div {
+  display: grid; place-items: center; overflow: hidden; height: clamp(86px, 23vh, 184px);
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+}
+.creation-preview canvas { width: 100%; height: 100%; min-height: 0; min-width: 0; object-fit: contain; image-rendering: pixelated; }
+.creation-dialog small, .stamp-notice { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.creation-dialog .fx-list { overflow: auto; }
+.creation-dialog .linked-frames { color: var(--text); max-height: 5em; overflow: auto; }
+.ramp-preview { display: flex; height: 24px; overflow: hidden; border-radius: var(--radius-sm); }
+.ramp-preview i { flex: 1; }
+.stamp-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+@media (max-width: 709px) {
+  .dialog.creation-dialog[open]:has(> .creation-preview) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+    width: min(480px, calc(100vw - 24px));
+  }
+  .creation-preview { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 10px; }
+  .creation-preview figure > div { height: clamp(64px, 15vh, 108px); }
+}
