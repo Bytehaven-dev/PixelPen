@@ -1,7 +1,10 @@
 import { openProjectFile } from "../bridge";
 import { compositeFrame } from "../compositor";
+import { recordDiagnostic } from "../diagnostics";
+import { AppError, toAppError, type Result } from "../errors";
 import { autoTrim } from "../fx/canvasOps";
 import { pathKey } from "../projectAssets";
+import { asRangeError, projectError } from "../projectErrors";
 import { rotateRotSprite } from "../selection/rotsprite";
 import type { PixelRaster } from "../selection/rotsprite";
 import { createPlaybackPlan, getPlaybackPosition } from "../timeline/playback";
@@ -52,12 +55,19 @@ function previewCache<T extends PixelRaster>() {
 
 const rotatedFrames = new WeakMap<AttachmentFrame, { index: number; pool: ReturnType<typeof previewCache<PixelRaster>> }>();
 
-export function createSocketAttachmentAsset(doc: PixelDocument, diskVersion?: string): SocketAttachmentAsset {
-  if (doc.width > MAX_SIDE || doc.height > MAX_SIDE) throw new RangeError("附件画布超出栅格预览尺寸。");
+export function tryCreateSocketAttachmentAsset(doc: PixelDocument, diskVersion?: string): Result<SocketAttachmentAsset> {
+  if (!Number.isSafeInteger(doc.width) || !Number.isSafeInteger(doc.height) || doc.width < 1 || doc.height < 1
+    || !Array.isArray(doc.frames) || !doc.frames.length) {
+    return { ok: false, error: projectError("CORRUPT_PROJECT", "附件尺寸或帧信息无效。", "Invalid attachment dimensions or frames.") };
+  }
+  if (doc.width > MAX_SIDE || doc.height > MAX_SIDE) {
+    return { ok: false, error: projectError("LIMIT_EXCEEDED", `附件预览的宽高不能超过 ${MAX_SIDE} 像素。`,
+      `Attachment previews support up to ${MAX_SIDE} pixels per side.`) };
+  }
   const plan = createPlaybackPlan(doc.frames);
   const cache = previewCache<AttachmentFrame>();
   const pool = previewCache<PixelRaster>();
-  return {
+  const asset: SocketAttachmentAsset = {
     diskVersion,
     frameCount: doc.frames.length,
     frameIndexAt: (elapsedMs) => getPlaybackPosition(plan, elapsedMs)?.frameIndex ?? 0,
@@ -80,59 +90,138 @@ export function createSocketAttachmentAsset(doc: PixelDocument, diskVersion?: st
       return result;
     },
   };
+  return { ok: true, value: asset };
+}
+
+export function createSocketAttachmentAsset(doc: PixelDocument, diskVersion?: string): SocketAttachmentAsset {
+  const result = tryCreateSocketAttachmentAsset(doc, diskVersion);
+  if (!result.ok) throw asRangeError(result.error);
+  return result.value;
 }
 
 type Listener = (asset: SocketAttachmentAsset) => void;
-type Binding = { listeners: Set<Listener>; asset?: SocketAttachmentAsset; pending?: Promise<SocketAttachmentAsset> };
+type FailureListener = (error: AppError) => void;
+type Binding = {
+  listeners: Map<Listener, FailureListener | undefined>;
+  asset?: SocketAttachmentAsset;
+  waitingForPreview?: boolean;
+  pending?: { owner?: AbortSignal; cancel?: () => void };
+};
 const bindings = new Map<string, Binding>();
 
 function bindingFor(path: string): Binding {
   const key = pathKey(path);
   let binding = bindings.get(key);
-  if (!binding) bindings.set(key, binding = { listeners: new Set() });
+  if (!binding) bindings.set(key, binding = { listeners: new Map() });
   return binding;
 }
 
 function releaseUnused(path: string, binding: Binding) {
   const key = pathKey(path);
   if (binding.listeners.size || bindings.get(key) !== binding) return;
+  binding.waitingForPreview = false;
+  // A picker has not created its subscription yet. Removing the last *other*
+  // socket must leave that pick alive until it commits, aborts or times out.
+  if (binding.pending?.owner) return;
   bindings.delete(key);
   binding.asset = undefined;
+  binding.pending?.cancel?.();
   binding.pending = undefined;
 }
 
+const cancelled = (signal?: AbortSignal) => ({
+  ok: false as const, error: new AppError("CANCELLED", "Attachment preview cancelled.", { cause: signal?.reason }),
+});
+
 /** Explicit picks and reloads always read disk. Only the latest read may
  * refresh the inspector and overlays that are still bound to this file. */
-export async function loadSocketAttachmentAsset(path: string, projectPath?: string | null): Promise<SocketAttachmentAsset> {
+async function readAttachment(path: string, projectPath: string | null | undefined, mode: "watch" | "pick" | "legacy",
+  signal?: AbortSignal): Promise<Result<SocketAttachmentAsset>> {
+  if (signal?.aborted) return cancelled(signal);
   const resolved = resolveProjectAssetPath(path, projectPath);
   const binding = bindingFor(resolved);
-  // Explicit reload also handles replacements with unchanged mtime and length.
-  const pending = openProjectFile(resolved).then(({ doc, diskVersion }) => createSocketAttachmentAsset(doc, diskVersion));
+  binding.pending?.cancel?.();
+  // Native file reads cannot be aborted. Release the UI on cancellation or
+  // timeout and never publish the eventual bytes from a discarded request.
+  let stop!: (failure: ReturnType<typeof cancelled>) => void;
+  const stopped = new Promise<ReturnType<typeof cancelled>>(resolve => { stop = resolve; });
+  const cancel = () => stop(cancelled(signal));
+  // A row owns its own signal. New reads supersede cache publication, but
+  // only path-scoped work (watchers and unowned refreshes) can be cancelled here.
+  const pathScoped = mode !== "legacy" && !signal;
+  const pending = { owner: signal, cancel: pathScoped ? cancel : undefined };
   binding.pending = pending;
+  signal?.addEventListener("abort", cancel, { once: true });
+  const timeout = setTimeout(() => stop({ ok: false, error: new AppError("TIMEOUT",
+    "Attachment preview timed out.", { retryable: true }) }), 30_000);
   try {
-    const asset = await pending;
-    if (binding.pending === pending) {
-      binding.asset = asset;
-      for (const listener of binding.listeners) listener(asset);
+    const read = openProjectFile(resolved).then(
+      value => ({ ok: true as const, value }),
+      cause => ({ ok: false as const, error: toAppError(cause, cause instanceof Error ? "INTERNAL" : "IO") }),
+    );
+    const opened = await Promise.race([read, stopped]);
+    const current = binding.pending === pending;
+    if (signal?.aborted || (!current && pathScoped)) return cancelled(signal);
+    const result = opened.ok ? tryCreateSocketAttachmentAsset(opened.value.doc, opened.value.diskVersion) : opened;
+    if (current && result.ok) {
+      binding.waitingForPreview = false;
+      binding.asset = result.value;
+      for (const listener of binding.listeners.keys()) listener(result.value);
+    } else if (current && !result.ok && mode === "watch" && result.error.kind !== "cancelled") {
+      binding.waitingForPreview = false;
+      let reported = false;
+      for (const onFailure of binding.listeners.values()) {
+        if (!onFailure) continue;
+        onFailure(result.error);
+        reported = true;
+      }
+      if (!reported || result.error.severity === "error") recordDiagnostic("attachment.preview", result.error);
     }
-    return asset;
+    return result;
   } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", cancel);
     if (binding.pending === pending) {
       binding.pending = undefined;
       // Give the file picker one turn to publish a new binding.
       if (!binding.listeners.size) setTimeout(() => { if (!binding.pending) releaseUnused(resolved, binding); }, 0);
+      // A different socket may be waiting for its first preview. Let any
+      // replacement request or tab cleanup run before starting a fresh read.
+      else if (signal && binding.waitingForPreview) setTimeout(() => {
+        if (binding.waitingForPreview && binding.listeners.size && !binding.pending && bindings.get(pathKey(resolved)) === binding) {
+          startWatch(resolved);
+        }
+      }, 0);
     }
   }
 }
 
-export function watchSocketAttachmentAsset(path: string, projectPath: string | null | undefined, listener: Listener) {
+export function tryLoadSocketAttachmentAsset(path: string, projectPath?: string | null, signal?: AbortSignal) {
+  return readAttachment(path, projectPath, "pick", signal);
+}
+
+/** Old consumers may still await a detached read, without refreshing a released binding. */
+export async function loadSocketAttachmentAsset(path: string, projectPath?: string | null): Promise<SocketAttachmentAsset> {
+  const result = await readAttachment(path, projectPath, "legacy");
+  if (result.ok) return result.value;
+  if (result.error.code === "LIMIT_EXCEEDED") throw asRangeError(result.error);
+  throw result.error;
+}
+
+function startWatch(resolved: string) {
+  void readAttachment(resolved, null, "watch").catch(cause => recordDiagnostic("attachment.preview", cause));
+}
+
+export function watchSocketAttachmentAsset(path: string, projectPath: string | null | undefined, listener: Listener,
+  onFailure?: FailureListener) {
   const resolved = resolveProjectAssetPath(path, projectPath);
   const binding = bindingFor(resolved);
-  binding.listeners.add(listener);
+  binding.listeners.set(listener, onFailure);
   if (binding.asset) listener(binding.asset);
-  else if (!binding.pending) void loadSocketAttachmentAsset(resolved).catch(() => {
-    // Keep the binding available for explicit reload or relinking.
-  });
+  else {
+    binding.waitingForPreview = true;
+    if (!binding.pending) startWatch(resolved);
+  }
   return () => {
     binding.listeners.delete(listener);
     // The inspector and both overlays can exchange subscriptions in a single render.
@@ -193,6 +282,8 @@ export function getSocketAttachmentPlacements(
       ? options.elapsedMs === undefined ? frameIndex % asset.frameCount : asset.frameIndexAt(options.elapsedMs)
       : Math.max(0, Math.min(asset.frameCount - 1, frame));
     const source = asset.frameAt(index);
-    return source ? [placeSocketAttachment(attachment, pose, source)] : [];
+    const order = attachment.frameOrder?.[frameIndex];
+    const placed = order && order !== attachment.zOrder ? { ...attachment, zOrder: order } : attachment;
+    return source ? [placeSocketAttachment(placed, pose, source)] : [];
   });
 }

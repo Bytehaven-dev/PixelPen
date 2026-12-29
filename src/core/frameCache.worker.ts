@@ -4,9 +4,12 @@ import type { FrameReply, FrameRequest, FrameSource } from "./frameCache";
 let source: FrameSource | undefined;
 self.onmessage = ({ data: request }: MessageEvent<FrameRequest>) => {
   if (request.source) source = request.source;
-  if (!source) throw new Error("Missing frame source");
-  const { doc, layer, variant } = source;
   const frame = request.frame;
+  if (!source) {
+    self.postMessage({ frame, error: { code: "INTERNAL", message: "Missing frame source" } } satisfies FrameReply);
+    return;
+  }
+  const { doc, layer, variant } = source;
   const data = prepareStrokeData(doc, frame, layer, { variantId: variant, forExport: true });
   const buffers = new Set<ArrayBuffer>([data.pixels.buffer]);
   if (data.plan.rootPrefix) buffers.add(data.plan.rootPrefix.buffer);

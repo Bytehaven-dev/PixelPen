@@ -1,3 +1,4 @@
+use crate::project_io::FileResult;
 use serde_json::{json, Map, Value};
 
 use super::{json_bytes, AsepriteFormat, SheetExport};
@@ -63,7 +64,7 @@ fn named_slices(export: &SheetExport<'_>) -> Vec<Value> {
     }).collect()
 }
 
-pub fn serialize(export: &SheetExport<'_>, format: AsepriteFormat) -> Result<Vec<u8>, String> {
+pub fn serialize(export: &SheetExport<'_>, format: AsepriteFormat) -> FileResult<Vec<u8>> {
     let mut array = Vec::new();
     let mut hash = Map::new();
     for frame in &export.atlas.frames {

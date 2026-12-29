@@ -3,14 +3,18 @@ import type { Ref } from "react";
 import { ArrowRight, ChevronLeft, ChevronRight, CircleOff, Download, Folder, FolderOpen, Package, Play, Plus, Power, Save, Trash2, Upload, X } from "lucide-react";
 import { SearchField } from "../ui";
 import { Artwork, FrameThumbnail } from "../Artwork";
-import { runMacro } from "../core/bridge";
-import type { FolderMacroEntry, MacroDef } from "../core/bridge";
+import { tryRunMacro } from "../core/bridge";
+import type { FolderMacroEntry, MacroDef, MacroStep } from "../core/bridge";
+import { DEFAULT_NORMAL_GENERATION } from "../core/normal/generator";
+import type { Result } from "../core/errors";
+import { tryGenerateNormalBatch } from "../core/pbr/normalBatch";
+import { confirmationEvents } from "./confirmation";
 import { FolderMacroResults, FolderMacroReview } from "./FolderMacroReview";
 import {
-  createMacroDraft, createMacroPreview, installPack, macroFromDraft, MACRO_FILE_SUFFIX, MAX_IMPORT_BYTES, PACK_FILE_SUFFIX,
-  parseActionPack, parseMacroFile, previewAction, saveAction, writesFiles,
+  createMacroDraft, createMacroPreview, installPack, macroFromDraft, tryMacroFileKind,
+  generatesNormals, normalMacroReview, tryParseActionPack, tryParseMacroFile, previewAction, trySaveAction, writesFiles,
 } from "../core/macros";
-import type { actionGroups, ActionPack, FolderMacroReport, MacroDraft, MacroLibrary, MacroPreview } from "../core/macros";
+import type { actionGroups, ActionPack, FolderMacroReport, MacroDraft, MacroLibrary, MacroPreview, NormalMacroApproval } from "../core/macros";
 import type { Locale } from "../core/settings";
 import type { PixelDocument } from "../core/types";
 import { macroStepNames, MacroSteps } from "./MacroSteps";
@@ -21,21 +25,24 @@ type MacroDialogProps = {
   initial: MacroDef;
   library: MacroLibrary;
   groups: ReturnType<typeof actionGroups>;
-  onLibraryChange: (next: MacroLibrary) => void;
+  onLibraryChange: (next: MacroLibrary) => Result<void>;
   doc: PixelDocument | null;
   variant: string | null;
-  onRunCurrent: (definition: MacroDef, preview?: PixelDocument) => Promise<void>;
+  onRunCurrent: (definition: MacroDef, preview?: PixelDocument, approval?: NormalMacroApproval) => Promise<Result<void>>;
   onChooseFolder: () => Promise<string | null>;
-  onReviewFolder: (folder: string, definition: MacroDef) => Promise<FolderMacroEntry[]>;
-  onRunFolder: (folder: string, definition: MacroDef, selected: FolderMacroEntry[], signal: AbortSignal,
-    onReport: (report: FolderMacroReport) => void) => Promise<string>;
+  onReviewFolder: (folder: string, definition: MacroDef) => Promise<Result<FolderMacroEntry[]>>;
+  onRunFolder: (folder: string, definition: MacroDef, selected: FolderMacroEntry[], signal: AbortSignal) => Promise<Result<FolderMacroReport>>;
   closeRequest?: Ref<() => void>;
   onOrganizeAssets?: () => void;
-  onSaveFile: (definition: MacroDef) => Promise<boolean>;
+  onSaveFile: (definition: MacroDef) => Promise<Result<boolean>>;
   onClose: () => void;
   locale: Locale;
 };
-type Prompt = { message: string; confirm: string; accept: () => void; pack?: ActionPack };
+type Prompt = {
+  message: string; confirm: string; accept: () => void; pack?: ActionPack; paths?: string[];
+  project?: PixelDocument;
+  fill?: { title: string; run: () => void };
+};
 type Translate = (zh: string, en: string) => string;
 
 function Preview({ doc, variant, after, normals, t }: {
@@ -79,6 +86,7 @@ export function MacroDialog({
   const batchButton = useRef<HTMLButtonElement>(null);
   const job = useRef(false);
   const folderJob = useRef<AbortController | null>(null);
+  const normalJob = useRef<AbortController | null>(null);
   const [stopping, setStopping] = useState(false);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ text: string; error?: boolean; entries?: FolderMacroReport["entries"] } | null>(null);
@@ -87,22 +95,24 @@ export function MacroDialog({
   const [query, setQuery] = useState("");
   const [source, setSource] = useState(initial);
   const [draft, setDraft] = useState(() => createMacroDraft(initial));
-  const [renderer] = useState(() => createMacroPreview(runMacro));
+  const [renderer] = useState(() => createMacroPreview(tryRunMacro));
   const [preview, setPreview] = useState<MacroPreview & { before: PixelDocument; steps: MacroDraft["steps"] }>();
   const current = preview?.before === doc && preview.steps === draft.steps ? preview : undefined;
   const definition = macroFromDraft(draft);
   const transforms = previewAction(definition);
   const hasExport = writesFiles(definition);
+  const hasNormals = generatesNormals(definition);
   const personal = library.saved.includes(source);
   const dirty = JSON.stringify(definition) !== JSON.stringify(source);
   const canRun = definition.steps.length > 0;
   const closeLabel = t("关闭动作扩展库", "Close action library");
   const names = macroStepNames(t);
+  const stepCount = (n: number) => t(`${n} 步`, `${n} ${n === 1 ? "step" : "steps"}`);
 
   useLayoutEffect(() => {
     const element = dialog.current!;
     element.showModal();
-    return () => { folderJob.current?.abort(); element.close(); };
+    return () => { folderJob.current?.abort(); normalJob.current?.abort(); element.close(); };
   }, []);
 
   useLayoutEffect(() => {
@@ -113,6 +123,13 @@ export function MacroDialog({
     renderer.request(doc, macroFromDraft({ name: "", steps }), (value) => setPreview({ before: doc, steps, ...value }));
     return renderer.cancel;
   }, [renderer, doc, draft.steps]);
+
+  useLayoutEffect(() => {
+    if (prompt?.project && prompt.project !== doc) {
+      setPrompt(null);
+      setResult({ text: t("工程已修改，请重新预览。", "The project changed. Preview again."), error: true });
+    }
+  }, [doc, prompt]);
 
   function select(action: MacroDef) {
     setSource(action);
@@ -133,7 +150,8 @@ export function MacroDialog({
   }
 
   function close() {
-    if (folderJob.current) {
+    if (normalJob.current) normalJob.current.abort();
+    else if (folderJob.current) {
       folderJob.current.abort();
       setStopping(true);
     } else if (folderReview) setFolderReview(undefined);
@@ -162,10 +180,18 @@ export function MacroDialog({
     }
   }
 
+  function showIssue(error: Error) {
+    setResult({ text: error.message, error: true });
+    return null;
+  }
+
   function saveLocal() {
     void run(() => {
-      const next = saveAction(library, definition, personal ? source : null, locale);
-      onLibraryChange(next);
+      const result = trySaveAction(library, definition, personal ? source : null, locale);
+      if (!result.ok) return showIssue(result.error);
+      const next = result.value;
+      const stored = onLibraryChange(next);
+      if (!stored.ok) return showIssue(stored.error);
       setSource(next.saved.find((item) => item.name === definition.name)!);
       setDraft({ ...draft, name: definition.name });
       setQuery("");
@@ -175,21 +201,25 @@ export function MacroDialog({
 
   function loadFile(file: File) {
     void run(async () => {
-      const filename = file.name.toLowerCase();
-      if (file.size > MAX_IMPORT_BYTES) throw new Error(t("导入文件不能超过 512 KB。", "Import files up to 512 KB."));
-      if (filename.endsWith(MACRO_FILE_SUFFIX)) {
-        const action = parseMacroFile(await file.text(), locale);
-        select(action);
-        return t("已载入草稿，保存到本机后可在命令面板运行。", "Draft loaded. Save locally to use it in the command palette.");
+      const kind = tryMacroFileKind(file, locale);
+      if (!kind.ok) return showIssue(kind.error);
+      const contents = await file.text();
+      if (kind.value === "macro") {
+        const action = tryParseMacroFile(contents, locale);
+        if (!action.ok) return showIssue(action.error);
+        select(action.value);
+        return t("已载入动作草稿", "Action draft loaded");
       }
-      if (!filename.endsWith(PACK_FILE_SUFFIX)) throw new Error(t("请选择 .pxmacro.json 或 .pxpack.json 文件。", "Select a .pxmacro.json or .pxpack.json file."));
-      const pack = parseActionPack(await file.text(), locale);
+      const result = tryParseActionPack(contents, locale);
+      if (!result.ok) return showIssue(result.error);
+      const pack = result.value;
       const existing = library.packs.find((item) => item.id === pack.id);
       setPrompt({
         pack, message: existing ? t("替换已安装的动作包", "Replace installed pack") + " · " + existing.name + " " + existing.version : t("安装到本机", "Install on this device"),
         confirm: existing ? t("确认替换", "Replace") : t("安装动作包", "Install pack"),
         accept: () => void run(() => {
-          onLibraryChange(installPack(library, pack));
+          const stored = onLibraryChange(installPack(library, pack));
+          if (!stored.ok) return showIssue(stored.error);
           setQuery("");
           select(existing?.enabled === false ? groups[1].actions[0] : pack.actions[0]);
           return pack.name + t(" · 已安装", " · Installed");
@@ -201,30 +231,81 @@ export function MacroDialog({
 
   function managePack(pack: MacroLibrary["packs"][number], remove: boolean) {
     const active = pack.actions.includes(source);
+    const keepDraft = active && remove && dirty;
     const apply = () => void run(() => {
-      onLibraryChange({ ...library, packs: remove ? library.packs.filter((item) => item !== pack)
+      const stored = onLibraryChange({ ...library, packs: remove ? library.packs.filter((item) => item !== pack)
         : library.packs.map((item) => item === pack ? { ...item, enabled: !item.enabled } : item) });
+      if (!stored.ok) return showIssue(stored.error);
+      if (keepDraft) {
+        // Detach from the removed action. Closing still asks about the unsaved draft.
+        setSource({ name: "", steps: [] });
+        return t("动作包已移除。当前草稿可保存到本机。", "Pack removed. You can save this draft locally.");
+      }
       if (active) select(library.saved[0] ?? groups[1].actions[0]);
       return null;
     });
-    if (remove) setPrompt({ message: t("移除整个动作包？已单独保存的动作会保留。", "Remove the pack? Saved copies will be kept.") + " · " + pack.name,
+    if (remove) setPrompt({ message: (keepDraft
+      ? t("移除整个动作包？当前修改将保留为未保存的草稿。", "Remove the pack? Your edits will remain as an unsaved draft.")
+      : t("移除整个动作包？已单独保存的动作会保留。", "Remove the pack? Saved copies will be kept.")) + " · " + pack.name,
       confirm: t("移除动作包", "Remove pack"), accept: apply });
     else if (active) leave(apply);
     else apply();
   }
 
+  function fillMissing(source: PixelDocument, step: Extract<MacroStep, { kind: "generateNormals" }>) {
+    // Use only the last normal step's bevel. Never trim the canvas or sync files when filling gaps.
+    void run(async () => {
+      const controller = new AbortController();
+      normalJob.current = controller;
+      const { signal } = controller;
+      const name = t("补齐缺帧法线", "Generate missing normals");
+      try {
+        const generated = await tryGenerateNormalBatch(source, { ...DEFAULT_NORMAL_GENERATION, bevelWidth: step.bevel },
+          "missing", signal);
+        if (signal.aborted) return null;
+        if (!generated.ok) return generated.error.kind === "cancelled" ? null : showIssue(generated.error);
+        const next = generated.value;
+        if (next === source) return t("没有需要更新的法线", "No normals to update");
+        const result = await onRunCurrent({ name, steps: [step] }, next, { source, signal });
+        if (!result.ok) return result.error.kind === "cancelled" ? null : showIssue(result.error);
+        return t("动作已完成", "Action complete");
+      } finally { normalJob.current = null; }
+    });
+  }
+
   function runCurrent() {
-    if (current?.error || (transforms.steps.length && !current?.after)) return;
+    if (!doc || current?.error || (transforms.steps.length && !current?.after)) return;
+    const review = normalMacroReview(doc, definition);
     const apply = () => void run(async () => {
-      await onRunCurrent(definition, hasExport ? undefined : current?.after);
+      const result = await onRunCurrent(definition, hasExport ? undefined : current?.after, review ? { source: doc } : undefined);
+      if (!result.ok) return result.error.kind === "cancelled" ? null : showIssue(result.error);
       return t("动作已完成", "Action complete");
     });
-    if (hasExport) setPrompt({
-      message: t("将同步当前工程的全部导出预设，同名文件会被覆盖。撤销无法恢复导出文件。", "Sync all export profiles? Replaced files cannot be restored with Undo.")
-        + " " + (doc?.exportProfiles.map((profile) => profile.outputDir).join(" · ") || t("当前工程没有导出预设。", "This project has no export profiles.")),
-      confirm: t("确认运行", "Confirm run"), accept: apply,
+    if (!review && !hasExport) { apply(); return; }
+
+    const warnings: string[] = [];
+    let fill: Prompt["fill"];
+    if (review) {
+      const { count, missing, step } = review;
+      if (doc.material3d) warnings.push(t("该动作只生成 2D 精灵法线。", "This action generates 2D sprite normals only."));
+      if (count) warnings.push(t(`已有 ${count} 帧法线，全部重算会覆盖手绘。`,
+        (count === 1 ? "1 frame has normals." : `${count} frames have normals.`) + " Replacing them erases brush edits."));
+      if (count && missing > 0) {
+        if (definition.steps.length > 1) warnings.push(t("只补缺帧会跳过其他步骤。", "Filling gaps skips other steps."));
+        fill = {
+          title: t(`只补缺失的 ${missing} 帧`, missing === 1 ? "Fill 1 missing frame" : `Fill ${missing} missing frames`),
+          run: () => fillMissing(doc, step),
+        };
+      }
+    }
+    if (hasExport) warnings.push(doc.exportProfiles.length
+      ? t("同步当前工程的全部导出预设将覆盖同名文件，无法撤销。", "Sync all export profiles for this project? Overwriting matching files can’t be undone.")
+      : t("当前工程没有导出预设。", "This project has no export profiles."));
+    setPrompt({
+      message: warnings.join(t("", " ")), fill, project: doc,
+      paths: hasExport ? doc.exportProfiles.map(profile => profile.outputDir) : undefined,
+      confirm: review?.count && definition.steps.length === 1 ? t("全部重算", "Replace all") : t("确认运行", "Confirm run"), accept: apply,
     });
-    else apply();
   }
 
   function chooseFolder() {
@@ -232,7 +313,8 @@ export function MacroDialog({
       const folder = await onChooseFolder();
       if (!folder) return null;
       const entries = await onReviewFolder(folder, definition);
-      setFolderReview({ root: folder, entries });
+      if (!entries.ok) return showIssue(entries.error);
+      setFolderReview({ root: folder, entries: entries.value });
       return null;
     });
   }
@@ -255,11 +337,11 @@ export function MacroDialog({
       </div>
       {pack && <small>{pack.version} · {pack.enabled ? t("已启用", "Enabled") : t("已停用", "Disabled")}</small>}
       {pack?.enabled !== false && matches.map((action) => <button key={action.name} className="macro-item"
-        aria-pressed={source === action} title={action.steps.map((step) => names[step.kind]).join(" → ")} onClick={() => leave(() => select(action))}>
-        <span className="macro-item-title"><span>{action.name}</span>
-          {actions === groups[1].actions && <small aria-hidden="true" className="macro-recipe">{action.steps.map(step => names[step.kind]).join(" → ")}</small>}
-        </span>{writesFiles(action) && <Upload size={12} aria-label={t("包含导出", "Exports files")} />}
-        <small>{action.steps.length}</small>
+        aria-pressed={source === action} aria-description={stepCount(action.steps.length)}
+        title={[action.name, stepCount(action.steps.length), action.steps.map(step => names[step.kind]).join(" → ")].join(" · ")}
+        onClick={() => leave(() => select(action))}>
+        <span className="macro-item-title">{action.name}</span>
+        {writesFiles(action) && <Upload size={12} aria-label={t("包含导出", "Exports files")} />}
       </button>)}
     </section>;
   }
@@ -270,7 +352,7 @@ export function MacroDialog({
       <h2 id="macro-title"><Package size={17} />{t("动作扩展库", "Action library")}</h2>
       <button type="button" className="pp-icon" disabled={busy} aria-label={closeLabel} onClick={close}><X /></button>
     </div>
-    {folderReview ? <FolderMacroReview {...folderReview} t={t} modifies={!!transforms.steps.length} exportsFiles={hasExport}
+    {folderReview ? <FolderMacroReview {...folderReview} t={t} modifies={!!transforms.steps.length} exportsFiles={hasExport} normals={hasNormals}
       onCancel={() => setFolderReview(undefined)} onConfirm={(selected) => {
         setFolderReview(undefined);
         void run(async () => {
@@ -278,14 +360,17 @@ export function MacroDialog({
           folderJob.current = controller;
           setStopping(false);
           try {
-            await onRunFolder(folderReview.root, definition, selected, controller.signal, setResult);
+            const report = await onRunFolder(folderReview.root, definition, selected, controller.signal);
+            if (!report.ok) return report.error.kind === "cancelled" ? null : showIssue(report.error);
+            setResult({ ...report.value, error: report.value.entries.some(item => item.status === "failed") });
             return null;
           } finally { folderJob.current = null; }
         });
       }} /> : <>
     <div className="macro-layout" inert={busy || !!prompt}>
       <aside className="macro-library">
-        <SearchField value={query} onChange={setQuery} placeholder={t("搜索动作或扩展包", "Search actions and packs")} />
+        <SearchField value={query} onChange={setQuery} placeholder={t("搜索动作", "Search actions")}
+          ariaLabel={t("搜索动作或扩展包", "Search actions and packs")} />
         <div className="macro-groups">
           {search && ![...groups, ...library.packs].some((group) => group.actions.some((action) => (group.name + " " + action.name).toLowerCase().includes(search))) && <small>{t("没有匹配的动作", "No matching actions")}</small>}
           {list(groups[0].name, library.saved)}
@@ -293,7 +378,7 @@ export function MacroDialog({
           {list(groups[1].name, groups[1].actions)}
         </div>
         {onOrganizeAssets && <button className="pp-button macro-organize" onClick={() => leave(onOrganizeAssets)}>
-          <FolderOpen />{t("批量整理素材…", "Batch process assets…")}
+          <FolderOpen />{t("批量整理素材…", "Process assets…")}
         </button>}
         <div className="macro-tools">
           <button className="pp-button" onClick={() => leave(() => select({ name: "", steps: [] }))}><Plus />{t("新建", "New")}</button>
@@ -314,15 +399,19 @@ export function MacroDialog({
           <button className="pp-button" disabled={!canRun || !definition.name || (personal && !dirty)} onClick={saveLocal}>
             <Save />{personal ? t("更新动作", "Update") : t("保存到本机", "Save locally")}
           </button>
-          <button className="pp-button" disabled={!canRun} onClick={() => void run(async () =>
-            await onSaveFile(definition) ? t("动作宏已导出", "Macro exported") : null)}>
+          <button className="pp-button" disabled={!canRun} onClick={() => void run(async () => {
+            const saved = await onSaveFile(definition);
+            if (!saved.ok) return showIssue(saved.error);
+            return saved.value ? t("动作宏已导出", "Macro exported") : null;
+          })}>
             <Upload />{t("导出…", "Export…")}
           </button>
           {personal && <button className="pp-icon" aria-label={t("删除动作", "Delete action")} onClick={() => setPrompt({
             message: t("删除本机动作？", "Delete this local action?") + " · " + source.name,
             confirm: t("删除", "Delete"), accept: () => void run(() => {
               const saved = library.saved.filter((item) => item !== source);
-              onLibraryChange({ ...library, saved });
+              const stored = onLibraryChange({ ...library, saved });
+              if (!stored.ok) return showIssue(stored.error);
               select(saved[0] ?? groups[1].actions[0]);
               return null;
             }),
@@ -330,35 +419,40 @@ export function MacroDialog({
         </div>
         <div className="macro-subhead">
           <b>{t("执行步骤", "Steps")} · {definition.steps.length}</b>
-          <span>{t("范围 · 整个工程", "Scope · Entire project")}</span>
+          <span>{t("整个工程", "Entire project")}</span>
         </div>
         <MacroSteps draft={draft} change={change} t={t} />
         {doc && transforms.steps.length > 0 && <Preview doc={doc} variant={variant} after={current?.after} t={t}
-          normals={transforms.steps.some((step) => step.kind === "generateNormals")} />}
+          normals={hasNormals} />}
         {current?.error && <div className="macro-status" role="alert" data-error>
           {t("预览失败", "Preview failed")} · {current.error}
         </div>}
       </div>}
     </div>
     <div className="macro-footer">
-      {prompt ? <div className="macro-confirm" role="alertdialog" aria-label={prompt.message}>
+      {prompt ? <div className="macro-confirm" role="alertdialog" aria-label={prompt.message}
+        aria-describedby={prompt.paths?.length ? "macro-export-dirs" : undefined}>
         {prompt.pack && <div className="macro-pack-summary">
           <strong>{prompt.pack.name} · {prompt.pack.version}</strong> <small>{prompt.pack.id}</small>
           {prompt.pack.description && <p>{prompt.pack.description}</p>}
-          <ul>{prompt.pack.actions.map((action) => <li key={action.name}>{action.name} · {action.steps.length} {t("步", "steps")}
-            {writesFiles(action) && <b> · {t("包含文件导出", "Writes exports")}</b>}</li>)}</ul>
+          <ul>{prompt.pack.actions.map((action) => <li key={action.name}>{action.name} · {stepCount(action.steps.length)}
+            {writesFiles(action) && <b> · {t("写入文件", "Writes files")}</b>}</li>)}</ul>
         </div>}
-        <div className="macro-confirm-line">
-          <span>{prompt.message}</span>
+        <div className="macro-confirm-line" {...confirmationEvents}>
+          <span>{prompt.message}
+            {!!prompt.paths?.length && <small className="mono" id="macro-export-dirs">{prompt.paths.join("\n")}</small>}
+          </span>
           <button className="pp-button" autoFocus onClick={() => setPrompt(null)}>{t("取消", "Cancel")}</button>
-          <button className="primary" onClick={() => { setPrompt(null); prompt.accept(); }}>{prompt.confirm}</button>
+          {prompt.fill && <button className="primary" onClick={() => { setPrompt(null); prompt.fill?.run(); }}>{prompt.fill.title}</button>}
+          <button className={prompt.fill ? "pp-button" : "primary"} onClick={() => { setPrompt(null); prompt.accept(); }}>{prompt.confirm}</button>
         </div>
       </div> : <>
         {(busy || result) && <div className="macro-status" role={result?.error ? "alert" : "status"} data-error={result?.error}>
           {busy ? t("处理中…", "Working…") : result?.text}
         </div>}
         {result?.entries ? <button type="button" className="primary" autoFocus onClick={close}>{t("完成", "Done")}</button> : <>
-          {busy && folderJob.current
+          {busy && normalJob.current ? <button className="pp-button" onClick={close}>{t("取消", "Cancel")}</button>
+            : busy && folderJob.current
             ? <button className="pp-button" disabled={stopping} onClick={close}>{stopping
               ? t("正在完成当前文件…", "Finishing current file…") : t("停止批处理", "Stop batch")}</button>
             : <button ref={batchButton} className="pp-button" disabled={busy || !canRun} onClick={chooseFolder}><Folder />{t("文件夹批处理…", "Batch folder…")}</button>}

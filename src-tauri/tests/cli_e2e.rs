@@ -1,16 +1,11 @@
-// These modules are private to the binary crate. Use the actual application sources to
-// prepare projects and compute the reference frames, then exercise the binary as a child process.
-#[allow(dead_code)]
-#[path = "../src/blend.rs"]
-mod blend;
+use pixelpen_test_support::{blend, project_io, schema};
+
+#[path = "support/binary.rs"]
+mod binary;
 #[path = "support/export_checks.rs"]
 mod export_checks;
-#[allow(dead_code)]
-#[path = "../src/project_io.rs"]
-mod project_io;
-#[allow(dead_code)]
-#[path = "../src/schema.rs"]
-mod schema;
+#[path = "support/mock_desktop.rs"]
+mod mock_desktop;
 
 use std::{
     collections::BTreeSet,
@@ -20,10 +15,14 @@ use std::{
     process::{Command, Output},
 };
 
-use image::RgbaImage;
+use base64::Engine;
+use image::{Rgba, RgbaImage};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
+
+use binary::bin;
+use mock_desktop::MockDesktop;
 
 const FOX: &[u8] = include_bytes!("../assets/fox.pxp");
 
@@ -151,6 +150,11 @@ fn blend_grid_matches_golden_bytes() {
             assert_eq!(pixel, golden, "{} pixel {index}", scene.name);
             results.push(pixel.try_into().unwrap());
         }
+    }
+    if let Some(dir) = std::env::var_os("PIXELPEN_BLEND_FIXTURES") {
+        let path = PathBuf::from(dir).join("blend-grid.rgba.json");
+        let file = File::create_new(path).unwrap();
+        serde_json::to_writer(file, &results).unwrap();
     }
     if std::env::var_os("PIXELPEN_PRINT_BLEND_RGBA").as_deref() == Some(std::ffi::OsStr::new("1")) {
         println!(
@@ -347,7 +351,7 @@ fn make_archive(manifest: &[u8]) -> Vec<u8> {
 }
 
 fn run_export(project: &Path, target: &str, out: &Path, options: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pixelpen"))
+    Command::new(bin())
         .args(["--cli", "export"])
         .arg(project)
         .args(["--target", target, "--out"])
@@ -401,4 +405,183 @@ fn export(project: &Path, target: &str, expected_files: &[&str], options: &[&str
         "{target}"
     );
     destination
+}
+
+#[test]
+fn cli_live_compare_open_status_and_errors_use_discovery_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let png_path = dir.path().join("mock.png");
+    RgbaImage::from_pixel(2, 1, Rgba([9, 8, 7, 255]))
+        .save(&png_path)
+        .unwrap();
+    let mock_png = fs::read(&png_path).unwrap();
+    let mock_png_base64 = base64::engine::general_purpose::STANDARD.encode(&mock_png);
+    let token = "cli-secret-token-must-not-leak";
+    let desktop = MockDesktop::start(move |method, path, body| match (method, path) {
+        ("GET", "/status") => (
+            200,
+            json!({
+                "ok": true,
+                "pid": 5151,
+                "version": "test-1.0",
+                "session": {"activeTabId":"tab-1","tabs":[],"readOnly":false,"updatedAtMs":1}
+            }),
+        ),
+        ("POST", "/compare") => (
+            200,
+            json!({
+                "ok": true,
+                "tabId": "tab-1",
+                "revision": 3,
+                "width": 2,
+                "height": 1,
+                "frames": [0],
+                "scale": 1,
+                "view": "color",
+                "region": null,
+                "baselinePath": null,
+                "pngBase64": mock_png_base64.clone(),
+                "report": {"frame": 0, "visualDiff": {"changedPixels": 1, "changedRatio": 0.5}}
+            }),
+        ),
+        ("POST", "/open") => (
+            200,
+            json!({
+                "ok": true,
+                "tabId": "opened-tab",
+                "path": body["path"],
+                "revision": 0,
+                "created": true
+            }),
+        ),
+        ("POST", "/apply-ops" | "/apply-ops-checked") => (
+            400,
+            json!({
+                "ok": false,
+                "code": "READ_ONLY",
+                "error": "READ_ONLY: tab-1 is locked for Agent writes"
+            }),
+        ),
+        _ => (404, json!({"ok": false, "code": "NOT_FOUND", "error": "unknown"})),
+    });
+    let discovery = dir.path().join("config").join("live-session.json");
+    fs::create_dir_all(discovery.parent().unwrap()).unwrap();
+    fs::write(
+        &discovery,
+        serde_json::to_vec(&json!({
+            "pid": 5151,
+            "port": desktop.port,
+            "token": token,
+            "version": "test-1.0",
+            "startedAtMs": 1_700_000_000_000u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(bin())
+            .arg("--cli")
+            .args(args)
+            .env("PIXELPEN_LIVE_SESSION_FILE", &discovery)
+            .output()
+            .unwrap()
+    };
+
+    let status = run(&["live-status"]);
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    let status_json: Value = serde_json::from_str(&status_text).unwrap();
+    assert_eq!(status_json["pid"], 5151);
+    assert!(status_json.get("instances").is_none());
+    assert!(!status_text.contains(token));
+
+    // Concurrent clients must all complete against the same discovered desktop.
+    let concurrent: Vec<_> = (0..4)
+        .map(|_| {
+            let discovery = discovery.clone();
+            std::thread::spawn(move || {
+                Command::new(bin())
+                    .args(["--cli", "live-status"])
+                    .env("PIXELPEN_LIVE_SESSION_FILE", &discovery)
+                    .output()
+                    .unwrap()
+            })
+        })
+        .collect();
+    for handle in concurrent {
+        let output = handle.join().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["pid"], 5151);
+        assert!(reply.get("instances").is_none());
+        assert_eq!(reply["ok"], true);
+    }
+
+    let compare_request = dir.path().join("compare.json");
+    fs::write(&compare_request, json!({"tabId":"tab-1"}).to_string()).unwrap();
+    let compare_png = dir.path().join("compare-out.png");
+    let compared = run(&[
+        "live-compare",
+        "--request",
+        compare_request.to_str().unwrap(),
+        "--out",
+        compare_png.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        compared.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&compared.stderr)
+    );
+    let compared_json: Value = serde_json::from_slice(&compared.stdout).unwrap();
+    assert_eq!(compared_json["report"]["visualDiff"]["changedPixels"], 1);
+    assert!(compared_json.get("pngBase64").is_none());
+    assert_eq!(fs::read(&compare_png).unwrap(), mock_png);
+
+    let open_request = dir.path().join("open.json");
+    fs::write(&open_request, json!({"path":"C:/art/new.pxp"}).to_string()).unwrap();
+    let opened = run(&["live-open", "--request", open_request.to_str().unwrap()]);
+    assert_eq!(
+        opened.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&opened.stderr)
+    );
+    let opened_json: Value = serde_json::from_slice(&opened.stdout).unwrap();
+    assert_eq!(opened_json["tabId"], "opened-tab");
+    assert_eq!(opened_json["created"], true);
+
+    let apply_request = dir.path().join("apply.json");
+    fs::write(
+        &apply_request,
+        json!({
+            "tabId":"tab-1",
+            "expectedRevision":3,
+            "ops":[{"op":"clearRect","x":0,"y":0,"w":1,"h":1}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rejected = run(&["live-apply-ops", "--request", apply_request.to_str().unwrap()]);
+    assert_eq!(rejected.status.code(), Some(1));
+    let rejected_json: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(rejected_json["ok"], false);
+    assert_eq!(rejected_json["code"], "workflow_failed");
+    assert!(rejected_json["error"].as_str().unwrap().contains("READ_ONLY"));
+
+    let requests = desktop.requests();
+    assert!(requests.iter().any(|request| request.path == "/compare"));
+    assert!(requests.iter().any(|request| request.path == "/open"));
+    assert!(requests.iter().any(|request| request.path == "/apply-ops-checked"));
+    assert!(!format!("{requests:?}").contains(token));
 }

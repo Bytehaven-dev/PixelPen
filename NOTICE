@@ -19,6 +19,7 @@ The offline licensing dialog includes the following frontend notices.
   React, React DOM and Scheduler       LICENSES/react-MIT.txt
   Lucide React and Feather             LICENSES/lucide-react.txt
   fflate                               LICENSES/fflate-MIT.txt
+  Three.js                             LICENSES/three-MIT.txt
   Tauri API and plugins                LICENSES/tauri-MIT.txt
   Clipboard Manager, Dialog, Process
   and Updater                          LICENSES/tauri-plugins.spdx

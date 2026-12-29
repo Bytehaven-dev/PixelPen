@@ -1,6 +1,8 @@
 import { compositeFrame, frameViewportReader } from "./compositor";
 import { pixelWords } from "./drawing/pixels";
+import { projectRangeError } from "./projectErrors";
 import type { PixelDocument, Pixels } from "./types";
+import type { AgentDrawing } from "./agentDrawing";
 
 function sampleAxis(size: number, target: number) {
   const axis = new Uint32Array(target);
@@ -25,6 +27,15 @@ export function nearestThumbnail(pixels: Pixels, width: number, height: number, 
     : sampleRows(pixels, width, sampleAxis(width, w), sampleAxis(height, h), 0, h);
 }
 
+/** Check at dispatch time, after the board and split view had a chance to render. */
+export function* agentThumbnailSlices(strokes: AgentDrawing["strokes"], frame: number,
+  variant: string | null, width: number, height: number): Generator<void, Pixels> {
+  const doc = strokes.preview;
+  const full = strokes.peek(frame, variant);
+  if (full) return nearestThumbnail(full, doc.width, doc.height, width, height);
+  return yield* thumbnailSlices(doc, frame, variant, width, height);
+}
+
 /** Advance a strip or tile at a time so scrolling can cancel work between slices. */
 export function* thumbnailSlices(doc: PixelDocument, frame: number, variantId: string | null | undefined,
   w: number, h: number): Generator<void, Pixels> {
@@ -41,7 +52,9 @@ export function* thumbnailSlices(doc: PixelDocument, frame: number, variantId: s
       if (layer.kind !== "raster" || !Object.hasOwn(cels, layer.id)) continue;
       const id = cels[layer.id];
       const pixels = doc.celStore.get(id);
-      if (!pixels || pixels.length !== width * height * 4) throw new RangeError("Invalid raster cel");
+      if (!pixels || pixels.length !== width * height * 4) {
+        throw projectRangeError("CORRUPT_PROJECT", "缩略图的图层像素缺失或尺寸不符。", "Thumbnail layer pixels are missing or incorrectly sized.");
+      }
       sources.set(id, pixels);
     }
     const rows = Math.max(1, Math.floor(65536 / (w * layers.length)));

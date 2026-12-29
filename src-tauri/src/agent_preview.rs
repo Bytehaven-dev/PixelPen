@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::io::Cursor;
 
 use base64::Engine;
@@ -45,6 +45,23 @@ impl PreviewView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OnionSkin {
+    Previous,
+    Next,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewRegion {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewOptions {
@@ -64,6 +81,10 @@ pub struct PreviewOptions {
     pub checker: CheckerTheme,
     #[serde(default)]
     pub columns: Option<u32>,
+    #[serde(default)]
+    pub region: Option<PreviewRegion>,
+    #[serde(default)]
+    pub onion_skin: Option<OnionSkin>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +94,8 @@ pub struct RenderedPreview {
     pub height: u32,
     pub scale: u32,
     pub frames: Vec<usize>,
+    pub region: Option<PreviewRegion>,
+    pub onion_skin: Option<OnionSkin>,
     pub png_bytes: Vec<u8>,
 }
 
@@ -91,23 +114,145 @@ pub struct PreviewReport {
 }
 
 /// Compare actual composited pixels before scaling, grid, checker and overlays.
+/// Besides the changed count and bounding box, reports clustered change regions,
+/// the dominant color transitions and visible color counts for both states.
 fn visual_diff(frame: usize, before: &RgbaImage, after: &RgbaImage) -> Value {
-    let (mut left, mut top) = before.dimensions();
-    let (mut right, mut bottom, mut changed) = (0, 0, 0);
+    let (width, height) = before.dimensions();
+    let total = (width as usize) * (height as usize);
+    let (mut left, mut top) = (width, height);
+    let (mut right, mut bottom, mut changed) = (0, 0, 0usize);
+    let mut pairs: BTreeMap<([u8; 4], [u8; 4]), usize> = BTreeMap::new();
+    let mut before_colors: HashSet<[u8; 4]> = HashSet::new();
+    let mut after_colors: HashSet<[u8; 4]> = HashSet::new();
+    let mut mask = vec![false; total];
     for ((x, y, a), b) in before.enumerate_pixels().zip(after.pixels()) {
+        let (a, b) = (a.0, b.0);
+        if a[3] > 0 {
+            before_colors.insert(a);
+        }
+        if b[3] > 0 {
+            after_colors.insert(b);
+        }
         if a == b || (a[3] == 0 && b[3] == 0) {
             continue;
         }
         changed += 1;
+        mask[(y * width + x) as usize] = true;
         left = left.min(x);
         top = top.min(y);
         right = right.max(x + 1);
         bottom = bottom.max(y + 1);
+        *pairs.entry((a, b)).or_default() += 1;
     }
     let bbox = (changed > 0).then(|| crate::atlas::Rect {
         x: left, y: top, w: right - left, h: bottom - top,
     });
-    json!({"frame": frame, "changedPixels": changed, "bbox": bbox})
+    let (regions, region_count) = changed_regions(&mask, width, height);
+    let mut sorted: Vec<(([u8; 4], [u8; 4]), usize)> = pairs.into_iter().collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let color_changes: Vec<Value> = sorted
+        .iter()
+        .take(8)
+        .map(|((from, to), pixels)| {
+            json!({"from": format_rgba(*from), "to": format_rgba(*to), "pixels": pixels})
+        })
+        .collect();
+    let changed_ratio = if total == 0 {
+        0.0
+    } else {
+        (changed as f64 / total as f64 * 10_000.0).round() / 10_000.0
+    };
+    json!({
+        "frame": frame,
+        "changedPixels": changed,
+        "changedRatio": changed_ratio,
+        "bbox": bbox,
+        "regions": regions,
+        "regionCount": region_count,
+        "colorChanges": color_changes,
+        "uniqueColorsBefore": before_colors.len(),
+        "uniqueColorsAfter": after_colors.len(),
+    })
+}
+
+const REGION_TILE: u32 = 8;
+const MAX_REPORTED_REGIONS: usize = 8;
+
+/// Cluster changed pixels on an 8px tile grid so an agent can describe "where"
+/// without scanning every changed coordinate.
+fn changed_regions(mask: &[bool], width: u32, height: u32) -> (Vec<Value>, usize) {
+    if width == 0 || height == 0 {
+        return (Vec::new(), 0);
+    }
+    let cols = width.div_ceil(REGION_TILE) as usize;
+    let rows = height.div_ceil(REGION_TILE) as usize;
+    let mut counts = vec![0usize; cols * rows];
+    for (index, &changed) in mask.iter().enumerate() {
+        if changed {
+            let (x, y) = ((index as u32) % width, (index as u32) / width);
+            counts[(y / REGION_TILE) as usize * cols + (x / REGION_TILE) as usize] += 1;
+        }
+    }
+    let mut visited = vec![false; counts.len()];
+    let mut regions: Vec<(crate::atlas::Rect, usize)> = Vec::new();
+    for start in 0..counts.len() {
+        if counts[start] == 0 || visited[start] {
+            continue;
+        }
+        let mut stack = vec![start];
+        visited[start] = true;
+        let (mut min_x, mut min_y, mut max_x, mut max_y, mut total) =
+            (u32::MAX, u32::MAX, 0u32, 0u32, 0usize);
+        while let Some(at) = stack.pop() {
+            let (cx, cy) = (at % cols, at / cols);
+            let x0 = cx as u32 * REGION_TILE;
+            let y0 = cy as u32 * REGION_TILE;
+            for y in y0..(y0 + REGION_TILE).min(height) {
+                for x in x0..(x0 + REGION_TILE).min(width) {
+                    if mask[(y * width + x) as usize] {
+                        total += 1;
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x + 1);
+                        max_y = max_y.max(y + 1);
+                    }
+                }
+            }
+            let (cx, cy) = (cx as isize, cy as isize);
+            for (dx, dy) in [
+                (-1isize, 0isize), (1, 0), (0, -1), (0, 1),
+                (-1, -1), (-1, 1), (1, -1), (1, 1),
+            ] {
+                let (nx, ny) = (cx + dx, cy + dy);
+                if nx < 0 || ny < 0 || nx >= cols as isize || ny >= rows as isize {
+                    continue;
+                }
+                let next = ny as usize * cols + nx as usize;
+                if counts[next] > 0 && !visited[next] {
+                    visited[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        regions.push((
+            crate::atlas::Rect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y },
+            total,
+        ));
+    }
+    let count = regions.len();
+    regions.sort_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| (a.0.y, a.0.x).cmp(&(b.0.y, b.0.x)))
+    });
+    let list: Vec<Value> = regions
+        .into_iter()
+        .take(MAX_REPORTED_REGIONS)
+        .map(|(rect, pixels)| {
+            json!({
+                "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h, "changedPixels": pixels
+            })
+        })
+        .collect();
+    (list, count)
 }
 
 pub fn preview_plan(
@@ -125,12 +270,133 @@ pub(crate) fn preview_plan_with_trace(
     mut trace: agent_ops::StrokeTrace,
 ) -> FileResult<(RenderedPreview, Option<PreviewReport>)> {
     if ops.is_empty() {
-        return Ok((render_preview(project, options, None)?, None));
+        return Ok((render_preview(project, options, RenderMode::Normal)?, None));
     }
     let (candidate, operations) = agent_ops::plan_with_strokes(project.clone(), ops, &mut trace)?;
     let mut report = PreviewReport { operations, visual_diff: Vec::new() };
-    let preview = render_preview(&candidate, options, Some((project, &mut report)))?;
+    let preview = render_preview(&candidate, options, RenderMode::Plan(project, &mut report))?;
     Ok((preview, Some(report)))
+}
+
+pub enum BaselineSource {
+    /// A previous revision of this tab, including the snapshot taken at stream start.
+    Tab,
+    /// An explicit baselinePath may come from an independent frame ID namespace.
+    ExternalFile,
+}
+
+/// Side-by-side before/after comparison for one frame. Both tiles share the
+/// view, scale, checker, grid and overlay options so they line up directly.
+pub fn compare_preview(
+    project: &Project,
+    baseline: &Project,
+    source: BaselineSource,
+    options: &PreviewOptions,
+) -> FileResult<(RenderedPreview, Value)> {
+    if options.contact_sheet {
+        return Err("compare 不支持 contactSheet。".into());
+    }
+    if options.onion_skin.is_some() {
+        return Err("compare 不支持 onionSkin。".into());
+    }
+    let total_frames = project.manifest.frames.len();
+    if total_frames == 0 {
+        return Err("工程没有可渲染的帧。".into());
+    }
+    if baseline.manifest.frames.is_empty() {
+        return Err("对比基准工程没有可渲染的帧。".into());
+    }
+    let frame = options.frame.unwrap_or(project.manifest.active_frame);
+    if frame >= total_frames {
+        return Err(format!("帧索引 {frame} 越界（共 {total_frames} 帧）。").into());
+    }
+    let (region_w, region_h) = match options.region {
+        Some(region) => (region.w, region.h),
+        None => (project.manifest.width, project.manifest.height),
+    };
+    let auto_scale = (320 / region_w.max(region_h).max(1)).clamp(1, 16);
+    let scale = options.scale.unwrap_or(auto_scale).clamp(1, 16);
+    let resized = baseline.manifest.width != project.manifest.width
+        || baseline.manifest.height != project.manifest.height;
+    let frame_id = &project.manifest.frames[frame].id;
+    // Preserve an ID match even if the frame moved. Only explicit files have
+    // the ordinal fallback; in the same tab a missing ID means a new frame.
+    let frames = &baseline.manifest.frames;
+    let baseline_frame = frames.iter().position(|f| &f.id == frame_id).or_else(|| {
+        (matches!(source, BaselineSource::ExternalFile) && frame < frames.len()).then_some(frame)
+    });
+    let options = PreviewOptions { scale: Some(scale), ..options.clone() };
+    let after = render_preview(project, &options, RenderMode::Normal)?;
+    let base_options = PreviewOptions {
+        frame: baseline_frame,
+        region: if resized { None } else { options.region },
+        ..options.clone()
+    };
+    let mode = if baseline_frame.is_some() { RenderMode::Normal } else { RenderMode::Blank };
+    let before = render_preview(baseline, &base_options, mode)?;
+    let diff = if resized {
+        json!({"frame": frame, "changedPixels": null, "reason": "canvasResized"})
+    } else if let Some(base_index) = baseline_frame {
+        let before_img = FrameRenderer::new(baseline, None, None).diffuse(base_index)?;
+        let after_img = FrameRenderer::new(project, None, None).diffuse(frame)?;
+        visual_diff(frame, &before_img, &after_img)
+    } else {
+        json!({"frame": frame, "changedPixels": null, "reason": "newFrame"})
+    };
+    let (png_bytes, width, height) = combine_side_by_side(&before, &after)?;
+    let report = json!({
+        "frame": frame,
+        "baselineFrame": baseline_frame,
+        "resized": resized,
+        "baselineWidth": baseline.manifest.width,
+        "baselineHeight": baseline.manifest.height,
+        "visualDiff": diff,
+    });
+    Ok((
+        RenderedPreview {
+            width,
+            height,
+            scale,
+            frames: vec![frame],
+            region: options.region,
+            onion_skin: None,
+            png_bytes,
+        },
+        report,
+    ))
+}
+
+/// Left tile is the baseline, right tile is the current state, separated by a thin accent bar.
+fn combine_side_by_side(
+    before: &RenderedPreview,
+    after: &RenderedPreview,
+) -> FileResult<(Vec<u8>, u32, u32)> {
+    let left = image::load_from_memory(&before.png_bytes)
+        .map_err(|e| format!("无法解码对比预览：{e}"))?
+        .to_rgba8();
+    let right = image::load_from_memory(&after.png_bytes)
+        .map_err(|e| format!("无法解码对比预览：{e}"))?
+        .to_rgba8();
+    let gap = 6u32;
+    let height = left.height().max(right.height());
+    let width = left.width() + gap + right.width();
+    if width > 8192 || height > 8192 {
+        return Err(format!("对比预览尺寸 {width}x{height} 过大，请减小 scale。").into());
+    }
+    let mut canvas = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 0]));
+    image::imageops::replace(&mut canvas, &left, 0, 0);
+    image::imageops::replace(&mut canvas, &right, i64::from(left.width() + gap), 0);
+    for y in 0..height {
+        for dx in 2..4u32 {
+            let x = left.width() + dx;
+            if x < left.width() + gap && x < width {
+                canvas.put_pixel(x, y, Rgba([96, 224, 148, 255]));
+            }
+        }
+    }
+    let mut png = Vec::new();
+    canvas.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)?;
+    Ok((png, width, height))
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,6 +438,7 @@ pub fn read_region(project: &Project, region: &PixelRegion) -> FileResult<Value>
     let mut legend = BTreeMap::new();
     let mut rows = Vec::new();
     for py in y..y + h {
+        crate::project_io::operation::checkpoint()?;
         let mut row = String::new();
         for px in x..x + w {
             let offset = ((py * m.width + px) * 4) as usize;
@@ -179,16 +446,31 @@ pub fn read_region(project: &Project, region: &PixelRegion) -> FileResult<Value>
             if let Some(data) = pixels {
                 rgba.copy_from_slice(data.get(offset..offset+4).ok_or("Cel 像素长度异常。")?);
             }
-            row.push(*colors.entry(rgba).or_insert_with(|| {
-                let symbol = if rgba == [0; 4] { '.' } else { symbols.next().unwrap() };
-                legend.insert(symbol.to_string(), format_rgba(rgba));
-                symbol
-            }));
+            row.push(match colors.entry(rgba) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let symbol = if rgba == [0; 4] {
+                        '.'
+                    } else {
+                        symbols.next().ok_or("INTERNAL: 区域颜色符号不足。")?
+                    };
+                    legend.insert(symbol.to_string(), format_rgba(rgba));
+                    *entry.insert(symbol)
+                }
+            });
         }
         rows.push(row);
     }
     Ok(json!({"frame": frame, "layer": layer, "x": x, "y": y, "w": w, "h": h,
               "rows": rows, "legend": legend}))
+}
+
+enum RenderMode<'a> {
+    Normal,
+    Plan(&'a Project, &'a mut PreviewReport),
+    /// Missing comparison frame. Keep the checker, region, grid and rulers,
+    /// without borrowing any artwork or game metadata from an unrelated frame.
+    Blank,
 }
 
 /// Renders a crisp, nearest-neighbor upscaled PNG preview (single frame or contact sheet)
@@ -197,7 +479,7 @@ pub fn read_region(project: &Project, region: &PixelRegion) -> FileResult<Value>
 fn render_preview(
     project: &Project,
     options: &PreviewOptions,
-    comparison: Option<(&Project, &mut PreviewReport)>,
+    mode: RenderMode<'_>,
 ) -> FileResult<RenderedPreview> {
     let manifest = &project.manifest;
     let total_frames = manifest.frames.len();
@@ -215,20 +497,44 @@ fn render_preview(
         vec![idx]
     };
 
+    if options.onion_skin.is_some() && options.contact_sheet {
+        return Err("onionSkin 不能与 contactSheet 同时使用。".into());
+    }
+
+    let (region_x, region_y, region_w, region_h) = match options.region {
+        Some(region) => {
+            if region.w == 0
+                || region.h == 0
+                || region.x.checked_add(region.w).is_none_or(|end| end > manifest.width)
+                || region.y.checked_add(region.h).is_none_or(|end| end > manifest.height)
+            {
+                return Err(format!(
+                    "预览区域必须在 {}×{} 画布内。",
+                    manifest.width, manifest.height
+                )
+                .into());
+            }
+            (region.x, region.y, region.w, region.h)
+        }
+        None => (0, 0, manifest.width, manifest.height),
+    };
+
     let auto_scale = {
-        let longest = manifest.width.max(manifest.height).max(1);
+        let longest = region_w.max(region_h).max(1);
         let target = if options.contact_sheet { 160 } else { 320 };
         (target / longest).clamp(1, 16)
     };
     let scale = options.scale.unwrap_or(auto_scale).clamp(1, 16);
     let renderer = FrameRenderer::new(project, None, None);
-    let mut baseline = comparison.map(|(before, report)| {
-        (FrameRenderer::new(before, None, None), &before.manifest, report)
-    });
+    let blank = matches!(mode, RenderMode::Blank);
+    let mut baseline = match mode {
+        RenderMode::Plan(before, report) => Some((FrameRenderer::new(before, None, None), &before.manifest, report)),
+        _ => None,
+    };
 
     let ruler = if options.grid && scale >= 4 { 14u32 } else { 0u32 };
-    let cell_w = manifest.width * scale;
-    let cell_h = manifest.height * scale;
+    let cell_w = region_w * scale;
+    let cell_h = region_h * scale;
     let pad = if options.contact_sheet { 10u32 } else { 0u32 };
     let header_h = if options.contact_sheet { 14u32 } else { 0u32 };
     let tile_w = cell_w + ruler;
@@ -260,7 +566,12 @@ fn render_preview(
     let mut canvas = RgbaImage::from_pixel(out_w, out_h, bg_fill);
 
     for (slot, &frame_idx) in frame_indices.iter().enumerate() {
-        let diffuse = renderer.diffuse(frame_idx)?;
+        crate::project_io::operation::checkpoint()?;
+        let diffuse = if blank {
+            RgbaImage::new(manifest.width, manifest.height)
+        } else {
+            renderer.diffuse(frame_idx)?
+        };
         if let Some((original, old, report)) = &mut baseline {
             let id = &manifest.frames[frame_idx].id;
             let diff = if old.width != manifest.width || old.height != manifest.height {
@@ -291,73 +602,78 @@ fn render_preview(
             );
         }
 
-        // Paint checkerboard + nearest-neighbor upscaled frame pixels
-        for py in 0..manifest.height {
-            for px in 0..manifest.width {
-                let src = options.view.pixel(diffuse.get_pixel(px, py).0, options.checker);
-                let base = match options.checker {
-                    CheckerTheme::Dark => {
-                        if (px + py) % 2 == 0 {
-                            [38, 41, 48, 255]
-                        } else {
-                            [50, 54, 62, 255]
-                        }
-                    }
-                    CheckerTheme::Light => {
-                        if (px + py) % 2 == 0 {
-                            [246, 247, 250, 255]
-                        } else {
-                            [226, 230, 236, 255]
-                        }
-                    }
-                    CheckerTheme::None => [0, 0, 0, 0],
-                };
-                let final_px = Rgba(alpha_over(base, src));
-                for sy in 0..scale {
-                    for sx in 0..scale {
-                        canvas.put_pixel(origin_x + px * scale + sx, origin_y + py * scale + sy, final_px);
+        let mut ghosts: Vec<(RgbaImage, f32)> = Vec::new();
+        if let Some(onion) = options.onion_skin {
+            if matches!(onion, OnionSkin::Previous | OnionSkin::Both) {
+                if let Some(index) = frame_idx.checked_sub(1) {
+                    ghosts.push((renderer.diffuse(index)?, 0.38));
+                }
+            }
+            if matches!(onion, OnionSkin::Next | OnionSkin::Both) && frame_idx + 1 < total_frames {
+                ghosts.push((renderer.diffuse(frame_idx + 1)?, 0.38));
+            }
+        }
+
+        // Paint checkerboard, optional onion-skin ghosts, then nearest-neighbor upscaled frame pixels
+        for py in 0..region_h {
+            crate::project_io::operation::checkpoint()?;
+            for px in 0..region_w {
+                let (sx, sy) = (region_x + px, region_y + py);
+                let mut under = checker_color(options.checker, sx, sy);
+                for (ghost, opacity) in &ghosts {
+                    let mut src = options.view.pixel(ghost.get_pixel(sx, sy).0, options.checker);
+                    src[3] = (f32::from(src[3]) * *opacity).round() as u8;
+                    under = alpha_over(under, src);
+                }
+                let src = options.view.pixel(diffuse.get_pixel(sx, sy).0, options.checker);
+                let final_px = Rgba(alpha_over(under, src));
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        canvas.put_pixel(origin_x + px * scale + dx, origin_y + py * scale + dy, final_px);
                     }
                 }
             }
         }
 
-        // Optional pixel coordinate grid + axis labels
+        // Optional pixel coordinate grid + axis labels (absolute canvas coordinates)
         if options.grid {
             let minor = Rgba([255, 255, 255, 42]);
             let major = Rgba([96, 224, 148, 125]);
             let step = if manifest.width.max(manifest.height) <= 32 { 4 } else { 8 };
-            for gx in 0..=manifest.width {
+            for gx in 0..=region_w {
+                let absolute = region_x + gx;
                 let x = origin_x + (gx * scale).min(cell_w - 1);
-                let col_rgba = if gx % step == 0 { major } else { minor };
-                if scale >= 4 || gx % step == 0 {
+                let col_rgba = if absolute % step == 0 { major } else { minor };
+                if scale >= 4 || absolute % step == 0 {
                     for y in origin_y..(origin_y + cell_h) {
                         blend_pixel_on(&mut canvas, x, y, col_rgba);
                     }
                 }
-                if ruler > 0 && gx < manifest.width && gx % step == 0 {
+                if ruler > 0 && gx < region_w && absolute % step == 0 {
                     draw_bitmap_text(
                         &mut canvas,
                         origin_x + gx * scale + 1,
                         origin_y - ruler + 3,
-                        &gx.to_string(),
+                        &absolute.to_string(),
                         Rgba([168, 182, 200, 255]),
                     );
                 }
             }
-            for gy in 0..=manifest.height {
+            for gy in 0..=region_h {
+                let absolute = region_y + gy;
                 let y = origin_y + (gy * scale).min(cell_h - 1);
-                let col_rgba = if gy % step == 0 { major } else { minor };
-                if scale >= 4 || gy % step == 0 {
+                let col_rgba = if absolute % step == 0 { major } else { minor };
+                if scale >= 4 || absolute % step == 0 {
                     for x in origin_x..(origin_x + cell_w) {
                         blend_pixel_on(&mut canvas, x, y, col_rgba);
                     }
                 }
-                if ruler > 0 && gy < manifest.height && gy % step == 0 {
+                if ruler > 0 && gy < region_h && absolute % step == 0 {
                     draw_bitmap_text(
                         &mut canvas,
                         origin_x.saturating_sub(ruler) + 1,
                         origin_y + gy * scale + 1,
-                        &gy.to_string(),
+                        &absolute.to_string(),
                         Rgba([168, 182, 200, 255]),
                     );
                 }
@@ -365,9 +681,20 @@ fn render_preview(
         }
 
         // Optional game metadata overlays (Hitbox/Hurtbox/Collider/Trigger, Pivot, Sockets)
-        if options.overlays {
+        if options.overlays && !blank {
+            let (region_xf, region_yf) = (f64::from(region_x), f64::from(region_y));
+            let (region_right, region_bottom) =
+                (f64::from(region_x + region_w), f64::from(region_y + region_h));
             for b in &manifest.metadata.boxes {
                 if frame_idx < b.from_frame || frame_idx > b.to_frame {
+                    continue;
+                }
+                // Clip each box to the rendered region instead of drawing outside the tile.
+                let left = b.rect.x.max(region_xf);
+                let top = b.rect.y.max(region_yf);
+                let right = (b.rect.x + b.rect.w).min(region_right);
+                let bottom = (b.rect.y + b.rect.h).min(region_bottom);
+                if right <= left || bottom <= top {
                     continue;
                 }
                 let color = match b.kind {
@@ -376,10 +703,10 @@ fn render_preview(
                     BoxKind::Collider => Rgba([255, 206, 68, 235]),
                     BoxKind::Trigger => Rgba([186, 114, 255, 235]),
                 };
-                let rx = origin_x as i32 + (b.rect.x * f64::from(scale)).round() as i32;
-                let ry = origin_y as i32 + (b.rect.y * f64::from(scale)).round() as i32;
-                let rw = (b.rect.w * f64::from(scale)).round().max(1.0) as i32;
-                let rh = (b.rect.h * f64::from(scale)).round().max(1.0) as i32;
+                let rx = origin_x as i32 + ((left - region_xf) * f64::from(scale)).round() as i32;
+                let ry = origin_y as i32 + ((top - region_yf) * f64::from(scale)).round() as i32;
+                let rw = ((right - left) * f64::from(scale)).round().max(1.0) as i32;
+                let rh = ((bottom - top) * f64::from(scale)).round().max(1.0) as i32;
                 draw_rect_outline(&mut canvas, rx, ry, rw, rh, color);
             }
 
@@ -399,35 +726,43 @@ fn render_preview(
             } else {
                 pivot.y
             };
-            draw_crosshair(
-                &mut canvas,
-                origin_x as i32 + (px * f64::from(scale)).round() as i32,
-                origin_y as i32 + (py * f64::from(scale)).round() as i32,
-                4,
-                Rgba([62, 232, 128, 255]),
-            );
+            if px >= region_xf && px <= region_right && py >= region_yf && py <= region_bottom {
+                draw_crosshair(
+                    &mut canvas,
+                    origin_x as i32 + ((px - region_xf) * f64::from(scale)).round() as i32,
+                    origin_y as i32 + ((py - region_yf) * f64::from(scale)).round() as i32,
+                    4,
+                    Rgba([62, 232, 128, 255]),
+                );
+            }
 
             for socket in &manifest.metadata.sockets {
                 if let Some((_, key)) = socket.keyframes.range(..=frame_idx).next_back() {
-                    draw_crosshair(
-                        &mut canvas,
-                        origin_x as i32 + (key.x * f64::from(scale)).round() as i32,
-                        origin_y as i32 + (key.y * f64::from(scale)).round() as i32,
-                        3,
-                        Rgba([255, 168, 60, 255]),
-                    );
+                    if key.x >= region_xf && key.x <= region_right && key.y >= region_yf && key.y <= region_bottom {
+                        draw_crosshair(
+                            &mut canvas,
+                            origin_x as i32 + ((key.x - region_xf) * f64::from(scale)).round() as i32,
+                            origin_y as i32 + ((key.y - region_yf) * f64::from(scale)).round() as i32,
+                            3,
+                            Rgba([255, 168, 60, 255]),
+                        );
+                    }
                 }
             }
         }
     }
 
     let mut png_bytes = Vec::new();
+    crate::project_io::operation::checkpoint()?;
     canvas.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)?;
+    crate::project_io::operation::checkpoint()?;
     Ok(RenderedPreview {
         width: out_w,
         height: out_h,
         scale,
         frames: frame_indices,
+        region: options.region,
+        onion_skin: options.onion_skin,
         png_bytes,
     })
 }
@@ -450,6 +785,7 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
     let mut ascii = None;
     let mut frame_diagnostics = Vec::with_capacity(manifest.frames.len());
     for idx in 0..manifest.frames.len() {
+        crate::project_io::operation::checkpoint()?;
         let img = renderer.diffuse(idx)?;
         if ascii_frame == Some(idx) {
             ascii = Some(build_ascii_dump(&img, &manifest.palette));
@@ -459,7 +795,8 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
         let mut off_palette_pixels = 0usize;
         let mut partial_alpha_pixels = 0usize;
         let mut color_counts: BTreeMap<[u8; 4], usize> = BTreeMap::new();
-        for px in img.pixels() {
+        for (index, px) in img.pixels().enumerate() {
+            if index % 16384 == 0 { crate::project_io::operation::checkpoint()?; }
             if px.0[3] == 0 {
                 continue;
             }
@@ -479,6 +816,7 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
             .collect();
 
         let (suspects, isolated) = count_isolation(&img);
+        crate::project_io::operation::checkpoint()?;
         let diff_from_prev = if let Some(prev) = &previous {
             Some(
                 img.pixels()
@@ -573,12 +911,13 @@ fn build_ascii_dump(img: &RgbaImage, palette: &[String]) -> Value {
 }
 
 // Only the eight-neighbor subset can be removed by a one-pixel cleanup.
-fn count_isolation(img: &RgbaImage) -> (usize, usize) {
+pub(crate) fn count_isolation(img: &RgbaImage) -> (usize, usize) {
     let (w, h) = img.dimensions();
     let mut suspects = 0;
     let mut isolated = 0;
     let occupied = |(x, y)| x < w && y < h && img.get_pixel(x, y).0[3] != 0;
     for y in 0..h {
+        if crate::project_io::operation::stopped() { break; }
         for x in 0..w {
             if img.get_pixel(x, y).0[3] == 0 {
                 continue;
@@ -596,28 +935,24 @@ fn count_isolation(img: &RgbaImage) -> (usize, usize) {
     (suspects, isolated)
 }
 
-#[cfg(test)]
-#[test]
-fn deep_diagnostics_keep_diagonal_pairs_separate_from_single_pixel_islands() {
-    let mut project = agent_ops::create_project(serde_json::from_value(json!({
-        "width":2, "height":2, "frames":2, "palette":["#ff0000"]
-    })).unwrap()).unwrap();
-    for (frame, pixels) in project.manifest.frames.iter().zip([1, 2]) {
-        let data = project.cel_store.get_mut(&frame.cels["layer-1"]).unwrap();
-        data[..4].copy_from_slice(&[255, 0, 0, 255]);
-        if pixels == 2 {
-            data[12..].copy_from_slice(&[1, 2, 3, 1]);
+fn checker_color(theme: CheckerTheme, x: u32, y: u32) -> [u8; 4] {
+    match theme {
+        CheckerTheme::Dark => {
+            if (x + y) % 2 == 0 {
+                [38, 41, 48, 255]
+            } else {
+                [50, 54, 62, 255]
+            }
         }
+        CheckerTheme::Light => {
+            if (x + y) % 2 == 0 {
+                [246, 247, 250, 255]
+            } else {
+                [226, 230, 236, 255]
+            }
+        }
+        CheckerTheme::None => [0, 0, 0, 0],
     }
-    let report = inspect_deep(&project, None).unwrap();
-    let frames = &report["frameDiagnostics"];
-    assert_eq!(frames[0]["fourNeighborSuspects"], 1);
-    assert_eq!(frames[0]["eightNeighborIsolated"], 1);
-    assert_eq!(frames[0]["stray1pxPixels"], 1);
-    assert_eq!(frames[1]["fourNeighborSuspects"], 2);
-    assert_eq!(frames[1]["eightNeighborIsolated"], 0);
-    assert_eq!(frames[1]["stray1pxPixels"], 0);
-    assert_eq!(frames[1]["partialAlphaPixels"], 1);
 }
 
 fn alpha_over(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
@@ -707,5 +1042,276 @@ fn draw_bitmap_text(img: &mut RgbaImage, x: u32, y: u32, text: &str, color: Rgba
             }
         }
         cursor += 4;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_ops;
+
+    #[test]
+    fn deep_diagnostics_keep_diagonal_pairs_separate_from_single_pixel_islands() {
+        let mut project = agent_ops::create_project(serde_json::from_value(json!({
+            "width":2, "height":2, "frames":2, "palette":["#ff0000"]
+        })).unwrap()).unwrap();
+        for (frame, pixels) in project.manifest.frames.iter().zip([1, 2]) {
+            let data = project.cel_store.get_mut(&frame.cels["layer-1"]).unwrap();
+            data[..4].copy_from_slice(&[255, 0, 0, 255]);
+            if pixels == 2 {
+                data[12..].copy_from_slice(&[1, 2, 3, 1]);
+            }
+        }
+        let report = inspect_deep(&project, None).unwrap();
+        let frames = &report["frameDiagnostics"];
+        assert_eq!(frames[0]["fourNeighborSuspects"], 1);
+        assert_eq!(frames[0]["eightNeighborIsolated"], 1);
+        assert_eq!(frames[0]["stray1pxPixels"], 1);
+        assert_eq!(frames[1]["fourNeighborSuspects"], 2);
+        assert_eq!(frames[1]["eightNeighborIsolated"], 0);
+        assert_eq!(frames[1]["stray1pxPixels"], 0);
+        assert_eq!(frames[1]["partialAlphaPixels"], 1);
+    }
+
+    #[test]
+    fn read_region_handles_a_distinct_symbol_for_every_pixel_at_the_limit() {
+        let mut project = agent_ops::create_project(serde_json::from_value(json!({
+            "width": 65, "height": 64, "frames": 1, "palette": ["#ff0000"]
+        })).unwrap()).unwrap();
+        let id = &project.manifest.frames[0].cels["layer-1"];
+        for (index, pixel) in project.cel_store.get_mut(id).unwrap().chunks_exact_mut(4).enumerate() {
+            pixel.copy_from_slice(&[index as u8, (index >> 8) as u8, 0, 255]);
+        }
+        let mut region = PixelRegion { x: 0, y: 0, w: 64, h: 64, frame: None, layer: Some("layer-1".into()) };
+        let grid = read_region(&project, &region).unwrap();
+        assert_eq!(grid["legend"].as_object().unwrap().len(), 4096);
+        assert_eq!(grid["rows"][63].as_str().unwrap().chars().count(), 64);
+        region.w = 65;
+        assert!(read_region(&project, &region).is_err());
+    }
+
+    fn two_pixel_frames() -> Project {
+        let mut project = agent_ops::create_project(
+            serde_json::from_value(json!({
+                "width": 4, "height": 4, "frames": 2, "palette": ["#ff0000", "#00ff00", "#0000ff"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for (frame, pixels) in [(0usize, vec![(1usize, 1usize, [255, 0, 0, 255])]), (1usize, vec![(2, 1, [0, 255, 0, 255])])] {
+            let id = project.manifest.frames[frame].cels["layer-1"].clone();
+            let data = project.cel_store.get_mut(&id).unwrap();
+            for (x, y, rgba) in pixels {
+                let offset = (y * 4 + x) * 4;
+                data[offset..offset + 4].copy_from_slice(&rgba);
+            }
+        }
+        project
+    }
+
+    #[test]
+    fn preview_region_crops_and_auto_scales_from_the_region_size() {
+        let mut project = two_pixel_frames();
+        let id = project.manifest.frames[0].cels["layer-1"].clone();
+        let data = project.cel_store.get_mut(&id).unwrap();
+        data[((1 * 4 + 2) * 4)..((1 * 4 + 2) * 4) + 4].copy_from_slice(&[0, 255, 0, 255]);
+        data[((2 * 4 + 1) * 4)..((2 * 4 + 1) * 4) + 4].copy_from_slice(&[0, 0, 255, 255]);
+        let options = PreviewOptions {
+            frame: Some(0),
+            region: Some(PreviewRegion { x: 1, y: 1, w: 2, h: 2 }),
+            scale: Some(4),
+            checker: CheckerTheme::None,
+            ..PreviewOptions::default()
+        };
+        let rendered = render_preview(&project, &options, RenderMode::Normal).unwrap();
+        assert_eq!((rendered.width, rendered.height, rendered.scale), (8, 8, 4));
+        assert_eq!(rendered.region, options.region);
+        let img = image::load_from_memory(&rendered.png_bytes).unwrap().to_rgba8();
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(img.get_pixel(4, 0).0, [0, 255, 0, 255]);
+        assert_eq!(img.get_pixel(0, 4).0, [0, 0, 255, 255]);
+        assert_eq!(img.get_pixel(4, 4).0, [0, 0, 0, 0]);
+
+        let auto = render_preview(
+            &project,
+            &PreviewOptions {
+                frame: Some(0),
+                region: Some(PreviewRegion { x: 1, y: 1, w: 2, h: 2 }),
+                ..PreviewOptions::default()
+            },
+            RenderMode::Normal,
+        )
+        .unwrap();
+        assert_eq!(auto.scale, 16);
+        let bad = PreviewOptions {
+            frame: Some(0),
+            region: Some(PreviewRegion { x: 3, y: 0, w: 2, h: 2 }),
+            ..PreviewOptions::default()
+        };
+        assert!(render_preview(&project, &bad, RenderMode::Normal).is_err());
+    }
+
+    #[test]
+    fn compare_preview_renders_side_by_side_and_reports_regions_and_colors() {
+        let mut before = agent_ops::create_project(
+            serde_json::from_value(json!({
+                "width": 24, "height": 8, "frames": 1, "palette": ["#ff0000", "#00ff00", "#0000ff"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let set = |project: &mut Project, x: usize, y: usize, rgba: [u8; 4]| {
+            let id = project.manifest.frames[0].cels["layer-1"].clone();
+            let data = project.cel_store.get_mut(&id).unwrap();
+            let o = (y * 24 + x) * 4;
+            data[o..o + 4].copy_from_slice(&rgba);
+        };
+        set(&mut before, 1, 1, [255, 0, 0, 255]);
+        let mut after = before.clone();
+        set(&mut after, 2, 6, [0, 0, 255, 255]);
+        set(&mut after, 20, 6, [0, 255, 0, 255]);
+        let options = PreviewOptions {
+            frame: Some(0),
+            scale: Some(1),
+            checker: CheckerTheme::None,
+            ..PreviewOptions::default()
+        };
+        let (rendered, report) = compare_preview(&after, &before, BaselineSource::Tab, &options).unwrap();
+        // Two 24x8 tiles with a 6px divider: 24 + 6 + 24 = 54.
+        assert_eq!((rendered.width, rendered.height, rendered.scale), (54, 8, 1));
+        let img = image::load_from_memory(&rendered.png_bytes).unwrap().to_rgba8();
+        assert_eq!(img.get_pixel(1, 1).0, [255, 0, 0, 255]);
+        assert_eq!(img.get_pixel(2, 6).0, [0, 0, 0, 0]);
+        assert_eq!(img.get_pixel(24 + 6 + 2, 6).0, [0, 0, 255, 255]);
+        assert_eq!(img.get_pixel(24 + 6 + 20, 6).0, [0, 255, 0, 255]);
+        let diff = &report["visualDiff"];
+        assert_eq!(diff["frame"], 0);
+        assert_eq!(diff["changedPixels"], 2);
+        let ratio = diff["changedRatio"].as_f64().unwrap();
+        assert!((ratio - 2.0 / 192.0).abs() < 0.0001, "{ratio}");
+        assert_eq!(diff["regionCount"], 2);
+        let regions = diff["regions"].as_array().unwrap();
+        assert_eq!(regions.len(), 2);
+        assert_eq!((regions[0]["x"].as_u64(), regions[0]["y"].as_u64()), (Some(2), Some(6)));
+        assert_eq!((regions[1]["x"].as_u64(), regions[1]["y"].as_u64()), (Some(20), Some(6)));
+        assert_eq!(diff["uniqueColorsBefore"], 1);
+        assert_eq!(diff["uniqueColorsAfter"], 3);
+        let changes = diff["colorChanges"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(changes.iter().any(|c| c["from"] == "#00000000" && c["to"] == "#00ff00" && c["pixels"] == 1));
+        let sheet = PreviewOptions { contact_sheet: true, ..Default::default() };
+        assert!(compare_preview(&after, &before, BaselineSource::Tab, &sheet).is_err());
+    }
+
+    fn insert_blue(before: &Project, index: usize) -> (Project, Vec<AgentOp>) {
+        let ops: Vec<AgentOp> = serde_json::from_value(json!([
+            {"op":"addFrame", "index":index},
+            {"op":"setPixels", "frame":index, "pixels":[{"x":0,"y":0,"color":"#0000ff"}]}
+        ])).unwrap();
+        (agent_ops::plan_ops(before, &ops).unwrap().0, ops)
+    }
+
+    #[test]
+    fn compare_tab_insert_matches_plan_and_never_borrows_an_old_frame() {
+        let before = two_pixel_frames();
+        for index in 0..=2 {
+            let (after, ops) = insert_blue(&before, index);
+            let options = PreviewOptions {
+                frame: Some(index), scale: Some(1), checker: CheckerTheme::None, ..Default::default()
+            };
+            let (_, plan) = preview_plan(&before, &options, &ops).unwrap();
+            let (image, report) = compare_preview(&after, &before, BaselineSource::Tab, &options).unwrap();
+            assert_eq!(report.get("baselineFrame"), Some(&Value::Null));
+            assert_eq!(report["visualDiff"], plan.unwrap().visual_diff[0]);
+            assert_eq!(report["visualDiff"], json!({"frame":index,"changedPixels":null,"reason":"newFrame"}));
+            let pixels = image::load_from_memory(&image.png_bytes).unwrap().to_rgba8();
+            assert_eq!(pixels.dimensions(), (14, 4));
+            assert!(image::imageops::crop_imm(&pixels, 0, 0, 4, 4).to_image().pixels().all(|p| p.0 == [0; 4]));
+            assert_eq!(pixels.get_pixel(10, 0).0, [0, 0, 255, 255]);
+
+            for old in 0..2 {
+                let moved = old + usize::from(old >= index);
+                let target = PreviewOptions { frame: Some(moved), ..options.clone() };
+                let (_, report) = compare_preview(&after, &before, BaselineSource::Tab, &target).unwrap();
+                assert_eq!(report["baselineFrame"], old);
+                assert_eq!(report["visualDiff"]["changedPixels"], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn compare_blank_keeps_cropped_grid_and_checker_without_old_overlays() {
+        let before = two_pixel_frames();
+        let (after, _) = insert_blue(&before, 1);
+        let options = PreviewOptions {
+            frame: Some(1), scale: Some(5), checker: CheckerTheme::Light, grid: true, overlays: true,
+            region: Some(PreviewRegion { x: 1, y: 0, w: 3, h: 3 }), view: PreviewView::Grayscale,
+            ..Default::default()
+        };
+        let (pair, _) = compare_preview(&after, &before, BaselineSource::Tab, &options).unwrap();
+        let actual = image::load_from_memory(&pair.png_bytes).unwrap().to_rgba8();
+        let mut empty = before.clone();
+        for cel in empty.cel_store.values_mut() {
+            cel.fill(0);
+        }
+        let plain = PreviewOptions { overlays: false, ..options };
+        let rendered = render_preview(&empty, &plain, RenderMode::Normal).unwrap();
+        let expected = image::load_from_memory(&rendered.png_bytes).unwrap().to_rgba8();
+        assert_eq!(actual.dimensions(), (expected.width() * 2 + 6, expected.height()));
+        assert_eq!(image::imageops::crop_imm(&actual, 0, 0, expected.width(), expected.height()).to_image(), expected);
+    }
+
+    #[test]
+    fn compare_external_prefers_id_then_ordinal_then_blank() {
+        let before = two_pixel_frames();
+        for (insert, frame, expected_frame, changed) in [
+            (0, 1, Some(0), Some(0)), // moved first frame, despite a different frame at index 1
+            (1, 1, Some(1), Some(2)), // unmatched ID with an available ordinal
+            (2, 2, None, None),
+        ] {
+            let (after, _) = insert_blue(&before, insert);
+            let options = PreviewOptions {
+                frame: Some(frame), scale: Some(1), checker: CheckerTheme::None, ..Default::default()
+            };
+            let (pair, report) = compare_preview(&after, &before, BaselineSource::ExternalFile, &options).unwrap();
+            assert_eq!(report["baselineFrame"], json!(expected_frame));
+            assert_eq!(report["visualDiff"]["changedPixels"], json!(changed));
+            let pixels = image::load_from_memory(&pair.png_bytes).unwrap().to_rgba8();
+            let expected = expected_frame.map_or_else(
+                || RgbaImage::new(4, 4),
+                |i| FrameRenderer::new(&before, None, None).diffuse(i).unwrap(),
+            );
+            assert_eq!(image::imageops::crop_imm(&pixels, 0, 0, 4, 4).to_image(), expected);
+        }
+    }
+
+    #[test]
+    fn onion_skin_blends_adjacent_frames_under_the_current_frame() {
+        let project = two_pixel_frames();
+        let options = PreviewOptions {
+            frame: Some(1),
+            scale: Some(1),
+            checker: CheckerTheme::None,
+            onion_skin: Some(OnionSkin::Previous),
+            ..PreviewOptions::default()
+        };
+        let rendered = render_preview(&project, &options, RenderMode::Normal).unwrap();
+        assert_eq!(rendered.onion_skin, Some(OnionSkin::Previous));
+        let img = image::load_from_memory(&rendered.png_bytes).unwrap().to_rgba8();
+        // Current frame pixel stays opaque; the previous position becomes a translucent ghost.
+        assert_eq!(img.get_pixel(2, 1).0, [0, 255, 0, 255]);
+        let ghost = img.get_pixel(1, 1).0;
+        assert!((90..=105).contains(&ghost[3]), "{ghost:?}");
+        assert_eq!(ghost[0], 255);
+        assert!(render_preview(
+            &project,
+            &PreviewOptions {
+                contact_sheet: true,
+                onion_skin: Some(OnionSkin::Previous),
+                ..PreviewOptions::default()
+            },
+            RenderMode::Normal,
+        )
+        .is_err());
     }
 }

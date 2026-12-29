@@ -1,3 +1,6 @@
+import { tryNormalizeColor } from "./core/colorInput";
+import { AppError, type Result } from "./core/errors";
+
 export type Pixels = Uint8ClampedArray<ArrayBuffer>;
 export type Point = { x: number; y: number };
 export type Rect = Point & { w: number; h: number };
@@ -28,14 +31,27 @@ export const PALETTE = [
   "#235057", "#337878", "#52A298", "#80C4AF", "#637D99", "#B0B6CC",
 ];
 
-export function checkSize(w: number, h: number, layers: number, frames: number) {
+/** Dense Art buffers have a different budget from sparse PixelDocument projects. */
+export function tryCheckSize(w: number, h: number, layers: number, frames: number): Result<void> {
   if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 || w > 512 || h > 512) {
-    throw new Error("宽高须为 1 到 512 之间的整数。");
+    return { ok: false, error: new AppError("INVALID_INPUT", "宽高须为 1 到 512 之间的整数。") };
   }
-  if (layers < 1 || layers > 48 || frames < 1 || frames > 256) {
-    throw new Error("每个工程最多支持 48 个图层和 256 帧。");
+  if (!Number.isInteger(layers) || !Number.isInteger(frames) || layers < 1 || frames < 1) {
+    return { ok: false, error: new AppError("INVALID_INPUT", "图层数和帧数须为正整数。") };
   }
-  if (w * h * layers * frames > 16 * 1024 * 1024) throw new Error("工程总像素数已达上限。");
+  if (layers > 48 || frames > 256) {
+    return { ok: false, error: new AppError("LIMIT_EXCEEDED", "每个工程最多支持 48 个图层和 256 帧。") };
+  }
+  if (w * h * layers * frames > 16 * 1024 * 1024) {
+    return { ok: false, error: new AppError("LIMIT_EXCEEDED", "工程总像素数已达上限。") };
+  }
+  return { ok: true, value: undefined };
+}
+
+/** Legacy Art constructors must still abort before allocating invalid buffers. */
+export function checkSize(w: number, h: number, layers: number, frames: number) {
+  const checked = tryCheckSize(w, h, layers, frames);
+  if (!checked.ok) throw checked.error;
 }
 
 export const newLayer = (name: string): Layer => ({ name, visible: true, opacity: 100, locked: false });
@@ -74,9 +90,9 @@ export function samePixels(a: Pixels, b: Pixels) {
 }
 
 export function normalizeColor(input: string) {
-  const color = "#" + input.trim().replace(/^#/, "").toUpperCase();
-  if (!/^#[0-9A-F]{6}([0-9A-F]{2})?$/.test(color)) throw new Error("请输入 #RRGGBB 或 #RRGGBBAA 色值。");
-  return color.endsWith("FF") && color.length === 9 ? color.slice(0, 7) : color;
+  const color = tryNormalizeColor(input);
+  if (color === null) throw new AppError("INVALID_INPUT", "请输入 #RRGGBB 或 #RRGGBBAA 色值。");
+  return color;
 }
 
 export function rgba(color: string): Color {

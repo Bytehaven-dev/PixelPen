@@ -1,6 +1,6 @@
 {
   "name": "pixelpen",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "private": true,
   "license": "GPL-3.0-only",
   "type": "module",
@@ -9,8 +9,18 @@
   },
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 14217 --strictPort",
-    "test": "node --import ./src/core/drawing/testSetup.mjs --test",
+    "test": "npm run test:ci --",
+    "test:ci": "node --unhandled-rejections=strict --trace-uncaught --import ./scripts/test-rejections.mjs --import ./src/core/drawing/testSetup.mjs --test \"src/**/*.test.mjs\" \"scripts/**/*.test.mjs\"",
+    "test:local": "node scripts/local-tests.mjs",
+    "test:all": "npm run test:ci && npm run test:local",
+    "test:regression": "node scripts/regression.mjs",
+    "test:agent": "node --unhandled-rejections=strict --import ./scripts/test-rejections.mjs --import ./src/core/drawing/testSetup.mjs --test \"src/core/agent*.test.mjs\" \"src/components/Timeline/agentPreview.test.mjs\"",
+    "test:agent:local": "npm run test:agent && node scripts/local-tests.mjs --agent",
+    "errors:check": "node scripts/error-check.mjs",
+    "errors:stats": "node scripts/error-check.mjs --stats",
+    "errors:codes": "node scripts/error-codes.mjs --check",
     "build": "tsc --noEmit && vite build",
+    "lint": "tsc --noEmit --noUnusedLocals --noUnusedParameters",
     "tauri": "tauri",
     "version:sync": "node scripts/sync-version.mjs",
     "version:check": "node scripts/sync-version.mjs --check",
@@ -25,12 +35,14 @@
     "fflate": "^0.8.4",
     "lucide-react": "^1.89.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "three": "^0.188.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.0",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "@types/three": "^0.188.0",
     "@vitejs/plugin-react": "^6.3.1",
     "typescript": "^7.0.2",
     "vite": "^8.4.2"

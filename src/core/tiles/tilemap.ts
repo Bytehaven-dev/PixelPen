@@ -1,11 +1,12 @@
-import { PixelEditor, checkPixels, checkSize, pixelWords } from "../drawing/pixels";
+import { PixelEditor, checkPixels, pixelWords } from "../drawing/pixels";
 import { isLayerEffectivelyLocked } from "../layers/tree";
-import { assertPixelCapacity } from "../projectBudget";
+import { asserting, invalid, valid, type ValidationFailure, type ValidationResult } from "../validation";
+import { pixelLimitIssue } from "../validationBudget";
 import {
   MAX_SIDE, MAX_TILEMAP_SIDE, TILE_FLIP_H, TILE_FLIP_V, TILE_INDEX_MASK, TILE_ROT_90,
 } from "../types";
 import type { CelId, Color, Frame, Layer, Pixels, PixelDocument, Point, Rect, TileEntry, Tileset } from "../types";
-import { lockedTileError, tileProtection } from "./tileProtection";
+import { lockedTileIssue, tryTileProtection } from "./tileProtection";
 import { tileCellAtPixel } from "./wrap";
 
 export type TileTransform = { flipH?: boolean; flipV?: boolean; rot90?: boolean };
@@ -14,11 +15,11 @@ export type TileGrid = { width: number; height: number; cells: Uint32Array<Array
 export type TileStamp = TileGrid;
 export type TilemapContext = TileGrid & { celId?: CelId; frame: Frame; layer: Layer; tileset: Tileset };
 
-export function packTileCell(index: number, { flipH, flipV, rot90 }: TileTransform = {}): number {
+export function tryPackTileCell(index: number, { flipH, flipV, rot90 }: TileTransform = {}): ValidationResult<number> {
   if (!Number.isInteger(index) || index < 0 || index > TILE_INDEX_MASK) {
-    throw new RangeError("瓦片索引超出 24 位范围。");
+    return invalid("INVALID_INPUT", "tile.index", "index", { limit: TILE_INDEX_MASK });
   }
-  return (index | (flipH ? TILE_FLIP_H : 0) | (flipV ? TILE_FLIP_V : 0) | (rot90 ? TILE_ROT_90 : 0)) >>> 0;
+  return valid((index | (flipH ? TILE_FLIP_H : 0) | (flipV ? TILE_FLIP_V : 0) | (rot90 ? TILE_ROT_90 : 0)) >>> 0);
 }
 
 export function unpackTileCell(raw: number): TileCell {
@@ -30,21 +31,31 @@ export function unpackTileCell(raw: number): TileCell {
   };
 }
 
-export function getTilemapGridSize(
-  pixelWidth: number, pixelHeight: number, tileW: number, tileH: number,
-): Pick<TileGrid, "width" | "height"> {
-  checkSize(pixelWidth, pixelHeight);
-  checkSize(tileW, tileH);
-  if (tileW > MAX_SIDE || tileH > MAX_SIDE) throw new RangeError("瓦片宽高最多为 1024 像素。");
-  const width = Math.ceil(pixelWidth / tileW);
-  const height = Math.ceil(pixelHeight / tileH);
-  if (width > MAX_TILEMAP_SIDE || height > MAX_TILEMAP_SIDE) throw new RangeError("瓦片地图宽高最多为 256 格。");
-  return { width, height };
+function validSize(width: number, height: number) {
+  return Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0
+    && Number.isSafeInteger(width * height * 4);
 }
 
-export function checkTileGrid({ width, height, cells }: TileGrid): void {
-  checkSize(width, height);
-  if (cells.length !== width * height) throw new RangeError("瓦片地图缓冲尺寸与网格不符。");
+export function tryGetTilemapGridSize(
+  pixelWidth: number, pixelHeight: number, tileW: number, tileH: number,
+): ValidationResult<Pick<TileGrid, "width" | "height">> {
+  if (!validSize(pixelWidth, pixelHeight) || !validSize(tileW, tileH)) {
+    return invalid("INVALID_INPUT", "tile.dimensions", "dimensions");
+  }
+  if (tileW > MAX_SIDE || tileH > MAX_SIDE) return invalid("LIMIT_EXCEEDED", "tile.side", "tileSize", { limit: MAX_SIDE });
+  const width = Math.ceil(pixelWidth / tileW);
+  const height = Math.ceil(pixelHeight / tileH);
+  if (width > MAX_TILEMAP_SIDE || height > MAX_TILEMAP_SIDE) {
+    return invalid("LIMIT_EXCEEDED", "tile.grid", "gridSize", { width, height, limit: MAX_TILEMAP_SIDE });
+  }
+  return valid({ width, height });
+}
+
+export function tryCheckTileGrid({ width, height, cells }: TileGrid): ValidationResult<void> {
+  if (!validSize(width, height) || cells.length !== width * height) {
+    return invalid("CORRUPT_PROJECT", "project.tileGrid", "tilemapStore", { width, height, count: cells.length });
+  }
+  return valid(undefined);
 }
 
 function contains(grid: Pick<TileGrid, "width" | "height">, x: number, y: number): boolean {
@@ -158,20 +169,22 @@ export function transformTilePixels(pixels: Pixels, tileW: number, tileH: number
   return output;
 }
 
-export function getTilemapContext(
+export function tryGetTilemapContext(
   doc: PixelDocument, layerId = doc.layers[doc.activeLayer]?.id, frameIndex = doc.activeFrame,
-): TilemapContext | undefined {
+): ValidationResult<TilemapContext | undefined> {
   const frame = doc.frames[frameIndex];
   const layer = doc.layers.find((item) => item.id === layerId && item.kind === "tilemap");
   const tileset = doc.tilesets?.find((item) => item.id === layer?.tilesetId);
-  if (!frame || !layer || !tileset) return;
-  const size = getTilemapGridSize(doc.width, doc.height, tileset.tileW, tileset.tileH);
+  if (!frame || !layer) return valid(undefined);
+  if (!tileset) return invalid("CORRUPT_PROJECT", "project.tileGrid", "tilesetId");
+  const size = tryGetTilemapGridSize(doc.width, doc.height, tileset.tileW, tileset.tileH);
+  if (!size.ok) return size;
   const celId = Object.hasOwn(frame.cels, layer.id) ? frame.cels[layer.id] : undefined;
-  const cells = celId ? doc.tilemapStore?.get(celId) : new Uint32Array(size.width * size.height);
-  if (!cells) throw new RangeError("工程缺少瓦片地图缓冲。");
-  const context = { ...size, cells, celId, frame, layer, tileset };
-  checkTileGrid(context);
-  return context;
+  const cells = celId !== undefined ? doc.tilemapStore?.get(celId) : new Uint32Array(size.value.width * size.value.height);
+  if (!cells) return invalid("CORRUPT_PROJECT", "project.tileGrid", "tilemapStore");
+  const context = { ...size.value, cells, celId, frame, layer, tileset };
+  const grid = tryCheckTileGrid(context);
+  return grid.ok ? valid(context) : grid;
 }
 
 /** Keep editable links together. Locked layers and foreign sets keep their original index buffer. */
@@ -217,31 +230,35 @@ export function replaceTilesetTilemapCells(
 }
 
 /** Associate a grid edit with the document, allocating a cel for the first stroke. */
-export function updateTilemapCel(
-  doc: PixelDocument, edit: (grid: TilemapContext) => TileGrid["cells"],
+export function tryUpdateTilemapCel(
+  doc: PixelDocument, edit: (grid: TilemapContext) => TileGrid["cells"] | ValidationFailure,
   layerId = doc.layers[doc.activeLayer]?.id, frameIndex = doc.activeFrame,
-): PixelDocument {
-  const context = getTilemapContext(doc, layerId, frameIndex);
-  if (!context || isLayerEffectivelyLocked(doc.layers, doc.layers.indexOf(context.layer))) return doc;
+): ValidationResult<PixelDocument> {
+  const resolved = tryGetTilemapContext(doc, layerId, frameIndex);
+  if (!resolved.ok) return resolved;
+  const context = resolved.value;
+  if (!context || isLayerEffectivelyLocked(doc.layers, doc.layers.indexOf(context.layer))) return valid(doc);
   const cells = edit(context);
-  if (cells === context.cells) return doc;
-  checkTileGrid({ ...context, cells });
+  if ("ok" in cells) return cells;
+  if (cells === context.cells) return valid(doc);
+  const checked = tryCheckTileGrid({ ...context, cells });
+  if (!checked.ok) return checked;
   const indices = new Set(context.tileset.tiles.map(({ index }) => index));
   const allowed = TILE_INDEX_MASK | TILE_FLIP_H | TILE_FLIP_V | TILE_ROT_90;
   if (cells.some((raw) => {
     const index = raw & TILE_INDEX_MASK;
     return (raw & ~allowed) !== 0 || (index !== 0 && !indices.has(index));
-  })) throw new RangeError("瓦片地图含无效的瓦片索引或标志位。");
+  })) return invalid("INVALID_INPUT", "tile.cells", "cells");
   if (context.celId) {
     const next = replaceTilesetTilemapCells(doc, context.tileset.id, new Map([[context.celId, cells]]));
-    if (next.frames !== doc.frames) assertPixelCapacity(next);
-    return next;
+    return (next.frames !== doc.frames ? pixelLimitIssue(next) : undefined) ?? valid(next);
   }
-  assertPixelCapacity(doc, cells.length);
+  const limit = pixelLimitIssue(doc, cells.length);
+  if (limit) return limit;
   const celId = "tmap_" + crypto.randomUUID();
   const frames = doc.frames.slice();
   frames[frameIndex] = { ...context.frame, cels: { ...context.frame.cels, [context.layer.id]: celId } };
-  return { ...doc, frames, tilemapStore: new Map(doc.tilemapStore).set(celId, cells) };
+  return valid({ ...doc, frames, tilemapStore: new Map(doc.tilemapStore).set(celId, cells) });
 }
 
 export type TilePixelHit = { tile: TileEntry; cell: Point; x: number; y: number };
@@ -275,43 +292,51 @@ export function locateTilePixel(
 }
 
 /** Keep the tile CelId stable so every instance, including linked frames, sees the new pixels. */
-export function editTilePixelInPlace(
+export function tryEditTilePixelInPlace(
   doc: PixelDocument, px: number, py: number, color: Color,
   layerId = doc.layers[doc.activeLayer]?.id, frameIndex = doc.activeFrame,
-): PixelDocument {
-  const grid = getTilemapContext(doc, layerId, frameIndex);
-  if (!grid || isLayerEffectivelyLocked(doc.layers, doc.layers.indexOf(grid.layer))) return doc;
+): ValidationResult<PixelDocument> {
+  const resolved = tryGetTilemapContext(doc, layerId, frameIndex);
+  if (!resolved.ok) return resolved;
+  const grid = resolved.value;
+  if (!grid || isLayerEffectivelyLocked(doc.layers, doc.layers.indexOf(grid.layer))) return valid(doc);
   const hit = locateTilePixel(grid, doc.width, doc.height, px, py);
-  if (!hit) return doc;
+  if (!hit) return valid(doc);
   const source = doc.tilePixelStore?.get(hit.tile.celId);
-  if (!source) throw new RangeError("工程缺少瓦片像素缓冲。");
-  const protection = tileProtection(doc);
-  if (protection.pixels.has(hit.tile.celId)) throw lockedTileError(hit.tile.index);
   const { tileW, tileH } = grid.tileset;
+  if (!source || source.length !== tileW * tileH * 4) return invalid("CORRUPT_PROJECT", "project.tilePixels", "tilePixelStore");
+  const protection = tryTileProtection(doc);
+  if (!protection.ok) return protection;
+  if (protection.value.pixels.has(hit.tile.celId)) return lockedTileIssue(hit.tile.index);
   const editor = new PixelEditor(source, tileW, tileH);
-  editor.write(hit.y * tileW + hit.x, color, grid.layer.alphaLock || protection.alpha.has(hit.tile.celId));
+  editor.write(hit.y * tileW + hit.x, color, grid.layer.alphaLock || protection.value.alpha.has(hit.tile.celId));
   const { pixels } = editor.finish();
-  return pixels === source ? doc : { ...doc, tilePixelStore: new Map(doc.tilePixelStore).set(hit.tile.celId, pixels) };
+  return valid(pixels === source ? doc : { ...doc, tilePixelStore: new Map(doc.tilePixelStore).set(hit.tile.celId, pixels) });
 }
 
 /** Render RGBA for a canvas-space rectangle (defaults to the whole canvas). Outside the map is transparent. */
-export function rasterizeTilemap(
+export function tryRasterizeTilemap(
   grid: TileGrid, pixelWidth: number, pixelHeight: number, tileset: Tileset,
   tilePixelStore: ReadonlyMap<CelId, Pixels>, region: Rect = { x: 0, y: 0, w: pixelWidth, h: pixelHeight },
-): Pixels {
-  checkTileGrid(grid);
+): ValidationResult<Pixels> {
+  const checked = tryCheckTileGrid(grid);
+  if (!checked.ok) return checked;
   const { tileW, tileH } = tileset;
-  const size = getTilemapGridSize(pixelWidth, pixelHeight, tileW, tileH);
-  if (size.width !== grid.width || size.height !== grid.height) throw new RangeError("瓦片网格与画布尺寸不符。");
-  checkSize(region.w, region.h);
-  if (!Number.isInteger(region.x) || !Number.isInteger(region.y)) throw new RangeError("瓦片预览区域需要整数坐标。");
+  const size = tryGetTilemapGridSize(pixelWidth, pixelHeight, tileW, tileH);
+  if (!size.ok) return size;
+  if (size.value.width !== grid.width || size.value.height !== grid.height) {
+    return invalid("CORRUPT_PROJECT", "project.tileGrid", "tilemapStore");
+  }
+  if (!validSize(region.w, region.h) || !Number.isInteger(region.x) || !Number.isInteger(region.y)) {
+    return invalid("INVALID_INPUT", "tile.region", "region");
+  }
   const output = new Uint8ClampedArray(region.w * region.h * 4);
   const target = pixelWords(output);
   const right = Math.min(pixelWidth, region.x + region.w);
   const bottom = Math.min(pixelHeight, region.y + region.h);
   const xStart = Math.max(0, region.x);
   const yStart = Math.max(0, region.y);
-  if (right <= xStart || bottom <= yStart) return output;
+  if (right <= xStart || bottom <= yStart) return valid(output);
   const celByIndex = new Map(tileset.tiles.map(({ index, celId }) => [index, celId]));
   type TileRaster = { words: Uint32Array<ArrayBuffer>; rows?: Uint32Array<ArrayBuffer>[] };
   const cache = new Map<number, TileRaster>();
@@ -329,7 +354,9 @@ export function rasterizeTilemap(
         const cell = unpackTileCell(raw);
         const id = celByIndex.get(cell.index);
         const pixels = id && tilePixelStore.get(id);
-        if (!pixels) throw new RangeError("工程缺少地图格引用的瓦片像素。");
+        if (!pixels || pixels.length !== tileW * tileH * 4) {
+          return invalid("CORRUPT_PROJECT", "project.tilePixels", "tilePixelStore", { index: cell.index });
+        }
         tile = { words: pixelWords(transformTilePixels(pixels, tileW, tileH, cell)) };
         cache.set(raw, tile);
       }
@@ -349,5 +376,13 @@ export function rasterizeTilemap(
       }
     }
   }
-  return output;
+  return valid(output);
 }
+
+export const packTileCell = asserting(tryPackTileCell);
+export const getTilemapGridSize = asserting(tryGetTilemapGridSize);
+export const checkTileGrid = asserting(tryCheckTileGrid);
+export const getTilemapContext = asserting(tryGetTilemapContext);
+export const updateTilemapCel = asserting(tryUpdateTilemapCel);
+export const editTilePixelInPlace = asserting(tryEditTilePixelInPlace);
+export const rasterizeTilemap = asserting(tryRasterizeTilemap);

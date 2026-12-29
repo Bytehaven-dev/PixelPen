@@ -24,16 +24,15 @@ export function applyDropShadow(
   checkPixels(source, width, height);
   const ox = Math.round(options.offsetX);
   const oy = Math.round(options.offsetY);
-  const opacity = Math.max(0, Math.min(100, options.opacity)) / 100;
+  const opacity = Math.max(0, Math.min(100, Math.round(options.opacity)));
   const selection = options.selection ?? null;
   const output = source.slice();
-  if (opacity <= 0 || (ox === 0 && oy === 0)) {
+  if (opacity <= 0) {
     return { pixels: output, dirty: null };
   }
 
   const [sr, sg, sb, saRaw] = options.color;
-  const shadowAlphaScale = (saRaw / 255) * opacity;
-  if (shadowAlphaScale <= 0) return { pixels: output, dirty: null };
+  if (saRaw <= 0) return { pixels: output, dirty: null };
 
   let minX = width, minY = height, maxX = -1, maxY = -1;
 
@@ -49,17 +48,19 @@ export function applyDropShadow(
       if (srcA === 0) continue;
 
       const di = (y * width + x) * 4;
-      const fgA = source[di + 3] / 255;
-      if (fgA >= 1) continue; // Completely covered by opaque artwork above
+      const fgA = source[di + 3];
+      if (fgA === 255) continue;
 
-      const shA = (srcA / 255) * shadowAlphaScale;
-      // Composite shadow BEHIND existing pixel (Porter-Duff destination-over for shadow, then fg over shadow)
-      const outA = fgA + shA * (1 - fgA);
-      if (outA <= 0) continue;
-      const r = Math.round((source[di] * fgA + sr * shA * (1 - fgA)) / outA);
-      const g = Math.round((source[di + 1] * fgA + sg * shA * (1 - fgA)) / outA);
-      const b = Math.round((source[di + 2] * fgA + sb * shA * (1 - fgA)) / outA);
-      const a = Math.round(outA * 255);
+      // Live FX first rounds the shadow plane to RGBA8, then composites
+      // the foreground over it. Even a centered shadow shows through partial alpha.
+      const shadow = Math.round(srcA * saRaw * opacity / 25500) * (255 - fgA);
+      if (!shadow) continue;
+      const foreground = fgA * 255;
+      const total = foreground + shadow;
+      const r = Math.round((source[di] * foreground + sr * shadow) / total);
+      const g = Math.round((source[di + 1] * foreground + sg * shadow) / total);
+      const b = Math.round((source[di + 2] * foreground + sb * shadow) / total);
+      const a = Math.round(total / 255);
 
       if (r !== output[di] || g !== output[di + 1] || b !== output[di + 2] || a !== output[di + 3]) {
         output[di] = r;

@@ -51,44 +51,70 @@ export function revealOffset(scroll: number, room: number, start: number, size: 
 }
 
 type Listener = (pixels: Pixels) => void;
+type Work = {
+  key: string; slices: Generator<void, Pixels>; listeners: Set<Listener>;
+  priority: boolean; current?: () => boolean;
+};
 
 /** One small cache per drawing and palette variant. The frame card and its drag
  * ghost share work, and scrolling away cancels the remaining strips/FX tiles. */
 export function createAgentThumbnails() {
   const ready = new Map<string, Pixels>();
-  const pending = new Map<string, { slices: Generator<void, Pixels>; listeners: Set<Listener> }>();
+  const pending = new Map<string, Work>();
+  let foreground: Work | undefined, background: Work | undefined;
   let scheduled: number | undefined;
+
+  function remove(work: Work) {
+    if (pending.get(work.key) === work) pending.delete(work.key);
+    if (foreground === work) foreground = undefined;
+    if (background === work) background = undefined;
+  }
+
+  // Only one active generator in each lane. Unstarted requests have not built
+  // any FX readers or pixel buffers. A visible selection can preempt a strip.
+  function next() {
+    if (foreground) return foreground;
+    for (const work of pending.values()) {
+      if (work.priority && work !== background) return foreground = work;
+    }
+    return background ??= pending.values().next().value!;
+  }
 
   function drain() {
     const end = performance.now() + 4;
     while (pending.size && performance.now() < end) {
-      const [key, work] = pending.entries().next().value!;
-      pending.delete(key);
-      const step = work.slices.next();
-      if (!step.done) {
-        pending.set(key, work);
+      const work = next();
+      if (work.current && !work.current()) {
+        remove(work);
         continue;
       }
+      const step = work.slices.next();
+      if (!step.done) continue;
+      remove(work);
       if (ready.size >= 32) ready.delete(ready.keys().next().value!);
-      ready.set(key, step.value);
+      ready.set(work.key, step.value);
       for (const notify of work.listeners) notify(step.value);
     }
     scheduled = pending.size ? requestAnimationFrame(drain) : undefined;
   }
 
-  return (key: string, slices: Generator<void, Pixels>, notify: Listener) => {
+  return (key: string, slices: Generator<void, Pixels>, notify: Listener,
+    priority = false, current?: () => boolean) => {
+    if (current && !current()) return;
     const cached = ready.get(key);
     if (cached) {
       notify(cached);
       return;
     }
-    const work = pending.get(key) ?? { slices, listeners: new Set<Listener>() };
+    const work = pending.get(key) ?? { key, slices, listeners: new Set<Listener>(), priority, current };
+    work.priority ||= priority;
     pending.set(key, work);
-    work.listeners.add(notify);
+    const subscription: Listener = pixels => notify(pixels);
+    work.listeners.add(subscription);
     scheduled ??= requestAnimationFrame(drain);
     return () => {
-      work.listeners.delete(notify);
-      if (!work.listeners.size && pending.get(key) === work) pending.delete(key);
+      work.listeners.delete(subscription);
+      if (!work.listeners.size) remove(work);
       if (!pending.size && scheduled !== undefined) {
         cancelAnimationFrame(scheduled);
         scheduled = undefined;

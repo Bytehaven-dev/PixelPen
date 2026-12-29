@@ -33,7 +33,7 @@ export function recoveryItems(archives: RecoverySnapshot[], session: SessionTab[
     if (seen.has(saved.id)) continue;
     seen.add(saved.id);
     const archived = pending.get(saved.id);
-    if (archived) items.push({ ...archived, name: saved.name, sourcePath: archived.sourcePath ?? saved.path ?? undefined });
+    if (archived) items.push({ ...archived, name: saved.name, sourcePath: archived.sourcePath ?? saved.sourcePath ?? saved.path ?? undefined });
     else if (saved.path) items.push({ docId: saved.id, modifiedAtMs: 0, path: saved.path, name: saved.name });
     pending.delete(saved.id);
   }
@@ -44,11 +44,23 @@ export function recoveryVersions(item: RecoverySnapshot) {
   return [{ version: item.version ?? 0, modifiedAtMs: item.modifiedAtMs }, ...(item.previous ?? [])];
 }
 
-/** Preserve deferred entries on a normal exit, without resuming tabs the user closed. */
-export function sessionWithPending(current: SessionTab[], previous: SessionTab[], pending: RecoverySnapshot[]) {
-  const ids = new Set(pending.map(({ docId }) => docId));
-  for (const tab of current) ids.delete(tab.id);
-  const active = current.some((item) => item.active);
-  return [...previous.filter((item) => ids.has(item.id)).map((item) =>
-    active && item.active ? { ...item, active: false } : item), ...current];
+export type PendingRecovery = RecoverySnapshot & { sourceTabId?: string; session?: SessionTab };
+
+/** Kept copies can have newer navigation and source data than the startup session. */
+export function sessionWithPending(current: SessionTab[], previous: SessionTab[], pending: PendingRecovery[], scanFailed = false) {
+  const saved = new Map(previous.map(item => [item.id, item]));
+  const ids = new Set(current.map(item => item.id));
+  let active = current.some((item) => item.active);
+  const deferred: SessionTab[] = [];
+  function defer(item: SessionTab | undefined) {
+    if (!item || ids.has(item.id)) return;
+    ids.add(item.id);
+    deferred.push(active && item.active ? { ...item, active: false } : item);
+    active ||= item.active;
+  }
+  for (const row of pending) defer(row.session ?? saved.get(row.docId));
+  // Until the archives can be listed, an old path may be the source of a dirty
+  // backup. Keep its metadata without offering it as a clean file to reopen.
+  if (scanFailed) previous.forEach(defer);
+  return [...deferred, ...current];
 }

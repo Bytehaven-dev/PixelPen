@@ -1,4 +1,5 @@
-import type { Layer, LayerId } from "../types";
+import type { Layer, LayerId, PixelDocument } from "../types";
+import { material3DChannels, type Material3DSettings } from "../material3d/types";
 
 /** The document array orders siblings from bottom to top. Parent IDs define membership. */
 export function groupLayersByParent(layers: readonly Layer[]): Map<LayerId | null, Layer[]> {
@@ -81,7 +82,27 @@ export function isLayerProtected(layers: readonly Layer[], index: number): boole
   return isLayerEffectivelyLocked(layers, index) || (layer.kind === "raster" && layer.alphaLock);
 }
 
-export function layerDeletionPlan(layers: readonly Layer[], ids: readonly LayerId[]) {
+/** Channel layers must stay raster layers. Their pixels remain editable. */
+export function affectsMaterialLayers(material: Material3DSettings | undefined, removed: ReadonlySet<LayerId>): boolean {
+  return !!material && material3DChannels.some(channel => removed.has(material.layers[channel]));
+}
+
+/** Array neighbours can be hidden PBR maps, even when the list contains
+ * just the base. Prefer the displayed source when removing an extra layer. */
+export function layerAfterRemoval(doc: PixelDocument, layers: Layer[]) {
+  const previous = doc.layers[doc.activeLayer]?.id;
+  const kept = layers.findIndex(layer => layer.id === previous);
+  if (kept >= 0) return kept;
+  const next = Math.min(doc.activeLayer, layers.length - 1);
+  const material = doc.material3d;
+  if (!material || layers[next]?.visible) return next;
+  const sources = new Set(Object.values(material.layers));
+  if (!sources.has(layers[next].id)) return next;
+  const visible = layers.findIndex(layer => sources.has(layer.id) && layer.visible);
+  return visible < 0 ? layers.findIndex(layer => layer.id === material.layers.base) : visible;
+}
+
+export function layerDeletionPlan(layers: readonly Layer[], ids: readonly LayerId[], material?: Material3DSettings) {
   const selected = new Set(ids);
   const removed = new Set<LayerId>();
   let locked = false, hiddenCount = 0;
@@ -91,6 +112,7 @@ export function layerDeletionPlan(layers: readonly Layer[], ids: readonly LayerI
     if (isLayerProtected(layers, index)) locked = true;
     if (!isLayerEffectivelyVisible(layers, index)) hiddenCount++;
   }
-  const allowed = !locked && removed.size > 0 && removed.size < layers.length && ids.every(id => removed.has(id));
-  return { removed, locked, hiddenCount, allowed };
+  const materialProtected = affectsMaterialLayers(material, removed);
+  const allowed = !materialProtected && !locked && removed.size > 0 && removed.size < layers.length && ids.every(id => removed.has(id));
+  return { removed, locked, hiddenCount, materialProtected, allowed };
 }

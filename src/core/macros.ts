@@ -1,6 +1,9 @@
+import { asserting, invalid, valid, type ValidationResult } from "./validation";
 import type { MacroDef, MacroStep } from "./bridge";
+import { toUserMessage } from "./errorMessages";
+import type { Result } from "./errors";
 import type { Locale } from "./settings";
-import type { PixelDocument } from "./types";
+import { getMaterialMaps, type PixelDocument } from "./types";
 
 export const macroKey = "pixelpen.actions.v1";
 export const MACRO_FILE_SUFFIX = ".pxmacro.json";
@@ -69,15 +72,30 @@ export function writesFiles(action: MacroDef) {
   return action.steps.some((step) => step.kind === "syncAllProfiles");
 }
 
+export function generatesNormals(action: MacroDef) {
+  return action.steps.some(step => step.kind === "generateNormals");
+}
+
+export type NormalMacroApproval = { source: PixelDocument; signal?: AbortSignal };
+
+/** Macros target the 2D track, even on a 3D project. Disabled tracks still own pixels. */
+export function normalMacroReview(doc: PixelDocument, action: MacroDef) {
+  const step = action.steps.filter(step => step.kind === "generateNormals").at(-1);
+  if (!step) return;
+  const count = Object.keys(getMaterialMaps(doc).cels.normal).length;
+  if (!count && !doc.material3d) return;
+  return { count, missing: doc.frames.length - count, step };
+}
+
 /** Only project transforms can cross the preview bridge, even with repeated or interleaved export steps. */
 export function previewAction(action: MacroDef): MacroDef {
   return { ...action, steps: action.steps.filter((step) => step.kind !== "syncAllProfiles") };
 }
 
-export type MacroPreview = { after: PixelDocument; error?: never } | { error: string; after?: never };
+export type MacroPreview = { after: PixelDocument; error?: never } | { error: string; code?: string; after?: never };
 
 /** A native call can't be interrupted. Keep only the latest edit behind it and ignore obsolete replies. */
-export function createMacroPreview(render: (doc: PixelDocument, action: MacroDef) => Promise<PixelDocument>) {
+export function createMacroPreview(render: (doc: PixelDocument, action: MacroDef) => Promise<PixelDocument | Result<PixelDocument>>) {
   let running = false;
   let waiting: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -97,10 +115,13 @@ export function createMacroPreview(render: (doc: PixelDocument, action: MacroDef
     const start = async () => {
       running = true;
       try {
-        const after = await render(doc, effects);
-        if (id === revision) publish({ after });
+        const result = await render(doc, effects);
+        if (id !== revision) return;
+        if (!("ok" in result)) publish({ after: result });
+        else if (result.ok) publish({ after: result.value });
+        else publish({ error: toUserMessage(result.error), code: result.error.code });
       } catch (error) {
-        if (id === revision) publish({ error: error instanceof Error ? error.message : String(error) });
+        if (id === revision) publish({ error: toUserMessage(error) });
       } finally {
         running = false;
         const next = waiting;
@@ -142,62 +163,80 @@ function readStep(value: unknown): MacroStep | null {
   }
 }
 
-function parseJson(contents: string, locale: Locale): unknown {
-  try { return JSON.parse(contents.replace(/^\uFEFF/, "")); }
-  catch { throw new Error(locale === "en-US" ? "Invalid JSON file." : "文件的 JSON 格式无效。"); }
+function parseJson(contents: string, locale: Locale): ValidationResult<unknown> {
+  try { return valid(JSON.parse(contents.replace(/^\uFEFF/, ""))); }
+  catch (cause) { return invalid("INPUT_CORRUPT", "macro.json", "file", {}, undefined, { locale, cause }); }
+}
+
+export function tryMacroFileKind(file: Pick<File, "name" | "size">, locale: Locale): ValidationResult<"macro" | "pack"> {
+  if (file.size > MAX_IMPORT_BYTES) return invalid("LIMIT_EXCEEDED", "macro.bytes", "size", { limit: MAX_IMPORT_BYTES }, undefined, { locale });
+  const name = file.name.toLowerCase();
+  if (name.endsWith(MACRO_FILE_SUFFIX)) return valid("macro");
+  if (name.endsWith(PACK_FILE_SUFFIX)) return valid("pack");
+  return invalid("UNSUPPORTED_FORMAT", "macro.format", "name", {}, undefined, { locale });
 }
 
 function validText(value: unknown, max: number): value is string {
   return typeof value === "string" && value.length <= max && !/[\u0000-\u001f\u007f]/.test(value);
 }
 
-function readAction(raw: unknown, locale: Locale, named: boolean): MacroDef {
-  const en = locale === "en-US";
-  if (!isObject(raw) || !validText(raw.name, 100) || !Array.isArray(raw.steps) || raw.steps.length > MAX_MACRO_STEPS
-    || (named && (!raw.name.trim() || !raw.steps.length))) {
-    throw new Error(en ? "Check the action name and steps (up to 64)." : "请检查动作名称和步骤，最多支持 64 步。");
+function readAction(raw: unknown, locale: Locale, named: boolean, action?: number): ValidationResult<MacroDef> {
+  const params: Record<string, number> = action === undefined ? {} : { action };
+  if (!isObject(raw) || !validText(raw.name, 100) || (named && !raw.name.trim())) {
+    return invalid("INVALID_INPUT", "macro.steps", "name", { ...params, limit: MAX_MACRO_STEPS }, action, { locale });
   }
-  const steps = raw.steps.map((item, index) => {
+  if (!Array.isArray(raw.steps) || raw.steps.length > MAX_MACRO_STEPS || (named && !raw.steps.length)) {
+    const over = Array.isArray(raw.steps) && raw.steps.length > MAX_MACRO_STEPS;
+    return invalid(over ? "LIMIT_EXCEEDED" : "INVALID_INPUT", "macro.steps", "steps",
+      { ...params, limit: MAX_MACRO_STEPS }, action, { locale });
+  }
+  const steps: MacroStep[] = [];
+  for (const [i, item] of raw.steps.entries()) {
     const step = readStep(item);
-    if (!step) throw new Error(en ? "Invalid step " + (index + 1) + "." : "动作第 " + (index + 1) + " 步无效。");
-    return step;
-  });
-  return { name: raw.name.trim(), steps };
+    if (!step) return invalid("INVALID_INPUT", "macro.step", "steps", params, i + 1, { locale });
+    steps.push(step);
+  }
+  return valid({ name: raw.name.trim(), steps });
 }
 
-export function parseMacroFile(contents: string, locale: Locale = "zh-CN"): MacroDef {
+export function tryParseMacroFile(contents: string, locale: Locale = "zh-CN"): ValidationResult<MacroDef> {
   // Older single-file drafts may be unnamed or contain no enabled steps.
-  const raw = parseJson(contents, locale);
+  const parsed = parseJson(contents, locale);
+  if (!parsed.ok) return parsed;
+  const raw = parsed.value;
   return readAction(isObject(raw) && !Object.hasOwn(raw, "name") ? { ...raw, name: "" } : raw, locale, false);
 }
 
-function readPack(raw: unknown, locale: Locale): ActionPack {
-  const en = locale === "en-US";
+function readPack(raw: unknown, locale: Locale): ValidationResult<ActionPack> {
   if (!isObject(raw) || raw.format !== "pixelpen.actions.v1" || typeof raw.id !== "string"
     || !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(raw.id)
     || !validText(raw.name, 80) || !raw.name.trim() || !validText(raw.version, 24) || !raw.version.trim()
     || (raw.description !== undefined && !validText(raw.description, 240))
     || !Array.isArray(raw.actions) || !raw.actions.length || raw.actions.length > 32) {
-    throw new Error(en ? "Invalid action pack. Expected pixelpen.actions.v1 with 1–32 actions." : "动作包格式无效，需要 pixelpen.actions.v1 和 1 至 32 个动作。");
+    const over = isObject(raw) && Array.isArray(raw.actions) && raw.actions.length > 32;
+    return invalid(over ? "LIMIT_EXCEEDED" : "INVALID_INPUT", "macro.pack", "actions", { limit: 32 }, undefined, { locale });
   }
   const names = new Set<string>();
-  const actions = raw.actions.map((item, index) => {
-    try {
-      const action = readAction(item, locale, true);
-      if (names.has(action.name)) throw new Error(en ? "Duplicate action name." : "动作名称重复。");
-      names.add(action.name);
-      return action;
-    } catch (error) {
-      throw new Error((en ? "Action " + (index + 1) : "第 " + (index + 1) + " 个动作") + " · " + (error as Error).message);
-    }
-  });
-  return { format: raw.format, id: raw.id, name: raw.name.trim(), version: raw.version.trim(),
-    description: raw.description?.trim() ?? "", actions };
+  const actions: MacroDef[] = [];
+  for (const [i, item] of raw.actions.entries()) {
+    const result = readAction(item, locale, true, i + 1);
+    if (!result.ok) return result;
+    const action = result.value;
+    if (names.has(action.name)) return invalid("CONFLICT", "macro.duplicate", "name", { action: i + 1 }, i + 1, { locale });
+    names.add(action.name);
+    actions.push(action);
+  }
+  return valid<ActionPack>({ format: raw.format, id: raw.id, name: raw.name.trim(), version: raw.version.trim(),
+    description: raw.description?.trim() ?? "", actions });
 }
 
-export function parseActionPack(contents: string, locale: Locale = "zh-CN") {
-  return readPack(parseJson(contents, locale), locale);
+export function tryParseActionPack(contents: string, locale: Locale = "zh-CN"): ValidationResult<ActionPack> {
+  const parsed = parseJson(contents, locale);
+  return parsed.ok ? readPack(parsed.value, locale) : parsed;
 }
+
+export const parseMacroFile = asserting(tryParseMacroFile);
+export const parseActionPack = asserting(tryParseActionPack);
 
 export function installPack(library: MacroLibrary, pack: ActionPack): MacroLibrary {
   const existing = library.packs.find((item) => item.id === pack.id);
@@ -207,36 +246,38 @@ export function installPack(library: MacroLibrary, pack: ActionPack): MacroLibra
     : [...library.packs, next] };
 }
 
-export function saveAction(library: MacroLibrary, action: MacroDef, previous: MacroDef | null, locale: Locale): MacroLibrary {
-  const next = readAction(action, locale, true);
+export function trySaveAction(library: MacroLibrary, action: MacroDef, previous: MacroDef | null, locale: Locale): ValidationResult<MacroLibrary> {
+  const result = readAction(action, locale, true);
+  if (!result.ok) return result;
+  const next = result.value;
   if (library.saved.some((item) => item !== previous && item.name === next.name)) {
-    throw new Error(locale === "en-US" ? "Choose a different name." : "本机已有同名动作，请换个名称。");
+    return invalid("CONFLICT", "macro.name", "name", {}, undefined, { locale });
   }
-  return { ...library, saved: previous && library.saved.includes(previous)
+  return valid({ ...library, saved: previous && library.saved.includes(previous)
     ? library.saved.map((item) => item === previous ? next : item)
-    : [next, ...library.saved] };
+    : [next, ...library.saved] });
 }
+
+export const saveAction = asserting(trySaveAction);
 
 export function readMacroLibrary(text: string | null): MacroLibrary {
   const library: MacroLibrary = { saved: [], packs: [] };
   if (!text) return library;
-  let raw: unknown;
-  try { raw = JSON.parse(text); } catch { return library; }
-  if (!isObject(raw)) return library;
+  const parsed = parseJson(text, "zh-CN");
+  if (!parsed.ok || !isObject(parsed.value)) return library;
+  const raw = parsed.value;
   if (Array.isArray(raw.saved)) {
     for (const item of raw.saved) {
-      try {
-        const action = readAction(item, "zh-CN", true);
-        if (!library.saved.some((entry) => entry.name === action.name)) library.saved.push(action);
-      } catch { /* Keep other valid actions available. */ }
+      const action = readAction(item, "zh-CN", true);
+      if (action.ok && !library.saved.some(entry => entry.name === action.value.name)) library.saved.push(action.value);
     }
   }
   if (Array.isArray(raw.packs)) {
     for (const item of raw.packs) {
-      try {
-        const pack = readPack(item, "zh-CN");
-        if (!library.packs.some((entry) => entry.id === pack.id)) library.packs.push({ ...pack, enabled: item.enabled === true });
-      } catch { /* A broken pack cannot register commands. */ }
+      const pack = readPack(item, "zh-CN");
+      if (pack.ok && !library.packs.some(entry => entry.id === pack.value.id)) {
+        library.packs.push({ ...pack.value, enabled: item.enabled === true });
+      }
     }
   }
   return library;

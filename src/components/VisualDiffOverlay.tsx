@@ -107,17 +107,16 @@ export function VisualDiffOverlay({
     <Dialog className="pp-vdiff-card" close={onClose} heading={false}
       title={label("画面对比", "Compare artwork")}>
         <header className="pp-vdiff-head">
-          <div className="pp-vdiff-title">
-            <Columns2 size={15} aria-hidden="true" />
-            <strong>{label("画面对比", "Compare artwork")}</strong>
+          <h2 className="pp-vdiff-title">
+            <Columns2 size={16} aria-hidden="true" />
+            {label("画面对比", "Compare artwork")}
             <span className="pp-vdiff-stat mono">
               {changedCount
                 ? label(`变更 ${changedCount} px (${changedPct}%)`, `${changedCount} px changed (${changedPct}%)`)
                 : label("像素完全一致", "Identical pixels")}
             </span>
-          </div>
+          </h2>
           <SegmentedControl
-            size="xs"
             ariaLabel={label("对比模式", "Compare mode")}
             value={mode}
             options={[
@@ -166,31 +165,27 @@ export function VisualDiffOverlay({
               <span className="pp-vdiff-tag is-right">{afterLabel}</span>
             </>
           )}
-          {mode === "diff" && (
-            <div className="pp-vdiff-legend">
-              <span><i style={{ background: "#38e8ff" }} />{label("新增 / 改动", "Added / Changed")}</span>
-              <span><i style={{ background: "#f4485c" }} />{label("移除像素", "Removed")}</span>
-            </div>
-          )}
         </div>
 
-        <footer className="pp-vdiff-foot">
+        <footer className="pp-vdiff-foot dialog-footer">
           {mode === "wipe" ? (
             <label className="pp-vdiff-slider">
               <span>{label("卷帘位置", "Wipe position")}</span>
               <input type="range" min={0} max={100} value={Math.round(split)} onChange={(e) => setSplit(Number(e.currentTarget.value))} />
-              <span className="mono">{Math.round(split)}%</span>
+              <small className="mono">{Math.round(split)}%</small>
             </label>
           ) : mode === "blend" ? (
             <label className="pp-vdiff-slider">
               <span>{label("修改前透明度", "Before opacity")}</span>
               <input type="range" min={0} max={100} value={blendAlpha} onChange={(e) => setBlendAlpha(Number(e.currentTarget.value))} />
-              <span className="mono">{blendAlpha}%</span>
+              <small className="mono">{blendAlpha}%</small>
             </label>
           ) : (
-            <span className="pp-vdiff-hint">
-              {label("青色高亮新增或改色像素，珊瑚红标出移除像素，未变化像素低亮显示。", "Cyan marks added/changed pixels, coral marks removed pixels, unchanged pixels are dimmed.")}
-            </span>
+            <div className="pp-vdiff-legend">
+              <span><i style={{ background: "#38bdf8" }} />{label("新增或改色", "Added or changed")}</span>
+              <span><i style={{ background: "#f43f5e" }} />{label("移除", "Removed")}</span>
+              <span><i style={{ background: "#0a0e16" }} />{label("未变", "Unchanged")}</span>
+            </div>
           )}
           <button type="button" className="secondary" onClick={onClose}>{label("关闭", "Close")}</button>
         </footer>
@@ -266,7 +261,7 @@ export default function CompareArtwork({ tab, review, showAgent, variant, onClos
         {sources.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
       </select>
       <strong title={[before, after, details].filter(Boolean).join(" · ")}>
-        {id === "blank" ? after : frameTitle(leftIndex) + " → " + frameTitle(rightIndex)}
+        {id === "blank" ? after : leftIndex === rightIndex ? frameTitle(leftIndex) : frameTitle(leftIndex) + " → " + frameTitle(rightIndex)}
         {details && <span> · {details}</span>}
       </strong>
       {agent && <>

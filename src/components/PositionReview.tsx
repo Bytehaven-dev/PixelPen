@@ -9,11 +9,11 @@ export function usePositionReview(plan: PositionPlan) {
   const { clippedPixels, clippedFrames, overwritten, overBudget } = plan;
   const risk = !!(clippedPixels || overwritten);
   const notice = overBudget ? <p role="alert" className="field-error">
-    {label("超过工程像素上限，请缩小帧范围。", "Pixel budget exceeded. Choose fewer frames.")}
+    {label("超过工程像素上限，请缩小帧范围。", "Project pixel limit exceeded. Choose fewer frames.")}
   </p> : risk ? <div className="position-review">
     <div role="status">
       {overwritten > 0 && <p>{label(`将覆盖 ${overwritten} 帧已有画稿`,
-        `Overwrites artwork in ${overwritten} existing frame${overwritten === 1 ? "" : "s"}`)}</p>}
+        `Overwrites artwork in ${overwritten} frame${overwritten === 1 ? "" : "s"}`)}</p>}
       {clippedPixels > 0 && <p title={[...clippedFrames].map(i => "#" + (i + 1)).join(", ")}>{label(`${clippedFrames.size} 帧将裁掉 ${clippedPixels} 个像素`,
         `Clips ${clippedPixels} px across ${clippedFrames.size} frame${clippedFrames.size === 1 ? "" : "s"}`)}</p>}
     </div>
@@ -37,11 +37,11 @@ export function MotionMoveReview({ frame, visible, all, apply, cancel }: {
   return <Dialog title={label("移动轨迹节点", "Move motion node")} close={cancel}>
     <div className="dialog-form">
       <p role="status">{label(`第 ${frame + 1} 帧将移动 ${plan.moves.length} 个图层`,
-        `Frame ${frame + 1} · ${plan.moves.length} layers to move`)}</p>
+        `Frame ${frame + 1} · Move ${plan.moves.length} layer${plan.moves.length === 1 ? "" : "s"}`)}</p>
       {all && <label className="check-field" title={visible.hidden.join(", ")}>
         <input type="checkbox" checked={includeHidden} onChange={e => setIncludeHidden(e.currentTarget.checked)} />
-        {label(`同时移动 ${visible.hidden.length} 个隐藏图层（含未激活的槽位）`,
-          `Also move ${visible.hidden.length} hidden layers, including inactive slot items`)}
+        {label(`同时移动 ${visible.hidden.length} 个隐藏图层（含未激活槽位）`,
+          `Also move ${visible.hidden.length} hidden layer${visible.hidden.length === 1 ? "" : "s"} (including inactive slot items)`)}
       </label>}
       {notice}
       <div className="dialog-footer">

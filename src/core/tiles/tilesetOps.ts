@@ -1,108 +1,152 @@
-import { checkPixels, checkSize } from "../drawing/pixels";
-import { assertPixelCapacity } from "../projectBudget";
-import { parseProjectJson } from "../projectJson";
-import { MAX_LAYERS, MAX_SIDE, TILE_INDEX_MASK } from "../types";
-import type { AutoTileMode, CelId, Layer, PixelDocument, Pixels, TileEntry, Tileset } from "../types";
+import { asserting, invalid, valid, type ValidationResult } from "../validation";
+import { pixelLimitIssue } from "../validationBudget";
+import { tryProjectPixelCount } from "../projectBudget";
+import { MAX_LAYERS, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS, TILE_INDEX_MASK } from "../types";
+import type { AutoTileMode, CelId, JsonValue, Layer, PixelDocument, Pixels, TileEntry, Tileset } from "../types";
 import { normalizeAutoTileMask } from "./autotile";
-import { lockedTileError, tileProtection } from "./tileProtection";
-import { getTilemapGridSize, replaceTilesetTilemapCells } from "./tilemap";
+import { lockedTileIssue, tryTileProtection } from "./tileProtection";
+import { tryGetTilemapGridSize, replaceTilesetTilemapCells } from "./tilemap";
 import type { TileGrid } from "./tilemap";
 
 export const MAX_TILE_ENTRY_INDEX = 65535;
 
-export function createTilesetAsset(name: string, tileW: number, tileH: number, autoTileMode: AutoTileMode = "none"): Tileset {
-  checkSize(tileW, tileH);
-  if (tileW > MAX_SIDE || tileH > MAX_SIDE) throw new RangeError("瓦片宽高最多为 1024 像素。");
-  return { id: "ts_" + crypto.randomUUID(), name, tileW, tileH, autoTileMode, tiles: [] };
+export function tryCreateTilesetAsset(name: string, tileW: number, tileH: number, autoTileMode: AutoTileMode = "none"): ValidationResult<Tileset> {
+  if (![tileW, tileH].every(side => Number.isSafeInteger(side) && side > 0)) {
+    return invalid("INVALID_INPUT", "tile.dimensions", "tileSize");
+  }
+  if (tileW > MAX_SIDE || tileH > MAX_SIDE) return invalid("LIMIT_EXCEEDED", "tile.side", "tileSize", { limit: MAX_SIDE });
+  return valid({ id: "ts_" + crypto.randomUUID(), name, tileW, tileH, autoTileMode, tiles: [] });
 }
 
-export function addTilesetAsset(doc: PixelDocument, tileset: Tileset, pixels: ReadonlyMap<CelId, Pixels>): PixelDocument {
-  if (doc.tilesets?.some(({ id }) => id === tileset.id)) throw new RangeError("工程中已有此瓦片集 ID。");
+export function tryAddTilesetAsset(doc: PixelDocument, tileset: Tileset, pixels: ReadonlyMap<CelId, Pixels>): ValidationResult<PixelDocument> {
+  if (doc.tilesets?.some(({ id }) => id === tileset.id)) return invalid("CONFLICT", "tile.duplicateSet", "tilesetId");
   const tilePixelStore = new Map(doc.tilePixelStore);
   for (const [id, image] of pixels) {
-    if (tilePixelStore.has(id) && tilePixelStore.get(id) !== image) throw new RangeError("工程中已存在不同内容的同 ID 瓦片。");
+    if (tilePixelStore.has(id) && tilePixelStore.get(id) !== image) return invalid("CONFLICT", "tile.duplicateImage", "tilePixelStore");
     tilePixelStore.set(id, image);
   }
+  const bytes = tileset.tileW * tileset.tileH * 4;
+  for (const { celId } of tileset.tiles) {
+    if (tilePixelStore.get(celId)?.length !== bytes) return invalid("INVALID_INPUT", "tile.pixels", "tilePixelStore");
+  }
   const next = { ...doc, tilesets: [...doc.tilesets ?? [], tileset], tilePixelStore };
-  assertPixelCapacity(next);
-  return next;
+  // Preflight also checks shared image dimensions, even when the byte counts match.
+  const count = tryProjectPixelCount(next);
+  if (!count.ok) {
+    const indices = new Set<number>();
+    for (const { index } of tileset.tiles) {
+      if (!Number.isInteger(index) || index < 1 || index > MAX_TILE_ENTRY_INDEX || indices.has(index)) {
+        return invalid("INVALID_INPUT", "tile.cells", "tiles", { index });
+      }
+      indices.add(index);
+    }
+    return invalid("INVALID_INPUT", "tile.pixels", "tilePixelStore", {}, undefined, { cause: count.error });
+  }
+  if (count.value > MAX_UNIQUE_CEL_PIXELS) {
+    return invalid("LIMIT_EXCEEDED", "project.pixels", "pixels", { count: count.value, limit: MAX_UNIQUE_CEL_PIXELS });
+  }
+  return valid(next);
 }
 
-export function addTilemapLayer(doc: PixelDocument, tilesetId: string, name?: string): PixelDocument {
+export function tryAddTilemapLayer(doc: PixelDocument, tilesetId: string, name?: string): ValidationResult<PixelDocument> {
   const tileset = doc.tilesets?.find(({ id }) => id === tilesetId);
-  if (!tileset) throw new RangeError("请选择工程中的瓦片集。");
-  if (doc.layers.length >= MAX_LAYERS) throw new RangeError("工程最多包含 64 个图层。");
-  getTilemapGridSize(doc.width, doc.height, tileset.tileW, tileset.tileH);
+  if (!tileset) return invalid("EDIT_REJECTED", "tile.missing", "tilesetId");
+  if (doc.layers.length >= MAX_LAYERS) return invalid("LIMIT_EXCEEDED", "layer.limit", "layers", { limit: MAX_LAYERS });
+  const size = tryGetTilemapGridSize(doc.width, doc.height, tileset.tileW, tileset.tileH);
+  if (!size.ok) return size;
   const layer: Layer = {
     id: "layer_" + crypto.randomUUID(), name: name ?? tileset.name, kind: "tilemap", tilesetId, parentId: null,
     visible: true, opacity: 100, locked: false, alphaLock: false, blendMode: "normal",
   };
-  return { ...doc, layers: [...doc.layers, layer], activeLayer: doc.layers.length };
-}
-
-function requireTileset(doc: PixelDocument, tilesetId: string): Tileset {
-  const tileset = doc.tilesets?.find(({ id }) => id === tilesetId);
-  if (!tileset) throw new RangeError("瓦片集不存在。");
-  return tileset;
+  return valid({ ...doc, layers: [...doc.layers, layer], activeLayer: doc.layers.length });
 }
 
 function replaceTiles(doc: PixelDocument, tileset: Tileset, tiles: TileEntry[]): PixelDocument {
   return { ...doc, tilesets: doc.tilesets?.map((item) => item === tileset ? { ...item, tiles } : item) };
 }
 
-function insertTile(doc: PixelDocument, tileset: Tileset, pixels?: Pixels, source?: TileEntry): PixelDocument {
+// Keep floating-point values as numbers and immutable JSON.rawJSON integers
+// intact. Stringifying first can turn 1e20 into an out-of-range integer token.
+const isRawJSON = (JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON;
+function copyProperty(value: JsonValue): JsonValue {
+  if (value === null || typeof value !== "object" || isRawJSON?.(value)) return value;
+  if (Array.isArray(value)) return value.map(copyProperty);
+  return copyProperties(value);
+}
+
+function copyProperties(props: TileEntry["props"]): TileEntry["props"] {
+  return Object.fromEntries(Object.entries(props).map(([key, value]) => [key, copyProperty(value)]));
+}
+
+function insertTile(doc: PixelDocument, tileset: Tileset, pixels?: Pixels, source?: TileEntry): ValidationResult<PixelDocument> {
   const taken = new Set(tileset.tiles.map(({ index }) => index));
   let index = 1;
   while (taken.has(index)) index++;
-  if (index > MAX_TILE_ENTRY_INDEX) throw new RangeError("瓦片集已达到 65,535 格上限。");
+  if (index > MAX_TILE_ENTRY_INDEX) return invalid("LIMIT_EXCEEDED", "tile.limit", "tiles", { limit: MAX_TILE_ENTRY_INDEX });
   const celId = "tile_" + crypto.randomUUID();
   const { tileW, tileH } = tileset;
-  if (pixels) checkPixels(pixels, tileW, tileH);
-  assertPixelCapacity(doc, tileW * tileH);
+  if (pixels && pixels.length !== tileW * tileH * 4) return invalid("INVALID_INPUT", "tile.pixels", "pixels");
+  const limit = pixelLimitIssue(doc, tileW * tileH);
+  if (limit) return limit;
   const image = pixels?.slice() ?? new Uint8ClampedArray(tileW * tileH * 4);
   const tile: TileEntry = source ? {
     ...source, index, celId, collisionRect: source.collisionRect && { ...source.collisionRect },
-    props: parseProjectJson<TileEntry["props"]>(JSON.stringify(source.props)),
+    props: copyProperties(source.props),
   } : { index, celId, collision: "none", props: {} };
   const next = replaceTiles(doc, tileset, [...tileset.tiles, tile]);
-  return { ...next, tilePixelStore: new Map(doc.tilePixelStore).set(celId, image) };
+  return valid({ ...next, tilePixelStore: new Map(doc.tilePixelStore).set(celId, image) });
 }
 
-export function addTile(doc: PixelDocument, tilesetId: string, pixels?: Pixels): PixelDocument {
-  return insertTile(doc, requireTileset(doc, tilesetId), pixels);
+export function tryAddTile(doc: PixelDocument, tilesetId: string, pixels?: Pixels): ValidationResult<PixelDocument> {
+  const tileset = doc.tilesets?.find(({ id }) => id === tilesetId);
+  if (!tileset) return invalid("EDIT_REJECTED", "tile.missing", "tilesetId");
+  return insertTile(doc, tileset, pixels);
 }
 
-export function duplicateTile(doc: PixelDocument, tilesetId: string, index: number): PixelDocument {
-  const tileset = requireTileset(doc, tilesetId);
+export function tryDuplicateTile(doc: PixelDocument, tilesetId: string, index: number): ValidationResult<PixelDocument> {
+  const tileset = doc.tilesets?.find(({ id }) => id === tilesetId);
+  if (!tileset) return invalid("EDIT_REJECTED", "tile.missing", "tilesetId");
   const source = tileset.tiles.find((tile) => tile.index === index);
-  if (!source) return doc;
+  if (!source) return valid(doc);
   const pixels = doc.tilePixelStore?.get(source.celId);
-  if (!pixels) throw new RangeError("工程缺少瓦片像素缓冲。");
+  if (!pixels || pixels.length !== tileset.tileW * tileset.tileH * 4) return invalid("CORRUPT_PROJECT", "project.tilePixels", "tilePixelStore");
   return insertTile(doc, tileset, pixels, source);
 }
 
 /** Remove every indexed instance of the deleted tile(s), preserving other tilesets' linked cels. */
-export function deleteTiles(doc: PixelDocument, tilesetId: string, indices: Iterable<number>): PixelDocument {
-  const tileset = requireTileset(doc, tilesetId);
+export function tryDeleteTiles(doc: PixelDocument, tilesetId: string, indices: Iterable<number>): ValidationResult<PixelDocument> {
+  const tileset = doc.tilesets?.find(({ id }) => id === tilesetId);
+  if (!tileset) return invalid("EDIT_REJECTED", "tile.missing", "tilesetId");
   const requested = new Set(indices);
   const removed = tileset.tiles.filter((tile) => requested.has(tile.index));
-  if (!removed.length) return doc;
+  if (!removed.length) return valid(doc);
   // Removing an asset cannot detach a locked reference without orphaning it.
   // Reject the entire selection before clearing any cells or dropping pixels.
-  const locked = tileProtection(doc).locked.get(tilesetId);
-  for (const tile of removed) if (locked?.has(tile.index)) throw lockedTileError(tile.index);
+  const protection = tryTileProtection(doc);
+  if (!protection.ok) return protection;
+  const locked = protection.value.locked.get(tilesetId);
+  for (const tile of removed) if (locked?.has(tile.index)) return lockedTileIssue(tile.index);
   const deleted = new Set(removed.map(({ index }) => index));
   const tiles = tileset.tiles.filter((tile) => !deleted.has(tile.index));
   const layerIds = new Set(doc.layers.filter((layer) => layer.kind === "tilemap" && layer.tilesetId === tilesetId)
     .map(({ id }) => id));
   const celIds = new Set<CelId>();
-  for (const frame of doc.frames) {
-    for (const [layerId, id] of Object.entries(frame.cels)) if (layerIds.has(layerId)) celIds.add(id);
+  // A standalone tileset need not fit the canvas as a map.
+  let cellCount = 0;
+  if (layerIds.size) {
+    const size = tryGetTilemapGridSize(doc.width, doc.height, tileset.tileW, tileset.tileH);
+    if (!size.ok) return size;
+    cellCount = size.value.width * size.value.height;
+    for (const frame of doc.frames) {
+      for (const [layerId, id] of Object.entries(frame.cels)) if (layerIds.has(layerId)) celIds.add(id);
+    }
   }
   const edits = new Map<CelId, TileGrid["cells"]>();
   for (const id of celIds) {
     const cells = doc.tilemapStore?.get(id);
-    if (!cells) continue;
+    if (!cells || cells.length !== cellCount) {
+      return invalid("CORRUPT_PROJECT", "project.tileGrid", "tilemapStore");
+    }
     let next = cells;
     for (let i = 0; i < cells.length; i++) {
       if (!deleted.has(cells[i] & TILE_INDEX_MASK)) continue;
@@ -112,27 +156,34 @@ export function deleteTiles(doc: PixelDocument, tilesetId: string, indices: Iter
     if (next !== cells) edits.set(id, next);
   }
   const next = replaceTiles(replaceTilesetTilemapCells(doc, tilesetId, edits), tileset, tiles);
-  if (next.frames !== doc.frames) assertPixelCapacity(next);
+  if (next.frames !== doc.frames) {
+    const limit = pixelLimitIssue(next);
+    if (limit) return limit;
+  }
   const remaining = new Set(next.tilesets?.flatMap((item) => item.tiles.map(({ celId }) => celId)));
   const tilePixelStore = new Map(doc.tilePixelStore);
   for (const { celId } of removed) if (!remaining.has(celId)) tilePixelStore.delete(celId);
-  return { ...next, tilePixelStore };
+  return valid({ ...next, tilePixelStore });
 }
 
 export type TileMetadataEdit = Partial<Pick<TileEntry, "collision" | "collisionRect" | "terrainMask" | "props">>;
 
-export function updateTileMetadata(
+export function tryUpdateTileMetadata(
   doc: PixelDocument, tilesetId: string, index: number, edit: TileMetadataEdit,
-): PixelDocument {
-  const tileset = requireTileset(doc, tilesetId);
+): ValidationResult<PixelDocument> {
+  const tileset = doc.tilesets?.find(({ id }) => id === tilesetId);
+  if (!tileset) return invalid("EDIT_REJECTED", "tile.missing", "tilesetId");
   const source = tileset.tiles.find((tile) => tile.index === index);
-  if (!source) return doc;
-  if (tileProtection(doc).locked.get(tilesetId)?.has(index)) throw lockedTileError(index);
-  const next = { ...source, ...edit };
+  if (!source) return valid(doc);
+  const protection = tryTileProtection(doc);
+  if (!protection.ok) return protection;
+  if (protection.value.locked.get(tilesetId)?.has(index)) return lockedTileIssue(index);
+  // A full TileEntry also satisfies TileMetadataEdit. Preserve the target identity.
+  const next = { ...source, ...edit, index: source.index, celId: source.celId };
   if (next.collision === "customRect") {
     const rect = next.collisionRect ?? { x: 0, y: 0, w: tileset.tileW, h: tileset.tileH };
     if (edit.collisionRect && (![rect.x, rect.y, rect.w, rect.h].every(Number.isFinite) || rect.w <= 0 || rect.h <= 0)) {
-      throw new RangeError("碰撞矩形的宽高须大于零，坐标须为有限数值。");
+      return invalid("INVALID_INPUT", "tile.collision", "collisionRect");
     }
     next.collisionRect = { ...rect };
   } else {
@@ -140,7 +191,15 @@ export function updateTileMetadata(
   }
   if (edit.terrainMask !== undefined && (tileset.autoTileMode === "none" || !Number.isInteger(edit.terrainMask)
     || normalizeAutoTileMask(tileset.autoTileMode, edit.terrainMask) !== edit.terrainMask)) {
-    throw new RangeError("地形掩码与瓦片集模式不符。");
+    return invalid("INVALID_INPUT", "tile.mask", "terrainMask");
   }
-  return replaceTiles(doc, tileset, tileset.tiles.map((tile) => tile === source ? next : tile));
+  return valid(replaceTiles(doc, tileset, tileset.tiles.map((tile) => tile === source ? next : tile)));
 }
+
+export const createTilesetAsset = asserting(tryCreateTilesetAsset);
+export const addTilesetAsset = asserting(tryAddTilesetAsset);
+export const addTilemapLayer = asserting(tryAddTilemapLayer);
+export const addTile = asserting(tryAddTile);
+export const duplicateTile = asserting(tryDuplicateTile);
+export const deleteTiles = asserting(tryDeleteTiles);
+export const updateTileMetadata = asserting(tryUpdateTileMetadata);

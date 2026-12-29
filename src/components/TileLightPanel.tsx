@@ -1,31 +1,33 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent, ReactNode } from "react";
-import { Flame, Grid2X2, Layers3, Moon, Sliders, Sun, Zap } from "lucide-react";
+import { Eye, Flame, Grid2X2, Layers3, Moon, Pencil, Sliders, Sun, Zap } from "lucide-react";
 import { isLayerEffectivelyLocked } from "../core/layers/tree";
 import { isoGuideSize } from "../core/drawing/isoGrid";
-import { FLAT_NORMAL_COLOR, normalRgbToHex } from "../core/normal/encoding";
-import { DEFAULT_NORMAL_GENERATION, generateNormalMap } from "../core/normal/generator";
-import type { NormalGenerationOptions } from "../core/normal/generator";
-import type { PointLightOptions } from "../core/normal/lighting";
+import { normalRgbToHex } from "../core/normal/encoding";
+import { projectNormalInvertY, setNormalInvertY } from "../core/normal/direction";
 import {
-  extractEmissionByColors, generateAllFramesNormal, generateFrameNormal, materialChannelEnabled, readMaterialFrame,
-  setMaterialChannelEnabled, SPECULAR_PRESETS,
+  tryExtractEmissionByColors, materialChannelEnabled,
+  setMaterialChannelEnabled, SPECULAR_BRUSHES,
 } from "../core/pbr/materialOps";
-import type { PbrFrame, SpecularPreset } from "../core/pbr/materialOps";
+import type { SpecularPreset } from "../core/pbr/materialOps";
+import type { Result } from "../core/errors";
+import { NormalGenerationActions } from "./NormalGenerationActions";
+import type { MaterialControls } from "../core/materialControls";
 import type { PbrLightingView } from "../core/pbr/lightingView";
+import type { useNormalTrial } from "../app/useNormalTrial";
+import { canPreviewLighting, lightingSizeLimit } from "../core/pbr/lightingView";
+import { getLocale } from "../core/i18n";
 export type { PbrLightingView } from "../core/pbr/lightingView";
 export { createPbrLightingView } from "../core/pbr/lightingView";
 import { createPbrScene } from "../core/pbr/multiLight";
 import type { LightColor, PbrPointLight, PbrPreset, PbrScene } from "../core/pbr/multiLight";
-import { createPbrPreview } from "../core/pbr/pbrPreview";
-import type { PbrPreview } from "../core/pbr/pbrPreview";
-import { createAutoTileTemplate, getAutoTileLayout, resolveAutoTileLayout } from "../core/tiles/autotile";
+import { tryCreateAutoTileTemplate, getAutoTileLayout, resolveAutoTileLayout } from "../core/tiles/autotile";
 import type { AutoTileTemplate } from "../core/tiles/autotile";
-import { convertRasterLayerToTilemap, extractTerrainTilesetFromAtlas } from "../core/tiles/extractTileset";
-import { addTilesetAsset } from "../core/tiles/tilesetOps";
+import { canConvertToTilemap, tryConvertRasterLayerToTilemap, tryExtractTerrainTilesetFromAtlas } from "../core/tiles/extractTileset";
+import { tryAddTilesetAsset } from "../core/tiles/tilesetOps";
 import { selectTileset } from "../core/tiles/palette";
 import type { TileGridPlacement } from "../core/tiles/wrap";
-import { MAX_SIDE, MAX_TILEMAP_SIDE } from "../core/types";
+import { getMaterialMaps, MAX_SIDE, MAX_TILEMAP_SIDE } from "../core/types";
 import type { PixelDocument, Pixels, TileConfig } from "../core/types";
 import { label as uiLabel } from "../ui";
 import { AutoTileSandbox } from "./AutoTileSandbox";
@@ -33,7 +35,7 @@ import type { SandboxSession } from "./AutoTileSandbox";
 import { NormalBallPicker } from "./NormalBallPicker";
 import { TilemapPalette } from "./TilemapPalette";
 import type { TilemapPaletteProps } from "./TilemapPalette";
-import { FillSlider, ScrubNumber, SegmentedControl, ToggleSwitch, VisualSelect } from "./ui/Controls";
+import { FillSlider, ScrubNumber, SegmentedControl, ToggleChip, ToggleSwitch, VisualSelect } from "./ui/Controls";
 import type { VisualSelectOption } from "./ui/Controls";
 
 /** Transient settings kept by the host per document tab. */
@@ -42,12 +44,6 @@ export type TileLightView = {
   wrapOpacity: number;
   gridPlacement: TileGridPlacement;
   showGuide: boolean;
-  normalEditing: boolean;
-  normalColor: string;
-  generation: Omit<NormalGenerationOptions, "invertY">;
-  invertY: boolean;
-  previewLighting: boolean;
-  light: Required<Omit<PointLightOptions, "invertY">>;
 };
 
 export type TileWorkshopPanelProps = {
@@ -63,25 +59,6 @@ export type TileWorkshopPanelProps = {
   nativeTiles?: TilemapPaletteProps;
 };
 
-type LegacyLightingProps = Pick<TileWorkshopPanelProps, "width" | "height" | "pixels" | "view" | "onViewChange"> & {
-  normalEnabled: boolean;
-  onNormalEnabledChange: (enabled: boolean) => void;
-  onGenerateNormal: (pixels: Pixels) => void;
-};
-
-export type TileLightPanelProps = TileWorkshopPanelProps & LegacyLightingProps & { pbr?: PbrLightingPanelProps };
-
-export function createTileLightView(width: number, height: number): TileLightView {
-  const { bevelWidth, strength, profile } = DEFAULT_NORMAL_GENERATION;
-  return {
-    wrapOpacity: 0.4, gridPlacement: { offsetX: 0, offsetY: 0, spacingX: 0, spacingY: 0 }, showGuide: true,
-    normalEditing: false, normalColor: FLAT_NORMAL_COLOR, generation: { bevelWidth, strength, profile },
-    invertY: false, previewLighting: false,
-    light: { lx: width / 2, ly: height / 2, lz: Math.max(8, Math.round(Math.max(width, height) / 2)),
-      ambient: 0.25, specular: 0.22, color: [255, 255, 255] },
-  };
-}
-
 const rows: CSSProperties = { display: "grid", gap: 8 };
 const row: CSSProperties = { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", minHeight: 24 };
 const columns: CSSProperties = { display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 5 };
@@ -92,10 +69,10 @@ function Check({ label, checked, onChange, disabled = false }: {
   return <ToggleSwitch label={label} checked={checked} disabled={disabled} onChange={onChange} />;
 }
 
-function NumberField({ label, value, min, max, onChange }: {
-  label: string; value: number; min: number; max: number; onChange: (value: number) => void;
+function NumberField({ label, value, min, max, onChange, disabled }: {
+  label: string; value: number; min: number; max: number; onChange: (value: number) => void; disabled?: boolean;
 }) {
-  return <ScrubNumber compact label={label} ariaLabel={label} value={value} min={min} max={max} onChange={onChange} />;
+  return <ScrubNumber compact label={label} ariaLabel={label} value={value} min={min} max={max} disabled={disabled} onChange={onChange} />;
 }
 
 function Slider({ label, value, min, max, step, text, onChange, disabled }: {
@@ -141,7 +118,9 @@ export function TileWorkshopPanel({
   const iso = tileConfig.gridKind === "isometric" ? isoGuideSize(tileConfig.gridW) : null;
   const cols = Math.ceil(width / tileConfig.gridW), rowsCount = Math.ceil(height / tileConfig.gridH);
   const tooManyCells = cols > MAX_TILEMAP_SIDE || rowsCount > MAX_TILEMAP_SIDE;
-  const cutHelp = uiLabel(
+  const isMaterialMap = nativeTiles?.doc.material3d && activeLayer &&
+    Object.values(nativeTiles.doc.material3d.layers).includes(activeLayer.id);
+  const cutHelp = isMaterialMap ? uiLabel("材质通道必须保留为栅格层。", "Material channels must remain raster layers.") : uiLabel(
     `从左上角按 ${tileConfig.gridW}×${tileConfig.gridH} px 矩形切分，边缘不足处补透明。悬停或聚焦可预览边界。`,
     `Cut ${tileConfig.gridW}×${tileConfig.gridH} px rectangles from the top left. Partial cells use transparent padding. Hover or focus to preview cuts.`);
   const atlasLayout = mode === "none" ? undefined
@@ -149,9 +128,11 @@ export function TileWorkshopPanel({
   function convertLayer() {
     if (!nativeTiles || !activeLayer) return;
     try {
-      const next = convertRasterLayerToTilemap(nativeTiles.doc, activeLayer.id, tileConfig.gridW, tileConfig.gridH, dedupTransforms);
+      const conversion = tryConvertRasterLayerToTilemap(nativeTiles.doc, activeLayer.id, tileConfig.gridW, tileConfig.gridH, dedupTransforms);
+      if (!conversion.ok) return setError(conversion.error.message);
+      const next = conversion.value;
       if (next !== nativeTiles.doc) {
-        nativeTiles.onDocumentChange(next, uiLabel("转换栅格层为瓦片地图", "Convert raster layer to tilemap"));
+        if (nativeTiles.onDocumentChange(next, uiLabel("转换栅格层为瓦片地图", "Convert raster layer to tilemap")) === false) return;
         const set = next.tilesets?.at(-1);
         if (set) nativeTiles.onViewChange(selectTileset(nativeTiles.view, set));
       }
@@ -163,8 +144,12 @@ export function TileWorkshopPanel({
   function importTerrainAtlas() {
     if (!nativeTiles || mode === "none" || !atlasLayout) return;
     try {
-      const asset = extractTerrainTilesetFromAtlas(pixels, width, height, tileConfig.gridW, tileConfig.gridH, mode);
-      nativeTiles.onDocumentChange(addTilesetAsset(nativeTiles.doc, asset.tileset, asset.tilePixelStore), uiLabel("导入地形瓦片集", "Import terrain tileset"));
+      const extracted = tryExtractTerrainTilesetFromAtlas(pixels, width, height, tileConfig.gridW, tileConfig.gridH, mode);
+      if (!extracted.ok) return setError(extracted.error.message);
+      const asset = extracted.value;
+      const result = tryAddTilesetAsset(nativeTiles.doc, asset.tileset, asset.tilePixelStore);
+      if (!result.ok) return setError(result.error.message);
+      if (nativeTiles.onDocumentChange(result.value, uiLabel("导入地形瓦片集", "Import terrain tileset")) === false) return;
       nativeTiles.onViewChange(selectTileset(nativeTiles.view, asset.tileset));
       setError("");
     } catch (cause) {
@@ -220,7 +205,7 @@ export function TileWorkshopPanel({
         <Check label={uiLabel("识别翻转和旋转", "Deduplicate flips & rotations")} checked={dedupTransforms} onChange={setDedupTransforms} />
         <div style={{ ...row, justifyContent: "space-between" }}>
           <button type="button" className="pp-panel-btn tile-convert" data-tip={cutHelp} aria-description={cutHelp}
-            disabled={tooManyCells || isLayerEffectivelyLocked(nativeTiles.doc.layers, nativeTiles.doc.activeLayer)}
+            disabled={tooManyCells || !canConvertToTilemap(nativeTiles.doc, nativeTiles.doc.activeLayer)}
             onClick={convertLayer}>{uiLabel("转换当前栅格层", "Convert raster layer")}</button>
           <span className="pp-section-caption tile-cut-count">{cols}×{rowsCount} {uiLabel("格", "cells")}</span>
         </div>
@@ -241,7 +226,12 @@ export function TileWorkshopPanel({
       {mode !== "none" && <>
         <div style={row}>
           <button className="secondary" type="button" disabled={!canCreateTemplate}
-            onClick={() => onCreateTemplate(createAutoTileTemplate(mode, templateSize))}>
+            onClick={() => {
+              const template = tryCreateAutoTileTemplate(mode, templateSize);
+              if (!template.ok) return setError(template.error.message);
+              setError("");
+              onCreateTemplate(template.value);
+            }}>
             {uiLabel(`新建 ${templateSize}×${templateSize} 模板`, `New ${templateSize}×${templateSize} template`)}
           </button>
           <Check label={uiLabel("显示引导", "Show guides")} checked={view.showGuide} onChange={(showGuide) => updateView({ showGuide })} />
@@ -257,86 +247,17 @@ export function TileWorkshopPanel({
 
 const percent = (value: number) => Math.round(value * 100) + "%";
 
-function LegacyLightingPanel({
-  width, height, pixels, view, onViewChange, normalEnabled, onNormalEnabledChange, onGenerateNormal,
-}: LegacyLightingProps) {
-  const updateView = (change: Partial<TileLightView>) => onViewChange({ ...view, ...change });
-  const updateGeneration = (change: Partial<TileLightView["generation"]>) =>
-    updateView({ generation: { ...view.generation, ...change } });
-  const updateLight = (change: Partial<TileLightView["light"]>) => updateView({ light: { ...view.light, ...change } });
-  const { generation, light } = view;
-  const lighting = normalEnabled && view.previewLighting;
-  return <Card icon={<Sun aria-hidden="true" />} title={uiLabel("2D 法线与打光", "2D Normal & Lighting")}>
-      <div style={row}>
-        <Check label={uiLabel("启用法线层", "Enable normal map")} checked={normalEnabled} onChange={onNormalEnabledChange} />
-        <Check label={uiLabel("编辑法线", "Edit normals")} checked={normalEnabled && view.normalEditing} disabled={!normalEnabled}
-          onChange={(normalEditing) => updateView({ normalEditing })} />
-      </div>
-      {normalEnabled && <>
-        <div style={{ display: "grid", gap: 4 }}>
-          <span className="pp-section-caption">{uiLabel("轮廓", "Profile")}</span>
-          <SegmentedControl
-            fullWidth
-            size="sm"
-            ariaLabel={uiLabel("轮廓", "Profile")}
-            value={generation.profile}
-            options={[
-              { value: "smooth", label: uiLabel("平滑", "Smooth") },
-              { value: "bevel", label: uiLabel("斜角", "Bevel") },
-              { value: "pillow", label: uiLabel("鼓起", "Pillow") },
-            ]}
-            onChange={(profile) => updateGeneration({ profile })}
-          />
-        </div>
-        <Slider label={uiLabel("斜角宽度", "Bevel width")} value={generation.bevelWidth} min={1} max={16} step={1}
-          text={generation.bevelWidth + " px"} onChange={(bevelWidth) => updateGeneration({ bevelWidth })} />
-        <Slider label={uiLabel("凹凸强度", "Bump strength")} value={generation.strength} min={0.1} max={2} step={0.1}
-          text={generation.strength.toFixed(1)} onChange={(strength) => updateGeneration({ strength })} />
-        <button type="button" className="secondary" disabled={pixels.length !== width * height * 4}
-          onClick={() => onGenerateNormal(generateNormalMap(pixels, width, height, { ...generation, invertY: view.invertY }))}>
-          {uiLabel("从剪影生成法线", "Generate from silhouette")}
-        </button>
-        {view.normalEditing && <NormalBallPicker value={view.normalColor} invertY={view.invertY}
-          onChange={(normalColor) => updateView({ normalColor })} />}
-      </>}
-      <div style={row}>
-        <Check label={uiLabel("光照预览", "Lighting preview")} checked={lighting} disabled={!normalEnabled}
-          onChange={(previewLighting) => updateView({ previewLighting })} />
-        <Check label={uiLabel("翻转 Y（DirectX）", "Invert Y (DirectX)")} checked={view.invertY} disabled={!normalEnabled}
-          onChange={(invertY) => updateView({ invertY })} />
-      </div>
-      {lighting && <>
-        <Slider label={uiLabel("光源高度", "Light height")} value={light.lz} min={1} max={Math.max(32, width, height, light.lz)} step={1}
-          text={light.lz + " px"} onChange={(lz) => updateLight({ lz })} />
-        <Slider label={uiLabel("环境光", "Ambient")} value={light.ambient} min={0} max={1} step={0.01} text={percent(light.ambient)}
-          onChange={(ambient) => updateLight({ ambient })} />
-        <Slider label={uiLabel("高光", "Specular")} value={light.specular} min={0} max={1} step={0.01} text={percent(light.specular)}
-          onChange={(specular) => updateLight({ specular })} />
-        <label style={row}>{uiLabel("光色", "Light color")}
-          <input type="color" value={normalRgbToHex(light.color)} onChange={(event) => {
-            const rgb = parseInt(event.target.value.slice(1), 16);
-            updateLight({ color: [rgb >> 16, (rgb >> 8) & 255, rgb & 255] });
-          }} />
-        </label>
-      </>}
-    </Card>;
-}
-
-export function TileLightPanel(props: TileLightPanelProps) {
-  return <>
-    <TileWorkshopPanel {...props} />
-    {props.pbr ? <PbrLightingPanel {...props.pbr} /> : <LegacyLightingPanel {...props} />}
-  </>;
-}
-
 export type PbrLightingPanelProps = {
   doc: PixelDocument;
-  /** Diffuse composite for the active frame. Supply frame for a material brush draft. */
+  controls?: MaterialControls;
+  /** Same lit result (or current diffuse fallback) as the main viewport. */
   pixels: Pixels;
-  frame?: PbrFrame;
+  previewError?: string;
+  trial: ReturnType<typeof useNormalTrial>;
   view: PbrLightingView;
-  onViewChange: (view: PbrLightingView) => void;
-  onDocumentChange: (apply: (current: PixelDocument) => PixelDocument, label: string) => void;
+  onViewChange: (view: PbrLightingView, normalBrush?: "direction") => void;
+  onNormalsGenerated: (next: PixelDocument, title: string) => void;
+  onDocumentChange: (apply: (current: PixelDocument) => PixelDocument | Result<PixelDocument>, label: string) => void;
 };
 
 const materialChannels = [
@@ -347,6 +268,7 @@ const scenery: ReadonlyArray<[PbrPreset, string, string]> = [
 ];
 const specularNames: Record<SpecularPreset, readonly [string, string]> = {
   metal: ["金属", "Metal"], leather: ["皮革", "Leather"], cloth: ["布料", "Cloth"], glass: ["玻璃", "Glass"],
+  none: ["无高光", "None"],
 };
 
 function ColorField({ label, color, onChange }: { label: string; color: LightColor; onChange: (value: LightColor) => void }) {
@@ -359,42 +281,22 @@ function ColorField({ label, color, onChange }: { label: string; color: LightCol
 }
 
 function LightingViewport({
-  frame, width, height, scene, selected, onSelect, onMove,
+  pixels, width, height, scene, selected, onSelect, onMove,
 }: {
-  frame: PbrFrame; width: number; height: number; scene: PbrScene; selected: number;
+  pixels: Pixels; width: number; height: number; scene: PbrScene; selected: number;
   onSelect: (index: number) => void; onMove: (index: number, lx: number, ly: number) => void;
 }) {
   const surface = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
-  const renderer = useRef<PbrPreview | null>(null);
   const drag = useRef<{ id: number; light: number } | null>(null);
-  const [error, setError] = useState("");
   useLayoutEffect(() => {
-    const current = createPbrPreview(width, height);
-    renderer.current = current;
-    return () => { current.dispose(); renderer.current = null; };
-  }, [width, height]);
-  useLayoutEffect(() => {
-    // Don't leave the previous material on this canvas while its replacement renders.
-    const context = canvas.current?.getContext("2d");
-    context?.putImageData(new ImageData(frame.diffuse, width, height), 0, 0);
-    let current = true;
-    renderer.current?.render(frame, scene).then((lit) => {
-      if (!current) return;
-      context?.putImageData(new ImageData(lit, width, height), 0, 0);
-      setError("");
-    }).catch((cause: unknown) => {
-      if (current && !(cause instanceof DOMException && cause.name === "AbortError")) {
-        setError(cause instanceof Error ? cause.message : String(cause));
-      }
-    });
-    return () => { current = false; };
-  }, [frame.diffuse, frame.normal, frame.emission, frame.specular, scene, width, height]);
+    canvas.current?.getContext("2d")?.putImageData(new ImageData(pixels, width, height), 0, 0);
+  }, [pixels, width, height]);
 
   function move(event: PointerEvent<HTMLDivElement>) {
     const light = drag.current;
     const rect = surface.current?.getBoundingClientRect();
-    if (!rect || !light || light.id !== event.pointerId) return;
+    if (!rect || !rect.width || !rect.height || !light || light.id !== event.pointerId) return;
     const lx = Math.min(width, Math.max(0, (event.clientX - rect.left) * width / rect.width));
     const ly = Math.min(height, Math.max(0, (event.clientY - rect.top) * height / rect.height));
     onMove(light.light, lx, ly);
@@ -430,23 +332,26 @@ function LightingViewport({
         }}
       />)}
     </div>
-    {error && <div role="alert">{error}</div>}
   </>;
 }
 
-export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDocumentChange }: PbrLightingPanelProps) {
+export function PbrLightingPanel({ doc, controls, pixels, previewError, trial, view, onViewChange, onNormalsGenerated, onDocumentChange }: PbrLightingPanelProps) {
+  const channelHeader = useRef<HTMLDivElement>(null);
   const [selectedLight, setSelectedLight] = useState(0);
+  const [generatingNormals, setGeneratingNormals] = useState(false);
   const [selectedColors, setSelectedColors] = useState<string[]>([]);
   const { width, height } = doc;
   const channel = view.channel;
   const material = channel === "diffuse" ? null : channel;
   const layer = doc.layers[doc.activeLayer];
-  const canBake = width <= MAX_SIDE && height <= MAX_SIDE;
+  const canBake = canPreviewLighting(width, height);
   const enabled = material !== null && materialChannelEnabled(doc, material);
-  const canPreview = canBake && (frame?.diffuse ?? pixels).length === width * height * 4;
-  const rendered = useMemo(() => view.previewLighting && canPreview
-    ? frame ?? readMaterialFrame(doc, doc.activeFrame, pixels) : null, [canPreview, doc, frame, pixels, view.previewLighting]);
+  const emptyNormal = channel === "normal" && !Object.hasOwn(getMaterialMaps(doc).cels.normal, doc.frames[doc.activeFrame].id);
+  const showPaint = controls && emptyNormal && !generatingNormals;
+  const canPreview = canBake && pixels.length === width * height * 4;
+  const lighting = canPreview && (view.previewLighting || trial.active);
   const { scene, generation } = view;
+  const invertY = projectNormalInvertY(doc);
   const { directional, rim, bloom } = scene;
   const points = scene.points ?? [];
   const selected = Math.max(0, Math.min(selectedLight, points.length - 1));
@@ -461,21 +366,58 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
   const updateGeneration = (change: Partial<PbrLightingView["generation"]>) =>
     updateView({ generation: { ...generation, ...change } });
 
-  return <Card icon={<Sun aria-hidden="true" />} title={uiLabel("2D PBR 材质", "2D PBR Materials")}>
+  useLayoutEffect(() => {
+    const header = channelHeader.current;
+    const pane = header?.closest<HTMLElement>(".inspector-content");
+    if (!header || !pane) return;
+    // The channel controls wrap as the sidebar narrows. Allow room for the
+    // full 111 px direction wheel and its focus ring, even with Preview open.
+    const measure = () => {
+      const height = header.offsetHeight;
+      const pin = pane.clientHeight >= height + 120;
+      header.style.position = pin ? "sticky" : "static";
+      pane.style.scrollPaddingBlock = pin ? `${height + 4}px 4px` : "4px";
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(header);
+    observer.observe(pane);
+    return () => {
+      observer.disconnect();
+      pane.style.scrollPaddingBlock = "";
+    };
+  }, []);
+
+  return <Card section="pbr" icon={<Sun aria-hidden="true" />} title={uiLabel("2D PBR 材质", "2D PBR Materials")}>
     <style href="pixelpen-material-controls" precedence="default">{`
       .palette-grid.pp-emission-palette { max-height: 120px; }
       .pp-emission-palette .swatch { touch-action: pan-y; }
+      .pp-specular-brush.pp-seg-full { grid-template-columns: repeat(4, 1fr) 1.25fr; }
+      .pp-specular-brush.pp-seg-full:lang(en) { grid-template-columns: 1fr 1.3fr 1fr 1fr 1fr; }
+      .pp-material-options.pp-seg-full .pp-seg-btn { padding-inline: 0; }
+      .pp-normal-actions { display: grid; gap: var(--space-xs); grid-template-columns: minmax(0, 1fr); }
+      .pp-normal-actions.is-pair { grid-template-columns: 1.1fr 1fr; }
+      .pp-normal-actions.is-pair > button { grid-area: 1 / 2; }
+      .pp-normal-actions > output { grid-column: 1 / -1; }
+      .pp-normal-actions button, .pp-normal-trial .pp-chip {
+        padding-inline: 3px; font-size: var(--font-control); min-height: var(--control-sm);
+      }
+      .pp-normal-trial { display: flex; align-items: center; gap: var(--space-sm); color: var(--muted); font-size: var(--font-control); }
       @container (max-width: 264px) {
-        .pp-material-options.pp-seg-full .pp-seg-btn { padding-inline: 0; font-size: 11px; }
-        .pp-material-options:lang(en) .pp-seg-btn { font-size: 10.5px; letter-spacing: -0.15px; }
-        .pp-material-channels.pp-seg-full:lang(en) { grid-template-columns: .74fr 1fr 1.14fr 1.12fr; }
+        .pp-specular-brush.pp-seg-full:lang(en) {
+          grid-auto-flow: row; grid-template-columns: repeat(6, minmax(0, 1fr)); grid-auto-rows: var(--control-xs); height: auto;
+        }
+        .pp-specular-brush:lang(en) .pp-seg-pill { display: none; }
+        .pp-specular-brush:lang(en) button { grid-column: span 2; }
+        .pp-specular-brush:lang(en) button:nth-last-child(-n+2) { grid-column: span 3; }
+        .pp-specular-brush:lang(en) .is-active { background: var(--seg-thumb-bg); box-shadow: var(--seg-thumb-shadow); }
       }
     `}</style>
-    <div style={{ ...rows, position: "sticky", top: 0, zIndex: 2, background: "var(--raised)", gap: 4, paddingBlock: 3 }}>
+    <div ref={channelHeader} style={{ ...rows, top: 0, zIndex: 2, background: "var(--raised)", gap: 4, paddingBlock: 3 }}>
       <SegmentedControl
         className="pp-material-options pp-material-channels"
         fullWidth
-        size="xs"
+        size="sm"
         ariaLabel={uiLabel("材质通道", "Material channels")}
         value={channel}
         options={materialChannels.map(([id, zh, en]) => ({
@@ -483,21 +425,44 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
           label: uiLabel(zh, en),
           disabled: id !== "diffuse" && !canBake,
         }))}
-        onChange={(next) => updateView({ channel: next })}
+        // Keep an active lighting preview when browsing the sprite's channels.
+        onChange={(next) => controls ? controls.select(next) : updateView({ channel: next })}
       />
       {material && <div style={{ ...row, justifyContent: "space-between" }}>
-        <Check label={uiLabel("启用通道", "Enable channel")} checked={enabled} disabled={!canBake}
+        <Check label={uiLabel("启用通道", "Enable channel")} checked={enabled} disabled={!canBake || trial.active}
           onChange={(value) => onDocumentChange((current) => setMaterialChannelEnabled(current, material, value),
             uiLabel("切换材质通道", "Toggle material channel"))} />
         <output className="pp-section-caption">{!canBake ? uiLabel("尺寸超限", "Canvas too large")
+          : trial.active ? uiLabel("试照中 · 只读", "Preview · Read only")
+          : enabled && emptyNormal ? uiLabel("本帧暂无法线", "No normals yet")
+          : showPaint ? uiLabel("生成或手绘法线", "Generate or paint normals")
           : enabled ? uiLabel(`第 ${doc.activeFrame + 1} 帧`, `Frame ${doc.activeFrame + 1}`)
           : uiLabel("启用后可绘制", "Painting paused")}</output>
       </div>}
     </div>
+    {!canBake && <span className="pp-section-caption">{lightingSizeLimit(getLocale() === "en-US")}</span>}
     {channel === "normal" && <>
-      <NormalBallPicker value={view.normalColor} invertY={scene.invertY} onChange={(normalColor) => updateView({ normalColor })} />
+      <div className={"pp-normal-actions" + (showPaint && doc.frames.length === 1 ? " is-pair" : "")}>
+        <NormalGenerationActions doc={doc} generation={generation} trial={trial} disabled={!canBake}
+          onBusyChange={setGeneratingNormals} onGenerated={onNormalsGenerated} />
+        {showPaint && <button type="button" className="pp-panel-btn" disabled={!canBake || trial.active}
+          onClick={() => controls.setBrush("direction")}><Pencil aria-hidden />{uiLabel("手绘", "Paint")}</button>}
+      </div>
+      {/* Reset and Home also choose the direction brush when the color is already flat. */}
+      <NormalBallPicker value={view.normalColor} invertY={invertY}
+        onChange={normalColor => onViewChange({ ...view, normalColor }, "direction")} />
       <div style={{ display: "grid", gap: 4 }}>
-        <span className="pp-section-caption">{uiLabel("轮廓", "Profile")}</span>
+        <div style={{ ...row, justifyContent: "space-between" }}>
+          <span className="pp-section-caption">{uiLabel("轮廓", "Profile")}</span>
+          <div className="pp-normal-trial">
+            <ToggleChip label={uiLabel("轮廓试照", "Try lighting")} icon={<Eye size={12} />}
+              checked={trial.active} disabled={!canPreview || !trial.available || generatingNormals} onChange={trial.setActive} />
+          </div>
+        </div>
+        {trial.active && !trial.pixels && !previewError && <span className="pp-section-caption" role="status">
+          {trial.pending ? uiLabel("正在生成预览…", "Preparing preview…")
+            : uiLabel("当前帧没有可见轮廓。", "No visible silhouette in this frame.")}
+        </span>}
         <SegmentedControl
           className="pp-material-options"
           fullWidth
@@ -516,21 +481,22 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
         onChange={(bevelWidth) => updateGeneration({ bevelWidth })} />
       <Slider label={uiLabel("凹凸强度", "Bump strength")} value={generation.strength} min={0.1} max={2} step={0.1} text={generation.strength.toFixed(1)}
         onChange={(strength) => updateGeneration({ strength })} />
+      <Slider label={uiLabel("轮廓阈值", "Alpha threshold")} value={generation.alphaThreshold ?? 1} min={1} max={255} step={1}
+        text={String(generation.alphaThreshold ?? 1)} onChange={(alphaThreshold) => updateGeneration({ alphaThreshold })} />
       {(layer?.kind === "raster" || layer?.kind === "tilemap" || layer?.kind === "group")
         && !isLayerEffectivelyLocked(doc.layers, doc.activeLayer) &&
-        <NumberField label={uiLabel("当前图层高度偏差", "Layer height bias")} value={layer.heightBias ?? 0} min={-16} max={16}
+        <NumberField label={uiLabel("当前图层高度偏差", "Layer height bias")} value={layer.heightBias ?? 0} min={-16} max={16} disabled={trial.active}
           onChange={(heightBias) => onDocumentChange((current) => ({ ...current,
             layers: current.layers.map((item) => item.id === layer.id ? { ...item, heightBias } : item) }),
             uiLabel("图层高度偏差", "Layer height bias"))} />}
-      <div style={columns}>
-        <button type="button" className="pp-panel-btn" disabled={!canBake} onClick={() => onDocumentChange(
-          (current) => generateFrameNormal(current, current.activeFrame, { ...generation, invertY: scene.invertY }),
-          uiLabel("生成当前帧法线", "Generate frame normal"))}>{uiLabel("生成当前帧", "Current frame")}</button>
-        <button type="button" className="pp-panel-btn" disabled={!canBake} onClick={() => onDocumentChange(
-          (current) => generateAllFramesNormal(current, { ...generation, invertY: scene.invertY }),
-          uiLabel("生成全帧法线", "Generate all frame normals"))}>{uiLabel("生成全帧", "All frames")}</button>
+      <div style={{ display: "grid", gap: 2 }}>
+        <Check label={uiLabel("源法线为 −Y（DirectX）", "Source normals use −Y (DirectX)")} checked={invertY} disabled={trial.active}
+          onChange={(value) => onDocumentChange((current) => setNormalInvertY(current, value),
+            uiLabel("更改工程法线方向", "Change project normal direction"))} />
+        <span className="pp-section-caption">{uiLabel(
+          `所有帧按 ${invertY ? "−Y" : "+Y"} 读取和生成，保留已有像素。`,
+          `All frames use ${invertY ? "−Y" : "+Y"}. Existing pixels stay unchanged.`)}</span>
       </div>
-      <Check label={uiLabel("翻转 Y（DirectX）", "Invert Y (DirectX)")} checked={scene.invertY ?? false} onChange={(invertY) => updateScene({ invertY })} />
     </>}
     {channel === "emission" && <>
       <label style={row}>{uiLabel("画笔发光色", "Emission brush color")}
@@ -548,29 +514,32 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
         </button>)}
       </div>}
       <button type="button" className="pp-panel-btn" disabled={!canBake || emissionColors.length === 0}
-        onClick={() => onDocumentChange((current) => extractEmissionByColors(current, emissionColors),
+        onClick={() => onDocumentChange((current) => tryExtractEmissionByColors(current, emissionColors),
           uiLabel("从调色板提取全帧自发光", "Extract emission from palette"))}>{uiLabel("提取选中色到全帧", "Extract selected colors")}</button>
     </>}
     {channel === "specular" && <SegmentedControl
-      className="pp-material-options"
+      className="pp-material-options pp-specular-brush"
       fullWidth
       size="sm"
       ariaLabel={uiLabel("高光与光滑度画笔", "Specular & smoothness brush")}
       value={view.specularPreset}
-      options={(Object.keys(SPECULAR_PRESETS) as SpecularPreset[]).map((preset) => ({
+      options={(Object.keys(SPECULAR_BRUSHES) as SpecularPreset[]).map((preset) => ({
         value: preset,
         label: uiLabel(specularNames[preset][0], specularNames[preset][1]),
-        title: uiLabel("高光 " + SPECULAR_PRESETS[preset][0] + " / 光滑度 " + SPECULAR_PRESETS[preset][1], `Specular ${SPECULAR_PRESETS[preset][0]} / Smoothness ${SPECULAR_PRESETS[preset][1]}`),
+        title: preset === "none" ? uiLabel("无高光，擦除后恢复默认高光", "No highlights. Erase to restore default specular.")
+          : uiLabel("高光 " + SPECULAR_BRUSHES[preset][0] + " / 光滑度 " + SPECULAR_BRUSHES[preset][1],
+            `Specular ${SPECULAR_BRUSHES[preset][0]} / Smoothness ${SPECULAR_BRUSHES[preset][1]}`),
       }))}
       onChange={(specularPreset) => updateView({ specularPreset })}
     />}
     <div style={row}>
-      <Check label={uiLabel("光照预览", "Lighting preview")} disabled={!canPreview} checked={view.previewLighting && canPreview}
-        onChange={(previewLighting) => updateView({ previewLighting })} />
+      <Check label={uiLabel("光照预览", "Lighting preview")} disabled={!canPreview || trial.active} checked={lighting}
+        onChange={(previewLighting) => { trial.setActive(false); updateView({ previewLighting }); }} />
       <VisualSelect
         size="xs"
         align="right"
         ariaLabel={uiLabel("光照情景", "Lighting preset")}
+        disabled={!canPreview}
         value={view.preset}
         options={[
           { value: "", label: uiLabel("自定义", "Custom"), icon: <Sliders size={13} />, disabled: true },
@@ -583,13 +552,14 @@ export function PbrLightingPanel({ doc, pixels, frame, view, onViewChange, onDoc
         onChange={(preset) => {
           if (preset) {
             setSelectedLight(0);
-            updateView({ preset, scene: { ...createPbrScene(preset, width, height), invertY: scene.invertY } });
+            updateView({ preset, scene: createPbrScene(preset, width, height) });
           }
         }}
       />
     </div>
-    {rendered && <>
-      <LightingViewport frame={rendered} width={width} height={height} scene={scene} selected={selected}
+    {lighting && <>
+      {previewError && <div role="alert">{previewError}</div>}
+      <LightingViewport pixels={pixels} width={width} height={height} scene={scene} selected={selected}
         onSelect={setSelectedLight} onMove={(index, lx, ly) => updatePoint(index, { lx, ly })} />
       <div style={row}>
         <Check label={uiLabel("辉光", "Bloom")} checked={Boolean(scene.bloom)}

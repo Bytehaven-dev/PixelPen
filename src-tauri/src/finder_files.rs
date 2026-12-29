@@ -1,14 +1,14 @@
 use std::{path::PathBuf, sync::Mutex};
 use tauri::{Emitter, Manager};
 
-use crate::{project_io::has_extension, schema::PROJECT_EXTENSION};
+use crate::{diagnostics, project_io::has_extension, schema::PROJECT_EXTENSION};
 
 // Finder can send Opened before the webview subscribes. Keep paths here until
 // the editor is ready and use the event only as a wake-up signal.
 #[derive(Default)]
 pub(crate) struct Pending(Mutex<Vec<PathBuf>>);
 
-pub(crate) fn enqueue(app: &tauri::AppHandle, urls: Vec<tauri::Url>) {
+pub(crate) fn enqueue<R: tauri::Runtime>(app: &tauri::AppHandle<R>, urls: Vec<tauri::Url>) {
     let paths: Vec<_> = urls
         .into_iter()
         .filter(|url| url.scheme() == "file")
@@ -18,16 +18,23 @@ pub(crate) fn enqueue(app: &tauri::AppHandle, urls: Vec<tauri::Url>) {
     if paths.is_empty() {
         return;
     }
-    app.state::<Pending>()
-        .0
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .extend(paths);
-    let _ = app.emit_to("main", "pixelpen://finder-files", ());
+    let pending = app.state::<Pending>();
+    // Wake the editor even on poison so take_finder_files reports the failed
+    // handoff instead of silently returning an empty list.
+    match diagnostics::checked_lock(pending.0.lock(), "finder.enqueue.lock") {
+        Ok(mut queue) => queue.extend(paths),
+        Err(_) => diagnostics::record("finder.enqueue.failed"),
+    }
+    if app.emit_to("main", "pixelpen://finder-files", ()).is_err() {
+        diagnostics::record("finder.notify.failed");
+    }
 }
 
 #[tauri::command]
-pub(crate) fn take_finder_files(pending: tauri::State<'_, Pending>) -> Vec<PathBuf> {
-    let mut paths = pending.0.lock().unwrap_or_else(|err| err.into_inner());
-    std::mem::take(&mut *paths)
+pub(crate) fn take_finder_files(
+    pending: tauri::State<'_, Pending>,
+) -> Result<Vec<PathBuf>, serde_json::Value> {
+    let mut paths = diagnostics::checked_lock(pending.0.lock(), "finder.take.lock")
+        .map_err(diagnostics::internal)?;
+    Ok(std::mem::take(&mut *paths))
 }

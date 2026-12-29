@@ -2,7 +2,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "re
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronRight } from "lucide-react";
-import { parseColor } from "../../core/palette/color";
+import { tryParseColor } from "../../core/palette/color";
 import { computeScrubValue, sliderFillPercent } from "../../core/uiControlMath";
 import "./controls.css";
 
@@ -332,18 +332,18 @@ export function VisualSelect<T extends string>({
       setOpen(false);
     };
     const pages = triggerRef.current?.closest<HTMLElement>(".control-pages .control-fields, .pp-timeline-tools-inner");
-    const openingOffset = pages?.scrollLeft;
+    const openingRect = triggerRef.current?.getBoundingClientRect();
     // Wheel intent still dismisses the list at the last page, where no scroll event fires.
     const onPageWheel = (event: WheelEvent) => {
       if ((event.deltaX || event.deltaY) && !event.ctrlKey && !event.defaultPrevented) setOpen(false);
     };
     const onScroll = (event: Event) => {
-      // Scroll-into-view may have queued a scroll before the trigger was pressed.
-      if (pages && event.target === pages && pages.scrollLeft === openingOffset) return;
-      // The fixed portal is detached from the trigger's scroll containers.
-      // Scrolling its own options (including keyboard navigation) must stay local.
+      // The fixed list only loses its anchor when an ancestor moves the trigger.
+      // Scrolling it into view can queue an event *before* the press, even in a dialog.
       const trigger = triggerRef.current;
-      if (trigger && event.target instanceof Node && event.target.contains(trigger)) setOpen(false);
+      if (!trigger || !(event.target instanceof Node) || !event.target.contains(trigger)) return;
+      const rect = trigger.getBoundingClientRect();
+      if (rect.left !== openingRect?.left || rect.top !== openingRect?.top) setOpen(false);
     };
     const onResize = () => setOpen(false);
     document.addEventListener("pointerdown", onOutside, true);
@@ -500,7 +500,7 @@ export function VisualSelect<T extends string>({
                       + (selected ? " is-selected" : "")
                       + (focused ? " is-highlighted" : "")
                     }
-                    onMouseEnter={() => { if (!option.disabled) setHighlight(index); }}
+                    // Opening or scrolling the list under a stationary pointer must not change Enter's target.
                     onMouseMove={() => { if (!option.disabled && highlight !== index) setHighlight(index); }}
                     onClick={() => selectIndex(index)}
                   >
@@ -730,12 +730,10 @@ export function FillSlider({
 }
 
 function chipHex(value: string) {
-  try {
-    const rgba = parseColor(value).toString(16).padStart(8, "0").toUpperCase();
-    return "#" + rgba.slice(0, value.trim().replace(/^#/, "").length);
-  } catch {
-    return undefined; // An incomplete hex draft has no preview yet.
-  }
+  const packed = tryParseColor(value);
+  if (packed === undefined) return;
+  const rgba = packed.toString(16).padStart(8, "0").toUpperCase();
+  return "#" + rgba.slice(0, value.trim().replace(/^#/, "").length);
 }
 
 /** Composite color chip + mono hex field with optional quick FG/BG pickers. */

@@ -1,7 +1,9 @@
-import { TILE_INDEX_MASK } from "../types";
+import { TILE_FLIP_H, TILE_FLIP_V, TILE_INDEX_MASK, TILE_ROT_90 } from "../types";
 import type { Tileset } from "../types";
 import { autoTileNeighborMask, getAutoTileLayout, getAutoTileSlot, normalizeAutoTileMask } from "./autotile";
-import { checkTileGrid, pickTileAt } from "./tilemap";
+import type { AutoTileKind } from "./autotile";
+import { asserting, invalid, valid, type ValidationResult } from "../validation";
+import { tryCheckTileGrid, pickTileAt } from "./tilemap";
 import type { TileGrid } from "./tilemap";
 
 /** The lowest entry index is the default when a tileset has several tiles for the same mask. */
@@ -21,14 +23,31 @@ export function createTerrainBrush(tileset: Tileset) {
   return { mode, layout, indices, masks };
 }
 
+// Match the displayed connections, including the cell's source-axis flips and clockwise turn.
+function placedMask(mode: AutoTileKind, mask: number, cell: number) {
+  if (!(cell & (TILE_FLIP_H | TILE_FLIP_V | TILE_ROT_90))) return mask;
+  const count = mode === "blob16" ? 4 : 8;
+  let result = 0;
+  for (let bit = 0; bit < count; bit++) {
+    if (!(mask & (1 << bit))) continue;
+    let dest = bit;
+    if (cell & TILE_FLIP_H) dest = (count - dest) % count;
+    if (cell & TILE_FLIP_V) dest = (count + count / 2 - dest) % count;
+    if (cell & TILE_ROT_90) dest = (dest + count / 4) % count;
+    result |= 1 << dest;
+  }
+  return result;
+}
+
 /** Paint/erase terrain and retile the touched 3×3 neighborhood. An incomplete lookup is atomic. */
-export function paintTerrainBrush(
+export function tryPaintTerrainBrush(
   grid: TileGrid, tileset: Tileset, x: number, y: number, paint: boolean,
-): TileGrid["cells"] {
-  checkTileGrid(grid);
+): ValidationResult<TileGrid["cells"]> {
+  const checked = tryCheckTileGrid(grid);
+  if (!checked.ok) return checked;
   const brush = createTerrainBrush(tileset);
   const cell = pickTileAt(grid, x, y);
-  if (!brush || cell === undefined || (!paint && !brush.masks.has(cell & TILE_INDEX_MASK))) return grid.cells;
+  if (!brush || cell === undefined || (!paint && !brush.masks.has(cell & TILE_INDEX_MASK))) return valid(grid.cells);
 
   const occupied = (gx: number, gy: number) => gx === x && gy === y ? paint
     : brush.masks.has((pickTileAt(grid, gx, gy) ?? 0) & TILE_INDEX_MASK);
@@ -41,16 +60,20 @@ export function paintTerrainBrush(
       let next = 0;
       if (occupied(gx, gy)) {
         const mask = autoTileNeighborMask(brush.mode, (dx, dy) => occupied(gx + dx, gy + dy));
+        const current = grid.cells[i];
+        const original = brush.masks.get(current & TILE_INDEX_MASK);
+        if (original !== undefined && placedMask(brush.mode, original, current) === mask) continue;
         const slot = getAutoTileSlot(brush.layout, mask);
         const tile = brush.indices.get(slot.index);
-        if (tile === undefined) throw new RangeError("地形集缺少掩码 " + slot.mask + " 对应的瓦片。");
-        const current = grid.cells[i];
-        next = brush.masks.get(current) === mask ? current : tile;
+        if (tile === undefined) return invalid("EDIT_REJECTED", "tile.terrain", "terrainMask", { mask: slot.mask });
+        next = tile;
       }
       if (next === grid.cells[i]) continue;
       if (result === grid.cells) result = grid.cells.slice();
       result[i] = next;
     }
   }
-  return result;
+  return valid(result);
 }
+
+export const paintTerrainBrush = asserting(tryPaintTerrainBrush);

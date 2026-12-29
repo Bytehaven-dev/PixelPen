@@ -1,0 +1,83 @@
+.pp-brush-controls { display: inline-flex; align-items: center; flex: none; }
+/* VisualSelect renders its menu inside the enclosing dialog. */
+.pp-agent-dialog .pp-select.pp-agent-brush-limit,
+.pp-agent-dialog:has(.pp-agent-brush-limit[aria-expanded="true"]) > .pp-select-popover :is(.pp-select-option, .pp-select-opt-label) {
+  font-size: var(--font-control); font-weight: normal;
+}
+.pp-brush-controls .pp-brush-trigger {
+  display: inline-flex; justify-content: center; gap: 3px; align-items: center;
+  width: auto; min-width: var(--control-sm); padding-inline: 5px; color: var(--accent-text);
+  font-size: var(--font-control); font-variant-numeric: tabular-nums; font-weight: 400;
+}
+.pp-brush-trigger[aria-expanded="true"] { background: var(--accent-soft); border-color: var(--accent-border); }
+@container editor (max-width: 550px) {
+  .pp-brush-controls .pp-brush-trigger { min-width: var(--control-xs); padding-inline: 3px; }
+}
+@container editor (max-width: 350px) {
+  .pp-brush-controls .pp-brush-trigger span { display: none; }
+}
+
+.pp-brush-panel {
+  position: fixed; z-index: 65; display: grid; grid-template-rows: auto minmax(0, 1fr);
+  width: min(354px, calc(100vw - 16px)); max-height: calc(100vh - 16px);
+  color: var(--text); background: var(--dialog-bg); border: 1px solid var(--border-control);
+  box-shadow: var(--shadow-float); border-radius: var(--radius-md); padding: 6px;
+}
+.pp-brush-panel:focus { outline: none; }
+.pp-brush-heading {
+  display: flex; gap: 8px; align-items: center; padding: 0 0 5px 6px;
+  border-bottom: 1px solid var(--rule);
+}
+.pp-brush-title { font-size: var(--font-heading); font-weight: var(--weight-heading); }
+.pp-brush-count, .pp-brush-info bdi, .pp-brush-info span, .pp-brush-strokes, .pp-brush-number {
+  font-size: var(--font-control); font-weight: 400;
+}
+.pp-brush-count, .pp-brush-info span, .pp-brush-strokes { color: var(--muted); }
+.pp-brush-heading .icon-button { margin-inline-start: auto; }
+.pp-brush-list { overflow-y: auto; overscroll-behavior: contain; min-width: 0; }
+.pp-brush-row {
+  display: grid; align-items: center; gap: 8px; grid-template-columns: minmax(0, 1fr) auto auto;
+  min-width: 0; padding: 3px 4px 3px 0; line-height: 18px;
+}
+.pp-brush-pick {
+  display: grid; grid-template-columns: 20px minmax(0, 1fr); align-items: center; gap: 8px;
+  text-align: start; min-width: 0; border: 0; padding: 4px 6px; line-height: 18px;
+}
+.pp-brush-pick:disabled { opacity: 1; cursor: default; }
+.pp-brush-pick[aria-pressed="true"] { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-border); }
+.pp-brush-row + .pp-brush-row { border-top: 1px solid var(--rule); }
+.pp-brush-number {
+  display: block; width: 20px; height: 20px; line-height: 18px; text-align: center; color: white;
+  font-variant-numeric: tabular-nums lining-nums; border-radius: var(--radius-xs);
+}
+.pp-brush-info, .pp-brush-strokes { min-width: 0; }
+.pp-brush-info bdi, .pp-brush-info span, .pp-brush-strokes {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pp-brush-strokes { text-align: end; font-variant-numeric: tabular-nums; max-width: 14ch; }
+.pp-brush-stop {
+  font-size: var(--font-control); font-weight: var(--weight-control); line-height: var(--line-control);
+  padding: 0 5px; height: var(--control-sm); width: 5em; white-space: nowrap;
+  color: var(--text); background: var(--button-bg); border-color: var(--border-subtle);
+}
+.pp-brush-stop[aria-disabled="false"]:hover { color: var(--danger); background: var(--danger-soft); }
+.pp-brush-row[data-stopped] .pp-brush-info bdi, .pp-brush-row .pp-brush-stop[aria-disabled="true"] {
+  color: var(--muted); cursor: default; background: transparent; border-color: transparent;
+}
+@media (max-width: 330px) {
+  .pp-brush-row { gap: 4px; grid-template-columns: minmax(0, 1fr) auto; }
+  .pp-brush-pick { gap: 4px; }
+  .pp-brush-stop { grid-column: 2; grid-row: 1 / 3; }
+  .pp-brush-strokes { text-align: start; padding-inline-start: 30px; }
+}
+
+.pp-brush-overlay { position: absolute; inset: 0; pointer-events: none; }
+.agent-tip.pp-brush-tip {
+  transform: none; pointer-events: none; forced-color-adjust: none;
+}
+.agent-tip.pp-brush-tip svg { fill: currentColor; stroke: white; }
+.pp-brush-tip-number {
+  position: absolute; width: 10px; text-align: center; color: white;
+  font: var(--weight-heading) var(--font-control)/14px var(--mono);
+  paint-order: stroke fill; -webkit-text-stroke: 2px #17171b;
+}

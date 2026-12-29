@@ -1,8 +1,9 @@
+use crate::project_io::FileResult;
 use serde_json::{json, Map};
 
 use super::{json_bytes, slice_borders, SheetExport};
 
-pub fn sprites(export: &SheetExport<'_>) -> Result<Vec<u8>, String> {
+pub fn sprites(export: &SheetExport<'_>) -> FileResult<Vec<u8>> {
     let mut frames = Map::new();
     for frame in &export.atlas.frames {
         let (x, y) = export.frame_pivot_px(frame.source_index);
@@ -22,7 +23,7 @@ pub fn sprites(export: &SheetExport<'_>) -> Result<Vec<u8>, String> {
     }))
 }
 
-pub fn animation(export: &SheetExport<'_>) -> Result<Vec<u8>, String> {
+pub fn animation(export: &SheetExport<'_>) -> FileResult<Vec<u8>> {
     let (x, y) = export.pivot_px();
     json_bytes(&json!({
         "schemaVersion": "1.0", "image": export.image(),

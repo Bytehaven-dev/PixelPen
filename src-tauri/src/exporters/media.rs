@@ -1,3 +1,4 @@
+use crate::project_io::{AppError, FileResult, Kind, error::io_kind};
 use std::io::{Seek, SeekFrom, Write};
 
 use gif::{DisposalMethod, Encoder, Frame, Repeat};
@@ -5,15 +6,39 @@ use image::{codecs::png, imageops, ExtendedColorType, ImageEncoder, RgbaImage};
 
 use crate::atlas::{scaled_size, Size, MAX_ATLAS_SIDE};
 
-pub(crate) fn frame_size(width: u32, height: u32, scale: u32) -> Result<Size, String> {
-    let size = scaled_size(width, height, scale)?;
+fn gif_error(source: gif::EncodingError) -> AppError {
+    let kind = match &source {
+        gif::EncodingError::Io(error) => io_kind(error),
+        gif::EncodingError::OutOfMemory => Kind::Limit,
+        _ => Kind::InvalidInput,
+    };
+    kind.caused_by(source.to_string(), source)
+}
+
+fn png_error(source: ::png::EncodingError) -> AppError {
+    let kind = match &source {
+        ::png::EncodingError::IoError(error) => io_kind(error),
+        ::png::EncodingError::LimitsExceeded => Kind::Limit,
+        _ => Kind::InvalidInput,
+    };
+    kind.caused_by(source.to_string(), source)
+}
+
+pub(crate) fn frame_size(width: u32, height: u32, scale: u32) -> FileResult<Size> {
+    let size = scaled_size(width, height, scale).map_err(|message| {
+        if (1..=8).contains(&scale) && width > 0 && height > 0 {
+            Kind::Limit.error(message)
+        } else {
+            Kind::InvalidInput.error(message)
+        }
+    })?;
     if size.w > MAX_ATLAS_SIDE || size.h > MAX_ATLAS_SIDE {
-        return Err("The scaled frame exceeds 4096 × 4096 pixels.".into());
+        return Err(Kind::Limit.error("The scaled frame exceeds 4096 × 4096 pixels."));
     }
     Ok(size)
 }
 
-pub fn scale(image: RgbaImage, scale: u32) -> Result<RgbaImage, String> {
+pub fn scale(image: RgbaImage, scale: u32) -> FileResult<RgbaImage> {
     let size = frame_size(image.width(), image.height(), scale)?;
     if scale == 1 {
         return Ok(image);
@@ -30,7 +55,7 @@ pub fn sequence_name(base: &str, tag: &str, frame: usize) -> String {
     format!("{base}_{tag}_{frame:02}.png")
 }
 
-pub fn write_png(output: impl Write, image: &RgbaImage) -> Result<(), String> {
+pub fn write_png(output: impl Write, image: &RgbaImage) -> FileResult<()> {
     png::PngEncoder::new_with_quality(
         output,
         png::CompressionType::Fast,
@@ -42,10 +67,10 @@ pub fn write_png(output: impl Write, image: &RgbaImage) -> Result<(), String> {
         image.height(),
         ExtendedColorType::Rgba8,
     )
-    .map_err(|error| error.to_string())
+    .map_err(AppError::from)
 }
 
-pub fn gif_delays(durations_ms: &[u32]) -> Result<Vec<u16>, String> {
+pub fn gif_delays(durations_ms: &[u32]) -> FileResult<Vec<u16>> {
     let mut sum_ms = 0u64;
     let mut written_cs = 0;
     durations_ms
@@ -56,10 +81,10 @@ pub fn gif_delays(durations_ms: &[u32]) -> Result<Vec<u16>, String> {
             // individual delays would accumulate a drift over long animations.
             let next_cs = (sum_ms + 5) / 10;
             let delay = u16::try_from(next_cs - written_cs)
-                .map_err(|_| "A GIF frame delay exceeds 65535 centiseconds.")?;
+                .map_err(|source| Kind::Limit.caused_by("A GIF frame delay exceeds 65535 centiseconds.", source))?;
             written_cs = next_cs;
             if delay == 0 {
-                return Err("GIF frames must last at least one centisecond.".into());
+                return Err(Kind::InvalidInput.error("GIF frames must last at least one centisecond."));
             }
             Ok(delay)
         })
@@ -70,19 +95,19 @@ pub fn gif_delays(durations_ms: &[u32]) -> Result<Vec<u16>, String> {
 pub struct PlayCount(pub u32);
 
 impl PlayCount {
-    pub(crate) fn gif(&self) -> Result<Option<Repeat>, String> {
+    pub(crate) fn gif(&self) -> FileResult<Option<Repeat>> {
         match self.0 {
             0 => Ok(Some(Repeat::Infinite)),
             1 => Ok(None),
             count => u16::try_from(count - 1)
                 .map(|extra| Some(Repeat::Finite(extra)))
-                .map_err(|_| "GIF 最多可播放 65536 次。 / GIF supports up to 65536 plays.".into()),
+                .map_err(|source| Kind::Limit.caused_by("GIF 最多可播放 65536 次。 / GIF supports up to 65536 plays.", source)),
         }
     }
 
-    pub(crate) fn webp(&self) -> Result<u16, String> {
+    pub(crate) fn webp(&self) -> FileResult<u16> {
         u16::try_from(self.0)
-            .map_err(|_| "WebP 最多可播放 65535 次。 / WebP supports up to 65535 plays.".into())
+            .map_err(|source| Kind::Limit.caused_by("WebP 最多可播放 65535 次。 / WebP supports up to 65535 plays.", source))
     }
 }
 
@@ -126,7 +151,7 @@ fn preserve_gif_mask(frame: &mut Frame<'_>, rgba: &[u8]) {
                     u32::from(delta).pow(2)
                 }).sum::<u32>()
             })
-            .unwrap()
+            .unwrap_or(clear.wrapping_add(1))
     };
     for (index, pixel) in frame.buffer.to_mut().iter_mut().zip(rgba.chunks_exact(4)) {
         if *index == clear && pixel[3] != 0 {
@@ -138,29 +163,29 @@ fn preserve_gif_mask(frame: &mut Frame<'_>, rgba: &[u8]) {
 pub fn write_gif(
     output: impl Write,
     durations_ms: &[u32],
-    frames: impl IntoIterator<Item = Result<RgbaImage, String>>,
+    frames: impl IntoIterator<Item = FileResult<RgbaImage>>,
     plays: impl Into<PlayCount>,
-) -> Result<(), String> {
+) -> FileResult<()> {
     let repeat = plays.into().gif()?;
     let delays = gif_delays(durations_ms)?;
     let mut images = frames.into_iter();
     let first = images
         .next()
-        .ok_or("No frames were selected for the GIF.")??;
+        .ok_or_else(|| Kind::InvalidInput.error("No frames were selected for the GIF."))??;
     let (width, height) = first.dimensions();
     let valid_side = |n| {
-        u16::try_from(n)
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or("GIF frame dimensions are invalid.")
+        if n == 0 {
+            return Err(Kind::InvalidInput.error("GIF frame dimensions are invalid."));
+        }
+        u16::try_from(n).map_err(|source| Kind::Limit.caused_by("GIF frame dimensions are invalid.", source))
     };
     let w = valid_side(width)?;
     let h = valid_side(height)?;
-    let mut encoder = Encoder::new(output, w, h, &[]).map_err(|error| error.to_string())?;
+    let mut encoder = Encoder::new(output, w, h, &[]).map_err(gif_error)?;
     if let Some(repeat) = repeat {
         encoder
             .set_repeat(repeat)
-            .map_err(|error| error.to_string())?;
+            .map_err(gif_error)?;
     }
 
     // Keep just the indexed frame until we know whether the next frame needs a clear.
@@ -180,13 +205,14 @@ pub fn write_gif(
                 frame.transparent = unused_gif_index(&frame.buffer);
             }
         }
-        encoder.write_frame(&frame).map_err(|error| error.to_string())
+        encoder.write_frame(&frame).map_err(gif_error)
     };
     let mut images = std::iter::once(Ok(first)).chain(images);
     for (index, delay) in delays.into_iter().enumerate() {
-        let image = images.next().ok_or("Missing GIF frame.")??;
+        crate::project_io::checkpoint()?;
+        let image = images.next().ok_or_else(|| Kind::InvalidInput.error("Missing GIF frame."))??;
         if image.dimensions() != (width, height) {
-            return Err("GIF frames must have equal dimensions.".into());
+            return Err(Kind::InvalidInput.error("GIF frames must have equal dimensions."));
         }
         let mut raw = image.into_raw();
         let mut frame = Frame::from_rgba_speed(w, h, &mut raw, 10);
@@ -204,23 +230,22 @@ pub fn write_gif(
         }
     }
     if images.next().is_some() {
-        return Err("Missing GIF frame duration.".into());
+        return Err(Kind::InvalidInput.error("Missing GIF frame duration."));
     }
     if let Some(last) = pending {
         emit(last, repeat.is_some() && first_transparent)?;
     }
-    encoder.into_inner().map_err(|error| error.to_string())?;
+    encoder.into_inner().map_err(gif_error)?;
     Ok(())
 }
 
 pub fn write_apng(
     output: impl Write,
     durations_ms: &[u32],
-    frames: impl IntoIterator<Item = Result<RgbaImage, String>>,
+    frames: impl IntoIterator<Item = FileResult<RgbaImage>>,
     plays: impl Into<PlayCount>,
-) -> Result<(), String> {
+) -> FileResult<()> {
     let (size, mut frames) = animation_frames(frames)?;
-    let encode = |error: ::png::EncodingError| error.to_string();
     let mut encoder = ::png::Encoder::new(output, size.0, size.1);
     encoder.set_color(::png::ColorType::Rgba);
     encoder.set_depth(::png::BitDepth::Eight);
@@ -229,48 +254,48 @@ pub fn write_apng(
             durations_ms
                 .len()
                 .try_into()
-                .map_err(|_| "Too many APNG frames.")?,
+                .map_err(|source| Kind::Limit.caused_by("Too many APNG frames.", source))?,
             plays.into().0,
         )
-        .map_err(encode)?;
-    let mut writer = encoder.write_header().map_err(encode)?;
+        .map_err(png_error)?;
+    let mut writer = encoder.write_header().map_err(png_error)?;
     writer
         .set_blend_op(::png::BlendOp::Source)
-        .map_err(encode)?;
+        .map_err(png_error)?;
     writer
         .set_dispose_op(::png::DisposeOp::None)
-        .map_err(encode)?;
+        .map_err(png_error)?;
     for &duration in durations_ms {
+        crate::project_io::checkpoint()?;
         let image = animation_frame(&mut frames, size)?;
         let (mut numerator, mut denominator) = (duration, 1000);
         while denominator != 0 {
             (numerator, denominator) = (denominator, numerator % denominator);
         }
         let ticks = u16::try_from(duration / numerator)
-            .map_err(|_| "The APNG delay cannot be represented exactly.")?;
+            .map_err(|source| Kind::Limit.caused_by("The APNG delay cannot be represented exactly.", source))?;
         writer
             .set_frame_delay(ticks, (1000 / numerator) as u16)
-            .map_err(encode)?;
-        writer.write_image_data(image.as_raw()).map_err(encode)?;
+            .map_err(png_error)?;
+        writer.write_image_data(image.as_raw()).map_err(png_error)?;
     }
     check_animation_end(&mut frames)?;
-    writer.finish().map_err(encode)
+    writer.finish().map_err(png_error)
 }
 
 pub fn write_webp(
     mut output: impl Write + Seek,
     durations_ms: &[u32],
-    frames: impl IntoIterator<Item = Result<RgbaImage, String>>,
+    frames: impl IntoIterator<Item = FileResult<RgbaImage>>,
     plays: impl Into<PlayCount>,
-) -> Result<(), String> {
+) -> FileResult<()> {
     let plays = plays.into().webp()?;
     let (size, mut frames) = animation_frames(frames)?;
     if durations_ms.is_empty() {
-        return Err("No frame durations were supplied for the WebP animation.".into());
+        return Err(Kind::InvalidInput.error("No frame durations were supplied for the WebP animation."));
     }
-    let io_error = |error: std::io::Error| error.to_string();
-    let start = output.stream_position().map_err(io_error)?;
-    output.write_all(b"RIFF\0\0\0\0WEBP").map_err(io_error)?;
+    let start = output.stream_position()?;
+    output.write_all(b"RIFF\0\0\0\0WEBP")?;
     let mut extended = [0; 10];
     extended[0] = 0x02;
     extended[4..7].copy_from_slice(&uint24(size.0 - 1)?);
@@ -283,56 +308,56 @@ pub fn write_webp(
     let mut has_alpha = false;
     let mut encoded = Vec::new();
     for &duration in durations_ms {
+        crate::project_io::checkpoint()?;
         let image = animation_frame(&mut frames, size)?;
         has_alpha |= image.pixels().any(|pixel| pixel[3] != 255);
         encoded.clear();
         image::codecs::webp::WebPEncoder::new_lossless(&mut encoded)
             .write_image(image.as_raw(), size.0, size.1, ExtendedColorType::Rgba8)
-            .map_err(|error| error.to_string())?;
+            .map_err(AppError::from)?;
         // The lossless encoder produces a one-frame RIFF whose VP8L chunk already includes padding.
         let bitstream = encoded
             .get(12..)
             .filter(|chunk| chunk.starts_with(b"VP8L"))
-            .ok_or("The lossless encoder did not produce a VP8L chunk.")?;
+            .ok_or_else(|| Kind::Internal.error("The lossless encoder did not produce a VP8L chunk."))?;
         let mut header = [0; 16];
         header[6..12].copy_from_slice(&extended[4..10]);
         header[12..15].copy_from_slice(&uint24(duration)?);
         header[15] = 0x02; // Replace the whole frame, including transparent pixels.
-        output.write_all(b"ANMF").map_err(io_error)?;
+        output.write_all(b"ANMF")?;
         let length = u32::try_from(header.len() + bitstream.len())
-            .map_err(|_| "The WebP frame is too large.")?;
-        output.write_all(&length.to_le_bytes()).map_err(io_error)?;
-        output.write_all(&header).map_err(io_error)?;
-        output.write_all(bitstream).map_err(io_error)?;
+            .map_err(|source| Kind::Limit.caused_by("The WebP frame is too large.", source))?;
+        output.write_all(&length.to_le_bytes())?;
+        output.write_all(&header)?;
+        output.write_all(bitstream)?;
     }
     check_animation_end(&mut frames)?;
-    let end = output.stream_position().map_err(io_error)?;
+    let end = output.stream_position()?;
     let riff_size =
-        u32::try_from(end - start - 8).map_err(|_| "The WebP container is too large.")?;
-    output.seek(SeekFrom::Start(start + 4)).map_err(io_error)?;
+        u32::try_from(end - start - 8).map_err(|source| Kind::Limit.caused_by("The WebP container is too large.", source))?;
+    output.seek(SeekFrom::Start(start + 4))?;
     output
-        .write_all(&riff_size.to_le_bytes())
-        .map_err(io_error)?;
+        .write_all(&riff_size.to_le_bytes())?;
     if has_alpha {
-        output.seek(SeekFrom::Start(start + 20)).map_err(io_error)?;
-        output.write_all(&[extended[0] | 0x10]).map_err(io_error)?;
+        output.seek(SeekFrom::Start(start + 20))?;
+        output.write_all(&[extended[0] | 0x10])?;
     }
-    output.seek(SeekFrom::Start(end)).map_err(io_error)?;
+    output.seek(SeekFrom::Start(end))?;
     Ok(())
 }
 
-type AnimationFrame = Result<RgbaImage, String>;
+type AnimationFrame = FileResult<RgbaImage>;
 
 fn animation_frames<I: IntoIterator<Item = AnimationFrame>>(
     frames: I,
-) -> Result<((u32, u32), impl Iterator<Item = AnimationFrame>), String> {
+) -> FileResult<((u32, u32), impl Iterator<Item = AnimationFrame>)> {
     let mut frames = frames.into_iter();
     let first = frames
         .next()
-        .ok_or("No frames were selected for the animation.")??;
+        .ok_or_else(|| Kind::InvalidInput.error("No frames were selected for the animation."))??;
     let size = first.dimensions();
     if size.0 == 0 || size.1 == 0 {
-        return Err("Animation frames must have positive dimensions.".into());
+        return Err(Kind::InvalidInput.error("Animation frames must have positive dimensions."));
     }
     Ok((size, std::iter::once(Ok(first)).chain(frames)))
 }
@@ -341,36 +366,36 @@ fn animation_frame(
     frames: &mut impl Iterator<Item = AnimationFrame>,
     size: (u32, u32),
 ) -> AnimationFrame {
-    let image = frames.next().ok_or("Missing animation frame.")??;
+    let image = frames.next().ok_or_else(|| Kind::InvalidInput.error("Missing animation frame."))??;
     if image.dimensions() != size {
-        return Err("Animation frames must have equal dimensions.".into());
+        return Err(Kind::InvalidInput.error("Animation frames must have equal dimensions."));
     }
     Ok(image)
 }
 
-fn check_animation_end(frames: &mut impl Iterator<Item = AnimationFrame>) -> Result<(), String> {
+fn check_animation_end(frames: &mut impl Iterator<Item = AnimationFrame>) -> FileResult<()> {
     if frames.next().is_some() {
-        return Err("Missing animation frame duration.".into());
+        return Err(Kind::InvalidInput.error("Missing animation frame duration."));
     }
     Ok(())
 }
 
-fn uint24(value: u32) -> Result<[u8; 3], String> {
+fn uint24(value: u32) -> FileResult<[u8; 3]> {
     let [a, b, c, high] = value.to_le_bytes();
     if high != 0 {
-        return Err("A WebP frame dimension or delay exceeds the 24-bit range.".into());
+        return Err(Kind::Limit.error("A WebP frame dimension or delay exceeds the 24-bit range."));
     }
     Ok([a, b, c])
 }
 
-fn write_chunk(output: &mut impl Write, tag: &[u8; 4], payload: &[u8]) -> Result<(), String> {
-    let size = u32::try_from(payload.len()).map_err(|_| "The WebP chunk is too large.")?;
+fn write_chunk(output: &mut impl Write, tag: &[u8; 4], payload: &[u8]) -> FileResult<()> {
+    let size = u32::try_from(payload.len()).map_err(|source| Kind::Limit.caused_by("The WebP chunk is too large.", source))?;
     output
         .write_all(tag)
         .and_then(|()| output.write_all(&size.to_le_bytes()))
         .and_then(|()| output.write_all(payload))
         .and_then(|()| output.write_all(&[0][..payload.len() % 2]))
-        .map_err(|error| error.to_string())
+        .map_err(AppError::from)
 }
 
 #[cfg(test)]

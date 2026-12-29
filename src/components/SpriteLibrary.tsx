@@ -3,7 +3,9 @@ import { Check, FilePlus2, FlipHorizontal2, FlipVertical2, Grid2X2, Layers, Penc
 import { Artwork } from "../Artwork";
 import { listSprites, readSprite, removeSprite, renameSprite, saveSprite, spriteInfo } from "../core/spriteLibrary";
 import type { SpriteInfo } from "../core/spriteLibrary";
-import { captureSprite, centered, checkPlacement, frameIndexes, insertSprite, spriteProject, spriteSequence } from "../core/sprites";
+import { recordDiagnostic } from "../core/diagnostics";
+import { toUserMessage } from "../core/errorMessages";
+import { tryCaptureSprite, centered, tryCheckPlacement, frameIndexes, tryInsertSprite, trySpriteProject, spriteSequence } from "../core/sprites";
 import type { CaptureRange, Placement, Repeat, Sprite } from "../core/sprites";
 import type { PixelDocument, SelectionMask } from "../core/types";
 import { Dialog, SearchField, label as t } from "../ui";
@@ -20,7 +22,7 @@ type Props = {
 };
 
 function message(reason: unknown) {
-  if (reason instanceof RangeError) return reason.message;
+  recordDiagnostic("sprites.storage", reason, null);
   if (reason instanceof DOMException && reason.name === "QuotaExceededError") {
     return t("本机存储空间不足，请先释放空间。", "Local storage is full. Free up some space first.");
   }
@@ -31,8 +33,12 @@ function size(bytes: number) {
   return bytes < 1048576 ? Math.ceil(bytes / 1024) + " KB" : (bytes / 1048576).toFixed(1) + " MB";
 }
 
+function frameCount(count: number) {
+  return count + t(" 帧", count === 1 ? " frame" : " frames");
+}
+
 function dimensions(w: number, h: number, count: number) {
-  return w + " × " + h + "  ·  " + count + t(" 帧", count === 1 ? " frame" : " frames");
+  return <>{w}×{h} px<span className="sl-divider"> · </span><span>{frameCount(count)}</span></>;
 }
 
 function Capture({ doc, title, layerIds, frameIds, selection, variant, onSave, busy }: Props & {
@@ -50,29 +56,39 @@ function Capture({ doc, title, layerIds, frameIds, selection, variant, onSave, b
     const request = new AbortController();
     setSprite(undefined);
     setError("");
-    void captureSprite(doc, frameIndexes(doc, range, frameIds), mask ? selection : null,
+    void tryCaptureSprite(doc, frameIndexes(doc, range, frameIds), mask ? selection : null,
       picked ? layers : null, trim, variant, request.signal)
-      .then(result => { if (!request.signal.aborted) setSprite(result); })
-      .catch(reason => { if (!request.signal.aborted) setError(message(reason)); });
+      .then(result => {
+        if (request.signal.aborted) return;
+        if (result.ok) setSprite(result.value);
+        else setError(result.error.message);
+      })
+      .catch(reason => {
+        if (request.signal.aborted) return;
+        recordDiagnostic("sprites.capture", reason);
+        setError(toUserMessage(reason));
+      });
     return () => request.abort();
   }, [doc, layers, frameIds, selection, variant, picked, range, trim, mask]);
 
   return <>
     <div className="sl-line sl-head">
-      <strong>{t("收藏素材", "Capture sprite")}</strong>
+      <strong>{t("名称", "Name")}</strong>
       <input className="sl-input" aria-label={t("素材名称", "Sprite name")} value={name} maxLength={64}
         onChange={e => setName(e.target.value)} disabled={busy} />
       {sprite && <small>{dimensions(sprite.w, sprite.h, sprite.frames.length)}</small>}
     </div>
     {sprite ? <SpritePreview sprite={sprite} /> : <div className="sl-empty">{error || t("正在生成预览…", "Rendering…")}</div>}
-    <div className="sl-line"><span>{t("图层", "Layers")}</span>
+    <div className="sl-line sl-layers"><span>{t("图层", "Layers")}</span>
       <SegmentedControl ariaLabel={t("收藏图层", "Source layers")} value={picked ? "picked" : "visible"}
         options={[{ value: "visible", label: t("可见合成", "Visible") },
           { value: "picked", label: t("所选图层", "Selected") + " · " + layers.length }]}
         onChange={value => pick(value === "picked")} />
-      <label className="sl-push"><input type="checkbox" checked={mask} disabled={!selection}
-        onChange={e => setMask(e.target.checked)} />{t("仅选区", "Selection only")}</label>
-      <label><input type="checkbox" checked={trim} onChange={e => setTrim(e.target.checked)} />{t("裁去透明边", "Trim")}</label>
+      <div className="sl-line sl-push">
+        <label><input type="checkbox" checked={mask} disabled={!selection}
+          onChange={e => setMask(e.target.checked)} />{t("仅选区", "Selection only")}</label>
+        <label><input type="checkbox" checked={trim} onChange={e => setTrim(e.target.checked)} />{t("裁去透明边", "Trim transparent edges")}</label>
+      </div>
     </div>
     <div className="sl-line"><span>{t("帧范围", "Frames")}</span>
       <SegmentedControl<CaptureRange> ariaLabel={t("收藏帧范围", "Source frames")} value={range} options={[
@@ -82,7 +98,7 @@ function Capture({ doc, title, layerIds, frameIds, selection, variant, onSave, b
       ]} onChange={setRange} />
     </div>
     <div className="sl-line sl-actions">
-      <small>{t("逐帧合成并保留时长，保存到本机。", "Flatten each frame and keep its timing locally.")}</small>
+      <small>{t("逐帧合成，保留时长", "Flatten frames and keep timing")}</small>
       <button className="primary sl-push" disabled={!name.trim() || !sprite || busy}
         onClick={() => sprite && onSave(sprite, name.trim())}><Stamp />{t("保存到素材库", "Save to library")}</button>
     </div>
@@ -101,7 +117,9 @@ function Place({ doc, selection, variant, frameIds, name, sprite, onOpen, onInse
   const sequence = useMemo(() => doc ? spriteSequence(doc, sprite, repeat, frameIds, still) : [],
     [doc, sprite, repeat, frameIds, still]);
   const limit = useMemo(() => {
-    if (doc) try { checkPlacement(doc, sprite, sequence); } catch (reason) { return message(reason); }
+    if (!doc) return;
+    const checked = tryCheckPlacement(doc, sprite, sequence);
+    return checked.ok ? undefined : checked.error.message;
   }, [doc, sequence, sprite]);
   const extra = Math.max(0, (sequence.at(-1)?.target ?? 0) + 1 - (doc?.frames.length ?? 0));
   const clipped = pos.x < 0 || pos.y < 0 || pos.x + sprite.w > board.w || pos.y + sprite.h > board.h;
@@ -114,9 +132,16 @@ function Place({ doc, selection, variant, frameIds, name, sprite, onOpen, onInse
 
   function apply(asProject: boolean) {
     try {
-      if (asProject) onOpen(spriteProject(blank(name, sprite.w, sprite.h, sprite.fps), sprite, name));
-      else if (doc) onInsert(insertSprite(doc, sprite, name, sequence, pos));
-    } catch (reason) { setError(message(reason)); }
+      const result = asProject ? trySpriteProject(blank(name, sprite.w, sprite.h, sprite.fps), sprite, name)
+        : doc && tryInsertSprite(doc, sprite, name, sequence, pos);
+      if (!result) return;
+      if (!result.ok) return setError(result.error.message);
+      if (asProject) onOpen(result.value);
+      else onInsert(result.value);
+    } catch (reason) {
+      recordDiagnostic("sprites.insert", reason);
+      setError(toUserMessage(reason));
+    }
   }
 
   return <>
@@ -136,7 +161,7 @@ function Place({ doc, selection, variant, frameIds, name, sprite, onOpen, onInse
         <button className="pp-icon" title={t("垂直翻转", "Flip vertical")} aria-pressed={pos.flipY}
           onClick={() => move({ ...pos, flipY: !pos.flipY })}><FlipVertical2 /></button>
       </div>
-      <div className="sl-line"><span>{t("放置", "Place")}</span>
+      <div className="sl-line sl-placement"><span>{t("放置", "Place")}</span>
         <SegmentedControl<Repeat> ariaLabel={t("放置方式", "Placement mode")} value={repeat} options={[
           { value: "once", label: t("从当前帧开始", "From current") },
           { value: "still", label: t("仅预览帧", "Single frame") },
@@ -147,10 +172,10 @@ function Place({ doc, selection, variant, frameIds, name, sprite, onOpen, onInse
     </>}
     <div className="sl-line sl-actions">
       <small className={error || limit || (doc && clipped) ? "sl-warning" : ""} role="status">
-        {error || limit || (doc && clipped ? t("超出画布的部分会被裁切", "Edges will be cropped")
-          : !doc ? t("可新建独立工程", "Create a new project")
-          : extra ? t("末尾补 ", "Append ") + extra + t(" 帧，沿用素材时长", " frames with sprite timing")
-          : t("写入 ", "Place on ") + sequence.length + t(" 帧，保留原时长", " frame(s), keep timing"))}
+        {error || limit || (doc && clipped ? t("超出画布的部分会被裁切", "Parts outside the canvas will be cropped")
+          : !doc ? null
+          : extra ? t("末尾补 ", "Append ") + frameCount(extra) + t("，沿用素材时长", " with sprite timing")
+          : t("写入 ", "Place on ") + frameCount(sequence.length) + t("，保留原时长", " · Keep timing"))}
       </small>
       <button className="secondary sl-push" onClick={() => apply(true)} disabled={blocked}
         data-tip={t("使用完整原始素材，忽略画布放置设置", "Use the original sprite without placement changes")}>
@@ -251,7 +276,7 @@ export default function SpriteLibrary(props: Props) {
             onClick={() => { create(true); setError(""); }}><Plus />{t("收藏素材", "Capture")}</button>
         </div>
         <SearchField value={query} disabled={blocked || !items.length}
-          ariaLabel={t("搜索素材", "Search sprites")} placeholder={t("搜索素材或来源工程", "Search names or projects")}
+          ariaLabel={t("搜索素材", "Search sprites")} placeholder={t("素材或工程", "Name or project")}
           onChange={next => { setQuery(next); create(false); setError(""); }} />
         <div className="sl-list">
           {matches.map(item => <button key={item.id} className="sl-item" aria-pressed={id === item.id} disabled={blocked}
@@ -260,7 +285,7 @@ export default function SpriteLibrary(props: Props) {
             <span><b>{item.name}</b><small>{dimensions(item.width, item.height, item.count)}</small></span>
           </button>)}
           {!matches.length && !loading && <div className="sl-empty"><Stamp size={23} />
-            {items.length ? t("没有匹配的素材", "No matches") : t("收藏后可在其他工程中使用", "Capture a sprite to use it across projects.")}</div>}
+            {items.length ? t("没有匹配的素材", "No matches") : t("暂无收藏", "No sprites yet")}</div>}
         </div>
         <small>{t("像素数据", "Pixel data")} · {size(items.reduce((total, item) => total + item.bytes, 0))}</small>
       </aside>
@@ -287,10 +312,12 @@ export default function SpriteLibrary(props: Props) {
                   if (items.length === 1 && doc) create(true);
                 })}>{t("确认删除", "Delete")}</button>
               </> : <>
-                <strong title={current.name}>{current.name}</strong>
-                <small title={current.project}>{t("来源 · ", "From · ")}{current.project}</small>
-                {props.target && <small title={props.target.path ?? props.target.name} aria-description={props.target.path ?? undefined}>
-                  {t("目标 · ", "To · ")}{props.target.name}</small>}
+                <div className="sl-details">
+                  <strong title={current.name}>{current.name}</strong>
+                  <small title={current.project}>{t("来源 · ", "From · ")}{current.project}</small>
+                  {props.target && <small title={props.target.path ?? props.target.name} aria-description={props.target.path ?? undefined}>
+                    {t("目标 · ", "To · ")}{props.target.name}</small>}
+                </div>
                 <button className="pp-icon sl-push" title={t("重命名素材", "Rename sprite")} disabled={busy} onClick={() => rename(current.name)}><Pencil /></button>
                 <button className="pp-icon" title={t("删除素材", "Delete sprite")} disabled={busy} onClick={() => remove(true)}><Trash2 /></button>
               </>}

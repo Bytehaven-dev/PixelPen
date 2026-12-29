@@ -1,4 +1,6 @@
+import { mod } from "../drawing/geometry";
 import { checkPixels } from "../drawing/pixels";
+import { asRangeError, projectError } from "../projectErrors";
 import type { Pixels } from "../types";
 import { encodeNormalChannel } from "./encoding";
 
@@ -7,7 +9,11 @@ export type NormalGenerationOptions = {
   bevelWidth: number;
   strength: number;
   profile: NormalProfile;
+  /** Inclusive silhouette threshold, in source alpha bytes. */
+  alphaThreshold?: number;
   invertY?: boolean;
+  wrapX?: boolean;
+  wrapY?: boolean;
 };
 
 export const DEFAULT_NORMAL_GENERATION: Readonly<NormalGenerationOptions> = Object.freeze({
@@ -26,10 +32,18 @@ export function createFlatNormalMap(diffuse: Pixels, width: number, height: numb
   return normal;
 }
 
-function heightSamples({ bevelWidth, strength, profile }: NormalGenerationOptions): Float32Array {
-  if (!Number.isFinite(bevelWidth) || !Number.isFinite(strength)) {
-    throw new RangeError("Normal bevel width and strength must be finite.");
+/** Validate once before copying any frame data or reusing a trial. */
+export function normalGenerationIssue({ bevelWidth, strength, alphaThreshold = 1 }: NormalGenerationOptions) {
+  if (!Number.isInteger(alphaThreshold) || alphaThreshold < 1 || alphaThreshold > 255) {
+    return projectError("INVALID_INPUT", "法线透明度阈值须为 1 至 255 之间的整数。",
+      "Use an integer between 1 and 255 for the normal alpha threshold.");
   }
+  if (!Number.isFinite(bevelWidth) || !Number.isFinite(strength)) {
+    return projectError("INVALID_INPUT", "法线斜面宽度和强度须为有限数值。", "Normal bevel width and strength must be finite.");
+  }
+}
+
+function heightSamples({ bevelWidth, strength, profile }: NormalGenerationOptions): Float32Array {
   const width = Math.min(16, Math.max(1, bevelWidth));
   const amplitude = width * Math.min(2, Math.max(0.1, strength));
   const heights = new Float32Array(Math.ceil((width + 0.5) ** 2) + 1);
@@ -42,14 +56,25 @@ function heightSamples({ bevelWidth, strength, profile }: NormalGenerationOption
   return heights;
 }
 
-/** Exact Euclidean distances inside the silhouette, with one transparent pixel of padding. */
-function silhouetteHeights(diffuse: Pixels, width: number, height: number, samples: Float32Array): Float32Array {
+/** The outer transparent ring must be beyond the bevel's reach even for the
+ * neighbouring samples used by the gradient. A bounded halo works for tiny
+ * repeating motifs too, where one extra copy may be narrower than the bevel. */
+function silhouetteHeights(
+  diffuse: Pixels, sourceWidth: number, sourceHeight: number, options: NormalGenerationOptions, threshold: number,
+  offsets?: Float32Array,
+) {
+  const samples = heightSamples(options);
+  const radius = Math.ceil(Math.sqrt(samples.length - 1));
+  const padX = options.wrapX ? radius : 0, padY = options.wrapY ? radius : 0;
+  const width = sourceWidth + 2 * padX, height = sourceHeight + 2 * padY;
+  const columns = Int32Array.from({ length: width + 1 }, (_, x) => mod(x - 1 - padX, sourceWidth));
+  const rows = Int32Array.from({ length: height + 1 }, (_, y) => mod(y - 1 - padY, sourceHeight) * sourceWidth);
   const stride = width + 2;
   const verticalDistances = new Float64Array(stride * (height + 2));
   for (let x = 1; x <= width; x++) {
     let nearest = 0;
     for (let y = 1; y <= height; y++) {
-      if (diffuse[((y - 1) * width + x - 1) * 4 + 3] === 0) nearest = y;
+      if (diffuse[(rows[y] + columns[x]) * 4 + 3] < threshold) nearest = y;
       verticalDistances[y * stride + x] = (y - nearest) ** 2;
     }
     nearest = height + 1;
@@ -91,9 +116,10 @@ function silhouetteHeights(diffuse: Pixels, width: number, height: number, sampl
       const nearest = sites[site];
       const distanceSquared = verticalDistances[row + nearest] + (x - nearest) ** 2;
       heights[row + x] = samples[Math.min(samples.length - 1, distanceSquared)];
+      if (offsets && distanceSquared) heights[row + x] += offsets[rows[y] + columns[x]];
     }
   }
-  return heights;
+  return { heights, stride, origin: (padY + 1) * stride + padX + 1 };
 }
 
 /** Bake a tangent-space normal map from the visible alpha silhouette. */
@@ -102,22 +128,17 @@ export function generateNormalMap(
   heightOffsets?: Float32Array,
 ): Pixels {
   checkPixels(diffuse, width, height);
-  const heights = silhouetteHeights(diffuse, width, height, heightSamples(options));
-  const stride = width + 2;
-  if (heightOffsets) {
-    if (heightOffsets.length !== width * height) throw new RangeError("高度场尺寸与画布不符。");
-    for (let y = 0, index = 0; y < height; y++) {
-      for (let x = 0; x < width; x++, index++) {
-        if (diffuse[index * 4 + 3]) heights[(y + 1) * stride + x + 1] += heightOffsets[index];
-      }
-    }
-  }
+  if (heightOffsets && heightOffsets.length !== width * height) throw projectError("INTERNAL", "高度场尺寸与画布不符。", "The height field size does not match the canvas.");
+  const issue = normalGenerationIssue(options);
+  if (issue) throw asRangeError(issue);
+  const threshold = options.alphaThreshold ?? 1;
+  const { heights, stride, origin } = silhouetteHeights(diffuse, width, height, options, threshold, heightOffsets);
   const normal = new Uint8ClampedArray(diffuse.length);
   const yDirection = options.invertY ? -0.5 : 0.5;
   for (let y = 0, i = 0; y < height; y++) {
-    for (let x = 0, sample = (y + 1) * stride + 1; x < width; x++, sample++, i += 4) {
+    for (let x = 0, sample = origin + y * stride; x < width; x++, sample++, i += 4) {
       const alpha = diffuse[i + 3];
-      if (alpha === 0) continue;
+      if (alpha < threshold) continue;
       const nx = (heights[sample - 1] - heights[sample + 1]) * 0.5;
       const ny = (heights[sample + stride] - heights[sample - stride]) * yDirection;
       const nz = 1 / Math.sqrt(nx * nx + ny * ny + 1);

@@ -1,6 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Map as MapIcon, Minus, Plus } from "lucide-react";
-import { mapViewportBounds, mapViewportTiles } from "../core/tiles/mapViewport";
+import { toUserMessage } from "../core/errorMessages";
+import { mapViewportBounds, tryMapViewportTiles } from "../core/tiles/mapViewport";
+import { MAX_EDITABLE_MAP_SIDE } from "../core/types";
 import type { PixelDocument } from "../core/types";
 import { Dialog, label } from "../ui";
 import "./largeMapPreview.css";
@@ -26,8 +28,9 @@ export default function LargeMapPreview({ doc, close }: { doc: PixelDocument; cl
       area.scrollTop = center.current.y * zoom - area.clientHeight / 2;
       center.current = null;
     }
-    let pending = 0;
-    function render() {
+    let pending = 0, generation = 0, disposed = false;
+    function render(ticket: number) {
+      if (disposed || ticket !== generation) return;
       const bounds = mapViewportBounds(doc, area.scrollLeft, area.scrollTop, area.clientWidth, area.clientHeight, zoom);
       if (!bounds.w || !bounds.h) return;
       output.width = bounds.w;
@@ -36,33 +39,44 @@ export default function LargeMapPreview({ doc, close }: { doc: PixelDocument; cl
         width: bounds.w * zoom + "px", height: bounds.h * zoom + "px" });
       const ctx = output.getContext("2d");
       if (!ctx) { setError(label("无法创建预览画布。", "Could not create the preview canvas.")); return; }
-      const tiles = mapViewportTiles(doc, frame, bounds);
+      const tiles = tryMapViewportTiles(doc, frame, bounds);
+      const failed = (reason: unknown) => {
+        ctx.clearRect(0, 0, output.width, output.height);
+        setError(toUserMessage(reason));
+      };
       const advance = () => {
+        if (disposed || ticket !== generation) return;
         try {
           const deadline = performance.now() + 5;
           do {
             const tile = tiles.next();
-            if (tile.done) return;
+            if (tile.done) {
+              if (!tile.value.ok) failed(tile.value.error);
+              return;
+            }
             const { x, y, w, h, pixels } = tile.value;
             ctx.putImageData(new ImageData(pixels, w, h), x, y);
           } while (performance.now() < deadline);
           pending = requestAnimationFrame(advance);
         } catch (reason) {
-          setError(reason instanceof Error ? reason.message : String(reason));
+          failed(reason);
         }
       };
       setError("");
       advance();
     }
     function schedule() {
+      if (disposed) return;
       cancelAnimationFrame(pending);
-      pending = requestAnimationFrame(render);
+      const ticket = ++generation;
+      pending = requestAnimationFrame(() => render(ticket));
     }
     const observer = new ResizeObserver(schedule);
     observer.observe(area);
     area.addEventListener("scroll", schedule);
     schedule();
     return () => {
+      disposed = true;
       cancelAnimationFrame(pending);
       observer.disconnect();
       area.removeEventListener("scroll", schedule);
@@ -84,7 +98,7 @@ export default function LargeMapPreview({ doc, close }: { doc: PixelDocument; cl
       <button className="pp-icon" aria-label={label("放大", "Zoom in")} disabled={zoom >= 8} onClick={() => scale(zoom * 2)}><Plus /></button>
     </div>
     <div className="map-preview-stage checker checker-slate" ref={stage} tabIndex={0} role="region"
-      aria-label={label("地图视口", "Map viewport")}
+      aria-label={label("地图视口", "Map viewport")} title={label("拖动平移", "Drag to pan")}
       onPointerDown={e => {
         if (e.button !== 0 || e.target === e.currentTarget) return;
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -101,7 +115,7 @@ export default function LargeMapPreview({ doc, close }: { doc: PixelDocument; cl
     </div>
     {error && <p className="field-error" role="alert">{error}</p>}
     <div className="dialog-footer">
-      <small>{label("地图边长超过 4096 像素，仅渲染可见区域。拖动可平移。", "Maps over 4096 px per side open in viewport preview. Drag to pan.")}</small>
+      <small>{label(`地图边长超过 ${MAX_EDITABLE_MAP_SIDE} px，无法编辑。`, `Maps wider or taller than ${MAX_EDITABLE_MAP_SIDE} px are read-only.`)}</small>
       <button className="secondary" onClick={close}>{label("关闭", "Close")}</button>
     </div>
   </Dialog>;

@@ -46,6 +46,19 @@ namespace PixelPen
             [DataMember] public int zOrder;
             [DataMember] public string activeItem;
             [DataMember] public Part[] items;
+            [DataMember(Name = "frameOrder")] internal Dictionary<string, string> importedOrder;
+            [SerializeField] internal int[] backFrames, frontFrames;
+
+            /// <summary>Use inside one SortingGroup. The three bands preserve the
+            /// exported layer order and are disjoint even for all 64 layers.</summary>
+            public int GetSortingOrder(int sourceFrameIndex)
+            {
+                if (backFrames != null && Array.BinarySearch(backFrames, sourceFrameIndex) >= 0)
+                    return zOrder - 64;
+                if (frontFrames != null && Array.BinarySearch(frontFrames, sourceFrameIndex) >= 0)
+                    return zOrder + 64;
+                return zOrder;
+            }
 
             public bool TryGetItem(string itemId, out Part item)
             {
@@ -92,23 +105,39 @@ namespace PixelPen
         [SerializeField] private Part[] baseLayers;
         [SerializeField] private Slot[] slots;
         [SerializeField] private Outfit[] outfits;
+        [SerializeField] private string partId, variantId, slotId;
+        [SerializeField] private int partZ;
+        [SerializeField] internal Texture2D paletteLut;
 
         public TextAsset SourceManifest => sourceManifest;
         public IReadOnlyList<Part> BaseLayers => baseLayers ?? Array.Empty<Part>();
         public IReadOnlyList<Slot> Slots => slots ?? Array.Empty<Slot>();
         public IReadOnlyList<Outfit> Outfits => outfits ?? Array.Empty<Outfit>();
+        public string PartId => partId;
+        public string VariantId => variantId;
+        public string LayerId => string.IsNullOrEmpty(slotId) ? partId : slotId;
 
-        internal PaperDollManifest(TextAsset source, Part[] layers, Slot[] equipment, Outfit[] presets)
+        internal PaperDollManifest(TextAsset source, Part[] layers, Slot[] equipment, Outfit[] presets,
+            Part part, string variant, string slot, Texture2D lut)
         {
             sourceManifest = source;
             baseLayers = layers;
             slots = equipment;
             outfits = presets;
+            partId = part.id;
+            variantId = variant;
+            slotId = slot;
+            partZ = part.zOrder;
+            paletteLut = lut;
         }
+
+        public int GetSortingOrder(int sourceFrameIndex) =>
+            !string.IsNullOrEmpty(slotId) && TryGetSlot(slotId, out var slot)
+                ? slot.GetSortingOrder(sourceFrameIndex) : partZ;
 
         public bool TryGetSlot(string id, out Slot slot)
         {
-            foreach (Slot candidate in Slots)
+            foreach (Slot candidate in slots ?? Array.Empty<Slot>())
             {
                 if (string.Equals(candidate.id, id, StringComparison.Ordinal))
                 {

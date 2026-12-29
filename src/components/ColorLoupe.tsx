@@ -45,19 +45,20 @@ export function ColorLoupe({ doc, point, anchor, source, color, secondary, area,
     if (compact) return;
     const samples = sampleNeighborhood(source, doc, point);
     ref.current?.getContext("2d")?.putImageData(new ImageData(samples, LOUPE_SIDE, LOUPE_SIDE), 0, 0);
-  }, [doc, source.pixels, source.tileColor, point, compact]);
+  }, [doc, source, point, compact]);
   const from = source.kind === "layer" ? label("当前层", "Layer") : source.kind === "material"
     ? label("材质", "Material") : label("可见层", "Visible");
   const target = secondary ? label("背景", "BG") : label("前景", "FG");
+  const mode = source.skin === "display" ? label("显示色", "Display") : label("源色", "Source");
   return <div className="pp-loupe" data-compact={compact || undefined} aria-hidden="true" style={position}>
     {!compact && <div className="pp-loupe-grid checker checker-slate">
       <canvas ref={ref} width={LOUPE_SIDE} height={LOUPE_SIDE} />
     </div>}
     <div className="pp-loupe-info">
-      {!compact && <small>{from} → {target}</small>}
+      {!compact && <small>{source.skin ? from + " · " + mode : from + " → " + target}</small>}
       <div className="pp-loupe-chip checker checker-slate"><span style={{ backgroundColor: color }} /></div>
       <strong className="mono">{color}</strong>
-      {!compact && <small className="mono">α {Math.round((parseColor(color) & 255) * 100 / 255)}%</small>}
+      {!compact && <small className="mono">{source.skin && target + " · "}α {Math.round((parseColor(color) & 255) * 100 / 255)}%</small>}
     </div>
   </div>;
 }

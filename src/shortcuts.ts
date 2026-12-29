@@ -171,7 +171,7 @@ function normalizeChord(chord: string): string | null {
 }
 
 export function eventChord(event: KeyboardEvent): string | null {
-  if (event.isComposing || event.getModifierState("AltGraph")) return null;
+  if (event.isComposing || event.keyCode === 229 || event.getModifierState("AltGraph")) return null;
   return normalizeChord((event.ctrlKey || event.metaKey ? "ctrl+" : "") + (event.altKey ? "alt+" : "")
     + (event.shiftKey ? "shift+" : "") + (event.key === " " ? "space" : event.key));
 }
@@ -204,22 +204,23 @@ export function shortcutLabel(bindings: ReadonlyMap<string, ShortcutId>, command
   return [...bindings].filter(([, id]) => command === id).map(([key]) => displayChord(key)).join(" / ");
 }
 
-/** A null chord restores just this command, including alternate defaults. No settings change until accepted. */
+/** Null restores all defaults, an empty string explicitly disables the command. */
 export function planShortcut(custom: Settings["customKeymap"], id: ShortcutId, chord: string | null) {
   const bindings = mergeShortcuts(custom);
   const next = { ...custom };
   if (chord === null) delete next[id];
   else next[id] = chord;
   const conflicts: { key: string; owner: ShortcutId }[] = [];
-  const keys = chord === null ? [...defaultBindings].filter(([, owner]) => owner === id).map(([key]) => key) : [chord];
+  const keys = chord === null ? [...defaultBindings].filter(([, owner]) => owner === id).map(([key]) => key) : [normalizeChord(chord)];
   for (const key of keys) {
+    if (!key) continue;
     const owner = bindings.get(key);
     if (owner && owner !== id) conflicts.push({ key, owner });
-    // A custom binding wins over a default. Remove competing overrides (including old duplicate
-    // overrides) so a reassignment never depends on the order of the command definitions.
+    // Drop only overrides for this chord, including duplicates in older settings.
+    // mergeShortcuts restores free defaults without taking keys from other owners.
     for (const other of definitions) {
       if (other.id !== id && Object.hasOwn(custom, other.id) && normalizeChord(custom[other.id]) === key) {
-        next[other.id] = "";
+        delete next[other.id];
       }
     }
   }
@@ -270,6 +271,12 @@ const offsets = {
 
 export function isNudgeCommand(id: ShortcutId): id is keyof typeof offsets {
   return Object.hasOwn(offsets, id);
+}
+
+// The tour reads the same live bindings as the installed keyboard handler.
+const bindingReaders = new WeakMap<Window, () => ReadonlyMap<string, ShortcutId>>();
+export function activeBindings(target: Window = window) {
+  return bindingReaders.get(target)?.() ?? defaultBindings;
 }
 
 export function installShortcuts(
@@ -365,10 +372,12 @@ export function installShortcuts(
     if ((event.code || event.key) === onionCode) releaseOnion();
     releaseEraser(event);
   };
+  bindingReaders.set(target, getBindings);
   target.addEventListener("keydown", down);
   target.addEventListener("keyup", release);
   target.addEventListener("blur", blur);
   return () => {
+    if (bindingReaders.get(target) === getBindings) bindingReaders.delete(target);
     target.removeEventListener("keydown", down);
     target.removeEventListener("keyup", release);
     target.removeEventListener("blur", blur);

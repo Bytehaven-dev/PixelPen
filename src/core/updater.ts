@@ -1,4 +1,6 @@
 import type { DownloadEvent, Update } from "@tauri-apps/plugin-updater";
+import { toAppError } from "./errors";
+import { detectDesktopPlatform } from "./windowState";
 
 export type DownloadProgress = {
   downloaded: number;
@@ -170,25 +172,40 @@ export function releaseTagUrl(version: string, fallbackUrl = `${OFFICIAL_RELEASE
 }
 
 export function friendlyUpdateError(error: unknown, english: boolean): string {
-  const raw = error instanceof Error ? error.message : String(error);
+  const failure = toAppError(error);
+  const raw = failure.message.trim();
   const lower = raw.toLowerCase();
-  if (lower.includes("404") || lower.includes("not found") || lower.includes("could not fetch a valid release json")) {
-    return english
-      ? "No signed updater manifest (latest.json) was found on the latest GitHub Release yet. You can check GitHub Releases directly."
-      : "最新 GitHub Release 尚未提供签名更新清单（latest.json），可直接前往 GitHub Releases 查看下载。";
+  if (failure.code === "INTERNAL" || !raw) {
+    return english ? "The update could not be completed. Please try again." : "未能完成更新操作，请重试。";
   }
-  if (lower.includes("signature") || lower.includes("minisign") || lower.includes("pubkey")) {
+  if (lower.includes("signature") || lower.includes("minisign") || lower.includes("pubkey")
+    || lower.includes("the update was signed for version")) {
     return english
-      ? `Update signature verification failed. The download was rejected for safety (${raw}).`
-      : `更新包数字签名校验失败，已出于安全原因中止安装（${raw}）。`;
+      ? "Update signature verification failed. Installation was stopped."
+      : "更新包数字签名校验失败，已中止安装。";
   }
-  if (lower.includes("timed out") || lower.includes("timeout") || lower.includes("dns")
+  if (lower.includes("download request failed with status")) {
+    return english
+      ? "Could not download the update package. Try again later or check GitHub Releases."
+      : "无法下载更新包，请稍后重试或前往 GitHub 发布页查看。";
+  }
+  if (lower.includes("in the response `platforms` object") || lower.includes("binary for the current target not found")) {
+    return english
+      ? "No compatible update package was found for this platform. Check GitHub Releases."
+      : "未找到适用于当前平台的更新包，请前往 GitHub 发布页查看。";
+  }
+  if (/\b404\b/.test(lower) || lower === "not found" || lower.includes("could not fetch a valid release json")) {
+    return english
+      ? "Could not read the update manifest (latest.json). Try again later or check GitHub Releases."
+      : "无法读取更新清单（latest.json），请稍后重试或前往 GitHub 发布页查看。";
+  }
+  if (failure.code === "TIMEOUT" || lower.includes("timed out") || lower.includes("timeout") || lower.includes("dns")
     || lower.includes("connect") || lower.includes("network") || lower.includes("error sending request")) {
     return english
       ? "Could not reach GitHub Releases. Please check your network connection or try again later."
       : "无法连接到 GitHub Releases，请检查网络连接或稍后重试。";
   }
-  return raw || (english ? "Failed to check for updates." : "检查更新失败。");
+  return raw;
 }
 
 export function shouldShowUpdateToast(options: {
@@ -216,14 +233,25 @@ export async function downloadUpdate(
 ): Promise<void> {
   let progress: DownloadProgress = { ...INITIAL_DOWNLOAD_PROGRESS };
   onProgress(progress);
-  await update.download((event) => {
-    progress = advanceDownloadProgress(progress, event);
-    onProgress(progress);
-  }, { timeout });
+  // Channel delivery can lag behind the command result, including a failed
+  // signature check. A late event must not lock the dialog again.
+  let active = true;
+  try {
+    await update.download((event) => {
+      if (!active) return;
+      progress = advanceDownloadProgress(progress, event);
+      onProgress(progress);
+    }, { timeout });
+  } finally {
+    active = false;
+  }
 }
 
 export async function installUpdateAndRestart(update: Update): Promise<void> {
+  const platform = detectDesktopPlatform();
   await update.install({ restartAfterInstall: true });
+  // Tauri exits after handing off to NSIS, which restarts the updated app.
+  if (platform === "windows") return;
   const { relaunch } = await import("@tauri-apps/plugin-process");
   await relaunch();
 }

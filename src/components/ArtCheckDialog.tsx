@@ -53,8 +53,14 @@ export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, on
   const names = {
     suspect: label("四邻疑点", "4-way suspects"),
     isolated: label("八邻孤点", "8-way isolated"),
-    translucent: label("半透明", "Partial alpha"),
+    translucent: label("半透明", "Translucent"),
     outside: label("色板外", "Off palette"),
+  };
+  const hints = {
+    suspect: label("上下左右四格都为空的像素", "Pixels with no neighbors above, below, left or right"),
+    isolated: label("周围八格都为空的像素，已计入四邻疑点", "Pixels with all eight neighbors empty, also counted as 4-way suspects"),
+    translucent: undefined,
+    outside: label("当前色板中没有的颜色", "Colors missing from the current palette"),
   };
   function focus(next: Highlight) {
     setFilter(next === filter ? null : next);
@@ -122,39 +128,29 @@ export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, on
           <button className="pp-icon" disabled={frame === doc.frames.length - 1} aria-label={label("下一帧", "Next frame")} onClick={() => step(frame + 1)}><ChevronRight /></button>
           <span className="mono">{totals.visible.toLocaleString()} px</span>
         </div>
-        <div className="ac-locator">
-          {filter === null ? <span>{label("点击检查项或画面中的颜色，定位对应像素。", "Select a check or click a color in the preview to locate pixels.")}</span> : <>
-            <strong>{typeof filter === "number" ? formatColor(filter) : names[filter]}</strong>
-            {target !== null && <><span className="mono">X {column} · Y {row}</span>
-              <button className="pp-icon" disabled={matches.length < 2} aria-label={label("上一个像素", "Previous pixel")} onClick={() => setIndex((selected + matches.length - 1) % matches.length)}><ChevronLeft /></button>
-              <span>{selected + 1} / {matches.length}</span>
-              <button className="pp-icon" disabled={matches.length < 2} aria-label={label("下一个像素", "Next pixel")} onClick={() => setIndex(selected + 1)}><ChevronRight /></button>
-            </>}
-            {target === null && <span>{label("本帧没有匹配像素", "No matches in this frame")}</span>}
-            <button className="pp-icon" aria-label={label("清除高亮", "Clear highlight")} onClick={() => focus(null)}><X /></button>
-          </>}
-        </div>
       </section>
       <aside className="ac-report">
         <div className="ac-budget">
-          <div><span>{label("本帧用色", "Frame colors")}</span><strong>{colors.length.toLocaleString()}</strong></div>
+          <div data-tip={label("只统计画面中的可见像素，不同透明度分别计色。",
+            "Counts visible colors in this frame. Different opacities count separately.")}>
+            <span>{label("本帧用色", "Frame colors")}</span><strong>{colors.length.toLocaleString()}</strong>
+          </div>
           <label>{label("参考上限", "Color target")}<input type="number" min={1} max={4096} value={budget}
             onChange={e => setBudget(e.target.value)}
             onBlur={() => setBudget(String(limit))} /></label>
         </div>
         <div className="ac-meter"><i className={colors.length > limit ? "over" : ""}
           style={{ width: Math.min(100, 100 * colors.length / limit) + "%" }} /></div>
-        {colors.length > limit && <small className="ac-over">{label(`超出参考上限 ${colors.length - limit} 色，仍可正常绘制和导出。`,
-          `${colors.length - limit} over target. Drawing and export are unaffected.`)}</small>}
+        {colors.length > limit && <small className="ac-over">{label(`超出参考上限 ${colors.length - limit} 色，不影响绘制和导出。`,
+          `${colors.length - limit} over target. You can still draw and export.`)}</small>}
         <div className="ac-checks">
           {issues.map(key => <button type="button" key={key} aria-pressed={key === filter} disabled={!totals[key] && key !== filter}
-            onClick={() => focus(key)}><span>{names[key]}</span><b>{totals[key].toLocaleString()}</b></button>)}
+            data-tip={hints[key]} aria-description={hints[key]} onClick={() => focus(key)}>
+            <span>{names[key]}</span><b>{totals[key].toLocaleString()}</b></button>)}
         </div>
-        <small>{label("按本帧可见合成统计 RGBA，忽略全透明像素。四邻疑点的上下左右均为空，其中斜角也为空的是八邻孤点。",
-          "Visible frame RGBA excludes transparent pixels. Four-way suspects have no horizontal or vertical neighbors. Eight-way isolated pixels also have no diagonal neighbors.")}</small>
         <SegmentedControl<"used" | "unused"> ariaLabel={label("色板分析", "Palette analysis")} value={list} fullWidth
           onChange={value => { setPage(0); setList(value); focus(null); }}
-          options={[{ value: "used", label: label("用色占比", "Color usage") }, { value: "unused", label: label(`本帧未用色 ${unused.length}`, `Unused here ${unused.length}`) }]} />
+          options={[{ value: "used", label: label("用色占比", "Color usage") }, { value: "unused", label: label(`未用色 ${unused.length}`, `Unused ${unused.length}`) }]} />
         <div className="ac-colors" key={current + "-" + frame + "-" + list}>
           {!entries.length && <p>{list === "used" ? label("这一帧是空白的", "Empty frame") : label("没有未使用的颜色", "No unused colors")}</p>}
           {entries.slice(current * perPage, (current + 1) * perPage).map(color => {
@@ -163,7 +159,7 @@ export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, on
             const hex = formatColor(color);
             return <button type="button" key={color} disabled={!count} aria-pressed={filter === color} onClick={() => focus(color)}>
               <i style={{ background: hex }} /><code>{hex}</code>
-              {!!allowed.size && !allowed.has(color) && <em aria-label={names.outside}>*</em>}
+              {!!allowed.size && !allowed.has(color) && <em aria-label={names.outside} data-tip={hints.outside}>*</em>}
               <span>{count.toLocaleString()} px</span><b>{pct > 0 && pct < .1 ? "<0.1" : pct.toFixed(1)}%</b>
               <u style={{ width: pct + "%" }} />
             </button>;
@@ -174,12 +170,21 @@ export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, on
           {current + 1} / {pages}
           <button className="pp-icon" disabled={current === pages - 1} onClick={() => setPage(current + 1)} aria-label={label("下一页", "Next page")}><ChevronRight /></button>
         </div>}
-        {totals.outside > 0 && <small>{label("* 不在当前色板中", "* Outside the current palette")}</small>}
       </aside>
     </div>
     <div className="dialog-footer">
+      {filter !== null && <div className="ac-locator">
+        <strong>{typeof filter === "number" ? formatColor(filter) : names[filter]}</strong>
+        {target !== null ? <><span className="mono">X {column} · Y {row}</span>
+          <button className="pp-icon" disabled={matches.length < 2} aria-label={label("上一个像素", "Previous pixel")} onClick={() => setIndex((selected + matches.length - 1) % matches.length)}><ChevronLeft /></button>
+          <span>{selected + 1} / {matches.length}</span>
+          <button className="pp-icon" disabled={matches.length < 2} aria-label={label("下一个像素", "Next pixel")} onClick={() => setIndex(selected + 1)}><ChevronRight /></button>
+        </> : <span>{label("本帧没有匹配像素", "No matches in this frame")}</span>}
+        <button className="pp-icon" aria-label={label("清除高亮", "Clear highlight")} onClick={() => focus(null)}><X /></button>
+      </div>}
       <button type="button" className="secondary" onClick={onClose}>{label("关闭", "Close")}</button>
       <button type="button" className="primary" disabled={target === null}
+        data-tip={filter === null ? label("先选择检查项或预览中的颜色", "Select a check or a color in the preview first") : undefined}
         onClick={() => onLocate(frame, { x: column, y: row })}><Crosshair size={14} />{label("在画布中定位", "Locate on canvas")}</button>
     </div>
   </Dialog>;

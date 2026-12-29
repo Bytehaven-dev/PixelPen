@@ -4,7 +4,9 @@ import { checkPixels, checkSize, pixelWords } from "../drawing/pixels";
 import type { PixelEdit } from "../drawing/pixels";
 import type { Color, LayerId, PixelDocument, Pixels, Point } from "../types";
 import { getPixelCentroid } from "./motionPath";
-import { generateMotionCels, rasterCelPixels, visibleBounds } from "./raster";
+import { AppError, type Result } from "../errors";
+import { getLocale } from "../i18n";
+import { generateMotionCels, tryGenerateMotionCels, rasterCelPixels, visibleBounds } from "./raster";
 import type { FrameRange } from "./raster";
 
 export type AfterimageOptions = {
@@ -58,7 +60,7 @@ export type SmearOptions = {
 };
 
 /** Sweep pixel centers and copy the winning RGBA value without color interpolation. */
-export function pixelSmear(source: Pixels, width: number, height: number, options: SmearOptions): PixelEdit {
+export function tryPixelSmear(source: Pixels, width: number, height: number, options: SmearOptions): Result<PixelEdit> {
   const bounds = visibleBounds(source, width, height);
   const output = new Uint8ClampedArray(source.length);
   const target = pixelWords(output), original = pixelWords(source);
@@ -69,7 +71,12 @@ export function pixelSmear(source: Pixels, width: number, height: number, option
   const to = destination && !options.displacement ? getPixelCentroid(destination, width, height) : null;
   const vector = options.displacement ?? (from && to ? { x: to.x - from.x, y: to.y - from.y } : { x: 0, y: 0 });
   const offset = { x: Math.round(vector.x), y: Math.round(vector.y) };
-  if (![offset.x, offset.y].every(Number.isSafeInteger)) throw new RangeError("拉丝位移必须是有限像素坐标。");
+  if (![offset.x, offset.y].every(Number.isSafeInteger)) return { ok: false, error: new AppError("INVALID_INPUT",
+    getLocale() === "en-US" ? "Check the smear displacement." : "拉丝位移必须是有限像素坐标。") };
+  if (rotation && ![rotation.center.x, rotation.center.y, rotation.degrees].every(Number.isFinite)) {
+    return { ok: false, error: new AppError("INVALID_INPUT", getLocale() === "en-US"
+      ? "Check the smear angle and rotation center." : "请检查拉丝旋转角度和旋转中心。") };
+  }
   const distance = Math.max(Math.abs(offset.x), Math.abs(offset.y));
   const patterns = dither ? Array.from({ length: 17 }, (_, index) =>
     createDitherPattern({ kind: dither, coverage: index / 16 })) : null;
@@ -83,7 +90,6 @@ export function pixelSmear(source: Pixels, width: number, height: number, option
 
   if (bounds && rotation?.degrees) {
     const { center } = rotation;
-    if (![center.x, center.y, rotation.degrees].every(Number.isFinite)) throw new RangeError("拉丝旋转参数无效。");
     const radians = Math.max(-360, Math.min(360, rotation.degrees)) * Math.PI / 180;
     const radius = Math.hypot(
       Math.max(Math.abs(bounds.x - center.x), Math.abs(bounds.x + bounds.w - center.x)),
@@ -124,16 +130,29 @@ export function pixelSmear(source: Pixels, width: number, height: number, option
     const end = pixelWords(destination);
     for (let i = 0; i < end.length; i++) if (destination[i * 4 + 3]) target[i] = end[i];
   }
-  return { pixels: output, dirty: visibleBounds(output, width, height) };
+  return { ok: true, value: { pixels: output, dirty: visibleBounds(output, width, height) } };
 }
 
-export function generateAfterimageLayer(
+export function pixelSmear(...args: Parameters<typeof tryPixelSmear>): PixelEdit {
+  const result = tryPixelSmear(...args);
+  if (!result.ok) throw new RangeError(result.error.message);
+  return result.value;
+}
+
+export function tryGenerateAfterimageLayer(
   doc: PixelDocument, layerId: LayerId, options: AfterimageOptions & { layerName?: string } = {},
-): PixelDocument {
+): Result<PixelDocument> {
   const frames = doc.frames.map((_, index) => rasterCelPixels(doc, layerId, index));
-  return generateMotionCels(doc, layerId, { from: 0, to: frames.length - 1 },
+  return tryGenerateMotionCels(doc, layerId, { from: 0, to: frames.length - 1 },
     { layerName: options.layerName ?? "像素残影", belowSource: true },
     (index) => afterimage(frames, doc.width, doc.height, index, options));
+}
+
+export function generateAfterimageLayer(...args: Parameters<typeof tryGenerateAfterimageLayer>): PixelDocument {
+  const result = tryGenerateAfterimageLayer(...args);
+  if (result.ok) return result.value;
+  if (result.error.code === "EDIT_REJECTED" || result.error.code === "INVALID_INPUT") return args[0];
+  throw new RangeError(result.error.message, { cause: result.error });
 }
 
 export function generateSmearLayer(

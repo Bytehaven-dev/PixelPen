@@ -5,7 +5,7 @@ import { Artwork } from "../Artwork";
 import { IconButton, label } from "../ui";
 import { toolName } from "../shortcuts";
 import { SegmentedControl } from "./ui/Controls";
-import { applyBrushPreset, builtins, changeToolBrush, initialBrush, removePreset } from "../core/drawing/brushPresets";
+import { applyBrushPreset, builtins, changeToolBrush, initialBrush, removePreset, validateBrushSettings } from "../core/drawing/brushPresets";
 import type { BrushLibrary, BrushPreset, FreehandTool } from "../core/drawing/brushPresets";
 import { createBrushMask, stampBrush } from "../core/drawing/brushes";
 import { stampDither } from "../core/drawing/dither";
@@ -116,6 +116,7 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
   const [deleting, setDeleting] = useState<string>();
   const title = label("笔刷预设", "Brush presets");
   const brush = library.tools[tool] ?? initialBrush;
+  const current = useMemo(() => validateBrushSettings(tool, brush), [tool, brush]);
   const scatter = tool === "spray" || tool === "jumble";
   function dismiss() {
     setAnchor(undefined);
@@ -130,23 +131,26 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
       const target = event.target as Node;
       if (!trigger.current?.contains(target) && !panel.current?.contains(target)) dismiss();
     }
+    function dismissForLayout() {
+      if (panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
+      dismiss();
+    }
     function onScroll(event: Event) {
       const button = trigger.current;
       if (!button || !(event.target instanceof Node) || !event.target.contains(button)) return;
       const rect = button.getBoundingClientRect();
       if (rect.left === anchor?.left && rect.top === anchor.top) return;
-      if (panel.current?.contains(document.activeElement)) button.focus({ preventScroll: true });
-      dismiss();
+      dismissForLayout();
     }
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("focusin", outside);
     document.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", dismiss);
+    window.addEventListener("resize", dismissForLayout);
     return () => {
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("focusin", outside);
       document.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("resize", dismissForLayout);
     };
   }, [anchor]);
   function save() {
@@ -155,6 +159,7 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
     if (editing.id) {
       setLibrary({ ...library, saved: library.saved.map((item) => item.id === editing.id ? { ...item, name } : item) });
     } else {
+      if (!current.ok) return;
       const item = { id: crypto.randomUUID(), name, tool, brush };
       setLibrary(applyBrushPreset({ ...library, saved: [item, ...library.saved] }, item));
       setFilter("all");
@@ -203,12 +208,16 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
             const favorite = library.favorites.includes(id);
             const radius = mode === "spray" || mode === "jumble";
             const active = currentId === id;
+            const checked = validateBrushSettings(mode, settings);
             return <div key={id} className="brush-row" data-current={active || undefined}>
-              <button className="brush-pick" type="button" aria-label={name} data-tip={name} onClick={() => {
+              <button className="brush-pick" type="button" aria-label={name} disabled={!checked.ok}
+                data-tip={checked.ok ? name : checked.error.message} onClick={() => {
                 setLibrary(applyBrushPreset(library, item)); dismiss(); select(mode);
               }}>
-                <Swatch preset={item} />
-                <span><b>{name}</b><small>{toolName(mode)} · {radius ? "R" + settings.sprayRadius : settings.width} px</small></span>
+                {checked.ok && <Swatch preset={item} />}
+                <span><b>{name}</b><small>{checked.ok
+                  ? toolName(mode) + " · " + (radius ? "R" + settings.sprayRadius : settings.width) + " px"
+                  : checked.error.message}</small></span>
               </button>
               {deleting === id ? <>
                 <button type="button" className="brush-remove" onClick={() => {
@@ -218,24 +227,33 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
               </> : <>
                 {!item.english && <>
                   <IconButton icon={Pencil} title={label("重命名 ", "Rename ") + name} click={() => setEditing({ id, name })} />
-                  <IconButton icon={Trash2} title={label("删除 ", "Delete ") + name} click={() => { setDeleting(id); setEditing(undefined); }} />
+                  <IconButton icon={Trash2} title={label("删除 ", "Delete ") + name} click={() => {
+                    // Replacing the focused button would send Delete and Escape to the canvas.
+                    panel.current?.focus({ preventScroll: true });
+                    setDeleting(id);
+                    setEditing(undefined);
+                  }} />
                 </>}
                 <IconButton icon={Star} title={(favorite ? label("取消收藏 ", "Unfavorite ") : label("收藏 ", "Favorite ")) + name}
-                  active={favorite} className="brush-favorite" click={() => setLibrary({ ...library,
-                    favorites: favorite ? library.favorites.filter((key) => key !== id) : [id, ...library.favorites] })} />
+                  active={favorite} className="brush-favorite" click={() => {
+                    if (filter === "favorites") panel.current?.focus({ preventScroll: true });
+                    setLibrary({ ...library,
+                      favorites: favorite ? library.favorites.filter((key) => key !== id) : [id, ...library.favorites] });
+                  }} />
               </>}
             </div>;
           })}
           {!presets.length && <p>{filter === "recent" ? label("尚未使用预设", "No recent presets")
-            : label("点击预设旁的星标即可收藏", "Click the star to add a favorite")}</p>}
+            : label("点星标收藏预设", "Star a preset to save it here")}</p>}
         </div>
+        {!current.ok && !editing?.id && <output role="alert">{current.error.message}</output>}
         {editing ? <form onSubmit={(e) => { e.preventDefault(); save(); }}>
-          <input key={editing.id} autoFocus aria-label={label("预设名称", "Preset name")} placeholder={label("输入预设名称", "Name this preset")}
+          <input key={editing.id} autoFocus aria-label={label("预设名称", "Preset name")} placeholder={label("预设名称", "Preset name")}
             maxLength={40} value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })}
             onFocus={(e) => e.target.select()} />
-          <button className="brush-confirm" disabled={!editing.name.trim()} type="submit"><Check size={13} />{label("保存", "Save")}</button>
+          <button className="brush-confirm" disabled={!editing.name.trim() || (!editing.id && !current.ok)} type="submit"><Check size={13} />{label("保存", "Save")}</button>
           <IconButton icon={X} title={label("取消", "Cancel")} click={() => { setEditing(undefined); panel.current?.focus(); }} />
-        </form> : <button type="button" className="brush-save" onClick={() => {
+        </form> : <button type="button" className="brush-save" disabled={!current.ok} onClick={() => {
           setEditing({ name: "" }); setDeleting(undefined);
         }}><Plus size={14} />{label("保存当前笔刷", "Save current brush")}</button>}
       </div>, document.body)}

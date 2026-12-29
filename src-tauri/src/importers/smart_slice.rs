@@ -3,7 +3,7 @@ use std::{collections::VecDeque, path::Path};
 use image::RgbaImage;
 
 use crate::{
-    project_io::FileResult,
+    project_io::{FileResult, Kind},
     schema::{validate_size, Project, MAX_FRAMES, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS},
 };
 
@@ -11,7 +11,7 @@ use super::{append_image, extension, file_name, image_project, open_png, IMAGE_D
 
 pub fn import(path: &Path) -> FileResult<Project> {
     if !extension(path, "png") {
-        return Err("请选择用于智能切片的 .png 图集。".into());
+        return Err(Kind::Unsupported.error("请选择用于智能切片的 .png 图集。"));
     }
     slice(
         &open_png(path, MAX_UNIQUE_CEL_PIXELS as u64)?,
@@ -40,11 +40,10 @@ fn slice(sheet: &RgbaImage, name: String) -> FileResult<Project> {
             continue;
         }
         if islands.len() == MAX_FRAMES {
-            return Err(format!(
+            return Err(Kind::Limit.error(format!(
                 "检测到至少 {} 帧，超过工程上限 {MAX_FRAMES} 帧。请分批导入。",
                 MAX_FRAMES + 1
-            )
-            .into());
+            )));
         }
         let (mut left, mut top) = (first % width, first / width);
         let (mut right, mut bottom) = (left, top);
@@ -57,7 +56,7 @@ fn slice(sheet: &RgbaImage, name: String) -> FileResult<Project> {
             top = top.min(y);
             bottom = bottom.max(y);
             if right - left >= MAX_SIDE as usize || bottom - top >= MAX_SIDE as usize {
-                return Err(format!("单帧宽高不能超过 {MAX_SIDE} 像素。").into());
+                return Err(Kind::Limit.error(format!("单帧宽高不能超过 {MAX_SIDE} 像素。")));
             }
             for row in y.saturating_sub(1)..=(y + 1).min(height - 1) {
                 for col in x.saturating_sub(1)..=(x + 1).min(width - 1) {
@@ -72,7 +71,7 @@ fn slice(sheet: &RgbaImage, name: String) -> FileResult<Project> {
         canvas_w = canvas_w.max(w);
         canvas_h = canvas_h.max(h);
         if (islands.len() + 1) * (canvas_w * canvas_h) as usize > MAX_UNIQUE_CEL_PIXELS {
-            return Err("对齐后的精灵图集总像素数超出工程上限。".into());
+            return Err(Kind::Limit.error("对齐后的精灵图集总像素数超出工程上限。"));
         }
         let mut island = RgbaImage::new(w, h);
         for index in component.drain(..) {
@@ -86,9 +85,9 @@ fn slice(sheet: &RgbaImage, name: String) -> FileResult<Project> {
         islands.push((top, left, island));
     }
     if islands.is_empty() {
-        return Err("PNG 图集中没有可切片的非透明像素。".into());
+        return Err(Kind::InvalidInput.error("PNG 图集中没有可切片的非透明像素。"));
     }
-    validate_size(canvas_w, canvas_h, 1, islands.len())?;
+    validate_size(canvas_w, canvas_h, 1, islands.len()).map_err(|msg| Kind::Limit.error(msg))?;
     islands.sort_by_key(|(top, left, _)| (*top, *left));
     let mut project = image_project(name, canvas_w, canvas_h);
     project.manifest.palette = crate::project_io::PALETTE.iter().map(|c| (*c).to_owned()).collect();

@@ -5,6 +5,8 @@ import type { CSSProperties, PointerEvent } from "react";
 import { Focus, Pencil, Sun } from "lucide-react";
 import type { AgentDrawing } from "./core/agentDrawing";
 import { useAgentFrame } from "./components/AgentDrawing";
+import { AgentBrushTips } from "./components/AgentBrushTips";
+import { useViewportFocus } from "./components/useViewportFocus";
 import type { CompositeFrameOptions } from "./core/compositor";
 import { Artwork, onionArt } from "./Artwork";
 import type { ArtworkPatch } from "./Artwork";
@@ -12,9 +14,9 @@ import type { MetadataOverlayProps } from "./components/MetadataOverlay";
 import type { PbrLightingView, TileLightView } from "./components/TileLightPanel";
 import type { TilemapPaletteView } from "./components/TilemapPalette";
 import { label } from "./ui";
-import { createBrushMask, stampBrush, visitBrushPixels } from "./core/drawing/brushes";
+import { brushCenter, createBrushMask, stampBrush, visitBrushPixels } from "./core/drawing/brushes";
 import type { BrushOptions } from "./core/drawing/brushes";
-import { isFreehand, parseBrushRamp } from "./core/drawing/brushPresets";
+import { isFreehand, parseBrushRamp, validateBrushSettings } from "./core/drawing/brushPresets";
 import type { BrushSettings } from "./core/drawing/brushPresets";
 import { hasBrush, isSolidShape } from "./core/drawing/toolContext";
 import type { ToolContext } from "./core/drawing/toolContext";
@@ -23,19 +25,24 @@ import { floodFill } from "./core/drawing/floodFill";
 import type { FloodFillOptions } from "./core/drawing/floodFill";
 import { dragTolerance } from "./core/drawing/regionEdges";
 import { applyGradient } from "./core/drawing/gradient";
-import { rasterizeBezier } from "./core/drawing/bezier";
+import { drawBezier, rasterizeBezier } from "./core/drawing/bezier";
 import { isoGridLines, isoGuideSize, snapIsoLineEndpoint, snapIsoOrAxisEndpoint } from "./core/drawing/isoGrid";
 import { StrokeInput, effectiveSize, strokeBatches } from "./core/drawing/strokeInput";
 import type { StrokeSample } from "./core/drawing/strokeInput";
-import { createCustomBrushStroke, placeStampDab, stampFootprint } from "./core/drawing/customBrush";
-import type { CapturedCustomBrush, StampDab } from "./core/drawing/customBrush";
+import { tryCreateCustomBrushStroke, placeStampDab, stampFootprint, validateStamp } from "./core/drawing/customBrush";
+import type { CapturedCustomBrush, CustomBrushStroke, StampDab } from "./core/drawing/customBrush";
 import { sprayMask } from "./core/drawing/spray";
 import { createSeededRandom } from "./core/drawing/random";
 import { intersectRects, rectBetween } from "./core/drawing/geometry";
 import { sampleHex, sampleSource } from "./core/palette/eyedropper";
+import { createNormalStroke, normalDirectionColor } from "./core/normal/brush";
+import type { NormalBrushMode } from "./core/normal/brush";
+import { FLAT_NORMAL_COLOR } from "./core/normal/encoding";
+import { targetNormalInvertY } from "./core/normal/transform";
 import type { PickerOptions } from "./core/palette/eyedropper";
 import { ColorLoupe } from "./components/ColorLoupe";
 import { canvasArea, fitCanvasZoom, LEFT, SCALES, TOP } from "./components/canvasGeometry";
+import { CanvasRulers } from "./components/CanvasRulers";
 import { extendPixelPerfectStroke, startPixelPerfectStroke } from "./core/drawing/pixelPerfect";
 import type { PixelPerfectStroke } from "./core/drawing/pixelPerfect";
 import type { PixelEdit } from "./core/drawing/pixels";
@@ -49,18 +56,22 @@ import { lassoSelection, lassoVertex } from "./core/selection/lasso";
 import { combineSelections, isSelected, polygonSelection } from "./core/selection/mask";
 import type { SelectionMode } from "./core/selection/mask";
 import { selectionTint, wandSelection } from "./core/selection/wand";
-import { rotateFloating, scaleFloating, skewFloating, translateFloating } from "./core/selection/transform";
+import { tryRotateFloating, tryScaleFloating, trySkewFloating, translateFloating } from "./core/selection/transform";
+import { AppError, type Result } from "./core/errors";
 import type { FloatingSelection } from "./core/selection/transform";
 import { getTileGridLines, getTileWrapCopies } from "./core/tiles/wrap";
 import { tileStrokePoints } from "./core/tiles/paintStroke";
-import { autoTileGuidePaths, resolveAutoTileLayout } from "./core/tiles/autotile";
-import { editTilePixelInPlace, floodFillTiles, getTilemapContext, paintTileStamp, pickTileAt, updateTilemapCel } from "./core/tiles/tilemap";
-import { paintTerrainBrush } from "./core/tiles/terrainBrush";
+import { tryAutoTileGuidePaths, resolveAutoTileLayout } from "./core/tiles/autotile";
+import { tryEditTilePixelInPlace, floodFillTiles, tryGetTilemapContext, paintTileStamp, pickTileAt, tryUpdateTilemapCel } from "./core/tiles/tilemap";
+import { tryPaintTerrainBrush } from "./core/tiles/terrainBrush";
 import { canTransformReference, isLayerEffectivelyLocked, isLayerEffectivelyVisible } from "./core/layers";
 import type { PbrFrame } from "./core/pbr/materialOps";
-import type { PbrScene } from "./core/pbr/multiLight";
+import { canPreviewLighting } from "./core/pbr/lightingView";
+import { directionalHandle, directionFromHandle, type PbrScene } from "./core/pbr/multiLight";
 import type { PbrPreview } from "./core/pbr/pbrPreview";
-import { formatColor, packRgba, parseColor, unpackRgba } from "./core/palette/color";
+import { toUserMessage as lightingMessage } from "./core/errorMessages";
+import { recordDiagnostic } from "./core/diagnostics";
+import { formatColor, packRgba, parseColor, tryParseColor, unpackRgba } from "./core/palette/color";
 import type { OnionSettings } from "./core/timeline/onion";
 import { TILE_INDEX_MASK } from "./core/types";
 import type { Color, FrameId, LayerId, MaterialChannel, PixelDocument, Pixels, Point, Rect, SelectionMask } from "./core/types";
@@ -72,12 +83,13 @@ import { isSelectionTool } from "./shortcuts";
 import type { CanvasGuide, GuidesState } from "./core/guides";
 import { canvasGuides } from "./core/guides";
 import type { Tool } from "./shortcuts";
-import { createLayerMovePreview, moveDelta, moveGeometry, movePixels } from "./core/layers/move";
+import { createLayerMovePreview, moveDelta, moveGeometry, tryMovePixels } from "./core/layers/move";
 import type { MoveGeometry, MoveOptions } from "./core/layers/move";
 
 export { SCALES };
 const LazyMetadataOverlay = lazy(() => import("./components/MetadataOverlay").then(({ MetadataOverlay }) => ({ default: MetadataOverlay })));
 const ORIGIN = { x: 0, y: 0 };
+const MOUSE_BUTTON_MASKS = [1, 4, 2] as const; // DOM button order: primary, auxiliary, secondary.
 const TRANSPARENT = [0, 0, 0, 0] as const;
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 const strokeSeed = (p: Point, frame: number) => (p.x * 16381 + p.y * 733 + frame) >>> 0;
@@ -94,18 +106,27 @@ export type PointerAction = "fg" | "bg" | "size" | "pan";
 export type ViewActions = {
   hasPendingEdit?: () => boolean;
   pendingSelection?: () => "incomplete" | "ready" | null;
+  pendingInput?: () => object | null;
+  nudgePointer?: (x: number, y: number) => boolean;
   fit: () => void; scale: (ratio: number) => void; step: (direction: number) => void;
-  focus: () => void; settle: (scope?: "pointer" | "tool") => void; cancel: (reason?: "history") => boolean; confirm?: () => boolean;
+  focus: () => void; settle: (scope?: "pointer" | "tool") => void; cancel: (reason?: "history" | "pointer") => boolean; confirm?: () => boolean;
 };
 
 type Props = {
   agentJob?: AgentDrawing;
+  markedBrush?: string;
+  materialCursor?: Point;
   onBeginEdit: () => void;
   referenceImages?: CompositeFrameOptions["referenceImages"];
   doc: PixelDocument; frame: number; layer: number; target: PaintTarget | null;
   viewport: Viewport; onViewport: (view: Viewport) => void; onZoom: (zoom: number) => void;
   pixels: Pixels | null; patch?: ArtworkPatch; sample: Pixels; variantId: string | null;
-  material: Pixels | null; materialColor: Color | null; lit: Pixels | null; pbr: PbrLightingView | null;
+  /** Visible layers for Fill and Wand when the lighting reference uses a different composite. */
+  regionSample?: Pixels;
+  material: Pixels | null; materialColor: Color | null; lit: Pixels | null; pbr: PbrLightingView | null; lighting: boolean;
+  /** Display-only. Eyedropper and edits continue to read the target's own bytes. */
+  normalDisplay?: Pixels;
+  normalBrush?: NormalBrushMode;
   onPbr: (view: PbrLightingView) => void; valueCheck: boolean;
   tool: Tool; fg: string; bg: string; brush: BrushSettings; eraserBrush: BrushSettings; grid: boolean; checker: ThemeChecker; space: boolean;
   symmetry: SymmetryOptions; onSymmetry: (next: SymmetryOptions) => void;
@@ -135,23 +156,23 @@ type Props = {
   onGuides?: (next: GuidesState) => void;
   context: ToolContext; picker: PickerOptions;
   controlBarDock?: ControlBarPosition;
-  fitShortcut?: string;
+  fitShortcut?: string; deselectShortcut?: string;
   frameDiff?: Pixels | null;
 };
 
 type PaintGesture = {
   kind: "paint"; target: PaintTarget; tool: Tool; origin: Point; last: Point; output: Pixels; color: Color; secondary: boolean;
-  brush: BrushSettings; input?: StrokeInput;
+  brush: BrushSettings; input?: StrokeInput; background: Color; shadeRamp?: string[];
   options: BrushOptions; perfect?: PixelPerfectStroke; stable: Pixels; visited?: Uint8Array;
   dirty?: Rect; shapeDirty?: Rect; random: () => number; pressure?: number;
-  stamp?: ReturnType<typeof createCustomBrushStroke>;
+  stamp?: CustomBrushStroke;
   lastDab?: StampDab;
   pencil?: ReturnType<typeof createPencilStroke>;
 };
 type CurveEdit = { stroke: PaintGesture; points: Point[] };
 type TileGesture = {
   kind: "tile"; base: PixelDocument; doc: PixelDocument; layerId: LayerId; frame: number; last: Point;
-  color: Color; erase: boolean; fill: boolean; tiles: TilemapPaletteView; selection: SelectionMask;
+  color: Color; erase: boolean; fill: boolean; tiles: TilemapPaletteView; selection: SelectionMask; hitSelection?: boolean;
 };
 type LayerDrag = { kind: "layers"; origin: Point; ids: LayerId[]; geometry: MoveGeometry;
   delta: ReturnType<typeof moveDelta>; tick: number;
@@ -170,10 +191,10 @@ type Gesture = LayerDrag | RegionGesture | { kind: "pan"; origin: Point; pan: Po
   | { kind: "selection"; origin: Point; points: Point[]; previous: SelectionMask; mode: SelectionMode; lasso: boolean; last?: Point }
   | { kind: "outline"; origin: Point; previous: NonNullable<SelectionMask> }
   | { kind: "float"; origin: Point; start: FloatingEdit; handle: string; fresh?: boolean }
-  | { kind: "axis"; axis: "axisX" | "axisY" | "center"; start: SymmetryOptions }
-  | { kind: "guide"; guide: CanvasGuide; start: GuidesState; isNew: boolean }
-  | { kind: "light"; index: number; start: PbrLightingView }
-  | { kind: "curve"; index: number; start: Point }
+  | { kind: "axis"; axis: "axisX" | "axisY" | "center"; start: SymmetryOptions; origin: Point }
+  | { kind: "guide"; guide: CanvasGuide; start: GuidesState; grab?: number }
+  | { kind: "light"; index: number; start: PbrLightingView; origin: Point }
+  | { kind: "curve"; index: number; start: Point; origin: Point }
   | TileGesture
   | { kind: "reference"; layerId: LayerId; start: Point; origin: Point; current: Point }
   | PaintGesture;
@@ -184,52 +205,106 @@ function editsDocument(gesture: Gesture) {
 }
 
 type ActiveGesture = {
-  pointerId: number; gesture: Gesture;
+  pointerId: number; mouseButton?: number; gesture: Gesture;
+  pointerDelta?: ReturnType<typeof moveDelta>; nudge?: Point;
   plane: { x: number; y: number; boardX: number; boardY: number; zoom: number };
   pendingZoom?: number | null; pendingSize?: Rect;
 };
 type ClientPoint = Pick<PointerEvent, "clientX" | "clientY">;
 
 function locksInputPlane({ kind }: Gesture) {
-  return kind === "paint" || kind === "tile" || kind === "sample";
+  // pointer() uses the captured transform for every gesture. Only panning
+  // intentionally moves the artwork under that pointer.
+  return kind !== "pan";
 }
 
-export function usePbrPixels(frame: PbrFrame | null, width: number, height: number, scene: PbrScene | undefined) {
-  const enabled = Boolean(frame && scene);
-  const [renderer, setRenderer] = useState<{ preview: PbrPreview; width: number; height: number } | null>(null);
-  const [lit, setLit] = useState<{ key: symbol; pixels: Pixels } | null>(null);
-  // A renderer outlives same-size frames and tabs. Match every immutable input
-  // before painting, even on the render preceding the old effect's cleanup.
-  const request = useMemo(() => renderer && renderer.width === width && renderer.height === height && frame && scene
-    ? { key: Symbol(), preview: renderer.preview, frame, scene } : null,
-  [renderer, width, height, frame?.diffuse, frame?.normal, frame?.emission, frame?.specular, scene]);
+export function usePbrPixels(
+  frame: PbrFrame | null, width: number, height: number, scene: PbrScene | undefined,
+  tabId: string, frameId: string | undefined, variant: string | null, adjusting: boolean,
+  prepared?: Pixels,
+) {
+  const enabled = !!scene && canPreviewLighting(width, height);
+  const [renderer, setRenderer] = useState<{ preview?: PbrPreview; width: number; height: number } | null>(null);
+  const [result, setResult] = useState<{ key: symbol; source: symbol; pixels: Pixels | null; error?: string } | null>(null);
+  // Linked frames can share an exact render. Only retain an earlier light
+  // position while tuning the same frame with the same immutable inputs.
+  const input = useMemo(() => enabled && renderer?.preview && renderer.width === width && renderer.height === height && frame
+    ? { preview: renderer.preview, frame } : null,
+  [enabled, renderer, width, height, tabId, variant, scene?.invertY, frame?.diffuse, frame?.normal, frame?.emission, frame?.specular]);
+  const source = useMemo(() => Symbol(), [input, frameId]);
+  const request = useMemo(() => input && scene ? { key: Symbol(), input, scene } : null, [input, scene]);
   useEffect(() => {
-    if (!enabled || width > 1024 || height > 1024) return;
+    if (!enabled) return;
     let disposed = false;
     let preview: PbrPreview | undefined;
     void import("./core/pbr/pbrPreview").then(({ createPbrPreview }) => {
       if (disposed) return;
       preview = createPbrPreview(width, height);
       setRenderer({ preview, width, height });
-    }).catch(() => {});
+    }).catch(cause => {
+      if (!disposed) {
+        recordDiagnostic("lighting.preview.load", cause);
+        setRenderer({ width, height });
+      }
+    });
     return () => {
       disposed = true;
       preview?.dispose();
       setRenderer(null);
-      setLit(null);
+      setResult(null);
     };
   }, [enabled, width, height]);
-  useEffect(() => {
-    if (!request) return;
-    let pending = true;
-    const tick = requestAnimationFrame(() => {
-      void request.preview.render(request.frame, request.scene)
-        .then((pixels) => { if (pending) setLit({ key: request.key, pixels }); })
-        .catch(() => { if (pending) setLit(null); });
+  const latest = useRef<{ request: NonNullable<typeof request>; source: symbol } | null>(null);
+  const tick = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    // A linked frame can adopt an exact result, including one still in flight.
+    latest.current = request && !prepared ? { request, source } : null;
+    if (request && prepared) {
+      // Promote the prefetched frame so pausing doesn't drop back to diffuse.
+      if (result?.key !== request.key || result.source !== source || result.pixels !== prepared) {
+        setResult({ key: request.key, source, pixels: prepared });
+      }
+    } else if (result && (!request || (!adjusting && result.source === source && result.key !== request.key))) {
+      // Selecting a new preset also clears the fallback for a subsequent drag.
+      setResult(null);
+    } else if (request && result?.key === request.key && result.source !== source) {
+      setResult({ ...result, source });
+    }
+  }, [request, source, result, adjusting, prepared]);
+  useLayoutEffect(() => {
+    if (!request || prepared || tick.current !== null || result?.key === request.key) return;
+    // Coalesce pointer moves without repeatedly cancelling a scheduled frame.
+    tick.current = requestAnimationFrame(() => {
+      tick.current = null;
+      const job = latest.current?.request;
+      if (!job) return;
+      void job.input.preview.tryRender(job.input.frame, job.scene).then(rendered => {
+        if (latest.current?.request !== job) return;
+        const current = { key: job.key, source: latest.current.source };
+        if (rendered.ok) setResult({ ...current, pixels: rendered.value });
+        else setResult({ ...current, pixels: null,
+          error: rendered.error.kind === "cancelled" ? undefined : lightingMessage(rendered.error) });
+      }, cause => {
+        if (latest.current?.request === job) setResult({ key: job.key, source: latest.current.source, pixels: null,
+          error: lightingMessage(cause) });
+      });
     });
-    return () => { pending = false; cancelAnimationFrame(tick); };
-  }, [request]);
-  return request && lit?.key === request.key ? lit.pixels : null;
+  }, [request, prepared, result?.key]);
+  useLayoutEffect(() => () => {
+    latest.current = null;
+    if (tick.current !== null) cancelAnimationFrame(tick.current);
+    tick.current = null;
+  }, []);
+  const exact = !!request && result?.key === request.key;
+  const unavailable = enabled && renderer && !renderer.preview && renderer.width === width && renderer.height === height;
+  return {
+    preview: input?.preview,
+    pending: enabled && !!frame && !prepared && !exact && !unavailable,
+    exactPixels: prepared ?? (exact ? result?.pixels : null),
+    lit: prepared ?? (request && result && (exact || (adjusting && result.source === source)) ? result.pixels : null),
+    error: unavailable ? label("光照预览加载失败，请重新开启。", "Failed to load lighting. Toggle the preview to retry.")
+      : exact ? result?.error : undefined,
+  };
 }
 
 function unionBounds(a: Rect | undefined, b: Rect | null | undefined): Rect | undefined {
@@ -272,12 +347,25 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   const { doc, viewport, tool, brush, fg, bg, selection, floating, tile, symmetry, playing, space } = props;
   const { width, height, tileConfig } = doc;
   const pane = useRef<HTMLDivElement>(null);
+  const [keyboardFocus, setKeyboardFocus] = useViewportFocus(pane);
   const [readout, setReadout] = useState<Element | null>(null);
   const active = useRef<ActiveGesture | null>(null);
   const pendingDraft = useRef<StrokeDraft | null>(null);
   const lastPreview = useRef<Pixels | undefined>(undefined);
   const curve = useRef<CurveEdit | null>(null);
   const [regionPreview, setRegionPreview] = useState<RegionPreview | null>(null);
+  const [selectionMiss, setSelectionMiss] = useState(false);
+  const missTimer = useRef(0);
+  useEffect(() => {
+    setSelectionMiss(false);
+    return () => window.clearTimeout(missTimer.current);
+  }, [doc, selection, tool, playing]);
+  function reportSelectionMiss() {
+    if (!selection?.bounds.w) return;
+    window.clearTimeout(missTimer.current);
+    setSelectionMiss(true);
+    missTimer.current = window.setTimeout(() => setSelectionMiss(false), 1800);
+  }
   const [selectionDrag, setSelectionDrag] = useState<ReturnType<typeof selectionDelta> | null>(null);
   const [layerDrag, setLayerDrag] = useState<Pick<LayerDrag, "delta" | "geometry"> | null>(null);
   useEffect(() => () => {
@@ -316,7 +404,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   const [handleDrag, setHandleDrag] = useState<"light" | "curve" | "axisX" | "axisY" | "center" | "float" | "guideX" | "guideY" | null>(null);
   const [activeGuideId, setActiveGuideId] = useState<string | null>(null);
   const lastStrokeEnd = useRef<Point | null>(null);
-  useEffect(() => { lastStrokeEnd.current = null; }, [props.frame, props.layer, doc.width, doc.height]);
+  // Sprite channels share a layer index. A read-only preview can temporarily remove the paint target.
+  const strokeChannel = props.target?.channel ?? props.pbr?.channel ?? "diffuse";
+  useEffect(() => { lastStrokeEnd.current = null; }, [props.frame, props.layer, strokeChannel, doc.width, doc.height]);
   const [polyline, setPolyline] = useState<Point[]>([]);
   const polygon = useRef<{ points: Point[]; previous: SelectionMask; mode: SelectionMode } | null>(null);
   const area = canvasArea(size.w, size.h, props.controlBarDock);
@@ -335,7 +425,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     || boardY + boardH <= area.y || boardX >= area.x + availW || boardY >= area.y + availH);
   const materialEditing = Boolean(props.target?.channel);
   const materialBlocked = Boolean(props.pbr && props.pbr.channel !== "diffuse" && props.pbr.channel !== props.target?.channel);
-  const lighting = Boolean(props.pbr?.previewLighting);
+  const lighting = props.lighting;
   const job = props.agentJob;
   const ink = useAgentFrame(job, doc, props.frame, props.variantId, props.referenceImages);
   const agentTip = ink?.cursor;
@@ -343,10 +433,13 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   // The lighting worker excludes references. Use its diffuse input while
   // waiting and when picking the unlit color under the preview.
   const unlit = lighting ? props.sample : props.pixels;
-  const pixels = strokePixels ?? (lighting ? props.lit ?? unlit : materialEditing ? props.material : unlit);
-  const patch = lighting || materialEditing || strokePixels ? undefined : props.patch;
-  const brushMask = useMemo(() => createBrushMask(brush.width, brush.shape), [brush.width, brush.shape]);
-  const paintOptions: BrushOptions = { brush: brushMask, selection, symmetry,
+  const pixels = lighting ? props.lit ?? unlit : strokePixels ?? props.normalDisplay ?? (materialEditing ? props.material : unlit);
+  const patch = lighting || materialEditing || strokePixels || props.normalDisplay ? undefined : props.patch;
+  const brushCheck = useMemo(() => validateBrushSettings(tool, brush), [tool, brush]);
+  const brushMask = useMemo(() => brushCheck.ok ? createBrushMask(brush.width, brush.shape) : undefined,
+    [brushCheck.ok, brush.width, brush.shape]);
+  const normalInvertY = targetNormalInvertY(doc, props.target);
+  const paintOptions: BrushOptions = { brush: brushMask, selection, symmetry, normalInvertY,
     wrapX: tileConfig.wrapX, wrapY: tileConfig.wrapY, alphaLock: props.target?.alphaLock };
   // Tracing is local to the mask. Dragging its origin only shifts the SVG group.
   const plane = floating ? null : selection;
@@ -370,8 +463,11 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   const guide = useMemo(() => {
     if (!tile.showGuide || tileConfig.autoTileMode === "none") return null;
     const layout = resolveAutoTileLayout(tileConfig.autoTileMode, width, height, tileConfig.gridW, tileConfig.gridH);
-    return layout ? autoTileGuidePaths(layout, tileConfig.gridW, tileConfig.gridH) : null;
-  }, [width, height, tileConfig, tile.showGuide]);
+    return layout ? tryAutoTileGuidePaths(layout, tileConfig.gridW, tileConfig.gridH) : null;
+  }, [width, height, tileConfig.autoTileMode, tileConfig.gridW, tileConfig.gridH, tile.showGuide]);
+  useEffect(() => {
+    if (guide && !guide.ok) props.onError(guide.error);
+  }, [guide]);
   const onion = useMemo(() => props.onion && !playing && !materialEditing && !lighting
     ? onionArt(doc, props.frame, props.onion, { variantId: props.variantId }, props.frameCache) : [],
   [doc, props.frame, props.onion, props.variantId, props.frameCache, playing, materialEditing, lighting]);
@@ -451,7 +547,10 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
 
   function fit() { setZoom(null); }
   useImperativeHandle(handle, () => ({
-    fit, scale: setZoom, step, pendingSelection,
+    fit, scale: setZoom, step, pendingSelection, nudgePointer,
+    // A delayed paste may settle only the gesture, curve or polygon it was invoked on.
+    pendingInput: () => active.current ? lastClient.current ?? active.current
+      : curve.current?.points ?? polygon.current?.points.at(-1) ?? null,
     hasPendingEdit: () => !!curve.current || !!(active.current && editsDocument(active.current.gesture)),
     focus: () => pane.current?.focus({ preventScroll: true }),
     settle: (scope) => {
@@ -465,6 +564,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     },
     cancel: (reason) => {
       const kind = active.current?.gesture.kind;
+      if (reason === "pointer" && !kind) return false;
       if (kind) {
         endGesture(true);
         // A stroke may still be waiting for its first animation frame.
@@ -487,23 +587,6 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     element.addEventListener("wheel", wheel, { passive: false });
     return () => element.removeEventListener("wheel", wheel);
   });
-
-  const rulerTicks = useMemo(() => {
-    const ticks: { value: number; at: number; vertical: boolean; major: boolean }[] = [];
-    const major = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512].find((n) => n * zoom >= 34) ?? 512;
-    const minor = Math.max(1, major / 2);
-    for (const vertical of [false, true]) {
-      const extent = vertical ? height : width;
-      const origin = vertical ? boardY : boardX;
-      const start = vertical ? TOP : LEFT, end = vertical ? size.h : size.w;
-      for (let n = 0; n <= extent; n += minor) {
-        const at = Math.round(origin + n * zoom);
-        if (at < start || at >= end) continue;
-        ticks.push({ value: n, at, vertical, major: n % major === 0 });
-      }
-    }
-    return ticks;
-  }, [size, zoom, boardX, boardY, width, height]);
 
   function inputPlane() {
     const { x, y } = pane.current!.getBoundingClientRect();
@@ -539,7 +622,8 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     // Decide after resolving right-click, modifier and tool bindings. Reading
     // colors or navigating must not discard a live draft.
     if (editsDocument(gesture)) props.onBeginEdit();
-    active.current = { pointerId: event.pointerId, gesture, plane: inputPlane() };
+    active.current = { pointerId: event.pointerId, gesture, plane: inputPlane(),
+      mouseButton: event.pointerType === "mouse" ? event.button : undefined };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
@@ -588,21 +672,31 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     props.onDraft(null);
   }
 
-  function curveControls(start: Point, end: Point) {
+  function curveControls(start: Point, end: Point, degree: 2 | 3) {
     const points = [start];
-    for (let i = 1; i < brush.curveDegree; i++) {
-      points.push({ x: start.x + (end.x - start.x) * i / brush.curveDegree,
-        y: start.y + (end.y - start.y) * i / brush.curveDegree });
+    for (let i = 1; i < degree; i++) {
+      points.push({ x: start.x + (end.x - start.x) * i / degree,
+        y: start.y + (end.y - start.y) * i / degree });
     }
     return [...points, end];
+  }
+
+  function renderCurve({ target, color, options }: PaintGesture, points: Point[]) {
+    // Rotate controls before rasterizing each radial copy. Other curves keep
+    // their existing pixel-perfect centerline even with a wider brush.
+    if (options.symmetry?.mode === "radial") {
+      const [a, b, c, d] = points;
+      return drawBezier(target.pixels, width, height, d ? [a, b, c, d] : [a, b, c], color, options);
+    }
+    return stampBrush(target.pixels, width, height, rasterizeBezier(points), color, options);
   }
 
   function updateCurve(edit: CurveEdit, points: Point[]) {
     edit.points = points;
     setCurvePoints(points);
     const { stroke } = edit;
-    queuePaint(stroke, stampBrush(stroke.target.pixels, width, height, rasterizeBezier(points, true),
-      stroke.color, stroke.options), true);
+    if (stroke.options.selectionContact) stroke.options.selectionContact.hit = false;
+    queuePaint(stroke, renderCurve(stroke, points), true);
   }
 
   function finishCurve(cancel = false): boolean {
@@ -613,7 +707,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     clearDraft();
     if (!cancel && edit.stroke.shapeDirty) {
       props.onPaint(edit.stroke.target, edit.stroke.output, edit.stroke.shapeDirty, formatColor(packRgba(...edit.stroke.color)));
-    }
+    } else if (!cancel && edit.stroke.options.selectionContact?.hit === false) reportSelectionMiss();
     return true;
   }
 
@@ -623,9 +717,10 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   }
 
   function paint(gesture: PaintGesture, point: Point, shift: boolean, samples: StrokeSample[] = [{ point }]) {
-    const { color, tool: strokeTool, brush, options } = gesture;
+    const { color, background, tool: strokeTool, brush, options } = gesture;
+    // Shape drags replace their previous preview. Freehand strokes keep all projected dabs.
+    if (options.selectionContact && (isShape(strokeTool) || strokeTool === "bezier")) options.selectionContact.hit = false;
     const from = { point: gesture.last, pressure: gesture.pressure };
-    const background = unpackRgba(parseColor(gesture.secondary ? fg : bg));
     let result: PixelEdit | undefined;
     let replacing = false;
     if (isShape(strokeTool)) {
@@ -638,28 +733,19 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         { ...options, ...mode, foreground: color, snap: shift && !isoSnap });
       replacing = true;
     } else if (strokeTool === "bezier") {
-      const controls = curveControls(gesture.origin, point);
+      const controls = curveControls(gesture.origin, point, brush.curveDegree);
       setCurvePoints(controls);
-      result = stampBrush(gesture.target.pixels, width, height, rasterizeBezier(controls), color, options);
+      result = renderCurve(gesture, controls);
       replacing = true;
     } else if (strokeTool === "gradient") {
       result = applyGradient(gesture.target.pixels, width, height, { ...options, start: gesture.origin, end: point,
         kind: brush.gradientKind, midpoint: brush.gradientMidpoint / 100, dither: brush.gradientDither,
         colors: rampColors(brush, [color, background]) });
       replacing = true;
-    } else if (strokeTool === "stamp" && props.stamp) {
-      gesture.stamp ??= createCustomBrushStroke(width, height, props.stamp, {
-        ...options, foreground: color, tintMode: brush.stampTint, spacing: brush.stampSpacing, random: gesture.random,
-        ...stampRandomness(brush.stampRandom), onDab: dab => { gesture.lastDab = dab; },
-      });
+    } else if (strokeTool === "stamp" && gesture.stamp) {
       result = gesture.stamp(gesture.output, [point]);
     } else if (strokeTool === "shade") {
-      const { colors: chosen } = parseBrushRamp(brush.ramp);
-      const ramp = chosen.length >= 2 ? chosen : doc.palette.slice().sort((a, b) => {
-        const [r, g, blue] = unpackRgba(parseColor(a)), [rr, gg, bb] = unpackRgba(parseColor(b));
-        return 2126 * (r - rr) + 7152 * (g - gg) + 722 * (blue - bb);
-      });
-      const mode = brush.shadeMode === "ramp" ? { mode: "ramp", ramp } as const
+      const mode = gesture.shadeRamp ? { mode: "ramp", ramp: gesture.shadeRamp } as const
         : { mode: "auto", valueStep: brush.shadeStrength / 100, hueStep: brush.shadeStrength } as const;
       const points = Array.from(strokeBatches(from, samples, brush, false)).flatMap((batch) => batch.points);
       const shaded = stampShading(gesture.output, width, height, points, {
@@ -701,28 +787,43 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
 
   function paintTiles(gesture: TileGesture, point: Point) {
     const { layerId, frame, base } = gesture;
-    const grid = getTilemapContext(gesture.doc, layerId, frame);
-    if (!grid) return;
-    const { tileW, tileH } = grid.tileset;
-    let next = gesture.doc;
+    function reject(error: unknown) {
+      props.onError(error);
+      endGesture(true);
+    }
     try {
+      const resolved = tryGetTilemapContext(gesture.doc, layerId, frame);
+      if (!resolved.ok) return reject(resolved.error);
+      const grid = resolved.value;
+      if (!grid) return;
+      const { tileW, tileH } = grid.tileset;
+      let next = gesture.doc;
       if (gesture.tiles.mode === "pixel") {
         for (const { x, y } of tileStrokePoints(base, gesture.last, point)) {
-          if (isSelected(gesture.selection, x, y)) next = editTilePixelInPlace(next, x, y, gesture.color, layerId, frame);
+          if (!isSelected(gesture.selection, x, y)) continue;
+          gesture.hitSelection = true;
+          const edited = tryEditTilePixelInPlace(next, x, y, gesture.color, layerId, frame);
+          if (!edited.ok) return reject(edited.error);
+          next = edited.value;
         }
       } else {
         const empty = { width: 1, height: 1, cells: new Uint32Array(1) };
         const stamp = gesture.erase ? empty : gesture.tiles.tilesetId === grid.tileset.id ? gesture.tiles.stamp : null;
-        next = updateTilemapCel(next, (context) => {
+        const updated = tryUpdateTilemapCel(next, (context) => {
           let cells = context.cells;
           for (const { x, y } of tileStrokePoints(base, gesture.last, point, tileW, tileH)) {
             const state = { ...context, cells };
-            if (gesture.tiles.mode === "terrain") cells = paintTerrainBrush(state, grid.tileset, x, y, !gesture.erase);
-            else if (stamp && gesture.fill) cells = floodFillTiles(state, x, y, stamp.cells[0]);
+            if (gesture.tiles.mode === "terrain") {
+              const painted = tryPaintTerrainBrush(state, grid.tileset, x, y, !gesture.erase);
+              if (!painted.ok) return painted;
+              cells = painted.value;
+            } else if (stamp && gesture.fill) cells = floodFillTiles(state, x, y, stamp.cells[0]);
             else if (stamp) cells = paintTileStamp(state, x, y, stamp);
           }
           return cells;
         }, layerId, frame);
+        if (!updated.ok) return reject(updated.error);
+        next = updated.value;
       }
       gesture.last = point;
       if (next !== gesture.doc) {
@@ -730,15 +831,25 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         props.onDocumentDraft(next);
       }
     } catch (error) {
-      props.onError(error);
-      endGesture(true);
+      reject(error);
     }
   }
 
-  const sourceForPicker = ink
-    ? sampleSource(ink.doc, ink.frame, ink.doc.layers.findIndex(l => l.id === doc.layers[props.layer].id), props.picker, ink.pixels, null)
-    : sampleSource(doc, props.frame, props.layer, props.picker, unlit ?? props.sample, props.material);
+  // The painted 3D normal is a raster. Read its raw bytes even when it is read-only.
+  const normalLayer = doc.material3d?.layers.normal;
+  const pickNormal = normalInvertY !== undefined ||
+    (!materialBlocked && !props.target && !!normalLayer && doc.layers[props.layer]?.id === normalLayer);
+  const normalPixels = pickNormal ? props.material ?? props.target?.pixels
+    ?? (normalLayer ? doc.celStore.get(doc.frames[props.frame].cels[normalLayer]) : undefined) : undefined;
+  const sourceForPicker = useMemo(() => pickNormal ? { kind: "material" as const, pixels: normalPixels } : ink
+    ? sampleSource(ink.doc, ink.frame, ink.doc.layers.findIndex(l => l.id === doc.layers[props.layer].id),
+      props.picker, ink.pixels, null, props.variantId, props.referenceImages)
+    : sampleSource(doc, props.frame, props.layer, props.picker, unlit ?? props.sample, props.material,
+      props.variantId, lighting ? undefined : props.referenceImages),
+  [pickNormal, normalPixels, ink, doc, props.frame, props.layer, props.picker, unlit, props.sample, props.material, props.variantId, lighting, props.referenceImages]);
   function sampledColor(point: Point, secondary: boolean) {
+    // Resolve absent normals before Keep Alpha can turn hidden RGB into opaque ink.
+    if (pickNormal && !normalPixels?.[(point.y * width + point.x) * 4 + 3]) return FLAT_NORMAL_COLOR;
     return sampleHex(sourceForPicker, width, point, props.picker.keepAlpha ? secondary ? bg : fg : undefined);
   }
 
@@ -786,16 +897,23 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
 
   function beginRegion(event: PointerEvent<HTMLDivElement>, seed: Point, originX: number,
     action: { tool: "fill"; target: PaintTarget; color: Color } | { tool: "wand"; mode: SelectionMode }) {
+    if (!brushCheck.ok) return props.onError(brushCheck.error);
     // Keep the starting sample and selection fixed. A later preview must never sample its own paint.
+    const sample = props.regionSample ?? props.sample;
+    if (((brush.sampleMerged && !materialEditing) || (action.tool === "wand" && !props.target))
+      && sample?.length !== width * height * 4) {
+      return props.onError(new AppError("INVALID_INPUT", label("无法获取合成图像，请检查可见图层后重试。",
+        "Cannot sample the merged image. Check the visible layers and try again.")));
+    }
     const options = {
       contiguous: brush.contiguous, diagonal: brush.diagonal, closeGap: brush.closeGap, regionOffset: brush.regionOffset,
-      sampleMerged: brush.sampleMerged && !materialEditing, mergedPixels: props.sample,
+      sampleMerged: brush.sampleMerged && !materialEditing, mergedPixels: sample,
       wrapX: tileConfig.wrapX, wrapY: tileConfig.wrapY,
     };
     const base = { kind: "region" as const, seed, originX, initial: brush.tolerance, tolerance: brush.tolerance, tick: 0 };
     const gesture: RegionGesture = action.tool === "fill"
-      ? { ...base, ...action, options: { ...options, selection, symmetry, alphaLock: action.target.alphaLock } }
-      : { ...base, ...action, options, pixels: props.target?.pixels ?? props.sample, previous: selection };
+      ? { ...base, ...action, options: { ...options, selection, symmetry, normalInvertY, alphaLock: action.target.alphaLock } }
+      : { ...base, ...action, options, pixels: props.target?.pixels ?? sample, previous: selection };
     capture(event, gesture);
     scheduleRegion(gesture);
   }
@@ -811,6 +929,11 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       if (gesture.tool === "fill") {
         const result = gesture.result;
         if (result?.dirty) props.onPaint(gesture.target, result.pixels, result.dirty, formatColor(packRgba(...gesture.color)));
+        else if (gesture.options.selection) {
+          let hit = false;
+          visitBrushPixels(width, height, [gesture.seed], gesture.options, () => { hit = true; });
+          if (!hit) reportSelectionMiss();
+        }
       } else props.onSelect(gesture.result ?? null);
       if (gesture.tolerance !== gesture.initial) props.onTolerance(gesture.tolerance, gesture.tool);
     } catch (error) { props.onError(error); }
@@ -818,9 +941,13 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
 
   function begin(event: PointerEvent<HTMLDivElement>) {
     if (active.current || ![0, 1, 2].includes(event.button)) return;
+    if (selectionMiss) setSelectionMiss(false);
     rememberPointer(event);
     const modifier = (event.target as Element).closest<HTMLElement>("[data-canvas-handle]")?.dataset.canvasHandle;
     const { at, source, point, inside, inTile, projected } = pointer(event);
+    if (!Number.isSafeInteger(point.x) || !Number.isSafeInteger(point.y)) {
+      return props.onError(new AppError("INVALID_INPUT", label("指针坐标无效，请重试。", "Invalid pointer position. Try again.")));
+    }
     if (event.button === 1 || (event.button === 0 && (space || (tool === "hand" && !floating)))) {
       event.preventDefault();
       pane.current!.focus({ preventScroll: true });
@@ -831,39 +958,41 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     if (tool === "metadata" && !modifier && (event.target as Element).closest("svg[aria-label]")) return;
     event.preventDefault();
     pane.current!.focus({ preventScroll: true });
+    const axis = (event.target as Element).getAttribute("data-guide-axis");
     if (event.button === 0 && props.guides && props.onGuides && !props.guides.locked) {
       if (modifier?.startsWith("guide:")) {
         const gid = modifier.slice(6);
         const found = props.guides.items.find((item) => item.id === gid);
         if (found) {
-          capture(event, { kind: "guide", guide: found, start: props.guides, isNew: false });
+          capture(event, { kind: "guide", guide: found, start: props.guides, grab: found.axis === "x" ? source.x : source.y });
           setHandleDrag(found.axis === "x" ? "guideX" : "guideY");
           setActiveGuideId(found.id);
           setHover(null);
           return;
         }
       }
-      if ((at.y < TOP && at.x >= LEFT) || (at.x < LEFT && at.y >= TOP)) {
-        const axis: "x" | "y" = at.x < LEFT ? "x" : "y";
+      if (axis === "x" || axis === "y") {
         const initialPos = Math.round(clamp(axis === "x" ? source.x : source.y, 0, axis === "x" ? width : height));
         const created: CanvasGuide = { id: `guide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, axis, pos: initialPos };
         const nextGuides: GuidesState = { ...props.guides, visible: true, items: [...props.guides.items, created] };
         props.onGuides(nextGuides);
-        capture(event, { kind: "guide", guide: created, start: props.guides, isNew: true });
+        capture(event, { kind: "guide", guide: created, start: props.guides });
         setHandleDrag(axis === "x" ? "guideX" : "guideY");
         setActiveGuideId(created.id);
         setHover(null);
         return;
       }
     }
+    // A locked ruler or a secondary click on a scale must not reach the active tool.
+    if (axis) return;
     if (event.button === 0 && (modifier === "axisX" || modifier === "axisY" || modifier === "center")) {
-      capture(event, { kind: "axis", axis: modifier, start: symmetry });
+      capture(event, { kind: "axis", axis: modifier, start: symmetry, origin: source });
       setHandleDrag(modifier);
       setHover(null);
       return;
     }
     if (event.button === 0 && modifier?.startsWith("light:") && props.pbr) {
-      capture(event, { kind: "light", start: props.pbr, index: Number(modifier.slice(6)) });
+      capture(event, { kind: "light", start: props.pbr, index: Number(modifier.slice(6)), origin: source });
       setHandleDrag("light");
       setHover(null);
       return;
@@ -873,7 +1002,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     if (curve.current) {
       if (event.button === 0 && modifier?.startsWith("curve:")) {
         const index = Number(modifier.slice(6));
-        capture(event, { kind: "curve", index, start: curve.current.points[index] });
+        capture(event, { kind: "curve", index, start: curve.current.points[index], origin: source });
         setHandleDrag("curve");
         setHover(null);
       } else finishCurve(event.button === 2);
@@ -913,6 +1042,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     const selecting = isSelectionTool(tool);
     const layer = doc.layers[props.layer];
     if (event.altKey && secondary && projected && isFreehand(tool) && size) {
+      if (!brushCheck.ok) return props.onError(brushCheck.error);
       const sample = sampledColor(projected, rightAction !== "picker");
       const initial = effectiveSize(brush, tool === "spray" || tool === "jumble");
       setPointerAction(rightAction === "picker" ? "fg" : "bg");
@@ -925,7 +1055,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     }
     if (tileBrush && projected && !(tileBrush.mode === "pixel" && event.altKey)) {
       if (!isLayerEffectivelyVisible(doc.layers, props.layer)) return;
-      const grid = getTilemapContext(doc, layer.id, props.frame);
+      const resolved = tryGetTilemapContext(doc, layer.id, props.frame);
+      if (!resolved.ok) return props.onError(resolved.error);
+      const grid = resolved.value;
       if (!grid) return;
       if (tool === "picker" || event.altKey) {
         const raw = pickTileAt(grid, Math.floor(projected.x / grid.tileset.tileW), Math.floor(projected.y / grid.tileset.tileH));
@@ -934,7 +1066,10 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       } else {
         if (isLayerEffectivelyLocked(doc.layers, props.layer)) return;
         const erase = tool === "eraser" || secondary && rightAction === "eraser";
-        const color = erase ? TRANSPARENT : unpackRgba(parseColor(secondary ? bg : fg));
+        const ink = erase ? 0 : tryParseColor(secondary ? bg : fg);
+        if (ink === undefined) return props.onError(new AppError("INVALID_INPUT",
+          label("请重新选择绘制颜色。", "Choose a valid paint color.")));
+        const color = unpackRgba(ink);
         const gesture: TileGesture = { kind: "tile", base: doc, doc, layerId: layer.id, frame: props.frame,
           last: point, erase, fill: tool === "fill", color, tiles: tileBrush, selection };
         capture(event, gesture);
@@ -996,26 +1131,73 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       return;
     }
     const effectiveTool: Tool = secondary && rightAction === "eraser" ? "eraser" : tool;
-    if (effectiveTool === "stamp" && !props.stamp) return;
     if (!target || effectiveTool === "metadata" || (effectiveTool === "eraser" && target.alphaLock) || (effectiveTool !== "fill" && !hasBrush(effectiveTool))) return;
-    const color = effectiveTool === "eraser" ? TRANSPARENT
-      : props.materialColor ?? unpackRgba(parseColor(secondary ? bg : fg));
+    const settings = effectiveTool === "eraser" ? props.eraserBrush : brush;
+    const check = effectiveTool === "eraser" ? validateBrushSettings("eraser", settings) : brushCheck;
+    if (!check.ok) return props.onError(check.error);
+    const normalMode = effectiveTool === "pencil" && normalInvertY !== undefined ? props.normalBrush ?? "direction" : undefined;
+    // App binds fg to the painted 3D layer's direction. The sprite track has its own wheel.
+    const direction = target.channel === "normal" ? props.pbr?.normalColor : fg;
+    const ink = tryParseColor(secondary ? bg : fg), other = tryParseColor(secondary ? fg : bg);
+    if (ink === undefined || other === undefined) return props.onError(new AppError("INVALID_INPUT",
+      label("请重新选择前景色和背景色。", "Choose the foreground and background colors again.")));
+    const color = effectiveTool === "eraser" ? TRANSPARENT : normalMode ? normalDirectionColor(direction)
+      : props.materialColor ?? unpackRgba(ink);
+    const center = brushCenter(point, width, height, paintOptions);
     if (effectiveTool === "fill") {
-      beginRegion(event, point, at.x, { tool: "fill", target, color });
+      beginRegion(event, center, at.x, { tool: "fill", target, color });
       return;
     }
-    const seed = strokeSeed(point, props.frame);
-    const settings = effectiveTool === "eraser" ? props.eraserBrush : brush;
+    const seed = strokeSeed(center, props.frame);
     const pressure = event.pointerType === "pen" && settings.pressure !== "off" ? event.pressure : undefined;
+    if (pressure !== undefined && (!Number.isFinite(pressure) || pressure < 0 || pressure > 1)) return props.onError(new AppError("INVALID_INPUT",
+      label("请检查笔压输入。", "Check the pen pressure input.")));
     const pen = effectiveTool === "pencil" || effectiveTool === "eraser";
     const chainFrom = pen && event.shiftKey && lastStrokeEnd.current ? lastStrokeEnd.current : point;
     const first = { point, pressure };
     const gesture: PaintGesture = { kind: "paint", target, tool: effectiveTool, origin: chainFrom, last: chainFrom, output: target.pixels, color,
-      secondary, brush: settings, pressure, stable: target.pixels, random: createSeededRandom(seed),
+      secondary, background: unpackRgba(other), brush: settings, pressure, stable: target.pixels, random: createSeededRandom(seed),
       options: effectiveTool === tool ? paintOptions : { ...paintOptions, brush: createBrushMask(settings.width, settings.shape) },
       input: isFreehand(effectiveTool) ? new StrokeInput(first, settings.stabilizer) : undefined,
-      perfect: pen && (settings.perfect || settings.cleanup) && settings.width === 1 && chainFrom === point
+      perfect: pen && !normalMode && (settings.perfect || settings.cleanup) && settings.width === 1 && chainFrom === point
         ? startPixelPerfectStroke() : undefined };
+    if (selection?.bounds.w && effectiveTool !== "gradient") {
+      // A sparse spray can randomly skip all pixels, even when centered in the selection.
+      gesture.options.selectionContact = { hit: effectiveTool === "spray" && !!projected && isSelected(selection, projected.x, projected.y) };
+    }
+    if (effectiveTool === "stamp") {
+      if (!props.stamp) return props.onError(new AppError("INVALID_INPUT",
+        label("请先捕获或选择印章。", "Capture or select a stamp first.")));
+      const { options } = gesture;
+      const ready = tryCreateCustomBrushStroke(width, height, props.stamp, {
+        ...options, foreground: color, tintMode: settings.stampTint, spacing: settings.stampSpacing, random: gesture.random,
+        mapCenter: sample => brushCenter(sample, width, height, options),
+        ...stampRandomness(settings.stampRandom), onDab: dab => { gesture.lastDab = dab; },
+      });
+      if (!ready.ok) return props.onError(ready.error);
+      gesture.stamp = ready.value;
+    }
+    if (effectiveTool === "shade" && settings.shadeMode === "ramp") {
+      const { colors } = parseBrushRamp(settings.ramp);
+      if (colors.length) gesture.shadeRamp = colors;
+      else {
+        if (doc.palette.length < 2 || doc.palette.some(entry => tryParseColor(entry) === undefined)) {
+          return props.onError(new AppError("INVALID_INPUT", label("请为明暗工具添加至少两种有效的色板颜色，或设置自定义色带。",
+            "Add at least two valid palette colors or choose a custom shading ramp.")));
+        }
+        gesture.shadeRamp = doc.palette.slice().sort((a, b) => {
+          const [r, g, blue] = unpackRgba(parseColor(a)), [rr, gg, bb] = unpackRgba(parseColor(b));
+          return 2126 * (r - rr) + 7152 * (g - gg) + 722 * (blue - bb);
+        });
+      }
+    }
+    if (normalMode) {
+      // The normal stroke owns its reversible 1px tip. Shift chains use the straight raster path.
+      const settingsForStroke = chainFrom === point ? settings : { ...settings, perfect: false, cleanup: false };
+      gesture.pencil = createNormalStroke(target.pixels, width, height, settingsForStroke,
+        { ...gesture.options, mode: normalMode, direction,
+          atlasTileSize: doc.material3d?.atlas ? doc.material3d.tileSize : undefined });
+    }
     capture(event, gesture);
     setHover(projected ? { ...projected, raw: point } : null);
     paint(gesture, point, event.shiftKey && chainFrom === point,
@@ -1033,10 +1215,118 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     if (hideBrush || !projected) props.onHover(projected);
   }
 
-  function change(event: PointerEvent<HTMLDivElement>) {
+  function nudgePointer(x: number, y: number) {
+    const entry = active.current;
+    if (!entry) return false;
+    const { gesture } = entry;
+    // A resize, rotation or other captured tool owns its input until release.
+    if (gesture.kind === "layers" || gesture.kind === "outline" || (gesture.kind === "float" && gesture.handle === "move")) {
+      const pointer = entry.pointerDelta ?? { ...ORIGIN, guideX: undefined, guideY: undefined };
+      const previous = entry.nudge ?? ORIGIN;
+      if (gesture.kind === "outline") {
+        // Step from the visible edge, even if the cursor has gone past the canvas.
+        const mask = moveOutline(gesture.previous, { x: pointer.x + previous.x, y: pointer.y + previous.y }, width, height);
+        const next = moveOutline(mask, { x, y }, width, height);
+        entry.nudge = { x: next.bounds.x - gesture.previous.bounds.x - pointer.x,
+          y: next.bounds.y - gesture.previous.bounds.y - pointer.y };
+      } else entry.nudge = { x: previous.x + x, y: previous.y + y };
+      previewMove(entry, pointer);
+    }
+    return true;
+  }
+
+  function previewMove(entry: ActiveGesture, pointerDelta: ReturnType<typeof moveDelta>) {
+    const current = entry.gesture;
+    // Snap and constrain the pointer first. Keyboard steps remain exact even on pointerup.
+    entry.pointerDelta = pointerDelta;
+    const offset = entry.nudge ?? ORIGIN;
+    const delta = { x: pointerDelta.x + offset.x, y: pointerDelta.y + offset.y,
+      guideX: offset.x ? undefined : pointerDelta.guideX, guideY: offset.y ? undefined : pointerDelta.guideY };
+    if (current.kind === "layers") {
+      if (delta.x === current.delta.x && delta.y === current.delta.y && delta.guideX === current.delta.guideX
+        && delta.guideY === current.delta.guideY) return;
+      current.delta = delta;
+      if (!current.tick) current.tick = requestAnimationFrame(() => {
+        current.tick = 0;
+        if (active.current !== entry) return;
+        setLayerDrag({ geometry: current.geometry, delta: current.delta });
+        try {
+          // Auto-pick can change the active layer after pointer-down. Bind on the first preview.
+          if (current.preview === undefined) {
+            const target = props.target;
+            const render = target?.layerId === current.ids[0] && props.variantId === null
+              ? createLayerMovePreview(doc, current.ids, current.geometry.bounds) : null;
+            current.preview = render && target ? { doc, target, render } : null;
+          }
+          if (current.preview) {
+            const { target, render } = current.preview;
+            if (doc === current.preview.doc && target === props.target && props.variantId === null) {
+              const patch = render(current.delta);
+              props.onDraft(patch.pixels === target.pixels ? null : { target, ...patch });
+              return;
+            }
+            current.preview = null;
+            props.onDraft(null);
+          }
+          // Preview just the displayed frame, even when moving the entire animation.
+          const frame = doc.frames[props.frame];
+          const base = { ...doc, activeFrame: 0, frames: [frame] };
+          const moved = tryMovePixels(base, current.ids, [frame.id], current.delta, doc);
+          if (!moved.ok) {
+            endGesture(true);
+            props.onMoveError(moved.error);
+            return;
+          }
+          const preview = moved.value;
+          if (preview === base) props.onDocumentDraft(null);
+          else {
+            const frames = doc.frames.slice();
+            frames[props.frame] = preview.frames[0];
+            props.onDocumentDraft({ ...preview, frames, activeFrame: props.frame });
+          }
+        } catch (error) {
+          endGesture(true);
+          props.onMoveError(error);
+        }
+      });
+      return;
+    }
+    if (current.kind !== "outline" && current.kind !== "float") return;
+    const b = current.kind === "outline" ? current.previous.bounds : current.start.image.bounds;
+    if (current.kind === "outline") {
+      const moved = moveOutline(current.previous, delta, width, height);
+      if (delta.x !== moved.bounds.x - b.x) delta.guideX = undefined;
+      if (delta.y !== moved.bounds.y - b.y) delta.guideY = undefined;
+      delta.x = moved.bounds.x - b.x;
+      delta.y = moved.bounds.y - b.y;
+      if (moved.bounds.x !== selection?.bounds.x || moved.bounds.y !== selection?.bounds.y) props.onSelect(moved);
+    } else if (floating?.image.bounds.x !== b.x + delta.x || floating?.image.bounds.y !== b.y + delta.y) {
+      props.onFloat({ ...current.start, image: translateFloating(current.start.image, delta.x, delta.y) });
+    }
+    setSelectionDrag((prev) => prev?.x === delta.x && prev.y === delta.y &&
+      prev.guideX === delta.guideX && prev.guideY === delta.guideY ? prev : delta);
+  }
+
+  function movePointer(event: PointerEvent<HTMLDivElement>) {
+    // With multiple mouse buttons, only the last release emits pointerup.
+    const entry = active.current;
+    if (entry?.pointerId === event.pointerId && entry.mouseButton !== undefined
+      && !(event.buttons & MOUSE_BUTTON_MASKS[entry.mouseButton])) {
+      finish(event, false);
+      return;
+    }
+    change(event);
+  }
+
+  function change(event: PointerEvent<HTMLDivElement>, releasing = false) {
     rememberPointer(event);
     const hit = pointer(event);
     const { at, source, sourceAt, point, projected } = hit;
+    if (!Number.isSafeInteger(point.x) || !Number.isSafeInteger(point.y)) {
+      if (active.current?.pointerId !== event.pointerId) return;
+      endGesture(true);
+      return props.onError(new AppError("INVALID_INPUT", label("指针坐标无效，请重试。", "Invalid pointer position. Try again.")));
+    }
     const activeKind = active.current?.gesture.kind;
     if (event.altKey !== altHeld) setAltHeld(event.altKey);
     const onHandle = Boolean((event.target as Element).closest("[data-canvas-handle]"));
@@ -1047,10 +1337,10 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     switch (current.kind) {
       case "region":
         current.tolerance = dragTolerance(current.initial, at.x - current.originX);
-        if (event.type !== "pointerup") scheduleRegion(current);
+        if (!releasing) scheduleRegion(current);
         break;
       case "sample":
-        if (event.type === "pointerup" && projected) current.confirmed = projected;
+        if (releasing && projected) current.confirmed = projected;
         break;
       case "size": {
         const delta = at.x - current.origin;
@@ -1067,45 +1357,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       case "layers": {
         const delta = moveDelta(current.geometry, { x: point.x - current.origin.x, y: point.y - current.origin.y },
           props.move.snap && !event.altKey ? Math.min(4, 5 / zoom) : 0, event.shiftKey);
-        if (delta.x === current.delta.x && delta.y === current.delta.y && delta.guideX === current.delta.guideX
-          && delta.guideY === current.delta.guideY) break;
-        current.delta = delta;
-        if (!current.tick) current.tick = requestAnimationFrame(() => {
-          current.tick = 0;
-          setLayerDrag({ geometry: current.geometry, delta: current.delta });
-          try {
-            // Auto-pick can change the active layer after pointer-down. Bind on the first preview.
-            if (current.preview === undefined) {
-              const target = props.target;
-              const render = target?.layerId === current.ids[0] && props.variantId === null
-                ? createLayerMovePreview(doc, current.ids, current.geometry.bounds) : null;
-              current.preview = render && target ? { doc, target, render } : null;
-            }
-            if (current.preview) {
-              const { target, render } = current.preview;
-              if (doc === current.preview.doc && target === props.target && props.variantId === null) {
-                const patch = render(current.delta);
-                props.onDraft(patch.pixels === target.pixels ? null : { target, ...patch });
-                return;
-              }
-              current.preview = null;
-              props.onDraft(null);
-            }
-            // Preview just the displayed frame, even when moving the entire animation.
-            const frame = doc.frames[props.frame];
-            const base = { ...doc, activeFrame: 0, frames: [frame] };
-            const preview = movePixels(base, current.ids, [frame.id], current.delta);
-            if (preview === base) props.onDocumentDraft(null);
-            else {
-              const frames = doc.frames.slice();
-              frames[props.frame] = preview.frames[0];
-              props.onDocumentDraft({ ...preview, frames, activeFrame: props.frame });
-            }
-          } catch (error) {
-            endGesture(true);
-            props.onMoveError(error);
-          }
-        });
+        previewMove(active.current, delta);
         break;
       }
       case "pan":
@@ -1133,56 +1385,49 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
           const b = current.kind === "outline" ? current.previous.bounds : current.start.image.bounds;
           const delta = selectionDelta(b, { x: dx, y: dy }, width, height, props.guides,
             props.selectionOptions.snap, zoom, event.shiftKey, event.altKey);
-          if (current.kind === "outline") {
-            const moved = moveOutline(current.previous, delta, width, height);
-            if (delta.x !== moved.bounds.x - b.x) delta.guideX = undefined;
-            if (delta.y !== moved.bounds.y - b.y) delta.guideY = undefined;
-            delta.x = moved.bounds.x - b.x;
-            delta.y = moved.bounds.y - b.y;
-            if (moved.bounds.x !== selection?.bounds.x || moved.bounds.y !== selection?.bounds.y) props.onSelect(moved);
-          } else if (floating?.image.bounds.x !== b.x + delta.x || floating?.image.bounds.y !== b.y + delta.y) {
-            props.onFloat({ ...current.start, image: translateFloating(current.start.image, delta.x, delta.y) });
-          }
-          setSelectionDrag((prev) => prev?.x === delta.x && prev.y === delta.y &&
-            prev.guideX === delta.guideX && prev.guideY === delta.guideY ? prev : delta);
+          previewMove(active.current, delta);
           break;
         }
         const { image, aspect } = current.start;
         const b = image.bounds;
-        let next: FloatingSelection;
-        try {
-          if (current.handle === "rotate") {
-            const angle = (p: Point) => Math.atan2(p.y - image.pivot.y, p.x - image.pivot.x) * 180 / Math.PI;
-            const step = event.shiftKey ? 15 : 1;
-            const degrees = Math.round((angle(source) - angle(current.origin)) / step) * step;
-            next = rotateFloating(image, degrees, brush.rotation);
-          } else if (current.handle.startsWith("shear-")) {
-            const horizontal = current.handle.endsWith("n") || current.handle.endsWith("s");
-            next = skewFloating(image,
-              horizontal ? clamp(dx / Math.max(1, b.h / 2), -4, 4) * (current.handle.endsWith("n") ? -1 : 1) : 0,
-              horizontal ? 0 : clamp(dy / Math.max(1, b.w / 2), -4, 4) * (current.handle.endsWith("w") ? -1 : 1), brush.rotation);
-          } else {
-            const bounds = resizeBounds(b, current.handle, { x: dx, y: dy }, aspect ?? (event.shiftKey ? b.w / b.h : undefined));
-            const last = floating?.image.bounds;
-            if (last && last.w === bounds.w && last.h === bounds.h && last.x === bounds.x && last.y === bounds.y) break;
-            props.onFloat({ ...current.start, image: scaleFloating(image, bounds) });
-            break;
-          }
-        } catch (error) {
-          endGesture(true);
-          props.onError(error);
-          break;
+        let result: Result<FloatingSelection>;
+        let resized = false;
+        if (current.handle === "rotate") {
+          const angle = (p: Point) => Math.atan2(p.y - image.pivot.y, p.x - image.pivot.x) * 180 / Math.PI;
+          const step = event.shiftKey ? 15 : 1;
+          const degrees = Math.round((angle(source) - angle(current.origin)) / step) * step;
+          result = tryRotateFloating(image, degrees, brush.rotation, targetNormalInvertY(doc, current.start.target));
+        } else if (current.handle.startsWith("shear-")) {
+          const horizontal = current.handle.endsWith("n") || current.handle.endsWith("s");
+          result = trySkewFloating(image,
+            horizontal ? clamp(dx / Math.max(1, b.h / 2), -4, 4) * (current.handle.endsWith("n") ? -1 : 1) : 0,
+            horizontal ? 0 : clamp(dy / Math.max(1, b.w / 2), -4, 4) * (current.handle.endsWith("w") ? -1 : 1), brush.rotation);
+        } else {
+          const bounds = resizeBounds(b, current.handle, { x: dx, y: dy }, aspect ?? (event.shiftKey ? b.w / b.h : undefined));
+          const last = floating?.image.bounds;
+          if (last && last.w === bounds.w && last.h === bounds.h && last.x === bounds.x && last.y === bounds.y) break;
+          result = tryScaleFloating(image, bounds);
+          resized = true;
         }
-        props.onFloat({ ...current.start, image: next, aspect: aspect && next.bounds.w / next.bounds.h });
+        if (!result.ok) {
+          endGesture(true);
+          return props.onError(result.error);
+        }
+        const next = result.value;
+        props.onFloat({ ...current.start, image: next, aspect: resized ? aspect : aspect && next.bounds.w / next.bounds.h });
         break;
       }
       case "guide": {
         if (!props.guides || !props.onGuides) break;
         // At high zoom the artwork can extend behind the ruler itself.
         const vertical = current.guide.axis === "x";
-        const raw = Math.round(vertical ? source.x : source.y);
-        const insideRange = (vertical ? at.x >= LEFT : at.y >= TOP) && raw >= 0 && raw <= (vertical ? width : height);
-        if (!insideRange && current.isNew && event.type === "pointerup") {
+        // Preserve the grab offset within a guide's 9px hit area, including
+        // clicks just outside the first or last column at low zoom.
+        const position = vertical ? source.x : source.y;
+        const coordinate = current.grab === undefined ? position : current.guide.pos + (position - current.grab);
+        const raw = Math.round(coordinate);
+        const insideRange = (vertical ? at.x >= LEFT : at.y >= TOP) && coordinate >= 0 && raw <= (vertical ? width : height);
+        if (!insideRange && current.grab === undefined && releasing) {
           props.onGuides(current.start);
           break;
         }
@@ -1195,30 +1440,47 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         break;
       }
       case "axis": {
-        if (current.axis === "center") props.onSymmetry({ ...symmetry, center: {
-          x: Math.round(clamp(source.x - 0.5, 0, width - 1) * 2) / 2, y: Math.round(clamp(source.y - 0.5, 0, height - 1) * 2) / 2,
-        } });
-        else {
-          const x = current.axis === "axisX";
-          props.onSymmetry({ ...symmetry, [current.axis]: Math.round(clamp(x ? source.x : source.y, 0, x ? width : height) * 2) / 2 });
+        const { start, origin, axis } = current;
+        const dx = axis === "axisY" ? 0 : Math.round((source.x - origin.x) * 2) / 2;
+        const dy = axis === "axisX" ? 0 : Math.round((source.y - origin.y) * 2) / 2;
+        if (!dx && !dy) {
+          if (symmetry !== start) props.onSymmetry(start);
+        } else if (axis === "center") {
+          props.onSymmetry({ ...start, center: {
+            x: clamp((start.center?.x ?? (width - 1) / 2) + dx, 0, width - 1),
+            y: clamp((start.center?.y ?? (height - 1) / 2) + dy, 0, height - 1),
+          } });
+        } else {
+          const extent = axis === "axisX" ? width : height;
+          props.onSymmetry({ ...start, [axis]: clamp((start[axis] ?? extent / 2) + (axis === "axisX" ? dx : dy), 0, extent) });
         }
         break;
       }
       case "light": {
         const { scene } = current.start;
+        const dx = source.x - current.origin.x, dy = source.y - current.origin.y;
+        if (!dx && !dy) {
+          if (props.pbr !== current.start) props.onPbr(current.start);
+          break;
+        }
         if (current.index < 0 && scene.directional) {
-          const dx = (source.x - width / 2) / Math.max(1, width / 2), dy = (source.y - height / 2) / Math.max(1, height / 2);
-          const azimuth = (Math.atan2(dy, dx) * 180 / Math.PI + 360) % 360;
-          const elevation = 90 - Math.min(1, Math.hypot(dx, dy)) * 85;
+          const { lx, ly } = directionalHandle(scene.directional, width, height);
+          const { azimuth, elevation } = directionFromHandle({ x: lx + dx, y: ly + dy }, width, height);
           props.onPbr({ ...current.start, preset: "", scene: { ...scene, directional: { ...scene.directional, azimuth, elevation } } });
         } else props.onPbr({ ...current.start, preset: "", scene: { ...scene, points: scene.points?.map((point, i) =>
-          current.index === i ? { ...point, lx: clamp(source.x, 0, width), ly: clamp(source.y, 0, height) } : point) } });
+          current.index === i ? { ...point, lx: clamp(point.lx + dx, 0, width), ly: clamp(point.ly + dy, 0, height) } : point) } });
         break;
       }
-      case "curve":
-        if (curve.current) updateCurve(curve.current, curve.current.points.map((old, i) => current.index === i
-          ? { x: clamp(point.x, 0, width - 1), y: clamp(point.y, 0, height - 1) } : old));
+      case "curve": {
+        if (!curve.current) break;
+        const { start, origin, index } = current;
+        const dx = Math.round(source.x - origin.x), dy = Math.round(source.y - origin.y);
+        const x = dx ? clamp(start.x + dx, 0, width - 1) : start.x;
+        const y = dy ? clamp(start.y + dy, 0, height - 1) : start.y;
+        const last = curve.current.points[index];
+        if (x !== last.x || y !== last.y) updateCurve(curve.current, curve.current.points.map((old, i) => index === i ? { x, y } : old));
         break;
+      }
       case "tile":
         if (projected && (current.last.x !== point.x || current.last.y !== point.y)) paintTiles(current, point);
         break;
@@ -1234,16 +1496,20 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         if (current.input) {
           const samples: StrokeSample[] = [];
           const pen = event.pointerType === "pen" && current.brush.pressure !== "off";
-          const coalesced = event.type === "pointermove" ? event.nativeEvent.getCoalescedEvents?.() : undefined;
+          const coalesced = !releasing && event.type === "pointermove" ? event.nativeEvent.getCoalescedEvents?.() : undefined;
           if (coalesced?.length) {
             for (const e of coalesced) {
               const sample = sourceAt(e);
+              if (!Number.isFinite(sample.x) || !Number.isFinite(sample.y)) {
+                endGesture(true);
+                return props.onError(new AppError("INVALID_INPUT", label("指针坐标无效，请重试。", "Invalid pointer position. Try again.")));
+              }
               const p = bounded(Math.floor(sample.x), Math.floor(sample.y));
               current.input.append(samples, p, pen ? e.pressure : undefined);
             }
           }
           if (!coalesced?.length || current.input.raw.x !== end.x || current.input.raw.y !== end.y) {
-            current.input.append(samples, end, pen ? event.pressure : undefined, event.type === "pointerup");
+            current.input.append(samples, end, pen ? event.pressure : undefined, releasing);
           }
           if (samples.length) paint(current, samples[samples.length - 1].point, false, samples);
         } else if (current.last.x !== end.x || current.last.y !== end.y || isShape(current.tool)) {
@@ -1278,7 +1544,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         lastStrokeEnd.current = gesture.last;
       }
       if (gesture.tool === "bezier" && !cancel) {
-        const points = curveControls(gesture.origin, gesture.last);
+        const points = curveControls(gesture.origin, gesture.last, gesture.brush.curveDegree);
         curve.current = { stroke: gesture, points };
         setCurvePoints(points);
       } else {
@@ -1286,6 +1552,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         clearDraft();
         if (!cancel && gesture.dirty) props.onPaint(gesture.target, gesture.output, gesture.dirty,
           gesture.color[3] && gesture.tool !== "jumble" && gesture.tool !== "shade" ? formatColor(packRgba(...gesture.color)) : undefined);
+        else if (!cancel && gesture.options.selectionContact?.hit === false) reportSelectionMiss();
       }
     } else if (gesture.kind === "sample") {
       if (!cancel && gesture.confirmed) props.onColor(sampledColor(gesture.confirmed, gesture.secondary), gesture.secondary);
@@ -1302,6 +1569,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     } else if (gesture.kind === "tile") {
       props.onDocumentDraft(null);
       if (!cancel && gesture.doc !== gesture.base) props.onTilePaint(gesture.base, gesture.doc);
+      else if (!cancel && gesture.tiles.mode === "pixel" && !gesture.hitSelection) reportSelectionMiss();
     } else if (gesture.kind === "selection" || gesture.kind === "outline") {
       setPolyline([]);
       if (cancel) props.onSelect(gesture.previous);
@@ -1323,8 +1591,10 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   }
 
   function finish(event: PointerEvent<HTMLDivElement>, cancel: boolean) {
-    if (event.pointerId !== active.current?.pointerId) return;
-    if (!cancel) change(event);
+    const entry = active.current;
+    if (event.pointerId !== entry?.pointerId) return;
+    // If the release itself was missed, keep the last known point of the stroke.
+    if (!cancel && (entry.mouseButton === undefined || event.button === entry.mouseButton)) change(event, true);
     endGesture(cancel);
   }
 
@@ -1339,8 +1609,8 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   const tipTool = drawing?.kind === "size" ? drawing.tool : tip?.tool ?? tool, tipBrush = tip?.brush ?? brush;
   const scatter = tipTool === "spray" || tipTool === "jumble";
   const tipExtent = isSolidShape(tipTool, tipBrush) ? 1 : tipSize ?? effectiveSize(tipBrush, scatter);
-  const tipMask = useMemo(() => scatter ? sprayMask(tipExtent)
-    : createBrushMask(tipExtent, tipBrush.shape), [scatter, tipExtent, tipBrush.shape]);
+  const tipMask = useMemo(() => !brushCheck.ok && !tip ? undefined : scatter ? sprayMask(tipExtent)
+    : createBrushMask(tipExtent, tipBrush.shape), [brushCheck.ok, tip, scatter, tipExtent, tipBrush.shape]);
   const tilePick = props.context.tiles && props.context.tiles.mode !== "pixel";
   const picking = drawing?.kind === "sample" || (!materialBlocked && !drawing && !space && !floating && !tilePick && !curve.current
     && (tool === "picker" || (altHeld && !isSelectionTool(tool) && tool !== "move" && tool !== "hand" && tool !== "metadata")));
@@ -1364,10 +1634,11 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   const showTip = !job && !picking && props.target && hasBrush(tipTool) && !floating && !space && !playing && !dragging && !handleDrag;
   const lastDab = tip?.lastDab, strokeOptions = tip?.options, tipTarget = tip?.target ?? props.target;
   const stampPreview = useMemo(() => {
-    if (!showTip || !hover || tipTool !== "stamp" || !props.stamp) return null;
-    const point = hover.raw ?? hover;
+    if (!showTip || !hover || tipTool !== "stamp" || !props.stamp
+      || !validateStamp(props.stamp, tipBrush.stampSpacing, tipBrush.stampTint).ok) return null;
+    const point = symmetry.mode === "radial" ? hover : hover.raw ?? hover;
     const dab = lastDab ?? placeStampDab(props.stamp, point, {
-      ...stampRandomness(tipBrush.stampRandom), seed: strokeSeed(point, props.frame),
+      ...stampRandomness(tipBrush.stampRandom), seed: strokeSeed(point, props.frame), normalInvertY, tintMode: tipBrush.stampTint,
     });
     const footprint = stampFootprint(width, height, dab, strokeOptions ?? {
       selection, symmetry, wrapX: tileConfig.wrapX, wrapY: tileConfig.wrapY,
@@ -1375,9 +1646,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     if (!footprint.mask.length) return null;
     const path = createOutlinePath(footprint)(zoom);
     return { bounds: footprint.bounds, path, tint: path ? null : selectionTint(footprint).pixels };
-  }, [showTip, hover, tipTool, tipBrush.stampRandom, lastDab, props.stamp, props.frame, tipTarget, strokeOptions, width, height,
+  }, [showTip, hover, tipTool, tipBrush.stampRandom, tipBrush.stampSpacing, tipBrush.stampTint, normalInvertY, lastDab, props.stamp, props.frame, tipTarget, strokeOptions, width, height,
     selection, symmetry, tileConfig.wrapX, tileConfig.wrapY, zoom]);
-  const paintOutline = useMemo(() => tipTool === "stamp" ? stampPreview?.path : showTip && hover
+  const paintOutline = useMemo(() => tipTool === "stamp" ? stampPreview?.path : showTip && hover && tipMask
     ? brushPath(width, height, hover, { brush: tipMask, selection, symmetry, wrapX: tileConfig.wrapX, wrapY: tileConfig.wrapY }, zoom)
     : "", [tipTool, stampPreview, showTip, hover, width, height, tipMask, selection, symmetry, tileConfig.wrapX, tileConfig.wrapY, zoom]);
   const overSelection = isSelectionTool(tool) && !space && hover && selection && props.selectionOptions.mode === "replace"
@@ -1416,14 +1687,10 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   }).join("") : "";
   const scene = props.pbr?.scene;
   const directional = scene?.directional;
-  const directionAngle = (directional?.azimuth ?? 0) * Math.PI / 180;
-  const directionDist = (90 - (directional?.elevation ?? 45)) / 85;
   const lightMarkers = scene?.points?.map((point, i) => ({ ...point, i })) ?? [];
-  const markers = directional ? [{ i: -1, color: directional.color, lx: width * (1 + Math.cos(directionAngle) * directionDist) / 2,
-    ly: height * (1 + Math.sin(directionAngle) * directionDist) / 2 }, ...lightMarkers] : lightMarkers;
+  const markers = directional ? [{ i: -1, color: directional.color, ...directionalHandle(directional, width, height) },
+    ...lightMarkers] : lightMarkers;
   const artClass = props.valueCheck ? "value-check-art" : undefined;
-  const sx = hover && Math.round(boardX + (hover.x + 0.5) * zoom);
-  const sy = hover && Math.round(boardY + (hover.y + 0.5) * zoom);
   const delta = selectionDrag ?? layerDrag?.delta;
   const cropping = !!(clippedFloat || clippingMove);
   const moveClass = selectionDrag || clippedFloat ? "layer-move-delta selection-delta" : "layer-move-delta";
@@ -1438,7 +1705,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   </output> : null;
   return <div ref={pane} className={"canvas-viewport" + (props.valueCheck ? " value-check" : "")}
     tabIndex={0} aria-label={label("精灵画布", "Sprite canvas")} style={{ cursor }}
-    onContextMenu={(event) => event.preventDefault()} onPointerDown={begin} onPointerMove={change}
+    data-keyboard-focus={keyboardFocus && !space && !dragging || undefined}
+    onPointerDown={event => { begin(event); setKeyboardFocus(false); }}
+    onContextMenu={(event) => event.preventDefault()} onPointerMove={movePointer}
     onPointerUp={(event) => finish(event, false)} onPointerCancel={(event) => finish(event, true)}
     onLostPointerCapture={(event) => finish(event, true)}
     onDoubleClick={() => closePolygon()} onPointerEnter={event => { if (!active.current) change(event); }}
@@ -1447,6 +1716,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       source={sourceForPicker} anchor={{ x: pointerAt.current.x + shiftX, y: pointerAt.current.y + shiftY }} color={samplePreview}
       secondary={pointerAction === "bg"} area={area} art={{ x: boardX, y: boardY, w: boardW, h: boardH }} />}
     {feedback && readout && createPortal(feedback, readout)}
+    {selectionMiss && selection && !cropping && !picking && !feedback && !floating && !job && <output className="selection-miss" aria-live="polite">
+      {label("选区外", "Outside selection")} · {[props.deselectShortcut, label("取消选区", "Deselect")].filter(Boolean).join(" ")}
+    </output>}
     {cropping && <output className={"canvas-crop " + moveClass} aria-label={cropLabel}>
       <strong>{size.w < 100 ? label("将裁切", "Will crop")
         : size.w < 220 ? label("超出画布将裁切", "Will crop") : cropLabel}</strong>
@@ -1469,10 +1741,10 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
           {props.frameDiff && !playing && !materialEditing && !lighting && (
             <Artwork pixels={props.frameDiff} width={width} height={height} />
           )}
-          {guide && <svg className="auto-tile-guide" aria-hidden viewBox={`0 0 ${width} ${height}`}
+          {guide?.ok && <svg className="auto-tile-guide" aria-hidden viewBox={`0 0 ${width} ${height}`}
             width="100%" height="100%" preserveAspectRatio="none" shapeRendering="crispEdges"
             style={{ position: "absolute", inset: 0, pointerEvents: "none", opacity: 0.66 }}>
-            {guide.map(({ d, fill }) => <path key={fill} d={d} fill={fill} />)}
+            {guide.value.map(({ d, fill }) => <path key={fill} d={d} fill={fill} />)}
           </svg>}
           {tint && tinted && <Artwork className="region-tint" pixels={tint} width={tinted.bounds.w} height={tinted.bounds.h}
             style={{ left: tinted.bounds.x * zoom, top: tinted.bounds.y * zoom,
@@ -1485,6 +1757,8 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
           {doc.layers[props.layer]?.kind === "raster" && <div aria-hidden className="tile-cut-preview"
             style={{ backgroundSize: `${tileConfig.gridW * zoom}px ${tileConfig.gridH * zoom}px` }} />}
           <svg className="board-vectors" width={boardW} height={boardH} aria-hidden>
+            {props.materialCursor && !hover && <rect className="mat3d-marker" x={props.materialCursor.x * zoom}
+              y={props.materialCursor.y * zoom} width={zoom} height={zoom} />}
             {selectionDrag && <g className="layer-move-outline selection-snap">
               {selectionDrag.guideX != null && <line x1={selectionDrag.guideX * zoom} x2={selectionDrag.guideX * zoom} y1="0" y2={boardH} />}
               {selectionDrag.guideY != null && <line x1="0" x2={boardW} y1={selectionDrag.guideY * zoom} y2={selectionDrag.guideY * zoom} />}
@@ -1544,7 +1818,10 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         {lighting && markers.map(({ i, lx, ly, color }) => <button key={i} type="button" className="light-marker"
           data-canvas-handle={"light:" + i} aria-label={i < 0 ? label("移动方向光", "Move directional light") : label("移动点光源 ", "Move point light ") + (i + 1)}
           tabIndex={-1} style={{ left: lx * zoom, top: ly * zoom, color: "rgb(" + color.join(",") + ")" }}><Sun size={17} /></button>)}
-        {agentTip && <span className="agent-tip" aria-hidden="true"
+        {ink?.brushes ? <AgentBrushTips brushes={ink.brushes} selected={props.markedBrush}
+          roster={job?.kind === "stream" ? job.info.brushes : undefined}
+          layers={ink.doc.layers} zoom={zoom} width={boardW} height={boardH} />
+          : agentTip && <span className="agent-tip" aria-hidden="true"
           style={{ left: (agentTip.x + 0.5) * zoom, top: (agentTip.y + 0.5) * zoom }}>
           <Pencil size={19} strokeWidth={2.2} />
         </span>}
@@ -1570,17 +1847,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       {availW >= 172 && label("回到画布", "Return to canvas")}
       {props.fitShortcut && availW >= 70 && <kbd>{props.fitShortcut}</kbd>}
     </button>}
-    <svg className="rulers" width={size.w} height={size.h} aria-hidden>
-      <path className="ruler-background" d={"M0 0H" + size.w + "V" + TOP + "H" + LEFT + "V" + size.h + "H0Z"} />
-      <path className="ruler-border" d={"M" + size.w + " " + (TOP - 0.5) + "H" + (LEFT - 0.5) + "V" + size.h} />
-      {rulerTicks.map(({ value, major, at, vertical }) => <g key={(vertical ? "y" : "x") + value} className={major ? "ruler-major" : "ruler-minor"}>
-        <path d={vertical ? "M" + (LEFT - (major ? 6 : 4)) + " " + at + "H" + (LEFT - 1)
-          : "M" + at + " " + (TOP - (major ? 6 : 4)) + "V" + (TOP - 1)} />
-        {major && <text x={vertical ? LEFT - 8 : at + 3} y={vertical ? at : 10} textAnchor={vertical ? "end" : "start"}
-          dominantBaseline="central">{value}</text>}
-      </g>)}
-      {sx !== null && sx >= LEFT && <path className="ruler-pointer" d={"M" + sx + " " + (TOP - 5) + "v4"} />}
-      {sy !== null && sy >= TOP && <path className="ruler-pointer" d={"M" + (LEFT - 5) + " " + sy + "h4"} />}
-    </svg>
+    <CanvasRulers width={width} height={height} zoom={zoom} boardX={boardX} boardY={boardY}
+      pane={size} area={area} hover={hover}
+      pinLeft={tileConfig.wrapX || !!floating} pinTop={tileConfig.wrapY || !!floating}
+      canDrag={!!props.guides && !!props.onGuides && !props.guides.locked && !space && tool !== "hand"} />
   </div>;
 });

@@ -1,9 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { agentDisplay, canSaveAgentProject, decodeStrokes, drawingDuration, resolveAgentTarget, startDrawing, streamDrawing, validateStream } from "./agentDrawing.ts";
+import {
+  AGENT_READONLY_ERROR, AGENT_TAB_LOCKED_ERROR, agentDisplay, agentStreamUsesBaseRequest, agentWriteRejection,
+  canReuseStagedAgentDraft, canSaveAgentProject, decodeStrokes, drawingDuration, needsAgentWriteConfirmation,
+  resolveAgentTarget, startDrawing, streamDrawing, validateStream,
+} from "./agentDrawing.ts";
+import { encodeAgentStreamBaseRequest } from "./bridge.ts";
 import { gunzipSync } from "node:zlib";
 import { packAgentSnapshot, readAgentDelta } from "./agentDelta.ts";
 import { pathKey } from "./projectAssets.ts";
+import { decodeProjectPacket, encodeProjectPacket } from "./bridge.ts";
 
 test("an explicit agent target beats a pinned tab, which beats focus, never fall back after a mismatch", () => {
   const a = { id: "id-a", path: "E:/a.pxp" };
@@ -157,6 +163,11 @@ test("stream steps expose the new frame immediately and retain no simulated prog
   const skipped = streamDrawing(target, "Demo", step, draft, 1, null, () => {});
   assert.equal(skipped.info.opCount, 4);
   assert.deepEqual(skipped.strokes.tip(0), tip);
+  const beat = streamDrawing(target, "Demo", step, draft, 0, null, () => {});
+  assert.equal(beat.nextSeq, step.nextSeq);
+  assert.equal(beat.info.opCount, 3);
+  assert.equal(beat.streamId, step.streamId);
+  assert.equal(validateStream(beat, beat.streamId, target, step.nextSeq).value, beat);
 });
 
 test("navigation keeps the stream target while identity, revision and sequence are enforced", () => {
@@ -165,17 +176,23 @@ test("navigation keeps the stream target while identity, revision and sequence a
   const draft = { frames: [] };
   const stream = streamDrawing(target, "Demo", undefined, draft, 1, null, reason => closed.push(reason));
   const id = stream.streamId;
-  assert.equal(validateStream(stream, id, target, 1), stream);
-  assert.throws(() => validateStream(stream, "wrong", target), /CANCELLED/);
-  assert.throws(() => validateStream(stream, id, { ...target, id: "other" }), /CANCELLED/);
-  assert.throws(() => validateStream(stream, id, target, 2), /OUT_OF_ORDER/);
+  assert.equal(validateStream(stream, id, target, 1).value, stream);
+  assert.equal(validateStream(stream, "wrong", target).error.code, "CANCELLED");
+  assert.equal(validateStream(stream, id, { ...target, id: "other" }).error.code, "CANCELLED");
+  const outOfOrder = validateStream(stream, id, target, 2);
+  assert.equal(outOfOrder.ok, false);
+  assert.equal(outOfOrder.error.code, "OUT_OF_ORDER");
+  assert.deepEqual(outOfOrder.error.details, { expected: 1, actual: 2 });
   assert.deepEqual(closed, []);
   for (const field of ["activeLayer", "activeFrame"]) {
-    assert.equal(validateStream(stream, id, { ...target, [field]: 3 }, 1), stream);
+    assert.equal(validateStream(stream, id, { ...target, [field]: 3 }, 1).value, stream);
   }
   assert.deepEqual(stream.target, { id: "tab", activeFrame: 0, activeLayer: 1, revision: 2 });
   assert.deepEqual(closed, []);
-  assert.throws(() => validateStream(stream, id, { ...target, revision: 3 }), /REVISION_CONFLICT/);
+  const conflict = validateStream(stream, id, { ...target, revision: 3 });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.error.code, "REVISION_CONFLICT");
+  assert.deepEqual(conflict.error.details, { expected: 2, actual: 3 });
   assert.deepEqual(closed, ["interrupt"]);
 });
 
@@ -187,4 +204,115 @@ test("only an explicitly finished stream on a clean versioned project may write 
   for (const change of [{ path: null }, { diskVersion: undefined }, { diskConflict: true }, { revision: 5, savedPoint: null }]) {
     assert.equal(canSaveAgentProject({ ...tab, ...change }, false), false);
   }
+});
+
+test("write confirmation covers every non-read-only request except stream heartbeats", () => {
+  const step = (action) => ({ action, count: 1 });
+  for (const action of ["begin", "append", "finish", "cancel", "interrupt"]) {
+    assert.equal(needsAgentWriteConfirmation({ readOnly: false, step: step(action) }), true, action);
+    assert.equal(needsAgentWriteConfirmation({ readOnly: true, step: step(action) }), false, action);
+  }
+  assert.equal(needsAgentWriteConfirmation({ readOnly: false }), true);
+  assert.equal(needsAgentWriteConfirmation({ readOnly: false, step: null }), true);
+  assert.equal(needsAgentWriteConfirmation({ readOnly: true }), false);
+  assert.equal(needsAgentWriteConfirmation({ readOnly: false, step: step("heartbeat") }), false);
+  assert.equal(needsAgentWriteConfirmation({ readOnly: true, step: step("heartbeat") }), false);
+  assert.equal(needsAgentWriteConfirmation({ readOnly: true, compare: true }), false);
+  assert.equal(needsAgentWriteConfirmation({ readOnly: true, open: true }), false);
+});
+
+test("a per-tab lock rejects writes with READ_ONLY while the session-wide rule wins first", () => {
+  const locked = new Set(["tab-b"]);
+  assert.equal(agentWriteRejection("tab-a", false, locked), null);
+  assert.equal(agentWriteRejection("tab-b", false, new Set()), null);
+  assert.equal(agentWriteRejection("tab-b", false, locked), AGENT_TAB_LOCKED_ERROR);
+  assert.equal(AGENT_TAB_LOCKED_ERROR, "READ_ONLY: This tab is locked for Agent edits.");
+  assert.equal(AGENT_READONLY_ERROR, "READ_ONLY: Live editing is disabled in the Agent hub.");
+  assert.equal(agentWriteRejection("tab-a", true, locked), AGENT_READONLY_ERROR);
+  assert.equal(agentWriteRejection("tab-b", true, new Set()), AGENT_READONLY_ERROR);
+  assert.equal(agentWriteRejection("tab-a", true, new Set()), AGENT_READONLY_ERROR);
+});
+
+test("only stream appends use the compact request with a cached confirmed base", () => {
+  const streamId = "stream-1";
+  assert.equal(agentStreamUsesBaseRequest({ streamId, step: { action: "append", count: 2 } }), true);
+  assert.equal(agentStreamUsesBaseRequest({ streamId, step: { action: "append", count: 0 } }), true);
+  for (const action of ["begin", "finish", "cancel", "interrupt", "heartbeat"]) {
+    assert.equal(agentStreamUsesBaseRequest({ streamId, step: { action, count: 0 } }), false, action);
+  }
+  assert.equal(agentStreamUsesBaseRequest({ step: { action: "append", count: 1 } }), false);
+  assert.equal(agentStreamUsesBaseRequest({ streamId: null, step: { action: "append", count: 1 } }), false);
+  assert.equal(agentStreamUsesBaseRequest({ streamId, step: null }), false);
+  assert.equal(agentStreamUsesBaseRequest({ streamId }), false);
+  assert.equal(agentStreamUsesBaseRequest({}), false);
+});
+
+test("compact stream base requests carry only the confirmed coordinates as UTF-8 JSON", () => {
+  const header = { requestId: "req-1", tabId: "tab-1", path: "E:/art/hero.pxp", revision: 7, animate: true, streamDelta: true };
+  const buffer = encodeAgentStreamBaseRequest(header, "stream-9");
+  assert.ok(buffer instanceof ArrayBuffer);
+  const text = new TextDecoder().decode(new Uint8Array(buffer));
+  assert.equal(text, '{"format":"pixelpen-stream-base-v1","requestId":"req-1","tabId":"tab-1","path":"E:/art/hero.pxp","revision":7,"animate":true,"streamDelta":true,"streamId":"stream-9"}');
+  assert.deepEqual(JSON.parse(text), {
+    format: "pixelpen-stream-base-v1", requestId: "req-1", tabId: "tab-1", path: "E:/art/hero.pxp",
+    revision: 7, animate: true, streamDelta: true, streamId: "stream-9",
+  });
+  assert.equal(buffer.byteLength, new TextEncoder().encode(text).byteLength);
+  const unsaved = JSON.parse(new TextDecoder().decode(new Uint8Array(encodeAgentStreamBaseRequest(
+    { ...header, path: null, animate: false, streamDelta: false, requestId: "请求-2", tabId: "标签-2" }, "stream-10",
+  ))));
+  assert.equal(unsaved.requestId, "请求-2");
+  assert.equal(unsaved.tabId, "标签-2");
+  assert.equal(unsaved.path, null);
+  assert.equal(unsaved.animate, false);
+  assert.equal(unsaved.streamDelta, true);
+  assert.equal(unsaved.streamId, "stream-10");
+  assert.notEqual(encodeAgentStreamBaseRequest(header, "stream-9"), encodeAgentStreamBaseRequest(header, "stream-9"));
+});
+
+test("a Rust-staged draft candidate is reused only when attachment rebasing kept the same document", () => {
+  const candidate = { name: "hero", width: 32 };
+  assert.equal(canReuseStagedAgentDraft("req-1", candidate, candidate), true);
+  assert.equal(canReuseStagedAgentDraft("req-1", candidate, { ...candidate }), false);
+  assert.equal(canReuseStagedAgentDraft(undefined, candidate, candidate), false);
+  assert.equal(canReuseStagedAgentDraft("", candidate, candidate), false);
+  assert.equal(canReuseStagedAgentDraft(null, candidate, candidate), false);
+});
+
+test("large canvas stream encode, decode and delta application stay bounded", () => {
+  const width = 256, height = 256, area = width * height * 4;
+  const ids = ["a", "b", "c", "d"];
+  const celStore = new Map(ids.map((id, index) => {
+    const pixels = new Uint8ClampedArray(area);
+    for (let offset = 0; offset < area; offset += 4) {
+      const pixel = offset / 4;
+      pixels[offset] = (pixel + index * 13) & 255;
+      pixels[offset + 1] = (pixel * 3) & 255;
+      pixels[offset + 2] = index * 60;
+      pixels[offset + 3] = 255;
+    }
+    return [id, pixels];
+  }));
+  const doc = {
+    format: "pixel-pen", version: 1, width, height, name: "Perf", activeFrame: 0, activeLayer: 0,
+    layers: [{ id: "ink", kind: "raster", liveFx: [] }],
+    frames: ids.map((id, index) => ({ id: "f" + index, durationMs: 100, events: [], cels: { ink: id } })),
+    tilesets: [], normalMap: { enabled: false, cels: {} }, metadata: { framePivots: {}, boxes: [] },
+    palette: [], paletteVariants: [], tags: [], exportProfiles: [], celStore,
+  };
+  const encodeStart = performance.now();
+  const full = encodeProjectPacket(doc);
+  const encodeMs = performance.now() - encodeStart;
+  const decodeStart = performance.now();
+  const decoded = decodeProjectPacket(full).doc;
+  const decodeMs = performance.now() - decodeStart;
+  const delta = packet([["a", 1, 1]],[], [7, 8, 9, 255]);
+  const applyStart = performance.now();
+  const stepped = readAgentDelta(decoded, delta).candidate;
+  const applyMs = performance.now() - applyStart;
+  assert.ok(full.byteLength > 1024 * 1024);
+  assert.equal(delta.byteLength < 1024, true);
+  assert.deepEqual([...stepped.celStore.get("a").subarray(4, 8)], [7, 8, 9, 255]);
+  assert.deepEqual([...decoded.celStore.get("a").subarray(4, 8)], [...celStore.get("a").subarray(4, 8)]);
+  console.log(`[agent-perf] 256x256 x 4 cels: JS PXP1 encode ${encodeMs.toFixed(2)}ms (${full.byteLength} bytes), decode ${decodeMs.toFixed(2)}ms, PXD1 apply ${applyMs.toFixed(2)}ms (${delta.byteLength} bytes)`);
 });

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -100,11 +101,16 @@ impl Atlas {
 }
 
 pub fn trim_rect(image: &RgbaImage) -> Option<Rect> {
-    let (mut left, mut top) = image.dimensions();
+    frame_bounds(image, None)
+}
+
+// Only the diffuse and emission channels can contribute visible pixels on their own.
+fn frame_bounds(diffuse: &RgbaImage, emission: Option<&RgbaImage>) -> Option<Rect> {
+    let (mut left, mut top) = diffuse.dimensions();
     let mut right = 0;
     let mut bottom = 0;
-    for (x, y, pixel) in image.enumerate_pixels() {
-        if pixel.0[3] != 0 {
+    for (x, y, pixel) in diffuse.enumerate_pixels() {
+        if pixel[3] != 0 || emission.is_some_and(|map| map.get_pixel(x, y)[3] != 0) {
             left = left.min(x);
             top = top.min(y);
             right = right.max(x + 1);
@@ -125,7 +131,7 @@ struct SpritePixels {
     materials: MaterialImages,
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct MaterialImages {
     pub normal: Option<RgbaImage>,
     pub emission: Option<RgbaImage>,
@@ -215,7 +221,7 @@ impl<'a> AtlasBuilder<'a> {
             return Err("A frame and its material maps must have the same dimensions.".into());
         }
 
-        let visible = trim_rect(&diffuse);
+        let visible = frame_bounds(&diffuse, materials.emission.as_ref());
         let empty = visible.is_none();
         let (sprite, trim_rect) = if self.options.trim {
             if let Some(bounds) = visible {
@@ -340,6 +346,7 @@ impl<'a> AtlasBuilder<'a> {
             .map(|enabled| enabled.then(|| RgbaImage::new(size.w, size.h)));
 
         for (sprite, &region) in self.sprites.iter().zip(&regions) {
+            crate::project_io::operation::checkpoint()?;
             let diffuse_rect = Rect::from_size(Size {
                 w: sprite.diffuse.width(),
                 h: sprite.diffuse.height(),
@@ -785,18 +792,20 @@ pub fn pack_tile_materials(
 pub fn pack_indexed_tiles(
     input_cell: Size,
     count: u32,
-    tiles: impl IntoIterator<Item = Result<RgbaImage, String>>,
+    tiles: impl IntoIterator<Item = crate::project_io::FileResult<RgbaImage>>,
     options: &PackingOptions,
-) -> Result<TileSheet, String> {
-    let (cell, grid) = indexed_geometry(input_cell, count, options)?;
+) -> crate::project_io::FileResult<TileSheet> {
+    use crate::project_io::Kind;
+    let (cell, grid) = indexed_geometry(input_cell, count, options)
+        .map_err(|msg| Kind::Limit.error(msg))?;
     let columns = grid.columns;
     let count_with_empty = count.max(1);
     let mut sheet = RgbaImage::new(grid.sheet_size.w, grid.sheet_size.h);
     let mut tiles = tiles.into_iter();
     for slot in 0..count {
-        let image = tiles.next().ok_or("缺少瓦片像素。")??;
+        let image = tiles.next().ok_or_else(|| Kind::CorruptProject.error("缺少瓦片像素。"))??;
         if image.dimensions() != (input_cell.w, input_cell.h) {
-            return Err("瓦片像素尺寸与瓦片集不一致。".into());
+            return Err(Kind::CorruptProject.error("瓦片像素尺寸与瓦片集不一致。"));
         }
         let region = grid.region(slot, cell, options.extrude);
         paint(
@@ -808,7 +817,7 @@ pub fn pack_indexed_tiles(
         );
     }
     if tiles.next().is_some() {
-        return Err("瓦片数量与图集声明不一致。".into());
+        return Err(Kind::CorruptProject.error("瓦片数量与图集声明不一致。"));
     }
     Ok(TileSheet {
         sheet,
@@ -865,6 +874,16 @@ fn indexed_geometry(
     Ok((cell, grid))
 }
 
+/// Invert tangent Y on a private output plane. Keep the editor's exact flat
+/// component and completely transparent texels (including atlas gaps) unchanged.
+pub(crate) fn flip_normal_y(pixels: &mut [u8]) {
+    for rgba in pixels.chunks_exact_mut(4) {
+        if rgba[3] != 0 && rgba[1] != 128 {
+            rgba[1] = 255 - rgba[1];
+        }
+    }
+}
+
 /// The authoring normal is composited on a neutral tangent-space normal, masked
 /// by the selected diffuse frame. This also fills cels with missing normals.
 pub fn resolve_normal_map(diffuse: &RgbaImage, rgba: Option<&[u8]>) -> RgbaImage {
@@ -895,11 +914,103 @@ fn resolve_material(diffuse: &RgbaImage, rgba: Option<&[u8]>, neutral: [u8; 3]) 
     material
 }
 
+/// Cap on the pixel buffers retained by [`RenderCache`]. Frames beyond the
+/// budget are still rendered, just not shared with later exports in the batch.
+const RENDER_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RenderIdentity {
+    Layers { root_layer: Option<String>, variant: Option<String> },
+    SlotItem { slot: String, item: String, variant: Option<String> },
+}
+
+struct CachedFrame {
+    diffuse: RgbaImage,
+    materials: MaterialImages,
+}
+
+#[derive(Default)]
+struct RenderCacheState {
+    bytes: usize,
+    diffuse: HashMap<RenderIdentity, HashMap<usize, RgbaImage>>,
+    frames: HashMap<RenderIdentity, HashMap<usize, CachedFrame>>,
+}
+
+/// Memoizes composited frames across export profiles in one batch. Presets
+/// for different engines usually export the same layer stack, and the
+/// compositor (tilemaps, groups, Live FX) is the expensive part of a sync.
+/// Rendering stays in the editor and exporters; entries are pristine frames,
+/// callers mutate their own copies (LUT encoding, normal-map flips).
+#[derive(Default)]
+pub struct RenderCache {
+    state: RefCell<RenderCacheState>,
+}
+
+impl RenderCache {
+    fn diffuse(&self, identity: &RenderIdentity, index: usize) -> Option<RgbaImage> {
+        let state = self.state.borrow();
+        if let Some(frame) = state.frames.get(identity).and_then(|frames| frames.get(&index)) {
+            return Some(frame.diffuse.clone());
+        }
+        state.diffuse.get(identity).and_then(|frames| frames.get(&index)).cloned()
+    }
+
+    fn frame(&self, identity: &RenderIdentity, index: usize) -> Option<(RgbaImage, MaterialImages)> {
+        let state = self.state.borrow();
+        state
+            .frames
+            .get(identity)
+            .and_then(|frames| frames.get(&index))
+            .map(|frame| (frame.diffuse.clone(), frame.materials.clone()))
+    }
+
+    fn store_diffuse(&self, identity: &RenderIdentity, index: usize, image: &RgbaImage) {
+        let bytes = image.as_raw().len();
+        let mut state = self.state.borrow_mut();
+        if state.bytes + bytes > RENDER_CACHE_BYTES {
+            return;
+        }
+        state.bytes += bytes;
+        state.diffuse.entry(identity.clone()).or_default().insert(index, image.clone());
+    }
+
+    fn store_frame(&self, identity: &RenderIdentity, index: usize, diffuse: &RgbaImage, materials: &MaterialImages) {
+        let mut state = self.state.borrow_mut();
+        // The frame entry supersedes a diffuse-only entry for the same render.
+        if let Some(previous) = state
+            .diffuse
+            .get_mut(identity)
+            .and_then(|frames| frames.remove(&index))
+        {
+            state.bytes = state.bytes.saturating_sub(previous.as_raw().len());
+        }
+        let bytes = diffuse.as_raw().len()
+            + materials
+                .named()
+                .into_iter()
+                .filter_map(|(_, image)| image)
+                .map(|image| image.as_raw().len())
+                .sum::<usize>();
+        if state.bytes + bytes > RENDER_CACHE_BYTES {
+            return;
+        }
+        state.bytes += bytes;
+        state.frames.entry(identity.clone()).or_default().insert(
+            index,
+            CachedFrame { diffuse: diffuse.clone(), materials: materials.clone() },
+        );
+    }
+}
+
 /// An export branch uses the same hierarchy and palette blend as the editor.
 pub struct FrameRenderer<'a, P> {
     project: &'a Project<P>,
     options: CompositeOptions<'a>,
     slot_project: Option<Project<&'a [u8]>>,
+    fade_emission: bool,
+    branch_cels: Option<&'a crate::schema::MaterialCels>,
+    identity: RenderIdentity,
+    cache: Option<&'a RenderCache>,
 }
 
 impl<'a, P: AsRef<[u8]>> FrameRenderer<'a, P> {
@@ -908,6 +1019,15 @@ impl<'a, P: AsRef<[u8]>> FrameRenderer<'a, P> {
         root_layer_id: Option<&'a str>,
         variant_id: Option<&'a str>,
     ) -> Self {
+        // A LUT is packed from the original diffuse. Its shader applies skin fade at runtime.
+        let manifest = &project.manifest;
+        let fade_emission = variant_id.and_then(|id| manifest.palette_variants.iter().find(|skin| skin.id == id))
+            .is_some_and(|skin| manifest.palette.iter().zip(&skin.colors).any(|(from, to)| {
+                match (crate::blend::parse_color(from), crate::blend::parse_color(to)) {
+                    (Ok(base), Ok(skin)) => (skin as u8) < (base as u8),
+                    _ => false, // The compositor reports invalid palette colors.
+                }
+            }));
         Self {
             project,
             options: CompositeOptions {
@@ -915,7 +1035,30 @@ impl<'a, P: AsRef<[u8]>> FrameRenderer<'a, P> {
                 variant_id,
             },
             slot_project: None,
+            fade_emission,
+            branch_cels: None,
+            identity: RenderIdentity::Layers {
+                root_layer: root_layer_id.map(str::to_owned),
+                variant: variant_id.map(str::to_owned),
+            },
+            cache: None,
         }
+    }
+
+    pub fn with_extracted_emission(mut self) -> Self {
+        self.fade_emission = false;
+        self
+    }
+
+    pub fn with_branch_cels(mut self, cels: &'a crate::schema::MaterialCels) -> Self {
+        self.branch_cels = Some(cels);
+        self
+    }
+
+    /// Share rendered frames with other renderers using the same [`RenderCache`].
+    pub fn with_cache(mut self, cache: &'a RenderCache) -> Self {
+        self.cache = Some(cache);
+        self
     }
 
     pub fn slot_item(
@@ -925,30 +1068,22 @@ impl<'a, P: AsRef<[u8]>> FrameRenderer<'a, P> {
         variant_id: Option<&'a str>,
     ) -> Self {
         let mut renderer = Self::new(project, Some(slot), variant_id);
+        renderer.identity = RenderIdentity::SlotItem {
+            slot: slot.to_owned(),
+            item: item.to_owned(),
+            variant: variant_id.map(str::to_owned),
+        };
         let mut manifest = project.manifest.clone();
         for layer in &mut manifest.layers {
             if layer.id == slot || layer.parent_id.as_deref() == Some(slot) {
                 layer.visible = layer.id == item || layer.id == slot;
             }
         }
-        renderer.slot_project = Some(Project {
-            manifest,
-            cel_store: project
-                .cel_store
-                .iter()
-                .map(|(id, data)| (id.clone(), data.as_ref()))
-                .collect(),
-            tilemap_store: project.tilemap_store.clone(),
-            tile_pixel_store: project
-                .tile_pixel_store
-                .iter()
-                .map(|(id, data)| (id.clone(), data.as_ref()))
-                .collect(),
-        });
+        renderer.slot_project = Some(project.with_manifest(manifest));
         renderer
     }
 
-    pub fn diffuse(&self, index: usize) -> Result<RgbaImage, String> {
+    fn composite(&self, index: usize) -> Result<RgbaImage, String> {
         let manifest = &self.project.manifest;
         check_sheet_size(Size {
             w: manifest.width,
@@ -964,8 +1099,50 @@ impl<'a, P: AsRef<[u8]>> FrameRenderer<'a, P> {
             .ok_or_else(|| "The composite buffer does not match the project dimensions.".into())
     }
 
+    pub fn diffuse(&self, index: usize) -> Result<RgbaImage, String> {
+        crate::project_io::operation::checkpoint()?;
+        if let (Some(cache), Some(identity)) = (self.cache, self.identity()) {
+            if let Some(image) = cache.diffuse(identity, index) {
+                return Ok(image);
+            }
+            let image = self.composite(index)?;
+            cache.store_diffuse(identity, index, &image);
+            return Ok(image);
+        }
+        self.composite(index)
+    }
+
+    fn identity(&self) -> Option<&RenderIdentity> {
+        self.cache.map(|_| &self.identity)
+    }
+
+    fn original_diffuse(&self, index: usize) -> Result<RgbaImage, String> {
+        let root = self.options.root_layer_id;
+        if let Some(project) = &self.slot_project {
+            // Keep the selected item's visibility override. A slot cache entry
+            // cannot be shared with another item or the ordinary root stack.
+            return FrameRenderer::new(project, root, None).diffuse(index);
+        }
+        let mut base = Self::new(self.project, root, None);
+        base.cache = self.cache;
+        base.diffuse(index)
+    }
+
     pub fn frame(&self, index: usize) -> Result<(RgbaImage, MaterialImages), String> {
-        let diffuse = self.diffuse(index)?;
+        crate::project_io::operation::checkpoint()?;
+        let cached = self.cache.zip(self.identity());
+        if let Some((cache, identity)) = cached {
+            if let Some(hit) = cache.frame(identity, index) {
+                return Ok(hit);
+            }
+        }
+        let diffuse = match cached {
+            Some((cache, identity)) => match cache.diffuse(identity, index) {
+                Some(image) => image,
+                None => self.composite(index)?,
+            },
+            None => self.composite(index)?,
+        };
         let manifest = &self.project.manifest;
         let maps = manifest.effective_material_maps();
         let frame_id = &manifest.frames[index].id;
@@ -992,7 +1169,8 @@ impl<'a, P: AsRef<[u8]>> FrameRenderer<'a, P> {
             .then(|| {
                 Ok::<_, String>(resolve_normal_map(
                     &diffuse,
-                    pixels(maps.cels.normal.get(frame_id))?,
+                    pixels(maps.cels.normal.get(frame_id)
+                        .or_else(|| self.branch_cels?.normal.get(frame_id)))?,
                 ))
             })
             .transpose()?;
@@ -1001,7 +1179,8 @@ impl<'a, P: AsRef<[u8]>> FrameRenderer<'a, P> {
             .then(|| {
                 Ok::<_, String>(resolve_material(
                     &diffuse,
-                    pixels(maps.cels.specular.get(frame_id))?,
+                    pixels(maps.cels.specular.get(frame_id)
+                        .or_else(|| self.branch_cels?.specular.get(frame_id)))?,
                     [64; 3],
                 ))
             })
@@ -1010,29 +1189,44 @@ impl<'a, P: AsRef<[u8]>> FrameRenderer<'a, P> {
             .emission_enabled
             .then(|| -> Result<_, String> {
                 let mut emission = RgbaImage::new(manifest.width, manifest.height);
-                if let Some(bytes) = pixels(maps.cels.emission.get(frame_id))? {
-                    for ((out, diffuse), rgba) in emission
-                        .pixels_mut()
-                        .zip(diffuse.pixels())
-                        .zip(bytes.chunks_exact(4))
-                    {
-                        let alpha = rgba[3].min(diffuse[3]);
-                        if alpha != 0 {
-                            *out = Rgba([rgba[0], rgba[1], rgba[2], alpha]);
+                let authored = maps.cels.emission.get(frame_id);
+                let cel = authored.or_else(|| self.branch_cels?.emission.get(frame_id));
+                if let Some(bytes) = pixels(cel)? {
+                    emission.as_mut().copy_from_slice(bytes);
+                    // Private branch planes already contain the selected skin's alpha.
+                    if self.fade_emission && authored.is_some() {
+                        let original = self.original_diffuse(index)?;
+                        for ((out, skin), source) in emission.pixels_mut().zip(diffuse.pixels()).zip(original.pixels()) {
+                            // Independently painted light over transparency survives. Never amplify it.
+                            if skin[3] < source[3] {
+                                let alpha = u32::from(source[3]);
+                                out[3] = ((u32::from(out[3]) * u32::from(skin[3]) + alpha / 2) / alpha) as u8;
+                            }
+                        }
+                    }
+                    // A cel stores emission for the entire frame. Only split layers and
+                    // slot items need the selected part's mask to avoid duplicating it.
+                    if self.options.root_layer_id.is_some() {
+                        for (out, base) in emission.pixels_mut().zip(diffuse.pixels()) {
+                            out[3] = out[3].min(base[3]);
+                            if out[3] == 0 {
+                                *out = Rgba([0; 4]);
+                            }
                         }
                     }
                 }
                 Ok(emission)
             })
             .transpose()?;
-        Ok((
-            diffuse,
-            MaterialImages {
-                normal,
-                emission,
-                specular,
-            },
-        ))
+        let materials = MaterialImages {
+            normal,
+            emission,
+            specular,
+        };
+        if let Some((cache, identity)) = cached {
+            cache.store_frame(identity, index, &diffuse, &materials);
+        }
+        Ok((diffuse, materials))
     }
 }
 
@@ -1112,6 +1306,186 @@ pub(crate) fn parse_color(value: &str) -> Result<[u8; 4], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::{GroupMode, Layer, LayerKind, LayerSplit, MaterialMapsData};
+
+    fn emission_project() -> Project {
+        let spec = serde_json::from_value(serde_json::json!({
+            "width": 4, "height": 1, "frames": 2, "layers": ["Base", "Gem"]
+        }))
+        .unwrap();
+        let mut project = crate::agent_ops::create_project(spec).unwrap();
+        let frame = &project.manifest.frames[0];
+        project.cel_store.get_mut(&frame.cels["layer-1"]).unwrap()[4..8]
+            .copy_from_slice(&[10, 20, 30, 64]);
+        project.cel_store.get_mut(&frame.cels["layer-2"]).unwrap()[8..12]
+            .copy_from_slice(&[40, 50, 60, 255]);
+        let mut maps = MaterialMapsData {
+            emission_enabled: true,
+            normal_enabled: true,
+            specular_enabled: true,
+            ..Default::default()
+        };
+        maps.cels.emission.insert(frame.id.clone(), "glow".into());
+        project.manifest.set_material_maps(maps);
+        project.cel_store.insert(
+            "glow".into(),
+            vec![80, 60, 20, 137, 70, 50, 10, 137, 20, 30, 40, 90, 11, 22, 33, 0],
+        );
+        project
+    }
+
+    #[test]
+    fn merged_emission_preserves_rgba_over_transparent_and_translucent_pixels() {
+        let project = emission_project();
+        let renderer = FrameRenderer::new(&project, None, None);
+        let (diffuse, maps) = renderer.frame(0).unwrap();
+        assert_eq!(maps.emission.unwrap().into_raw(), project.cel_store["glow"]);
+        for image in [diffuse, maps.normal.unwrap(), maps.specular.unwrap()] {
+            assert_eq!(image.get_pixel(0, 0)[3], 0);
+            assert_eq!(image.get_pixel(1, 0)[3], 64);
+        }
+        let (_, blank) = renderer.frame(1).unwrap();
+        assert_eq!(blank.emission.unwrap(), RgbaImage::new(4, 1));
+    }
+
+    #[test]
+    fn merged_skin_fades_only_authored_emission_and_rounds_to_nearest() {
+        let mut project = emission_project();
+        project.manifest.palette = vec!["#0A141E40".into(), "#28323C".into()];
+        project.manifest.palette_variants = vec![crate::schema::PaletteVariant {
+            id: "fade".into(),
+            name: "Fade".into(),
+            colors: vec!["#0A141E20".into(), "#28323C00".into()],
+        }];
+        let cache = RenderCache::default();
+        let skin = FrameRenderer::new(&project, None, Some("fade")).with_cache(&cache);
+        let original = FrameRenderer::new(&project, None, None).with_cache(&cache);
+        let temporary = FrameRenderer::new(&project, None, Some("fade")).with_extracted_emission();
+        let mut expected = project.cel_store["glow"].clone();
+        expected[7] = 69; // 137 * 32 / 64
+        expected[11] = 0;
+        assert_eq!(skin.frame(0).unwrap().1.emission.unwrap().into_raw(), expected);
+        for renderer in [original, temporary] {
+            assert_eq!(renderer.frame(0).unwrap().1.emission.unwrap().into_raw(), project.cel_store["glow"]);
+        }
+    }
+
+    #[test]
+    fn tile_extrusion_keeps_emission_in_transparent_cells() {
+        let project = emission_project();
+        let (diffuse, maps) = FrameRenderer::new(&project, None, None).frame(0).unwrap();
+        let mut options = options();
+        options.extrude = 1;
+        options.scale = 2;
+        let cell = Size { w: 1, h: 1 };
+        let tiles = pack_tile_materials(&diffuse, maps.named(), cell, 4, &options).unwrap();
+        let source = maps.emission.unwrap();
+        let glow = tiles.emission_sheet.unwrap();
+        for x in 0..tiles.count {
+            let left = x * (tiles.cell.w + tiles.spacing);
+            let right = left + tiles.cell.w + 2 * tiles.margin - 1;
+            assert_eq!(glow.get_pixel(left, 0), source.get_pixel(x, 0));
+            assert_eq!(glow.get_pixel(right, glow.height() - 1), source.get_pixel(x, 0));
+        }
+    }
+
+    #[test]
+    fn split_emission_stays_inside_each_layer_and_slot_item() {
+        let mut project = emission_project();
+        project.manifest.layers[1].parent_id = Some("slot".into());
+        let slot = Layer {
+            id: "slot".into(),
+            kind: LayerKind::Group,
+            group_mode: Some(GroupMode::Slot),
+            visible: true,
+            opacity: 100,
+            ..Default::default()
+        };
+        project.manifest.layers.insert(1, slot);
+        let base = FrameRenderer::new(&project, Some("layer-1"), None);
+        let gem = FrameRenderer::slot_item(&project, "slot", "layer-2", None);
+        for (renderer, x, rgba) in [(base, 1, [70, 50, 10, 64]), (gem, 2, [20, 30, 40, 90])] {
+            let mut expected = RgbaImage::new(4, 1);
+            expected.put_pixel(x, 0, Rgba(rgba));
+            assert_eq!(renderer.frame(0).unwrap().1.emission.unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn fix171r2_07_split_skin_uses_part_coverage_and_skips_extracted_light() {
+        let mut project = emission_project();
+        project.manifest.palette = vec!["#28323C".into()];
+        project.manifest.palette_variants = vec![crate::schema::PaletteVariant {
+            id: "half".into(), name: "Half".into(), colors: vec!["#28323C80".into()],
+        }];
+        let frame = &project.manifest.frames[0];
+        let frame_id = frame.id.clone();
+        // The backing layer makes the merged silhouette opaque in both skins.
+        project.cel_store.get_mut(&frame.cels["layer-1"]).unwrap()[8..12]
+            .copy_from_slice(&[1, 2, 3, 255]);
+        project.cel_store.get_mut("glow").unwrap()[11] = 80;
+        let top = FrameRenderer::new(&project, Some("layer-2"), Some("half"));
+        assert_eq!(top.frame(0).unwrap().1.emission.unwrap().get_pixel(2, 0)[3], 40);
+        project.manifest.layers[1].parent_id = Some("slot".into());
+        project.manifest.layers[1].visible = false;
+        project.manifest.layers.insert(1, Layer {
+            id: "slot".into(), kind: LayerKind::Group, group_mode: Some(GroupMode::Slot),
+            visible: false, opacity: 100, ..Default::default()
+        });
+        let slot = FrameRenderer::slot_item(&project, "slot", "layer-2", Some("half"));
+        let light = slot.frame(0).unwrap().1.emission.unwrap();
+        assert_eq!(light.get_pixel(2, 0)[3], 40);
+        assert_eq!(light.get_pixel(0, 0).0, [0; 4]);
+        let mut maps = project.manifest.effective_material_maps().into_owned();
+        let temporary = std::mem::take(&mut maps.cels);
+        project.manifest.set_material_maps(maps);
+        let part = FrameRenderer::slot_item(&project, "slot", "layer-2", Some("half"))
+            .with_branch_cels(&temporary);
+        assert_eq!(part.frame(0).unwrap().1.emission.unwrap().get_pixel(2, 0)[3], 80);
+        assert_eq!(temporary.emission[&frame_id], "glow");
+    }
+
+    #[test]
+    fn independent_emission_drives_trim_empty_dedup_and_extrusion() {
+        let mut options = options();
+        options.trim = true;
+        options.dedup = true;
+        options.scale = 2;
+        options.extrude = 1;
+        let mut builder = AtlasBuilder::new(&options).unwrap();
+        let frames = [(true, 137), (true, 138), (true, 137), (false, 137), (false, 0)];
+        for (index, (has_ink, alpha)) in frames.into_iter().enumerate() {
+            let mut diffuse = RgbaImage::new(5, 4);
+            if has_ink {
+                diffuse.put_pixel(3, 1, Rgba([10, 20, 30, 64]));
+            }
+            let mut emission = RgbaImage::new(5, 4);
+            emission.put_pixel(1, 2, Rgba([80, 60, 20, alpha]));
+            let maps = MaterialImages {
+                emission: Some(emission),
+                ..Default::default()
+            };
+            builder.push_materials(index, diffuse, maps).unwrap();
+        }
+        let atlas = builder.finish().unwrap();
+        let glow = atlas.emission_sheet.unwrap();
+        let first = atlas.frames[0];
+        assert_eq!(first.trim_rect, Rect { x: 2, y: 2, w: 6, h: 4 });
+        assert_ne!(first.region, atlas.frames[1].region);
+        assert_eq!(first.region, atlas.frames[2].region);
+        let r = first.region;
+        assert_eq!(atlas.sheet.get_pixel(r.right() - 1, r.y)[3], 64);
+        assert_eq!(atlas.sheet.get_pixel(r.x, r.bottom() - 1)[3], 0);
+        assert_eq!(glow.get_pixel(r.x, r.bottom() - 1).0, [80, 60, 20, 137]);
+        assert_eq!(glow.get_pixel(r.x - 1, r.bottom()).0, [80, 60, 20, 137]);
+        let light_only = atlas.frames[3];
+        assert!(!light_only.empty);
+        assert_eq!(light_only.trim_rect, Rect { x: 2, y: 4, w: 2, h: 2 });
+        let r = light_only.region;
+        assert_eq!(glow.get_pixel(r.x, r.y).0, [80, 60, 20, 137]);
+        assert!(atlas.frames[4].empty);
+        assert_eq!(atlas.frames[4].region.size(), Size { w: 1, h: 1 });
+    }
 
     #[test]
     fn four_channel_atlas_deduplicates_by_all_maps_and_shares_trim_and_extrude() {
@@ -1175,7 +1549,6 @@ mod tests {
             assert_eq!(sheet.get_pixel(region.x - 1, region.y - 1).0, expected);
         }
     }
-    use crate::schema::LayerSplit;
 
     fn options() -> PackingOptions {
         PackingOptions {

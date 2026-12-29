@@ -1,4 +1,7 @@
 import type { Tool } from "../../shortcuts";
+import { editorErrorMessage } from "../editorErrorMessages";
+import { AppError, type Result } from "../errors";
+import { projectError } from "../projectErrors";
 import type { BrushTintMode } from "../types";
 import type { RotationMethod } from "../selection/transform";
 import type { BrushShape } from "./brushes";
@@ -86,8 +89,12 @@ function validPattern(value: unknown) {
   if (!record(value)) return false;
   if (value.kind === "custom") {
     const rows = value.matrix;
-    return Array.isArray(rows) && [4, 8].includes(rows.length)
-      && rows.every((row) => Array.isArray(row) && row.length === rows.length && row.every(bool));
+    if (!Array.isArray(rows) || ![4, 8].includes(rows.length)) return false;
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length !== rows.length) return false;
+      for (const cell of row) if (!bool(cell)) return false;
+    }
+    return true;
   }
   if (choice("bayer2", "bayer4", "bayer8")(value.kind)) {
     return value.coverage === undefined || typeof value.coverage === "number" && value.coverage >= 0 && value.coverage <= 1;
@@ -107,6 +114,39 @@ const validators: Record<keyof BrushSettings, (v: unknown) => boolean> = {
   gradientMidpoint: integer(1, 99), curveDegree: integer(2, 3), sprayRadius: integer(2, 32),
   sprayDensity: integer(5, 100), stampTint: choice("original", "fgTint"), stampSpacing: integer(1, 64), stampRandom: bool,
 };
+
+const fieldMessages: Partial<Record<keyof BrushSettings, string>> = {
+  width: "brush.size", stampSpacing: "brush.spacingPixels", sprayRadius: "brush.sprayRadius",
+  sprayDensity: "brush.sprayDensity", tolerance: "draw.colorTolerance", closeGap: "draw.gap",
+  regionOffset: "draw.offset", ramp: "draw.ramp",
+};
+
+/** Reuse the preference limits, but never silently substitute defaults for an active stroke or preset. */
+export function validateBrushSettings(tool: Tool, brush: BrushSettings): Result<void> {
+  for (const key of Object.keys(validators) as (keyof BrushSettings)[]) {
+    if (validators[key](brush[key])) continue;
+    if (key === "gradientMidpoint") return { ok: false, error: projectError("INVALID_INPUT",
+      "请将渐变中点设为 1% 到 99% 之间的整数。", "Set the gradient midpoint to a whole percentage from 1% to 99%.") };
+    if (key === "shadeStrength") return { ok: false, error: projectError("INVALID_INPUT",
+      "请将明暗强度设为 1 到 100 之间的整数。", "Set shading strength to a whole number from 1 to 100.") };
+    if (key === "curveDegree") return { ok: false, error: projectError("INVALID_INPUT",
+      "请选择二次或三次贝塞尔曲线。", "Choose a quadratic or cubic Bézier curve.") };
+    if (key === "pattern" && brush.pattern?.kind === "custom") return { ok: false, error: projectError("INVALID_INPUT",
+      "请重新设置 4×4 或 8×8 自定义抖动矩阵。", "Set a complete 4×4 or 8×8 custom dither matrix.") };
+    const messageKey = key === "pattern" && typeof brush.pattern?.kind === "string" && brush.pattern.kind.startsWith("bayer")
+      ? "draw.ditherCoverage" : fieldMessages[key];
+    const message = editorErrorMessage(messageKey, "");
+    return { ok: false, error: message ? new AppError("INVALID_INPUT", message, { messageKey })
+      : projectError("INVALID_INPUT", "笔刷参数无效，请重置当前工具。", "Invalid brush settings. Reset the current tool.") };
+  }
+  if (tool === "gradient" || tool === "spray" || (tool === "shade" && brush.shadeMode === "ramp")) {
+    const { colors, invalid } = parseBrushRamp(brush.ramp);
+    if (invalid || colors.length === 1) return { ok: false, error: projectError("INVALID_INPUT",
+      "请在自定义色带中填写至少两个 6 或 8 位 HEX 色值，或留空。",
+      "Enter at least two 6- or 8-digit hex colors in the custom ramp, or leave it empty.") };
+  }
+  return { ok: true, value: undefined };
+}
 
 function readBrush(data: Record<string, unknown>): BrushSettings {
   const brush = { ...initialBrush };

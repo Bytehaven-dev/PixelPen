@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Bookmark, BookmarkPlus, Check, CopyPlus, History, Pencil, Trash2, X } from "lucide-react";
 import { createRestorePoint, deleteRestorePoint, listRestorePoints, renameRestorePoint } from "../core/bridge";
 import type { RestorePoint } from "../core/bridge";
+import { projectFolders } from "../core/projectHistory";
 import { belongsToTab, filterPoints } from "../core/restorePoints";
 import type { PixelDocument } from "../core/types";
 import { basename } from "../native";
@@ -43,6 +44,7 @@ export default function RestorePoints({ doc, tabId, path, pending, onRecover, on
   const blocked = working || deleting !== undefined || edited !== undefined;
   const project = path ? basename(path) : doc?.name;
   const total = useMemo(() => points.reduce((sum, item) => sum + item.bytes, 0), [points]);
+  const folders = useMemo(() => projectFolders(points.flatMap(item => item.sourcePath ? [item.sourcePath] : [])), [points]);
 
   useEffect(() => {
     let stale = false;
@@ -111,7 +113,7 @@ export default function RestorePoints({ doc, tabId, path, pending, onRecover, on
   return <Dialog className="pp-dialog restore-center" icon={Bookmark} title={t("工程还原点", "Restore points")} close={close}>
     {doc && <div className="point-create">
       <b title={path ?? project}>{project}</b>
-      <input maxLength={64} aria-label={t("还原点名称", "Restore point name")} placeholder={t("为这个版本命名，例如「上色前」", "Name this version, e.g. Before shading")}
+      <input maxLength={64} aria-label={t("还原点名称", "Restore point name")} placeholder={t("还原点名称", "Restore point name")}
         disabled={blocked} value={name} onChange={(e) => setName(e.target.value)}
         onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); create(); } }} />
       <button className="primary" disabled={blocked || loading || !name.trim()} onClick={create}><BookmarkPlus />{t("创建还原点", "Create point")}</button>
@@ -129,14 +131,14 @@ export default function RestorePoints({ doc, tabId, path, pending, onRecover, on
             title={item.sourcePath ?? item.projectName} onClick={() => { select(item.id); setError(""); }}>
             <Bookmark size={15} /><span>
               <b>{item.label}</b>
-              <span>{item.sourcePath ? basename(item.sourcePath) : item.projectName}</span>
+              <span>{item.sourcePath ? [folders.get(item.sourcePath), basename(item.sourcePath)].filter(Boolean).join(" · ") : item.projectName}</span>
               <small>{restoreDate(item.createdAtMs)}</small>
             </span>
           </button>)}
           {!point && <p className="restore-hint">{loading ? t("读取中…", "Loading…")
             : points.length ? t("没有匹配的还原点", "No matching points") : t("还没有还原点", "No restore points yet")}</p>}
         </div>
-        <div className="restore-total">{t("共 ", "Total ")}{points.length} {t("个", "points")} · {size(total)}</div>
+        <div className="restore-total">{t(`共 ${points.length} 个`, `${points.length} ${points.length === 1 ? "point" : "points"} total`)} · {size(total)}</div>
       </section>
       <section className="restore-detail">
         {point ? <>
@@ -157,11 +159,11 @@ export default function RestorePoints({ doc, tabId, path, pending, onRecover, on
           <span className="restore-path" title={point.sourcePath ?? undefined}>{point.sourcePath || point.projectName}</span>
           {preview?.doc ? <RestorePreview key={point.id} doc={preview.doc} current={matches && doc ? doc : undefined} title={t("还原点", "Restore point")} />
             : <div className="restore-empty">{preview?.error || t("正在载入预览…", "Loading preview…")}</div>}
-          <p className="restore-hint">{t("打开为未保存副本。", "Opens an unsaved copy.")}
-            {preview?.doc?.exportProfiles.some((profile) => profile.autoSyncOnSave) && t("副本的自动同步默认关闭。", " Automatic sync is off for the copy.")}</p>
+          {preview?.doc?.exportProfiles.some((profile) => profile.autoSyncOnSave) &&
+            <p className="restore-hint">{t("副本默认关闭自动同步。", "Auto-sync is off for the copy.")}</p>}
         </> : <>
           {doc && <RestorePreview doc={doc} title={t("当前工程", "Current project")} />}
-          <p className="restore-hint">{t("手动还原点保留全部图层、帧和调色板。保存工程或退出软件后仍可使用。", "Manual points keep all layers, frames and palettes, even after saving or quitting.")}</p>
+          {!loading && !error && !points.length && <p className="restore-hint">{t("还原点保留全部图层、帧和调色板，保存或退出后仍可用。", "Restore points keep all layers, frames and palettes after saving or quitting.")}</p>}
         </>}
       </section>
     </div>
@@ -176,7 +178,8 @@ export default function RestorePoints({ doc, tabId, path, pending, onRecover, on
         {point && <button className="pp-button" disabled={blocked} onClick={() => setDeleting(point.id)}><Trash2 />{t("删除…", "Delete…")}</button>}
         <span role="status">{working && t("处理中…", "Working…")}</span>
         <button className="pp-button" disabled={working} onClick={close}>{t("关闭", "Close")}</button>
-        <button className="primary" disabled={blocked || !preview?.doc} onClick={() => { if (point && preview?.doc) onCopy(preview.doc, point.sourcePath); }}>
+        <button className="primary" title={t("打开为未保存副本，原工程不变。", "Open an unsaved copy without changing the original.")}
+          disabled={blocked || !preview?.doc} onClick={() => { if (point && preview?.doc) onCopy(preview.doc, point.sourcePath); }}>
           <CopyPlus />{t("打开为副本", "Open as copy")}
         </button>
       </>}

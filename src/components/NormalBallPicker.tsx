@@ -12,6 +12,7 @@ export type NormalBallPickerProps = {
 const size = 111;
 const radius = 52;
 const center = size / 2;
+const pixelCenter = (offset: number, extent: number) => Math.floor(offset * size / extent) + 0.5;
 
 export function NormalBallPicker({ value, onChange, invertY = false }: NormalBallPickerProps) {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -30,21 +31,20 @@ export function NormalBallPicker({ value, onChange, invertY = false }: NormalBal
         if (distanceSquared >= (radius + 0.5) ** 2) continue;
         const u = dx / radius;
         const v = dy / radius;
-        // Direction colors are a visual guide. The swatch shows the encoded brush RGB.
-        const [r, g, b] = normalBallRgb(-u, v);
-        image.data[i] = r + 40 * Math.max(0, v);
-        image.data[i + 1] = g + 42 * Math.max(0, u);
-        image.data[i + 2] = b + 30 * Math.max(0, -v);
+        const [r, g, b] = normalBallRgb(u, v, invertY);
+        image.data[i] = r;
+        image.data[i + 1] = g;
+        image.data[i + 2] = b;
         image.data[i + 3] = 255 * Math.min(1, radius + 0.5 - Math.sqrt(distanceSquared));
       }
     }
     context.putImageData(image, 0, 0);
-  }, []);
+  }, [invertY]);
 
   function choose(event: PointerEvent<HTMLCanvasElement>) {
     const rect = event.currentTarget.getBoundingClientRect();
-    const x = ((event.clientX - rect.left) * size / rect.width - center) / radius;
-    const y = ((event.clientY - rect.top) * size / rect.height - center) / radius;
+    const x = (pixelCenter(event.clientX - rect.left, rect.width) - center) / radius;
+    const y = (pixelCenter(event.clientY - rect.top, rect.height) - center) / radius;
     onChange(normalRgbToHex(normalBallRgb(x, y, invertY)));
   }
 
@@ -75,7 +75,7 @@ export function NormalBallPicker({ value, onChange, invertY = false }: NormalBal
     onChange(normalRgbToHex(normalBallRgb(x, y, invertY)));
   }
 
-  return <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+  return <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 6, flexWrap: "wrap" }}>
     <div style={{ position: "relative", flex: "none" }}>
       <canvas ref={canvas} width={size} height={size} tabIndex={0} aria-label={label("法线方向色盘", "Normal direction wheel")}
         title={label("拖动或用方向键选择法线方向", "Drag or use arrow keys to pick normal direction")}
@@ -90,14 +90,17 @@ export function NormalBallPicker({ value, onChange, invertY = false }: NormalBal
         border: "1px solid white", boxShadow: "0 0 0 1px #181e26", pointerEvents: "none",
       }} />
     </div>
-    <div style={{ display: "grid", gap: 4, justifyItems: "start" }}>
-      <output className="mono" aria-label={label("画笔法线色", "Normal brush color")} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+    <div style={{ flex: "1 1 84px", display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", justifyContent: "center" }}>
+      <output className="mono" aria-label={label("画笔法线色", "Normal brush color")}
+        style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "var(--font-control)" }}>
         <span aria-hidden="true" style={{
           width: 16, height: 16, borderRadius: 3, background: value, border: "1px solid var(--rule)",
         }} />
         {value}
       </output>
-      <button type="button" className="pp-panel-btn" onClick={() => onChange(FLAT_NORMAL_COLOR)} title={label("重置为 #8080FF", "Reset to #8080FF")}>{label("重置平面法线", "Reset flat normal")}</button>
+      <button type="button" className="pp-panel-btn" onClick={() => onChange(FLAT_NORMAL_COLOR)}
+        style={{ fontSize: "var(--font-control)" }} aria-label={label("重置平面法线", "Reset flat normal")}
+        title={label("重置画笔为 #8080FF", "Reset brush to #8080FF")}>{label("重置平面", "Reset flat")}</button>
     </div>
   </div>;
 }

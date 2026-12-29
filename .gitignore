@@ -27,8 +27,15 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# Local regression suite and benchmark data
-/tests/
+# Local regression scripts, archives and benchmarks stay private. The four
+# deterministic pixel fixtures are shared by the TypeScript and Rust tests.
+/tests/*
+!/tests/fixtures/
+/tests/fixtures/*
+!/tests/fixtures/blend-fixtures.json
+!/tests/fixtures/blend-v4-fixtures.json
+!/tests/fixtures/blend-grid.json
+!/tests/fixtures/smart-slice.json
 
 # Test & benchmark caches
 coverage/

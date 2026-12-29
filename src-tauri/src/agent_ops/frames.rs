@@ -71,6 +71,12 @@ fn remap_metadata(
         }
     }
     remap_keys(&mut meta.frame_pivots, origins);
+    for layer in &mut manifest.layers {
+        remap_keys(&mut layer.frame_order, origins);
+    }
+    for attachment in &mut meta.socket_attachments {
+        remap_keys(&mut attachment.frame_order, origins);
+    }
     for socket in &mut meta.sockets {
         let keys = &mut socket.keyframes;
         // An unkeyed source may hold a different pose from its new predecessor.

@@ -13,6 +13,7 @@ const scope = { kind: "frame", frameIndex: 0 };
 
 test("live recolor respects group and alias locks, counts linked hits only, and restores the palette and cels", () => {
   const doc = {
+    width: 1, height: 1,
     layers: [layer("g", { kind: "group", locked: true }), layer("locked", { parentId: "g" }),
       layer("alpha", { alphaLock: true }), layer("ink"), layer("other")],
     frames: [frame("a", { ink: "shared", locked: "locked", alpha: "alpha", other: "alias" }),
@@ -35,7 +36,7 @@ test("live recolor respects group and alias locks, counts linked hits only, and 
 
 test("alpha lock protects hidden RGB and partially transparent coverage during exact replacement", () => {
   for (const alpha of [0, 127]) {
-    const doc = { palette: [alpha ? "#FF00007F" : "#FF000000"], layers: [layer("ink",{ alphaLock: true })],
+    const doc = { width: 1, height: 1, palette: [alpha ? "#FF00007F" : "#FF000000"], layers: [layer("ink",{ alphaLock: true })],
       frames: [frame("a",{ ink: "s" })], celStore: new Map([["s", paint(alpha)]]) };
     const patch = liveRecolor(doc, 0, "#00FF00", scope);
     const next = applyCommand(doc, patch, "after");

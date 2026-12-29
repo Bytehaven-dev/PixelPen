@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { image } from "./drawing/testSetup.mjs";
-import { canvasSizeError, frameContentBounds, croppedFrameCount, reframeOffset, TEMPLATE_SIZE } from "./canvasSize.ts";
+import { canvasBrushes, canvasSizeError, frameContentBounds, croppedFrameCount, reframeOffset, TEMPLATE_SIZE } from "./canvasSize.ts";
+import { projectPixelCount } from "./projectBudget.ts";
 import { gridRemainder, sliceSheetToDocument } from "./sheetSlicer.ts";
 import { referencedCelIds } from "./types.ts";
 import { createAutoTileTemplate } from "./tiles/autotile.ts";
@@ -15,6 +16,20 @@ test("canvas size rejects invalid drafts and distinguishes unique Cel overflow",
   assert.match(canvasSizeError(1024, 1024, 65), /65.*Cel/i);
   const { doc } = createAutoTileTemplate("blob47", 16);
   assert.deepEqual(TEMPLATE_SIZE.autotile, [doc.width, doc.height]);
+});
+
+test("resizing detaches a shared brush stamp once and preserves the original linked pixels", () => {
+  const doc = sliceSheetToDocument("stamp", image(["rg"]), 2, 1, [{ index: 0, x: 0, y: 0, w: 2, h: 1 }]);
+  const [celId] = referencedCelIds(doc);
+  doc.customBrushes = ["a", "b"].map(id => ({ id, celId, w: 2, h: 1, name: id, spacing: 1, tintMode: "original" }));
+  const resized = { ...doc, width: 3 };
+  assert.throws(() => projectPixelCount(resized), /尺寸不一致|inconsistent dimensions/);
+  const brushes = canvasBrushes(doc);
+  assert.notEqual(brushes[0].celId, celId);
+  assert.equal(brushes[0].celId, brushes[1].celId);
+  assert.equal(projectPixelCount({ ...resized, customBrushes: brushes }), 3 + 2);
+  assert.equal(canvasSizeError(3, 1, doc), "");
+  assert.deepEqual(doc.customBrushes.map(brush => brush.celId), [celId, celId]);
 });
 
 test("count affected frames once each, including hidden linked layers and material pixels, ignoring empty and unreferenced pixels", () => {

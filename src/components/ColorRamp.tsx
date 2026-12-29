@@ -3,7 +3,9 @@ import { createPortal } from "react-dom";
 import { Pin, X } from "lucide-react";
 import { IconButton, label } from "../ui";
 import { FillSlider, SegmentedControl } from "./ui/Controls";
-import { blendRamp } from "../core/palette/harmony";
+import { tryBlendRamp } from "../core/palette/harmony";
+import { tryParseColor } from "../core/palette/color";
+import { projectError } from "../core/projectErrors";
 import { generateHueShiftRamp, HUE_SHIFT_PRESETS } from "../core/palette/hueShift";
 import type { RampAnchor } from "./useRampAnchor";
 
@@ -30,17 +32,20 @@ export function ColorRamp(props: Props) {
   const [rampShift, setRampShift] = useState(32);
   const [rampContrast, setRampContrast] = useState(34);
   const activePresetDef = HUE_SHIFT_PRESETS.find((p) => p.id === rampPreset) ?? HUE_SHIFT_PRESETS[0];
-  const hueRamp = useMemo(
-    () => blend ? blendRamp(props.anchor.base, end, rampSteps) : generateHueShiftRamp(props.anchor.base, {
+  const ramp = useMemo(() => {
+    if (blend) return tryBlendRamp(props.anchor.base, end, rampSteps);
+    if (tryParseColor(props.anchor.base) === undefined) {
+      return { ok: false as const, error: projectError("INVALID_INPUT", "请选择有效的基色。", "Select a valid base color.") };
+    }
+    return { ok: true as const, value: generateHueShiftRamp(props.anchor.base, {
       steps: rampSteps,
       shadowShiftDeg: activePresetDef.options.autoWarmCool ? rampShift : (activePresetDef.options.shadowShiftDeg < 0 ? -rampShift : rampShift),
       highlightShiftDeg: activePresetDef.options.autoWarmCool ? Math.round(rampShift * 0.82) : (activePresetDef.options.highlightShiftDeg < 0 ? -Math.round(rampShift * 0.82) : Math.round(rampShift * 0.82)),
       contrast: rampContrast / 100,
       saturationBoost: activePresetDef.options.saturationBoost,
       autoWarmCool: activePresetDef.options.autoWarmCool,
-    }),
-    [blend, props.anchor.base, end, rampSteps, rampShift, rampContrast, activePresetDef],
-  );
+    }) };
+  }, [blend, props.anchor.base, end, rampSteps, rampShift, rampContrast, activePresetDef]);
   useLayoutEffect(() => {
     const node = panel.current;
     if (!trigger || !node) return;
@@ -57,19 +62,23 @@ export function ColorRamp(props: Props) {
       const target = event.target as Node;
       if (!trigger?.contains(target) && !node?.contains(target)) dismiss();
     }
+    function dismissForLayout() {
+      if (node?.contains(document.activeElement)) trigger?.focus({ preventScroll: true });
+      dismiss();
+    }
     function onScroll(event: Event) {
       // Only a scrolling ancestor of the trigger moves it away from the fixed portal.
-      if (event.target instanceof Node && event.target.contains(trigger)) dismiss();
+      if (event.target instanceof Node && event.target.contains(trigger)) dismissForLayout();
     }
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("focusin", outside);
     document.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", dismiss);
+    window.addEventListener("resize", dismissForLayout);
     return () => {
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("focusin", outside);
       document.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("resize", dismissForLayout);
     };
   }, [trigger, dismiss]);
   if (!trigger) return null;
@@ -88,7 +97,7 @@ export function ColorRamp(props: Props) {
       <IconButton icon={X} title={label("关闭", "Close")} click={dismiss} />
     </div>
     <div className="pp-ramp-mode">
-      <SegmentedControl size="xs" fullWidth ariaLabel={label("色阶生成方式", "Ramp mode")} value={blend ? "blend" : "shift"}
+      <SegmentedControl size="sm" fullWidth ariaLabel={label("色阶生成方式", "Ramp mode")} value={blend ? "blend" : "shift"}
         options={[{ value: "shift", label: label("冷暖", "Shift") }, { value: "blend", label: secondary ? label("背景 → 前景", "BG → FG") : label("前景 → 背景", "FG → BG") }]}
         onChange={(value) => { props.anchor.follow(); setBlend(value === "blend"); }} />
       <IconButton icon={Pin} title={props.anchor.pinned ? label("解锁基色", "Unpin base") : label("锁定基色", "Pin base")}
@@ -110,8 +119,9 @@ export function ColorRamp(props: Props) {
         </button>
       ))}
     </div>}
+    {!ramp.ok ? <small role="alert">{ramp.error.message}</small> :
     <div className="pp-hue-ramp-strip checker checker-slate" role="group" aria-label={label("生成的色阶", "Generated ramp")}>
-      {hueRamp.map((hex, i) => (
+      {ramp.value.map((hex, i) => (
         <button
           key={i}
           type="button"
@@ -120,13 +130,16 @@ export function ColorRamp(props: Props) {
           style={{ backgroundColor: hex }}
           title={hex}
           aria-label={hex}
-          onClick={() => { props.anchor.select(hex); props.choose(hex, secondary); }}
+          onClick={(event) => {
+            if (!event.shiftKey || secondary) props.anchor.select(hex);
+            props.choose(hex, secondary || event.shiftKey);
+          }}
         />
       ))}
-    </div>
+    </div>}
     <div className="pp-hue-ramp-controls">
       <SegmentedControl
-        size="xs"
+        size="sm"
         fullWidth ariaLabel={label("色阶数量", "Ramp steps")}
         value={String(rampSteps)}
         options={[
@@ -138,7 +151,7 @@ export function ColorRamp(props: Props) {
         onChange={(v) => setRampSteps(Number(v))}
       />
       {!blend && <><FillSlider
-        label={label("偏移", "Shift")}
+        label={label("色相偏移", "Hue shift")}
         value={rampShift}
         min={0}
         max={65}
@@ -146,7 +159,7 @@ export function ColorRamp(props: Props) {
         onChange={setRampShift}
       />
       <FillSlider
-        label={label("反差", "Contr.")}
+        label={label("反差", "Contrast")}
         value={rampContrast}
         min={15}
         max={45}
@@ -154,18 +167,18 @@ export function ColorRamp(props: Props) {
         onChange={setRampContrast}
       /></>}
     </div>
-    <div className="pp-hue-ramp-actions">
-      <button type="button" className="pp-panel-btn" onClick={() => props.addRamp(hueRamp)}>
+    {ramp.ok && <div className="pp-hue-ramp-actions">
+      <button type="button" className="pp-panel-btn" onClick={() => props.addRamp(ramp.value)}>
         {label("加入色板", "Add colors")}
       </button>
       {props.setShadingRamp && (
-        <button type="button" className="pp-panel-btn" onClick={() => { props.setShadingRamp!(hueRamp.join(",")); dismiss(); }}>
+        <button type="button" className="pp-panel-btn" onClick={() => { props.setShadingRamp!(ramp.value.join(",")); dismiss(); }}>
           {label("明暗笔", "Shade")}
         </button>
       )}
-      <button type="button" className="pp-panel-btn" onClick={() => { props.setGradientRamp(hueRamp.join(",")); dismiss(); }}>
+      <button type="button" className="pp-panel-btn" onClick={() => { props.setGradientRamp(ramp.value.join(",")); dismiss(); }}>
         {label("渐变", "Gradient")}
       </button>
-    </div>
+    </div>}
   </div>, document.body);
 }

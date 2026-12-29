@@ -1,0 +1,51 @@
+.pp-tour-card[data-step="start"] { background: var(--panel); }
+.pp-tour-card[data-step="start"] .pp-tour-head { justify-content: space-between; }
+.pp-tour-card[data-step="start"] .pp-tour-copy {
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: center;
+  gap: 5px 12px;
+}
+.pp-tour-card[data-step="start"] img { grid-row: span 2; image-rendering: pixelated; }
+.pp-tour-card[data-step="start"] [role="alert"] { grid-column: 1 / -1; }
+.pp-tour-card[data-step="start"] .pp-tour-actions { width: 100%; justify-content: space-between; flex-wrap: wrap; }
+.pp-tour-card[data-step="start"] .pp-tour-practice { min-height: var(--control-md); }
+
+.shell:has(> .pp-fox-practice) {
+  grid-template-rows: var(--titlebar-h) auto minmax(0, 1fr) var(--status-h);
+}
+.pp-fox-practice, .pp-practice-guide {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.pp-fox-practice {
+  padding: 5px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text);
+  font-size: var(--font-heading);
+  line-height: 1.4;
+}
+.pp-practice-guide .pp-tour-badge, .pp-fox-practice button { flex: none; }
+.pp-fox-practice .pp-tour-close { margin-inline-start: auto; }
+.pp-fox-practice .primary { display: inline-flex; align-items: center; gap: 5px; }
+.pp-fox-practice[data-step="scarf"] ~ .workspace .palette-selectors > [role="combobox"]:last-of-type,
+.pp-fox-practice[data-step="play"] ~ .workspace .pp-timeline .pp-play {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+@media (max-width: 680px) {
+  .pp-fox-practice { padding-inline: 7px; }
+  .pp-fox-practice, .pp-practice-guide { gap: 6px; }
+}
+@media (max-width: 440px) {
+  .pp-fox-practice[data-step="export"] .pp-practice-guide span { display: none; }
+}
+@media (max-width: 365px) {
+  .pp-tour-card[data-step="start"] .pp-tour-copy { grid-template-columns: minmax(0, 1fr); }
+  .pp-tour-card[data-step="start"] img, .pp-fox-practice .primary svg { display: none; }
+  .pp-fox-practice .primary { white-space: normal; flex: 0 1 auto; }
+}

@@ -56,7 +56,7 @@ export function rebaseAttachments(meta: GameMetadata, from: string | null, to: s
 }
 
 /** Also accepts sparse undo patches. Never add fields that the edit did not touch. */
-export function withRebasedAttachments<T extends Partial<Pick<PixelDocument, "metadata" | "audioTrack">>>(
+export function withRebasedAttachments<T extends Partial<Pick<PixelDocument, "metadata" | "audioTrack" | "layers">>>(
   doc: T, from: string | null, to: string | null,
 ): T {
   if (from === to) return doc;
@@ -68,6 +68,18 @@ export function withRebasedAttachments<T extends Partial<Pick<PixelDocument, "me
   if (doc.audioTrack) {
     const path = rebaseAsset(doc.audioTrack.path, from, to);
     if (path !== doc.audioTrack.path) next = { ...next, audioTrack: { ...doc.audioTrack, path } };
+  }
+  if (doc.layers) {
+    let layers = doc.layers;
+    for (const [index, layer] of doc.layers.entries()) {
+      const image = layer.refImage;
+      if (!image?.path || /^data:/i.test(image.path)) continue;
+      const path = rebaseAsset(image.path, from, to);
+      if (path === image.path) continue;
+      if (layers === doc.layers) layers = layers.slice();
+      layers[index] = { ...layer, refImage: { ...image, path } };
+    }
+    if (layers !== doc.layers) next = { ...next, layers };
   }
   return next;
 }

@@ -1,5 +1,6 @@
 import { mod, rasterLine } from "../drawing/geometry";
 import { resolveAxis } from "../drawing/symmetry";
+import { AppError, type Result } from "../errors";
 import { getLocale } from "../i18n";
 import type { PixelDocument, Point } from "../types";
 
@@ -23,13 +24,20 @@ export function* tileStrokePoints(
 
 /** Publish only the stores and cel links changed by this stroke. Keyboard edits
  * such as grid and wrap toggles have independent history entries. */
-export function mergeTileStroke(current: PixelDocument, base: PixelDocument, draft: PixelDocument): PixelDocument {
-  if (draft === base) return current;
+export function tryMergeTileStroke(current: PixelDocument, base: PixelDocument, draft: PixelDocument): Result<PixelDocument> {
+  if (draft === base) return { ok: true, value: current };
   if (base.width !== current.width || base.height !== current.height || base.layers !== current.layers
     || base.frames !== current.frames || base.tilesets !== current.tilesets
     || base.tilemapStore !== current.tilemapStore || base.tilePixelStore !== current.tilePixelStore) {
-    throw new Error(getLocale() === "en-US" ? "The tilemap changed. Retry this stroke."
-      : "瓦片地图已变化，本次笔画未提交，请重新绘制。");
+    return { ok: false, error: new AppError("REVISION_CONFLICT", getLocale() === "en-US"
+      ? "The tilemap changed. Retry this stroke." : "瓦片地图已变化，本次笔画未提交，请重新绘制。") };
   }
-  return { ...current, frames: draft.frames, tilemapStore: draft.tilemapStore, tilePixelStore: draft.tilePixelStore };
+  return { ok: true, value: { ...current, frames: draft.frames, tilemapStore: draft.tilemapStore, tilePixelStore: draft.tilePixelStore } };
+}
+
+/** Existing direct callers assert on stale drafts. The editor handles the conflict before recording. */
+export function mergeTileStroke(current: PixelDocument, base: PixelDocument, draft: PixelDocument): PixelDocument {
+  const result = tryMergeTileStroke(current, base, draft);
+  if (!result.ok) throw result.error;
+  return result.value;
 }

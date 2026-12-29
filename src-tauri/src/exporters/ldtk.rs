@@ -1,3 +1,4 @@
+use crate::project_io::{FileResult, Kind};
 use std::io::{BufWriter, Write};
 
 use serde::ser::{SerializeSeq, Serializer};
@@ -108,7 +109,7 @@ pub(super) struct RasterGrid {
 }
 
 impl RasterGrid {
-    pub(super) fn new(map: &MapExport<'_>) -> Result<Self, String> {
+    pub(super) fn new(map: &MapExport<'_>) -> FileResult<Self> {
         let size = frame_size(map.source.w, map.source.h, map.scale)?;
         let cell = 64.min(size.w.max(size.h));
         Ok(Self { cell, columns: size.w.div_ceil(cell), rows: size.h.div_ceil(cell) })
@@ -258,7 +259,7 @@ pub(super) fn stage<P: AsRef<[u8]>>(
     batch: &mut ExportBatch,
     project: &Project<P>,
     profile: &ExportProfile,
-) -> Result<(), String> {
+) -> FileResult<()> {
     let mut grid = Vec::with_capacity(map.sets.len());
     let mut tilesets = Vec::with_capacity(map.sets.len());
     let (px_w, px_h) = (map.source.w * map.scale, map.source.h * map.scale);
@@ -273,7 +274,7 @@ pub(super) fn stage<P: AsRef<[u8]>>(
         let rows = set.set.tile_h / fragment;
         let count = (set.tiles.len() as u32)
             .checked_mul(cols * rows)
-            .ok_or("LDtk 瓦片数量超出上限。")?;
+            .ok_or_else(|| Kind::Limit.error("LDtk 瓦片数量超出上限。"))?;
         let (sheet, atlas_cols) = indexed_tiles_layout(Size { w: fragment, h: fragment }, count, &options)?;
         let spacing = options.padding + options.extrude * 2;
         let size = fragment * map.scale;
@@ -284,7 +285,7 @@ pub(super) fn stage<P: AsRef<[u8]>>(
             let bytes = data.len() as u64 + data.bytes().filter(|b| matches!(b, b'"' | b'\\')).count() as u64;
             custom_bytes += (bytes + 96) * u64::from(custom_data.fragments);
             if custom_bytes > MAX_CUSTOM_BYTES {
-                return Err("LDtk 瓦片属性展开后超过 256 MiB，请精简属性或调整瓦片尺寸。 / LDtk tile metadata exceeds 256 MiB. Reduce properties or change tile dimensions.".into());
+                return Err(Kind::Limit.error("LDtk 瓦片属性展开后超过 256 MiB，请精简属性或调整瓦片尺寸。 / LDtk tile metadata exceeds 256 MiB. Reduce properties or change tile dimensions."));
             }
         }
         tilesets.push(Tileset {
@@ -348,9 +349,9 @@ pub(super) fn stage<P: AsRef<[u8]>>(
         let id = set_count + index + 1;
         let name = identifier(&layer.layer.name, index);
         if placements > MAX_PLACEMENTS {
-            return Err(format!(
+            return Err(Kind::Limit.error(format!(
                 "LDtk 地图展开后超过 {MAX_PLACEMENTS} 个瓦片，请减小地图或使用公约数更大的瓦片宽高。 / LDtk exceeds {MAX_PLACEMENTS} placed tiles. Reduce the map or use tile dimensions with a larger common divisor."
-            ));
+            )));
         }
         definitions.push(layer_definition(
             &name,
@@ -393,9 +394,10 @@ pub(super) fn stage<P: AsRef<[u8]>>(
         "exportTiled":false, "simplifiedExport":false, "imageExportMode":"None", "exportLevelBg":false,
         "backupOnSave":false, "backupLimit":0, "levelNamePattern":"Level_%idx", "customCommands":[], "flags":[],
     });
-    root.as_object_mut()
-        .unwrap()
-        .extend(settings.as_object().unwrap().clone());
+    let (Some(fields), Value::Object(settings)) = (root.as_object_mut(), settings) else {
+        return Err(Kind::Internal.error("LDtk document settings are invalid."));
+    };
+    fields.extend(settings);
     // No files are staged until every layer and tileset passes preflight.
     for (set, grid) in map.sets.iter().zip(&grid) {
         batch.stage(&set.image, Some([grid.sheet.w, grid.sheet.h]), |file| {
@@ -406,7 +408,7 @@ pub(super) fn stage<P: AsRef<[u8]>>(
                 if offset == 0 {
                     previous = Some(set.pixels(project, set.tiles[slot as usize])?);
                 }
-                let image = previous.as_ref().expect("the source tile was loaded");
+                let image = previous.as_ref().ok_or_else(|| Kind::Internal.error("LDtk source tile is missing"))?;
                 Ok(image::imageops::crop_imm(
                     image,
                     offset % grid.cols * grid.fragment,
@@ -428,8 +430,11 @@ pub(super) fn stage<P: AsRef<[u8]>>(
             levels: [Level { fields: level, instances }],
         };
         let mut output = BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut output, &document).map_err(|err| err.to_string())?;
-        output.write_all(b"\n").and_then(|_| output.flush()).map_err(|err| err.to_string())
+        serde_json::to_writer_pretty(&mut output, &document).map_err(|source| {
+            let kind = if source.is_io() { Kind::Io } else { Kind::Internal };
+            kind.caused_by(source.to_string(), source)
+        })?;
+        output.write_all(b"\n").and_then(|_| output.flush()).map_err(Into::into)
     })
 }
 

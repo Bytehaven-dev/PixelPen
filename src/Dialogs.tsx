@@ -1,14 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent, ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlignCenter, AlignLeft, AlignRight, ArrowDown, ArrowDownLeft, ArrowDownRight, ArrowLeft,
-  ArrowRight, ArrowUp, ArrowUpLeft, ArrowUpRight, Box, Boxes, CircleDot, Download, Film, FolderOpen, Gamepad2,
+  ArrowRight, ArrowUp, ArrowUpLeft, ArrowUpRight, Box, Boxes, CircleDot, Download, FileImage, Film, FolderOpen, Gamepad2,
   Grid2X2, Image, Layers, Maximize2, Palette, Plus, Repeat2, Scissors, SlidersHorizontal, Sparkles,
   SunMedium, Type, Wand2,
 } from "lucide-react";
 import { Dialog, label, templateOptions } from "./ui";
 import { confirmationEvents, useConfirmationGuard, useConfirmFocus } from "./components/confirmation";
+import type { Answer, CloseRecovery } from "./app/model";
 import type { TemplateKind } from "./ui";
 import {
   ColorChipInput, FillSlider, ScrubNumber, SegmentedControl, ToggleChip, ToggleSwitch, VisualSelect,
@@ -19,39 +20,50 @@ import { TemplateCard } from "./components/ui/TemplateCard";
 import { DimensionPair, PixelInput, ReframePreview } from "./components/CanvasDimensions";
 import { canvasSizeError, TEMPLATE_SIZE, validSide } from "./core/canvasSize";
 import { getAutoTileLayout } from "./core/tiles/autotile";
-import { Artwork, decodeLocalImage } from "./Artwork";
+import { Artwork } from "./Artwork";
 import { CreationPreview } from "./components/CreationPreview";
 import type { PreviewEdit, PreviewSource } from "./components/CreationPreview";
 import { recolorStats } from "./core/palette/ops";
 import { pixelFonts } from "./core/drawing/pixelFonts";
 import { parseBrushRamp } from "./core/drawing/brushPresets";
-import { clamp, normalizeColor, rgba, colorHex } from "./model";
-import { assertPixelTextSize, rasterizePixelText, renderPixelTextMask } from "./core/drawing/pixelText";
-import type { PixelTextOptions } from "./core/drawing/pixelText";
-import { runRasterJob } from "./core/fx/rasterRunner";
+import { clamp, rgba, colorHex } from "./model";
+import { tryNormalizeColor } from "./core/colorInput";
+import { AppError, toAppError, type Result } from "./core/errors";
+import { toUserMessage } from "./core/errorMessages";
+import { validatePixelTextSize, rasterizePixelTextResult, renderPixelTextMask } from "./core/drawing/pixelText";
+import type { PixelTextOptions, PixelTextRaster } from "./core/drawing/pixelText";
+import { tryRunRasterJob } from "./core/fx/rasterRunner";
 import type { OperationKind, OperationValues } from "./core/fx/rasterJob";
 import { filterAccess, filterDefaults } from "./core/fx/rasterJob";
 import { rasterScope, rasterTargets } from "./core/selection/rasterTargets";
-import { parseColor, unpackRgba } from "./core/palette/color";
-import { extractPaletteFromPixels } from "./core/palette/ops";
+import { parseColor, tryParseColor, unpackRgba } from "./core/palette/color";
+import { tryExtractPaletteFromPixels } from "./core/palette/ops";
 import type { BatchCelOperation, BatchCelScope } from "./core/selection/batchTransform";
 import type { SelectionStrokePlacement } from "./core/selection/modify";
 import { t } from "./core/i18n";
 import type { DefaultCanvas } from "./core/settings";
 import { MAX_CUSTOM_BRUSHES, MAX_SIDE } from "./core/types";
-import type { ExportProfile, ExportTarget, LiveLayerFx, PackingOptions, PixelDocument, Pixels, Point, SelectionMask } from "./core/types";
+import type { AnimationTag, ExportProfile, ExportTarget, LiveLayerFx, MaterialChannel, PackingOptions, PixelDocument, Pixels, Point, SelectionMask } from "./core/types";
+import { idAllocator } from "./core/layers/edit";
+import { atlasMaterials } from "./core/atlasMaterials";
 import { atlasSources, buildAtlasPreview, buildTilePreview } from "./core/atlasPreview";
-import { cleanExportProfile, defaultExportBase, exportFormat, framePacking, MAX_GRID_COLUMNS, resolveExportPacking, validGridColumns } from "./core/exportProfile";
+import { cleanExportProfile, defaultExportBase, exportBaseKey, exportFormat, exportProfileChanged, framePacking,
+  MAX_GRID_COLUMNS, resolveExportPacking, validExportBase, validGridColumns } from "./core/exportProfile";
+import { supportsLightingBake } from "./core/pbr/bakeLighting";
+import type { PbrLightingView } from "./core/pbr/lightingView";
+import { ExportLighting, useExportLighting, type LightingOutput } from "./components/ExportLighting";
 import { basename, stem } from "./native";
-import { createPlaybackPlan, gifDurationMs } from "./core/timeline/playback";
+import { createPlaybackPlan, gifDurationMs, type PlaybackTag } from "./core/timeline/playback";
 import { planFrameAlignment, type GroundAlignMode, type PositionPlan } from "./core/timeline/ops";
 import { usePositionReview } from "./components/PositionReview";
 import { previewExportProfile } from "./core/bridge";
 import type { OneOffExport, PlannedOutput } from "./core/bridge";
+import { reviewSyncProfiles, type SyncReview } from "./core/profileSync";
 import {
-  checkSheetSize, decodeSheetImage, detectSheetGridRects, detectSmartSheetRects, gridRemainder,
-  sheetAnimation, sliceFramePixels, sliceSheetToDocument, SMART_FRAME_MS,
+  tryDetectSheetGridRects, tryDetectSmartSheetRects, gridRemainder,
+  tryReadSheetImage, sliceFramePixels, trySliceSheetToDocument, SMART_FRAME_MS,
 } from "./core/sheetSlicer";
+import { recordDiagnostic } from "./core/diagnostics";
 
 type Buttons = { cancel: () => void };
 const anchorNames: readonly (readonly [string, string])[] = [
@@ -66,22 +78,29 @@ function FormFooter({ cancel, label: submit = label("应用", "Apply"), disabled
     <button type="submit" className="primary" disabled={disabled}>{submit}</button></div>;
 }
 
-export function SizeDialog({ doc, defaults, initialName, chooseTemplate, cancel, apply }: Buttons & {
+export function SizeDialog({ doc, defaults, initialName, chooseTemplate, createMaterial, cancel, apply }: Buttons & {
   doc?: PixelDocument;
   defaults?: DefaultCanvas;
   initialName?: string;
   chooseTemplate?: (template: TemplateKind, name: string) => void;
+  createMaterial?: (name: string, width: number, height: number, tile: number) => void;
   apply: (width: number, height: number, name: string, anchor: Point) => void;
 }) {
   const [customName, setCustomName] = useState<string>();
   const [size, setSize] = useState([doc?.width ?? defaults?.width ?? 32, doc?.height ?? defaults?.height ?? 32]);
   const [template, setTemplate] = useState<TemplateKind>();
+  const [project, setProject] = useState<"canvas" | "surface" | "atlas">("canvas");
+  const [tileSize, setTileSize] = useState(16);
   const [anchorIndex, setAnchorIndex] = useState(4);
   const anchor = { x: anchorIndex % 3, y: Math.floor(anchorIndex / 3) };
   const [w, h] = template ? TEMPLATE_SIZE[template] : size;
-  const issue = useMemo(() => canvasSizeError(w, h, doc), [doc, w, h]);
+  const unit = doc?.material3d?.atlas ? doc.material3d.tileSize : project === "atlas" ? tileSize : 0;
+  const issue = useMemo(() => canvasSizeError(w, h, doc), [doc, w, h]) ||
+    (unit && (w % unit || h % unit) ? label("宽高须为单格尺寸的整数倍。", "Width and height must be multiples of the tile size.") : null);
   const templates = templateOptions().filter(([kind]) => kind !== "sprite");
-  const fallback = templates.find(([kind]) => template === kind)?.[1] ?? initialName ?? t("document.untitled");
+  const fallback = project === "surface" ? label("未命名材质", "Untitled material")
+    : project === "atlas" ? label("未命名材质图集", "Untitled material atlas")
+    : templates.find(([kind]) => template === kind)?.[1] ?? initialName ?? t("document.untitled");
   const name = customName ?? fallback;
 
   return <Dialog className="pp-size-dialog" title={doc ? label("调整画布尺寸", "Resize canvas") : t("document.new")}
@@ -90,9 +109,15 @@ export function SizeDialog({ doc, defaults, initialName, chooseTemplate, cancel,
       event.preventDefault();
       if (issue) return;
       const title = name.trim() || fallback;
-      if (template && chooseTemplate) chooseTemplate(template, title);
+      if (project !== "canvas" && createMaterial) createMaterial(title, w, h, unit);
+      else if (template && chooseTemplate) chooseTemplate(template, title);
       else apply(w, h, title, anchor);
     }}>
+      {!doc && createMaterial && <SegmentedControl fullWidth ariaLabel={label("工程类型", "Project type")} value={project}
+        options={[{ value: "canvas", label: label("像素画", "Pixel art") },
+          { value: "surface", label: label("3D 材质", "3D material") },
+          { value: "atlas", label: label("3D 材质图集", "3D atlas") }]}
+        onChange={kind => { setProject(kind); setTemplate(undefined); }} />}
       {!doc && <label>{label("工程名称", "Project name")}<input data-initial-focus value={name} maxLength={128}
         onChange={e => setCustomName(e.currentTarget.value)} /></label>}
       <div className="pp-size-hero">
@@ -113,18 +138,23 @@ export function SizeDialog({ doc, defaults, initialName, chooseTemplate, cancel,
         <div className="anchors" aria-label={label("画布锚点", "Canvas anchor")}>{anchorIcons.map((Icon, i) =>
           <button key={i} type="button" aria-label={label(...anchorNames[i])} data-tip={label(...anchorNames[i])} aria-pressed={i === anchorIndex}
             onClick={() => setAnchorIndex(i)}><Icon size={15} /></button>)}</div>
-        <p>{label("锚点 · ", "Anchor · ")}{label(...anchorNames[anchorIndex])}<br /><span>{label("尺寸会应用到所有帧和图层。", "Applies to all frames and layers.")}</span></p>
+        <p>{label("锚点 · ", "Anchor · ")}{label(...anchorNames[anchorIndex])}<br /><span>{label("应用到所有帧和图层", "Applies to all frames and layers")}</span></p>
       </div>}
-      {!doc && chooseTemplate && <>
-        <span className="pp-section-caption">{label("结构模板", "Templates")}</span>
-        <div className="pp-template-grid" aria-label={label("结构模板", "Templates")}>
+      {project === "atlas" && <div className="form-row">
+        <NumberField label={label("单格边长", "Tile size")} value={tileSize} change={setTileSize} min={1} max={1024} unit="px" />
+        {!issue && <span className="mono">{w / tileSize} × {h / tileSize} {label("格", "tiles")}</span>}
+      </div>}
+      {!doc && chooseTemplate && project === "canvas" && <>
+        <span className="pp-section-caption">{label("模板", "Templates")}</span>
+        <div className="pp-template-grid" aria-label={label("模板", "Templates")}>
           {templates.map(([kind]) => (
             <TemplateCard key={kind} kind={kind} pressed={template === kind}
               onSelect={() => setTemplate(template === kind ? undefined : kind)} />
           ))}
         </div>
       </>}
-      <FormFooter cancel={cancel} disabled={!!issue} label={doc ? label("应用尺寸", "Apply size") : label("创建画布", "Create canvas")} />
+      <FormFooter cancel={cancel} disabled={!!issue} label={doc ? label("应用尺寸", "Apply size")
+        : project === "canvas" ? label("创建画布", "Create canvas") : label("创建材质", "Create material")} />
     </form>
   </Dialog>;
 }
@@ -135,7 +165,7 @@ export function TextDialog({ title, label: fieldLabel, value, cancel, apply, ram
   const [text, setText] = useState(value);
   const ramp = rampFallback ? parseBrushRamp(text) : null;
   const error = ramp?.invalid
-    ? label(`无效色值「${ramp.invalid.slice(0, 16)}」，请输入 6 或 8 位 HEX。`, `Invalid “${ramp.invalid.slice(0, 16)}”. Use 6 or 8 HEX digits.`)
+    ? label(`「${ramp.invalid.slice(0, 16)}」应为 6 或 8 位 HEX 色值。`, `Invalid “${ramp.invalid.slice(0, 16)}”. Use 6 or 8 hex digits.`)
     : ramp?.colors.length === 1 ? label("请至少输入两种颜色，或留空。", "Enter at least two colors or leave empty.") : null;
   const disabled = !!error || (!ramp && !text.trim());
   return <Dialog title={title} close={cancel}><form className="dialog-form" onSubmit={(event) => {
@@ -176,18 +206,22 @@ const TARGET_PAIR_LABELS: Record<ExportTarget, readonly [string, string]> = {
   apng: ["APNG 动画", "APNG animation"],
   webp: ["WebP 动画", "WebP animation"],
 };
-function targetLabel(target: ExportTarget) {
+type ExportChoice = ExportTarget | "current-png";
+function targetLabel(target: ExportChoice) {
+  if (target === "current-png") return label("当前帧 PNG", "Current frame PNG");
   return label(...TARGET_PAIR_LABELS[target]);
 }
 
 export type { OneOffExport };
 
-type OutputReview = { files: PlannedOutput[]; confirm: boolean };
+type ExportIntent = "export" | "save-export" | "save";
+type ExportConfirmation = { intent: ExportIntent; overwrite: boolean; warning?: string };
+type OutputReview = { files: PlannedOutput[]; confirm?: ExportConfirmation; sync?: SyncReview };
 
 function ExportOutputList({ review, busy, back }: {
   review: OutputReview; busy: boolean; back: () => void;
 }) {
-  const { files } = review;
+  const { files, sync } = review;
   const existing = files.filter((file) => file.version !== null).length;
   const conflicts = files.filter((file) => file.conflict).length;
   const reason = {
@@ -201,17 +235,29 @@ function ExportOutputList({ review, busy, back }: {
   return <aside className="export-preview-pane" ref={pane} aria-label={label("输出清单", "Output files")}>
     <div className="export-preview-head">
       <strong>{label(`输出清单 · ${files.length} 个文件`, `Output files · ${files.length}`)}</strong>
-      {!review.confirm && <button className="secondary" type="button" disabled={busy} onClick={back}>{label("返回图集", "Back to atlas")}</button>}
+      {!review.confirm && <button className="secondary" type="button" disabled={busy} onClick={back}>{label("返回预览", "Back to preview")}</button>}
     </div>
-    <div role={conflicts || review.confirm ? "alert" : "status"} style={{ fontSize: 12, color: conflicts ? "var(--danger)" : existing ? "var(--warning)" : undefined }}>
-      {conflicts ? label(`${conflicts} 项冲突，请调整输出设置。`, `Resolve ${conflicts} output conflict(s) before exporting.`)
-        : review.confirm ? label(`将覆盖 ${existing} 个已有文件，是否继续？`, `Overwrite ${existing} existing file(s)?`)
+    <div role={conflicts || review.confirm ? "alert" : "status"} style={{ color: conflicts ? "var(--danger)" : existing ? "var(--warning)" : undefined }}>
+      {conflicts ? label(`${conflicts} 项冲突，请调整输出设置。`, `Resolve ${conflicts} output ${conflicts === 1 ? "conflict" : "conflicts"} to export.`)
+        : review.confirm?.overwrite ? label(`将覆盖 ${existing} 个已有文件，是否继续？`, `Overwrite ${existing} existing ${existing === 1 ? "file" : "files"}?`)
         : label(`新建 ${files.length - existing} · 已存在 ${existing}`, `${files.length - existing} new · ${existing} existing`)}
     </div>
-    <div style={{ maxHeight: "min(340px, 44vh)", overflow: "auto", userSelect: "text", overflowWrap: "anywhere" }}>
+    <div style={{ maxHeight: "min(340px, 44vh)", overflow: "auto", userSelect: "text", overflowWrap: "anywhere", fontSize: "var(--font-control)" }}>
+      {!!sync?.automatic.unverified.length && <div role="alert" style={{ color: "var(--warning)" }}>
+        {label("无法核对自动同步预设", "Could not check sync profiles")} · {sync.automatic.unverified.join(", ")}
+      </div>}
+      {!!sync?.manual.unverified.length && <div role="alert" style={{ color: "var(--warning)" }}>
+        {label("无法核对手动同步预设", "Could not check manual sync profiles")} · {sync.manual.unverified.join(", ")}
+      </div>}
       {files.map(({ path, size, firstFrame, lastFrame, version, conflict }, index) =>
-        <div key={index} style={{ borderTop: "1px solid var(--border-subtle)", padding: "7px 0", fontSize: 12 }}>
+        <div key={index} style={{ borderTop: "1px solid var(--border-subtle)", padding: "7px 0" }}>
           <div className="mono">{path}</div>
+          {sync?.automatic.matches.has(path) && <strong style={{ display: "block", color: "var(--warning)" }}>
+            {label("保存时自动同步可能覆盖", "Sync on save may overwrite")} · {sync.automatic.matches.get(path)?.join(", ")}
+          </strong>}
+          {sync?.manual.matches.has(path) && <strong style={{ display: "block", color: "var(--warning)" }}>
+            {label("手动同步可能覆盖", "Manual sync may overwrite")} · {sync.manual.matches.get(path)?.join(", ")}
+          </strong>}
           <div style={{ marginTop: 4, color: "var(--muted)" }}>
             <strong style={{ color: conflict ? "var(--danger)" : version !== null ? "var(--warning)" : "var(--accent-text)" }}>
               {conflict ? reason[conflict] : version !== null ? label("已存在", "Exists") : label("新建", "New")}
@@ -225,25 +271,58 @@ function ExportOutputList({ review, busy, back }: {
   </aside>;
 }
 
-type ExportAction = "preview" | "export" | "confirm";
+type ExportAction = ExportIntent | "preview" | "confirm";
+type ExportStatus = { text: string; error: boolean };
 
-function ExportActions({ confirming, working, disabled, close, execute }: {
-  confirming: boolean; working?: ExportAction; disabled: boolean; close: () => void; execute: (action: ExportAction) => void;
+function exportNameMessage() {
+  return label("请缩短或更换文件名，避开 CON 等保留名、非法字符和末尾的句点。",
+    "Shorten or change the filename. Avoid reserved names such as CON, invalid characters and trailing periods.");
+}
+
+function exportFailure(cause: unknown, fallback = "IO"): ExportStatus | undefined {
+  const error = toAppError(cause, fallback);
+  if (error.kind === "cancelled") return;
+  // Generated companion names also pass through native validate_component.
+  const invalidName = error.code === "INVALID_INPUT" && error.message.startsWith("Invalid output filename or base name:");
+  return { text: invalidName ? exportNameMessage() : toUserMessage(error), error: true };
+}
+
+function ExportActions({ confirm, saveWithExport, nameCopy, working, disabled, close, execute, status, summary }: {
+  status?: ExportStatus;
+  summary?: string;
+  confirm?: ExportConfirmation; saveWithExport: boolean; nameCopy: () => void;
+  working?: ExportAction; disabled: boolean; close: () => void; execute: (action: ExportAction) => void;
 }) {
-  const focus = useConfirmFocus(confirming);
-  const guard = useConfirmationGuard(confirming);
+  const focus = useConfirmFocus(!!confirm);
+  const guard = useConfirmationGuard(!!confirm);
+  const saveAndExport = label("保存预设并导出", "Save profile and export");
+  const confirmText = confirm?.intent === "save" ? label("仅保存预设", "Save profile only")
+    : confirm?.intent === "save-export" ? (confirm.overwrite ? label("保存预设并覆盖导出", "Save profile and overwrite")
+      : label("仍保存预设并导出", "Save and export anyway"))
+    : confirm?.overwrite ? label("确认覆盖并导出", "Overwrite and export") : label("仍用此名称导出", "Export with this name");
   return <div className="dialog-footer" {...confirmationEvents} onPointerDownCapture={guard.onPointerDownCapture}>
-    {confirming ? <>
+    {confirm?.warning ? <span role="alert" className="export-sync-warning">{confirm.warning}</span>
+      : status ? <output className={status.error ? "export-result field-error" : "export-result"} role={status.error ? "alert" : "status"}>{status.text}</output>
+      : summary && <span className="export-summary">{summary}</span>}
+    {confirm ? <>
       <button ref={focus.cancel} type="button" className="secondary" disabled={!!working} onClick={close}
         onKeyDown={guard.onCancelKeyDown}>{label("取消", "Cancel")}</button>
-      <button type="button" className="danger" disabled={disabled || guard.guarded} onClick={() => execute("confirm")}>
-        {working ? label("正在导出…", "Exporting…") : label("确认覆盖并导出", "Overwrite and export")}</button>
+      {confirm.warning && <button type="button" className="secondary" disabled={disabled || guard.guarded} onClick={nameCopy}>
+        {label("另存单次副本…", "Name a copy…")}</button>}
+      <button type="button" className={confirm.overwrite ? "danger" : "primary"} disabled={disabled || guard.guarded} onClick={() => execute("confirm")}>
+        {working ? label("正在导出…", "Exporting…") : confirmText}</button>
     </> : <>
-      <button type="button" className="secondary" onClick={close}>{label("关闭", "Close")}</button>
-      <button className="secondary" type="button" disabled={disabled} onClick={() => execute("preview")}>
-        {working === "preview" ? label("正在预览…", "Previewing…") : label("预览输出", "Preview output")}</button>
+      <button type="button" className="secondary export-close" disabled={working === "export" || working === "save-export"}
+        onClick={close}>{label("关闭", "Close")}</button>
+      <button className="secondary" type="button" disabled={disabled} onClick={() => execute("preview")}
+        aria-description={label("检查文件路径、尺寸和同名冲突", "Check file paths, sizes and name conflicts")}>
+        {working === "preview" ? label("正在检查…", "Checking…") : label("输出清单", "Output files")}</button>
+      {saveWithExport && <button className="secondary" type="button" disabled={disabled} onClick={() => execute("export")}>
+        {working === "export" ? label("正在导出…", "Exporting…") : label("仅本次导出", "Export once")}</button>}
       <button ref={focus.trigger} type="submit" className="primary" disabled={disabled}>
-        {working === "export" ? label("正在导出…", "Exporting…") : label("立即导出", "Export now")}</button>
+        <Download size={15} aria-hidden />
+        {working === "save-export" || (!saveWithExport && working === "export") ? label("正在导出…", "Exporting…")
+          : saveWithExport ? saveAndExport : label("立即导出", "Export now")}</button>
     </>}
   </div>;
 }
@@ -260,52 +339,98 @@ function fitPreviewFrame(width: number, height: number) {
   return { aspectRatio: `${width} / ${height}`, width: `min(100cqw, ${100 * width / height}cqh)` };
 }
 
-export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profileId, cancel, saveProfile, deleteProfile, run }: Buttons & {
+export function ExportDialog({ doc, path, frame, selectedTagId, lightingView, previewVariantId = null, drawing,
+  previewLoop, selectedFrameIds, createdTag,
+  slotItems, profileId, currentPng: startCurrentPng = false, cancel, saveProfile, deleteProfile, run }: Buttons & {
   doc: PixelDocument; path: string | null; frame: number;
   selectedTagId?: string | null;
+  previewLoop?: PlaybackTag;
+  selectedFrameIds?: readonly string[];
+  createdTag?: AnimationTag;
+  lightingView?: PbrLightingView;
+  previewVariantId?: string | null;
+  drawing?: boolean;
   slotItems?: boolean;
   profileId?: string;
-  saveProfile: (profile: ExportProfile) => void;
+  currentPng?: boolean;
+  saveProfile: (profile: ExportProfile) => boolean;
   deleteProfile: (id: string) => void;
-  run: (profile: ExportProfile, options: OneOffExport, approved: PlannedOutput[]) => Promise<string>;
+  run: (profile: ExportProfile, options: OneOffExport, approved: PlannedOutput[], source: PixelDocument) => Promise<Result<string>>;
 }) {
   function projectProfile(id?: string) {
     return (id === undefined ? doc.exportProfiles[0] : doc.exportProfiles.find(item => item.id === id)) ?? defaultProfile(path);
   }
+  // A current-frame PNG is a temporary png-sheet job, never a project profile.
+  function currentPngProfile(draft?: ExportProfile): ExportProfile {
+    const base = defaultProfile(path);
+    return { ...base, name: targetLabel("current-png"), baseName: draft?.baseName ?? "",
+      outputDir: draft?.outputDir ?? base.outputDir };
+  }
   function initialProfile() {
+    if (startCurrentPng) return currentPngProfile();
     if (!slotItems) return projectProfile(profileId);
     const base = defaultProfile(path);
     return { ...base, packingOptions: { ...base.packingOptions, layerSplit: "bySlotItem" as const } };
   }
+  function initialOneOff(): OneOffExport {
+    return { paletteMode: "diffuse", variantId: previewVariantId ?? undefined };
+  }
+  const [currentPng, setCurrentPng] = useState(startCurrentPng);
   const [profile, setProfile] = useState<ExportProfile>(initialProfile);
-  const [scope, setScope] = useState<"all" | "current" | "tag">("all");
+  const [scope, setScope] = useState<"all" | "current" | "tag">(startCurrentPng ? "current" : "all");
   const [tagId, setTagId] = useState<string>();
   const [previewStep, setPreviewStep] = useState(0);
   const [sourceIndex, setSourceIndex] = useState(0);
-  const [oneOff, setOneOff] = useState<OneOffExport>({ paletteMode: "diffuse" });
+  const [oneOff, setOneOff] = useState<OneOffExport>(initialOneOff);
+  const [lighting, setLightingOutput] = useState<LightingOutput | undefined>(startCurrentPng ? { mode: "base" } : undefined);
+  const [temporaryEngine, setTemporaryEngine] = useState<Pick<ExportProfile["engineOptions"], "unityUrpLit" | "godotCanvasSpecular">>();
+  // A temporary material edit must not dirty the profile or roll back unrelated PPU/path edits on reset.
+  function setLighting(next?: LightingOutput) {
+    if (!next || next.mode === "base") setTemporaryEngine(undefined);
+    setLightingOutput(next);
+  }
+  const outputEngine = useMemo(() => temporaryEngine ? { ...profile.engineOptions, ...temporaryEngine } : profile.engineOptions,
+    [profile.engineOptions, temporaryEngine]);
+  const [previewMap, setPreviewMap] = useState<MaterialChannel | "diffuse">("diffuse");
+  const bake = lighting?.mode === "bake";
   const [previewZoom, setPreviewZoom] = useState<"fit" | "1" | "2">("fit");
   const [showBounds, setShowBounds] = useState(true);
-  const [status, setStatus] = useState<{ text: string; error: boolean }>();
+  const [status, setStatus] = useState<ExportStatus>();
   const [working, setWorking] = useState<ExportAction>();
   const busy = Boolean(working);
   const [review, setReview] = useState<OutputReview>();
   const requestId = useRef(0);
-  useEffect(() => {
-    setReview(undefined);
-    return () => { requestId.current += 1; };
-  }, [doc, path, profile, frame, oneOff, scope, tagId]);
+  const publishing = useRef(false);
+  const baseField = useRef<HTMLInputElement>(null);
+  const [followChoice, setFollowChoice] = useState<boolean>();
+  useLayoutEffect(() => setFollowChoice(undefined), [profile.id]);
   const [choosing, setChoosing] = useState(false);
-  const patch = (change: Partial<ExportProfile>) => setProfile((previous) => ({ ...previous, ...change }));
+  const patch = (change: Partial<ExportProfile>) => {
+    setStatus(undefined);
+    setProfile((previous) => ({ ...previous, ...change }));
+  };
   const packing = (change: Partial<PackingOptions>) => {
     setStatus(undefined);
     setProfile((previous) => ({ ...previous, packingOptions: { ...previous.packingOptions, ...change } }));
   };
-  const saved = doc.exportProfiles.some(({ id }) => id === profile.id);
-  const p = profile.packingOptions;
+  const storedProfile = doc.exportProfiles.find(({ id }) => id === profile.id);
+  const saved = !!storedProfile;
+  const defaultBase = defaultExportBase(path ? stem(path) || basename(path) : doc.name);
+  // Empty names in existing projects deliberately follow the file stem. A new
+  // preset pins the previewed name across the project's first Save As.
+  const followName = followChoice ?? (storedProfile?.baseName === "");
+  const draft = { ...profile, baseName: followName ? "" : profile.baseName.trim() || defaultBase };
+  const p = useMemo(() => bake ? { ...profile.packingOptions, layerSplit: "merged" as const } : profile.packingOptions,
+    [bake, profile.packingOptions]);
   const format = useMemo(() => resolveExportPacking(profile.target, p, scope === "current"), [profile.target, p, scope]);
   const { animationTarget, mapTarget, tileTarget, framePreview, showColumns, issue, output } = format;
-  const savedProfile = cleanExportProfile(profile, format.preset);
-  const exportProfile = cleanExportProfile(profile, output);
+  const savedProfile = lighting ? undefined : cleanExportProfile(draft, format.preset);
+  const exportProfile = cleanExportProfile(lighting ? { ...profile, engineOptions: outputEngine,
+    baseName: followName ? "" : profile.baseName, autoSyncOnSave: false } : draft, output);
+  const sameDestination = !!storedProfile && !!exportProfile
+    && exportBaseKey(storedProfile, path, defaultBase) === exportBaseKey(exportProfile, path, defaultBase);
+  const changed = !!savedProfile && exportProfileChanged(storedProfile, savedProfile);
+  const saveWithExport = changed && (profile.autoSyncOnSave || !!storedProfile?.autoSyncOnSave);
   const tileTags = tileTarget && p.layerSplit === "byTag" && doc.tags.length > 0;
   const showSheet = !framePreview && !mapTarget;
   const sources = useMemo(() => atlasSources(doc, p.layerSplit, frame, mapTarget || scope === "current", mapTarget),
@@ -320,14 +445,32 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
     const name = item.name?.trim() || label("未命名", "Untitled");
     return { value: String(index), label: [repeatedNames ? `${index + 1}. ${name}` : name, range].filter(Boolean).join(" · ") };
   });
-  const tilePreview = useMemo(() => tileTarget && output ? buildTilePreview(doc, output, source,
-    oneOff.paletteMode === "diffuse" ? oneOff.variantId : undefined, profile.target === "tiled-tsx") : undefined,
-    [tileTarget, profile.target, doc, output, source, oneOff.paletteMode, oneOff.variantId]);
-  const invalidSlot = p.layerSplit === "bySlotItem" && doc.layers.some(layer =>
-    layer.kind === "group" && layer.groupMode === "slot" && (layer.parentId !== null || layer.clippingMask));
-  const previewError = invalidSlot ? "slot" : source ? tilePreview?.tileError : "empty";
+  const mergedAnimation = animationTarget && p.layerSplit === "merged";
+  // A one-off bake forces a merge, but must not add a range to a split preset.
+  const allowPlaybackRange = mergedAnimation && profile.packingOptions.layerSplit === "merged";
+  const playbackTag = useMemo<AnimationTag | undefined>(() => {
+    if (!allowPlaybackRange) return;
+    if (createdTag && doc.tags.includes(createdTag)) return createdTag;
+    let range = previewLoop;
+    if (selectedFrameIds?.length) {
+      const from = doc.frames.findIndex(item => item.id === selectedFrameIds[0]);
+      // A tag is contiguous. Never silently include gaps or substitute an older loop.
+      if (from < 0 || !selectedFrameIds.every((id, i) => doc.frames[from + i]?.id === id)) return;
+      range = { from, to: from + selectedFrameIds.length - 1, direction: "forward", loop: true };
+    }
+    if (!range) return doc.tags.find(item => item.id === selectedTagId);
+    const used = [...doc.tags.map(item => item.id), ...Object.keys(doc.metadata.tagPlays ?? {})];
+    const id = idAllocator(`export_range_${range.from}_${range.to}`, used)();
+    const name = selectedFrameIds?.length ? label("所选帧", "Selected frames") : label("临时循环", "Preview loop");
+    return { ...range, id, name, color: "#30d158" };
+  }, [allowPlaybackRange, doc.tags, doc.frames, doc.metadata.tagPlays, selectedTagId, createdTag, previewLoop, selectedFrameIds]);
+  const virtualTag = playbackTag && !doc.tags.includes(playbackTag) ? playbackTag : undefined;
+  const tagChoices = virtualTag ? [virtualTag, ...doc.tags] : doc.tags;
   const tagScope = animationTarget && scope === "tag";
-  const tag = tagScope ? doc.tags.find(item => item.id === tagId) : undefined;
+  const tag = tagScope && mergedAnimation ? tagChoices.find(item => item.id === tagId) : undefined;
+  // Only the selected one-off range enters the bake, preview and publication packet.
+  const rangeDoc = useMemo(() => tag && tag === virtualTag ? { ...doc, tags: [...doc.tags, tag] } : doc,
+    [doc, tag, virtualTag]);
   const tagPlays = tag?.loop && doc.metadata.tagPlays && Object.hasOwn(doc.metadata.tagPlays, tag.id)
     ? doc.metadata.tagPlays[tag.id] : undefined;
   const clip = useMemo(() => tag ? createPlaybackPlan(doc.frames, tag, tagPlays) : undefined, [doc.frames, tag, tagPlays]);
@@ -336,73 +479,226 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
   const previewFrame = clip?.steps[step]?.frameIndex ?? source?.frame ?? frame;
   const direction = tag?.direction === "reverse" ? label("倒放", "Reverse")
     : tag?.direction === "pingpong" ? label("往返", "Ping-pong") : label("正放", "Forward");
-  const canPickTag = animationTarget && p.layerSplit === "merged" && doc.tags.length > 0;
-  function changeScope(next: "all" | "current" | "tag") {
+  const canPickTag = mergedAnimation && tagChoices.length > 0;
+  const exportFrame = mapTarget || (tileTarget && !tileTags) || scope === "current" ? frame : undefined;
+  const paletteMode = bake || mapTarget || animationTarget ? "diffuse" : oneOff.paletteMode;
+  const exportVariant = !bake && !mapTarget && oneOff.paletteMode === "diffuse" ? oneOff.variantId : undefined;
+  const lightingIssue = drawing
+    ? label("请等待当前标签的 Agent 作画完成。", "Wait for Agent drawing to finish on this tab.")
+    : tagScope && !tag ? label("请重新选择动画 Tag。", "Choose an animation tag again.") : undefined;
+  const { doc: exportDoc, error: lightingError } = useExportLighting({
+    doc: rangeDoc, view: lightingView, settings: lighting, frame: exportFrame, tagId: tag?.id,
+    variantId: bake ? previewVariantId ?? undefined : exportVariant, layerSplit: p.layerSplit, paletteMode, tileTarget,
+  }, lightingIssue);
+  const channels = useMemo(() => exportDoc && !animationTarget && !mapTarget
+    ? atlasMaterials(exportDoc).map(map => map.channel) : [], [exportDoc, animationTarget, mapTarget]);
+  const previewChannel = previewMap !== "diffuse" && channels.includes(previewMap) ? previewMap : undefined;
+  const tilePreview = useMemo(() => tileTarget && output && exportDoc
+    ? buildTilePreview(exportDoc, output, source, exportVariant, profile.target === "tiled-tsx", false, previewChannel, outputEngine) : undefined,
+    [tileTarget, profile.target, outputEngine, exportDoc, output, source, exportVariant, previewChannel]);
+  const invalidSlot = p.layerSplit === "bySlotItem" && doc.layers.some(layer =>
+    layer.kind === "group" && layer.groupMode === "slot" && (layer.parentId !== null || layer.clippingMask));
+  const previewError = invalidSlot ? "slot" : source ? tilePreview?.tileError : "empty";
+  useLayoutEffect(() => {
+    setReview(undefined);
+    return () => { requestId.current += 1; };
+  }, [exportDoc, path, profile, outputEngine, frame, oneOff, scope, tagId, followName]);
+  function changeScope(next: "all" | "current" | "tag", requestedTagId = tagId) {
     if (next === "tag") {
-      const preferred = doc.tags.find(item => item.id === (tagId ?? selectedTagId));
-      setTagId((preferred ?? doc.tags[0])?.id);
+      const preferred = tagChoices.find(item => item.id === requestedTagId);
+      setTagId((preferred ?? playbackTag ?? doc.tags[0])?.id);
     }
     setScope(next);
     setPreviewStep(0);
     setSourceIndex(0);
     setStatus(undefined);
   }
-  function loadProfile(next: ExportProfile) {
+  function loadProfile(next: ExportProfile, asCurrentPng = false) {
+    setCurrentPng(asCurrentPng);
     setProfile(next);
+    setLighting(asCurrentPng ? { mode: "base" } : undefined);
+    setPreviewMap("diffuse");
     setTagId(undefined);
-    setOneOff({ paletteMode: "diffuse" });
-    changeScope("all");
+    setOneOff(asCurrentPng ? { paletteMode: "diffuse", variantId: oneOff.variantId } : initialOneOff());
+    changeScope(asCurrentPng ? "current" : "all");
   }
   const absolute = /^(?:[a-z]:[\\/]|[\\/]{2}|\/)/i.test(profile.outputDir.trim());
-  const canRun = exportProfile?.name && exportProfile.outputDir && (path || absolute) && !previewError
+  const canRun = exportDoc && exportProfile?.name && exportProfile.outputDir && (path || absolute) && !previewError
     && (!tagScope || (canPickTag && Boolean(clip?.steps.length)))
     && (!mapTarget || doc.layers.some(({ kind }) => kind === "tilemap"))
     && (p.layerSplit !== "bySlotItem" || (!mapTarget && doc.layers.some(({ groupMode }) => groupMode === "slot")));
   function close() {
-    if (!review?.confirm) cancel();
-    else if (!busy) setReview(undefined);
+    // A preview is disposable. Once submitted, keep the dialog until the file
+    // result and any requested profile edit have both been handled.
+    if (publishing.current) return;
+    if (!review?.confirm) {
+      requestId.current++;
+      cancel();
+    } else if (!busy) setReview(undefined);
+  }
+  const options: OneOffExport = {
+    asepriteFormat: profile.target === "aseprite-json" ? oneOff.asepriteFormat : undefined,
+    frame: exportFrame,
+    tagId: tag?.id,
+    paletteMode,
+    variantId: exportVariant,
+  };
+  // The PXP profile has no one-off fields. Show only overrides that actually
+  // reach the exporter, including an active skin picked outside this dialog.
+  const differences: [string, string][] = [];
+  if (tag) differences.push(["Tag " + tag.name, label("全部帧", "all frames")]);
+  else if (exportFrame !== undefined && !mapTarget && (!tileTarget || tileTags)) differences.push([
+    label(`第 ${exportFrame + 1} 帧`, `frame ${exportFrame + 1}`),
+    tileTags ? label("每个 Tag 的来源帧", "each tag’s source frame")
+      : p.layerSplit === "byTag" && doc.tags.length ? label("各 Tag 的完整范围", "each full tag") : label("全部帧", "all frames"),
+  ]);
+  const skinId = bake ? previewVariantId : exportVariant;
+  const skin = skinId && doc.paletteVariants.find(item => item.id === skinId);
+  if (skin || options.paletteMode === "variants" || options.paletteMode === "lut") differences.push([
+    skin ? label(`皮肤「${skin.name}」`, `skin “${skin.name}”`) : options.paletteMode === "lut" ? "LUT" : label("全皮肤", "all skins"),
+    label("主调色板", "the main palette"),
+  ]);
+  if (options.asepriteFormat === "array") differences.push(["Aseprite Array", "Aseprite Hash"]);
+  if (lighting && !currentPng) differences.push([label("临时光照与材质", "temporary lighting and materials"), label("工程设置", "project settings")]);
+  const oneOffNotice = differences.length ? label(
+    `仅本次使用${differences.map(([once]) => once).join("、")}。预设同步使用${differences.map(([, sync]) => sync).join("、")}。`,
+    `This export uses ${differences.map(([once]) => once).join(", ")}. Sync uses ${differences.map(([, sync]) => sync).join(", ")}.`,
+  ) : undefined;
+  function syncWarning(intent: ExportIntent, sync?: SyncReview) {
+    if (intent === "save") return oneOffNotice;
+    const automatic = sync?.automatic.matches.size || sync?.automatic.unverified.length;
+    const manual = sync?.manual.matches.size || sync?.manual.unverified.length;
+    if (!automatic && !manual) return;
+    const notice = oneOffNotice ?? (intent === "export"
+      ? label("本次导出不会修改预设。", "This export leaves saved profiles unchanged.")
+      : label("请核对同步预设或另存单次副本。", "Check sync profiles or name a copy."));
+    return (automatic ? label("保存工程时可能覆盖同名文件。", "Saving the project may overwrite matching files. ") : "")
+      + (manual ? label("手动同步可能覆盖同名文件。", "Manual sync may overwrite matching files. ") : "") + notice;
+  }
+  function nameCopy() {
+    // Keep the one-off settings and detach from the original auto-sync profile.
+    setReview(undefined);
+    setStatus(undefined);
+    setProfile({ ...profile, id: crypto.randomUUID(), autoSyncOnSave: false,
+      baseName: (draft.baseName || defaultBase) + "_once" });
+    requestAnimationFrame(() => {
+      baseField.current?.focus();
+      baseField.current?.select();
+    });
   }
   async function execute(action: ExportAction) {
-    if (!canRun || !exportProfile || busy || choosing || (action === "confirm" && !review?.confirm)) return;
+    const intent = action === "confirm" ? review?.confirm?.intent : action;
+    if (!intent || !canRun || !exportDoc || !exportProfile || busy || choosing) return;
+    const save = intent === "save-export" || intent === "save";
+    if (save && !savedProfile) return;
+    if (!validExportBase(exportProfile.baseName)) {
+      setReview(undefined);
+      setStatus({ text: exportNameMessage(), error: true });
+      baseField.current?.focus();
+      return;
+    }
+    if (intent === "save" && !changed) {
+      setStatus({ text: label("工程预设没有更改。", "Profile unchanged."), error: false });
+      return;
+    }
     const id = requestId.current;
-    const preset = exportProfile;
-    const options: OneOffExport = {
-      asepriteFormat: profile.target === "aseprite-json" ? oneOff.asepriteFormat : undefined,
-      frame: mapTarget || (tileTarget && !tileTags) || scope === "current" ? frame : undefined,
-      tagId: tag?.id,
-      paletteMode: mapTarget || animationTarget ? "diffuse" : oneOff.paletteMode,
-      variantId: !mapTarget && oneOff.paletteMode === "diffuse" ? oneOff.variantId : undefined,
-    };
-    setWorking(action);
+    setWorking(intent === "save" ? action : "preview");
     setStatus(undefined);
     try {
-      const files = action === "confirm" && review ? review.files : await previewExportProfile(doc, path, preset, options);
+      const files = action === "confirm" && review ? review.files
+        : intent === "save" ? [] : await previewExportProfile(exportDoc, path, exportProfile, options);
       if (id !== requestId.current) return;
-      const blocked = files.some((file) => file.conflict);
-      const confirm = action === "export" && !blocked && files.some((file) => file.version !== null);
-      if (action === "preview" || blocked || confirm) {
-        setReview({ files, confirm });
+      if (!Array.isArray(files)) {
+        setReview(undefined);
+        setStatus(exportFailure(files, "INVALID_INPUT"));
         return;
       }
-      const text = await run(preset, options, files);
+      if (intent !== "save" && !files.length) {
+        setReview(undefined);
+        setStatus({ text: label("预设没有输出文件。", "This profile has no output files."), error: true });
+        return;
+      }
+      if (files.some(file => file.conflict)) {
+        setReview({ files });
+        return;
+      }
+      if (action !== "confirm") {
+        // A replaced or unmodified preset cannot overwrite a different version of itself.
+        const skip = save || (!changed && !oneOffNotice) ? storedProfile : undefined;
+        // When saving a preset with one-off overrides, compare against its new
+        // persistent settings as well as the other profiles in the project.
+        const syncDoc = intent === "save-export" && savedProfile && oneOffNotice
+          ? { ...doc, exportProfiles: [...doc.exportProfiles.filter(item => item !== storedProfile), savedProfile] } : doc;
+        const sync = files.length && syncDoc.exportProfiles.some(item => item !== skip)
+          ? await reviewSyncProfiles(syncDoc, path, files, skip, previewExportProfile, () => id === requestId.current) : undefined;
+        if (id !== requestId.current) return;
+        if (intent === "preview") {
+          setReview({ files, sync });
+          return;
+        }
+        const overwrite = files.some(file => file.version !== null);
+        const warning = syncWarning(intent, sync);
+        if (overwrite || warning) {
+          setReview({ files, sync, confirm: { intent, overwrite, warning } });
+          return;
+        }
+      }
+      // Publication checks the original document revision. Only a successful
+      // export may add the profile edit, never preview, cancellation or failure.
+      if (intent !== "save") {
+        publishing.current = true;
+        setWorking(action);
+      }
+      const published = intent === "save" ? undefined : await run(exportProfile, options, files, exportDoc);
+      if (id !== requestId.current) return;
       setReview(undefined);
+      if (published && !published.ok) {
+        setStatus(exportFailure(published.error));
+        return;
+      }
+      let text = published?.value ?? "";
+      if (save && savedProfile && changed) {
+        if (!saveProfile(savedProfile)) {
+          const message = text
+            ? label("文件已导出，预设未保存。请检查工程后重试。", "Files exported, but the profile was not saved. Check the project and retry.")
+            : label("预设未保存，请检查工程后重试。", "Profile not saved. Check the project and retry.");
+          setStatus({ text: message, error: true });
+          return;
+        }
+        setProfile(savedProfile);
+        text = label("已更新工程预设，保存工程后写入文件。", "Profile updated. Save the project to keep it.") + (text ? " " + text : "");
+      } else if (saveWithExport) text = label("仅本次导出，未更改工程预设。", "Exported once. Project profiles unchanged.") + " " + text;
       setStatus({ text, error: false });
     } catch (error) {
+      if (id !== requestId.current) return;
       setReview(undefined);
-      setStatus({ text: error instanceof Error ? error.message : String(error), error: true });
-    } finally { setWorking(undefined); }
+      setStatus(exportFailure(error));
+    } finally {
+      publishing.current = false;
+      setWorking(undefined);
+    }
   }
   async function browse() {
     setChoosing(true);
     try {
       const target = await open({ directory: true, title: label("选择导出目录", "Choose an export folder"), defaultPath: absolute ? profile.outputDir : undefined });
       if (typeof target === "string") patch({ outputDir: target });
-    } catch (error) { setStatus({ text: String(error), error: true }); }
+    } catch (error) { setStatus(exportFailure(error)); }
     finally { setChoosing(false); }
   }
-  function changeTarget(target: ExportTarget) {
+  function changeTarget(target: ExportChoice) {
+    if (target === "current-png") {
+      loadProfile(currentPngProfile(saved ? undefined : profile), true);
+      return;
+    }
+    if (currentPng) {
+      setCurrentPng(false);
+      setLighting(undefined);
+      changeScope("all");
+    }
     setSourceIndex(0);
     const next = exportFormat(target);
+    if (next.mapTarget || (bake && !supportsLightingBake(target)) || (!bake && next.animationTarget)) setLighting(undefined);
     const tile = next.tileTarget || next.mapTarget;
     const merged = tile || next.animationTarget;
     patch({
@@ -411,18 +707,20 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
       // without PPU keep the exporter's historical 16 pixels per world unit.
       ...(target === "unity-2d" && profile.engineOptions.ppu == null
         ? { engineOptions: { ...profile.engineOptions, ppu: 32 } } : {}),
-      name: saved || (profile.name !== TARGET_PAIR_LABELS[profile.target][0] && profile.name !== TARGET_PAIR_LABELS[profile.target][1])
+      name: !currentPng && (saved || (profile.name !== TARGET_PAIR_LABELS[profile.target][0] && profile.name !== TARGET_PAIR_LABELS[profile.target][1]))
         ? profile.name : targetLabel(target),
       packingOptions: { ...p, columns: validGridColumns(p.columns) ? p.columns : undefined,
         ...(tile ? { layout: "grid" as const, trim: false, dedup: false, extrude: 1 } : {}),
-        layerSplit: merged ? "merged" : p.layerSplit },
+        // Keep a one-off bake's forced merge out of the normal PNG draft.
+        layerSplit: merged ? "merged" : profile.packingOptions.layerSplit },
     });
-    if (merged) setOneOff({ paletteMode: "diffuse" });
+    if (merged) setOneOff({ paletteMode: "diffuse", variantId: oneOff.variantId });
     if (scope === "tag" && !next.animationTarget) changeScope("all");
     setStatus(undefined);
   }
-  const targetOptions: VisualSelectOption<ExportTarget>[] = [
+  const targetOptions: VisualSelectOption<ExportChoice>[] = [
     { value: "png-sheet", label: targetLabel("png-sheet"), group: label("图像与动画", "Images & animation"), icon: <Image size={14} /> },
+    { value: "current-png", label: targetLabel("current-png"), group: label("图像与动画", "Images & animation"), icon: <FileImage size={14} /> },
     { value: "png-sequence", label: targetLabel("png-sequence"), group: label("图像与动画", "Images & animation"), icon: <Boxes size={14} /> },
     { value: "gif", label: targetLabel("gif"), group: label("图像与动画", "Images & animation"), icon: <Film size={14} /> },
     { value: "apng", label: targetLabel("apng"), group: label("图像与动画", "Images & animation"), icon: <Film size={14} /> },
@@ -438,7 +736,7 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
     { value: "ldtk-json", label: targetLabel("ldtk-json"), group: label("游戏引擎与生态", "Game engines & tools"), icon: <Grid2X2 size={14} /> },
   ];
   const profileOptions: VisualSelectOption<string>[] = [
-    { value: "", label: label("新预设 / 单次导出", "New profile / one-off export"), icon: <Plus size={14} /> },
+    { value: "", label: label("新预设 / 单次导出", "New / one-off"), icon: <Plus size={14} /> },
     ...doc.exportProfiles.map(({ id, name }) => ({ value: id, label: name, icon: <Download size={14} /> })),
   ];
   const splitOptions: VisualSelectOption<PackingOptions["layerSplit"]>[] = [
@@ -454,14 +752,15 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
     { value: "stripV", label: label("纵向条带", "V-Strip") },
   ];
   const atlasPreview = useMemo(() => {
-    if (!output) return null;
+    if (!output || !exportDoc) return null;
     if (tilePreview) return tilePreview;
-    return buildAtlasPreview(doc, mapTarget ? framePacking(output) : output, {
-      source, diffuseOnly: animationTarget || mapTarget,
+    return buildAtlasPreview(exportDoc, mapTarget ? framePacking(output) : output, {
+      source, diffuseOnly: animationTarget || mapTarget, previewChannel, target: profile.target, engineOptions: outputEngine,
       frame: !showSheet || scope === "current" ? previewFrame : undefined,
-      variantId: !mapTarget && oneOff.paletteMode === "diffuse" ? oneOff.variantId ?? null : null,
+      variantId: exportVariant ?? null,
     });
-  }, [doc, output, showSheet, mapTarget, animationTarget, scope, previewFrame, source, oneOff.paletteMode, oneOff.variantId, tilePreview]);
+  }, [exportDoc, output, showSheet, mapTarget, animationTarget, scope, previewFrame, source, exportVariant, tilePreview, previewChannel,
+    profile.target, outputEngine]);
   const atlasCanvasRef = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const canvas = atlasCanvasRef.current;
@@ -498,32 +797,102 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
     : mapTarget ? label("地图来源帧", "Map source frame")
     : tag ? label("Tag 帧预览", "Tag frame preview")
     : framePreview ? label("单帧预览", "Frame preview") : label("图集打包预览", "Atlas preview");
+  // The preview scrubber shows one frame, while the output may cover the whole clip.
+  const rangeText = tag ? label(`第 ${tag.from + 1}–${tag.to + 1} 帧`, `Frames ${tag.from + 1}–${tag.to + 1}`)
+    : exportFrame !== undefined ? label(`第 ${exportFrame + 1} 帧`, `Frame ${exportFrame + 1}`)
+    : p.layerSplit === "byTag" ? label("按 Tag 拆分", "Split by tag")
+    : label(`全部 ${doc.frames.length} 帧`, `All ${doc.frames.length} frames`);
+  const colorText = mapTarget ? label("主调色板", "Main palette")
+    : !bake && !animationTarget && oneOff.paletteMode === "variants" ? label("全皮肤", "All skins")
+    : !bake && !animationTarget && oneOff.paletteMode === "lut" ? "LUT"
+    : doc.paletteVariants.length ? doc.paletteVariants.find(v => v.id === (bake ? previewVariantId : exportVariant))?.name
+      ?? label("主调色板", "Main palette") : undefined;
+  const framePng = (profile.target === "png-sheet" || profile.target === "png-sequence") && scope === "current";
+  const plainFrame = framePng && p.layerSplit === "merged" && paletteMode === "diffuse" && !channels.length;
+  // A sequence emits one PNG per matching tag, or one default PNG for an
+  // untagged frame. Once reviewed, use the actual list including companions.
+  const pngCount = framePng && review?.files.length
+    ? review.files.filter(file => /\.png$/i.test(file.path)).length
+    : !plainFrame ? 0 : profile.target === "png-sequence"
+      ? Math.max(1, doc.tags.filter(t => t.from <= frame && frame <= t.to).length) : 1;
+  const summary = !previewError && !lightingIssue && output ? [
+    rangeText, colorText, pngCount > 0 && label(`${pngCount} 张 PNG`, `${pngCount} PNG${pngCount === 1 ? "" : "s"}`),
+    plainFrame && `${doc.width * output.scale}×${doc.height * output.scale} px`,
+  ].filter(Boolean).join(" · ") : undefined;
+  const showLayout = !framePreview && !tileTarget && !mapTarget;
+  const splitField = (!animationTarget || p.layerSplit !== "merged") && <label className="export-split">
+    {label("图层拆分", "Layer split")}
+    <VisualSelect size={showLayout ? "xs" : "md"} ariaLabel={label("图层拆分", "Layer split")}
+      value={p.layerSplit} disabled={bake || (mapTarget && p.layerSplit === "merged")} options={splitOptions}
+      onChange={(layerSplit) => { setSourceIndex(0); packing({ layerSplit }); }} />
+  </label>;
 
-  return <Dialog title={label("导出与引擎预设", "Export and engine profiles")} icon={Download} close={close} className="export-dialog">
-    <form className="dialog-form" onSubmit={(event) => { event.preventDefault(); if (!review?.confirm) void execute("export"); }}>
+  const skinField = !bake && !mapTarget && doc.paletteVariants.length > 0 && oneOff.paletteMode === "diffuse" &&
+    <label>{label("皮肤", "Skin")}<VisualSelect size="md" ariaLabel={label("皮肤", "Skin")} value={oneOff.variantId ?? ""}
+      options={[
+        { value: "", label: label("主调色板", "Main palette"), icon: <Palette size={14} /> },
+        ...doc.paletteVariants.map(({ id, name }) => ({ value: id, label: name, icon: <Palette size={14} /> })),
+      ]}
+      onChange={(val) => { setStatus(undefined); setOneOff({ ...oneOff, variantId: val || undefined }); }} /></label>;
+
+  return <Dialog title={currentPng ? label("导出当前帧 PNG", "Export current frame as PNG") : label("导出与引擎预设", "Export and engine profiles")}
+    icon={currentPng ? FileImage : Download} close={close} className={currentPng ? "export-dialog export-current-png" : "export-dialog"}>
+    <form className="dialog-form" onSubmit={(event) => {
+      event.preventDefault();
+      if (!review?.confirm) void execute(saveWithExport ? "save-export" : "export");
+    }}>
       <div className="export-body">
       <div className="dialog-scroll" aria-busy={busy}>
         <fieldset className="export-fields" disabled={busy || choosing}>
-          <div className="two-fields">
+          {!currentPng && <div className="two-fields">
             <label>{label("工程预设", "Project profile")}<VisualSelect size="md" ariaLabel={label("工程预设", "Project profile")}
               value={saved ? profile.id : ""} options={profileOptions} onChange={(nextId) => {
+                setFollowChoice(undefined);
                 loadProfile(projectProfile(nextId));
               }} /></label>
             <label>{label("预设名称", "Profile name")}<input value={profile.name} required maxLength={128} onChange={(e) => patch({ name: e.currentTarget.value })} /></label>
-          </div>
+          </div>}
           <div className="two-fields">
             <label>{label("导出目标", "Export target")}<VisualSelect size="md" ariaLabel={label("导出目标", "Export target")}
-              value={profile.target} options={targetOptions} onChange={changeTarget} /></label>
-            <label>{label("文件名基础", "Base filename")}<input value={profile.baseName} placeholder={defaultExportBase(path ? stem(path) || basename(path) : doc.name)} maxLength={120}
-              onChange={(e) => patch({ baseName: e.currentTarget.value })} /></label>
+              value={currentPng ? "current-png" : profile.target} options={targetOptions} onChange={changeTarget} /></label>
+            <div className="export-base-field">
+              <label>{currentPng ? label("文件名（不含 .png）", "Filename without .png") : label("文件名基础", "Base filename")}
+                <input ref={baseField} value={followName ? "" : profile.baseName} placeholder={defaultBase} maxLength={120}
+                  onChange={(e) => { setFollowChoice(false); patch({ baseName: e.currentTarget.value }); }} /></label>
+              {!lighting && <ToggleSwitch label={label("跟随工程名", "Use project name")} checked={followName}
+                onChange={next => {
+                  setFollowChoice(next);
+                  setStatus(undefined);
+                  if (!next && !profile.baseName.trim()) patch({ baseName: defaultBase });
+                }} />}
+            </div>
           </div>
           <label>{label("输出目录", "Output folder")}<span className="inline-field"><input required value={profile.outputDir}
             placeholder={path ? label("输入绝对路径或相对工程目录", "Enter an absolute or project-relative path") : label("选择绝对目录", "Choose an absolute folder")}
-            onChange={(e) => patch({ outputDir: e.currentTarget.value })} /><button className="secondary" type="button" onClick={() => void browse()}>
+            onChange={(e) => patch({ outputDir: e.currentTarget.value })} /><button className="secondary" type="button" data-initial-focus={currentPng && !path || undefined} onClick={() => void browse()}>
               <FolderOpen size={13} aria-hidden="true" /> {label("浏览", "Browse")}</button></span></label>
           {!path && profile.outputDir && !absolute && <p className="field-error">{label("请为未保存的工程选择绝对目录。", "Choose an absolute path for an unsaved project.")}</p>}
-          {!framePreview && !tileTarget && !mapTarget && <div className="dialog-form" style={{ gap: 6 }}>
-            <span className="pp-section-caption">{label("打包布局", "Packing layout")}</span>
+          {currentPng ? skinField : <>
+          <ExportLighting doc={rangeDoc} frame={exportFrame} tagId={tag?.id} layerSplit={p.layerSplit}
+            view={lightingView} target={profile.target} settings={lighting}
+            engine={outputEngine} onEngineChange={engineOptions => {
+              if (!lighting) return patch({ engineOptions });
+              setStatus(undefined);
+              const { unityUrpLit, godotCanvasSpecular } = engineOptions;
+              setTemporaryEngine({ unityUrpLit, godotCanvasSpecular });
+            }}
+            sync={!!storedProfile?.autoSyncOnSave && sameDestination && !review?.confirm?.warning} onChange={(next, focus) => {
+              setPreviewMap(focus ?? "diffuse");
+              setLighting(next); setStatus(undefined); setSourceIndex(0);
+            }} />
+          {lighting && profile.autoSyncOnSave && !storedProfile?.autoSyncOnSave && <p className="export-preview-note">
+            {label("重置临时光照后可保存自动同步预设。", "Reset lighting to save a sync profile.")}
+          </p>}
+          {showLayout && <div className="export-packing">
+            <div className="export-packing-head">
+              <span className="pp-section-caption">{label("打包布局", "Packing layout")}</span>
+              {splitField}
+            </div>
             <div className="pp-layout-grid" role="group" aria-label={label("打包布局", "Packing layout")}>
               {layoutCards.map((card) => (
                 <button key={card.value} type="button" className="pp-layout-card" aria-pressed={p.layout === card.value}
@@ -534,19 +903,7 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
               ))}
             </div>
           </div>}
-          {(!animationTarget || p.layerSplit !== "merged") && <div className="two-fields">
-            {!framePreview && <label>{label("尺寸约束", "Size constraint")}<SegmentedControl fullWidth size="md" ariaLabel={label("尺寸约束", "Size constraint")}
-              value={p.square ? "square" : p.pot ? "pot" : "free"}
-              options={[
-                { value: "free", label: label("自由", "Free") },
-                { value: "pot", label: "2ⁿ" },
-                { value: "square", label: "1:1" },
-              ]}
-              onChange={(val) => packing({ pot: val === "pot", square: val === "square" })} /></label>}
-            <label>{label("图层拆分", "Layer split")}<VisualSelect size="md" ariaLabel={label("图层拆分", "Layer split")}
-              value={p.layerSplit} disabled={mapTarget && p.layerSplit === "merged"} options={splitOptions}
-              onChange={(layerSplit) => { setSourceIndex(0); packing({ layerSplit }); }} /></label>
-          </div>}
+          {!showLayout && !framePreview && splitField}
           {!review && source?.name !== undefined && <label>{label("预览分项", "Preview item")}
             {sources.length === 1 ? <span>{sourceOptions[0].label}</span> :
               <VisualSelect size="sm" ariaLabel={label("预览分项", "Preview item")}
@@ -554,6 +911,16 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
                 options={sourceOptions} onChange={value => setSourceIndex(Number(value))} />}
           </label>}
           <div className={framePreview ? "two-fields" : "export-columns"}>
+            {framePreview ? splitField : <label>{label("尺寸约束", "Size constraint")}
+              <VisualSelect size="md" ariaLabel={label("尺寸约束", "Size constraint")}
+                value={p.square ? "square" : p.pot ? "pot" : "free"}
+                options={[
+                  { value: "free", label: label("自由", "Free") },
+                  { value: "pot", label: "2ⁿ" },
+                  { value: "square", label: "1:1" },
+                ]}
+                onChange={val => packing({ pot: val === "pot", square: val === "square" })} />
+            </label>}
             {!framePreview && <><NumberField label={label("间距", "Padding")} unit="px" value={p.padding} change={(padding) => packing({ padding })} min={0} max={8} />
             <NumberField label={label("边缘外扩", "Extrude")} unit="px" value={p.extrude} change={(extrude) => packing({ extrude })} min={0} max={2} /></>}
             <NumberField label={label("放大倍数", "Scale")} unit="×" value={p.scale} change={(scale) => packing({ scale })} min={1} max={8} />
@@ -571,11 +938,11 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
             extrude: label("边缘外扩须为 0–2 的整数。", "Extrusion must be a whole number from 0 to 2."),
           }[issue]}</p>}
           <div className="check-row">
-            {!framePreview && !tileTarget && !mapTarget && <><Check label={label("裁切透明边缘", "Trim transparent edges")} checked={p.trim} change={(trim) => packing({ trim })} />
+            {showLayout && <><Check label={label("裁切透明边缘", "Trim transparent edges")} checked={p.trim} change={(trim) => packing({ trim })} />
             <Check label={label("重复帧去重", "Deduplicate frames")} checked={p.dedup} change={(dedup) => packing({ dedup })} /></>}
             {mapTarget && (profile.engineOptions.allowMapApproximation || doc.layers.some(layer =>
               (layer.kind === "group" && layer.opacity < 100) || layer.blendMode !== "normal" || layer.clippingMask)) &&
-              <Check label={label("允许近似合成（组透明度、混合和剪贴效果可能改变）",
+              <Check label={label("允许近似合成（可能改变组透明度、混合和剪贴效果）",
                 "Allow approximate compositing (group opacity, blending and clipping may change)")}
                 checked={!!profile.engineOptions.allowMapApproximation}
                 change={(allow) => patch({ engineOptions: { ...profile.engineOptions, allowMapApproximation: allow || undefined } })} />}
@@ -587,21 +954,33 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
             {(profile.target === "unity-2d" || profile.target === "godot-spriteframes") &&
               (profile.engineOptions.allowSingleCycle || (doc.metadata.animationPlays ?? 0) > 1 ||
                 Object.values(doc.metadata.tagPlays ?? {}).some(count => count > 1)) &&
-              <Check label={label("仅当有限循环展开超限时，允许该动画只播一轮",
-                "Allow one cycle only if a finite animation exceeds the expansion limit")}
+              <Check label={label("仅在有限循环展开超限时允许只播一轮",
+                "Allow one cycle if a finite loop exceeds the limit")}
                 checked={!!profile.engineOptions.allowSingleCycle}
                 change={(allow) => patch({ engineOptions: { ...profile.engineOptions, allowSingleCycle: allow || undefined } })} />}
-            <Check label={label("保存时自动同步", "Sync on save")} checked={profile.autoSyncOnSave} change={(autoSyncOnSave) => patch({ autoSyncOnSave })} />
+            {!lighting && <Check label={label("保存时自动同步", "Sync on save")} checked={profile.autoSyncOnSave} change={(autoSyncOnSave) => patch({ autoSyncOnSave })} />}
           </div>
           {profile.target === "unity-2d" && <NumberField label={label("Unity 每单位像素（PPU）", "Unity pixels per unit (PPU)")} value={profile.engineOptions.ppu ?? 16}
             change={(ppu) => patch({ engineOptions: { ...profile.engineOptions, ppu } })} min={0.01} max={1000000} step={0.01} />}
-          {profile.target.startsWith("godot-") && <label>{label("Godot 资源目录", "Godot resource folder")}<input placeholder={label("例如 res://assets/sprites", "For example, res://assets/sprites")}
+          {profile.target.startsWith("godot-") && <label>{label("Godot 资源目录", "Godot resource folder")}<input placeholder={profile.target === "godot-spriteframes"
+            ? label("留空使用同目录资源", "Leave blank for the same folder")
+            : "res://assets/sprites"}
             value={profile.engineOptions.resPrefix ?? ""} onChange={(e) => patch({ engineOptions: { ...profile.engineOptions,
               resPrefix: e.currentTarget.value || undefined } })} /></label>}
-          <details className="export-options" key={animationTarget ? "animation" : "standard"} open={animationTarget}><summary>{label("单次导出选项", "One-off export options")}</summary><div className="two-fields">
+          {!mapTarget && <details className="export-options" key={animationTarget ? "animation" : "standard"} open={animationTarget}><summary>{label("单次导出选项", "One-off export options")}</summary><div className="two-fields">
+            {playbackTag && <div className="export-range export-playback-range">
+              <span>{label("帧范围", "Frame range")}</span>
+              <button type="button" className="pp-chip-btn" aria-label={label("使用播放范围", "Use playback range")}
+                aria-description={`${playbackTag.name} · ${playbackTag.from + 1}–${playbackTag.to + 1}`}
+                disabled={tag === playbackTag} onClick={() => changeScope("tag", playbackTag.id)}>
+                <Repeat2 aria-hidden />{label("使用播放范围", "Use playback range")}
+                <span title={playbackTag.name}>{playbackTag.name}</span>
+                <b>{playbackTag.from + 1}–{playbackTag.to + 1}</b>
+              </button>
+            </div>}
             {tileTarget && !tileTags ? <label>{label("来源帧", "Source frame")}<span>{label(`第 ${frame + 1} 帧`, `Frame ${frame + 1}`)}</span></label>
-              : <label className={animationTarget ? "export-range" : undefined}>{label("帧范围", "Frame range")}<SegmentedControl fullWidth size="sm" ariaLabel={label("帧范围", "Frame range")}
-              value={mapTarget ? "current" : scope} disabled={mapTarget}
+              : <label className={animationTarget ? "export-range" : undefined}>{!playbackTag && label("帧范围", "Frame range")}<SegmentedControl fullWidth size="sm" ariaLabel={label("帧范围", "Frame range")}
+              value={scope}
               options={[
                 { value: "all", label: tileTags ? label("每个 Tag", "Each tag") : label("全部帧", "All") },
                 { value: "current", label: label("当前帧", "Current") },
@@ -610,10 +989,10 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
               onChange={changeScope} /></label>}
             {tagScope && <div className="export-range export-tag-range">
               <label>{label("动画 Tag", "Animation tag")}<VisualSelect size="md" ariaLabel={label("动画 Tag", "Animation tag")}
-                value={tag?.id ?? ""} options={doc.tags.map(item => ({
+                value={tag?.id ?? ""} options={tagChoices.map(item => ({
                   value: item.id, label: item.name + " · " + (item.from + 1) + "–" + (item.to + 1),
                 }))}
-                onChange={(id) => { setTagId(id); setPreviewStep(0); setStatus(undefined); }} /></label>
+                onChange={(id) => changeScope("tag", id)} /></label>
               {tag && clip?.steps.length ? <div className="export-clip-info">
                 <strong>{direction} · {tagPlays ? label(`播放 ${tagPlays} 次`, `${tagPlays} plays`) : tag.loop ? label("循环", "Loop") : label("单次", "Once")}</strong>
                 <span>{label(`${clip.steps.length} 帧`, `${clip.steps.length} frames`)} · {gifMs !== undefined && gifMs !== clip.totalMs
@@ -621,42 +1000,40 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
                   : `${clip.totalMs} ms`}</span>
               </div> : <p className="field-error">{label("请重新选择动画 Tag。", "Choose an animation tag again.")}</p>}
             </div>}
-            {!animationTarget && <label>{label("配色输出", "Palette output")}<SegmentedControl fullWidth size="sm" ariaLabel={label("配色输出", "Palette output")}
-              value={mapTarget ? "diffuse" : oneOff.paletteMode ?? "diffuse"} disabled={mapTarget}
+            {!bake && !animationTarget && <label>{label("配色输出", "Palette output")}<SegmentedControl fullWidth size="sm" ariaLabel={label("配色输出", "Palette output")}
+              value={oneOff.paletteMode ?? "diffuse"}
               options={[
                 { value: "diffuse", label: label("单套", "Single") },
                 { value: "variants", label: label("全皮肤", "Skins") },
                 { value: "lut", label: "LUT" },
               ]}
               onChange={(paletteMode) => setOneOff({ ...oneOff, paletteMode })} /></label>}
-            {!mapTarget && doc.paletteVariants.length > 0 && oneOff.paletteMode === "diffuse" && <label>{label("皮肤", "Skin")}<VisualSelect size="md"
-              ariaLabel={label("皮肤", "Skin")} value={oneOff.variantId ?? ""}
-              options={[
-                { value: "", label: label("主调色板", "Main palette"), icon: <Palette size={14} /> },
-                ...doc.paletteVariants.map(({ id, name }) => ({ value: id, label: name, icon: <Palette size={14} /> })),
-              ]}
-              onChange={(val) => setOneOff({ ...oneOff, variantId: val || undefined })} /></label>}
+            {skinField}
             {profile.target === "aseprite-json" && <label>{label("Aseprite 结构", "Aseprite format")}<SegmentedControl fullWidth size="sm"
               ariaLabel={label("Aseprite 结构", "Aseprite format")} value={oneOff.asepriteFormat ?? "hash"}
               options={[{ value: "hash", label: "Hash" }, { value: "array", label: "Array" }]}
               onChange={(asepriteFormat) => setOneOff({ ...oneOff, asepriteFormat })} /></label>}
-          </div></details>
+          </div></details>}
+          </>}
           {mapTarget && !doc.layers.some(({ kind }) => kind === "tilemap") &&
             <p className="field-error">{label("工程需要瓦片地图图层。", "This export needs a tilemap layer.")}</p>}
           {p.layerSplit === "bySlotItem" && (mapTarget || !doc.layers.some(({ groupMode }) => groupMode === "slot")) &&
             <p className="field-error">{mapTarget ? label("地图不支持按槽位部件拆分。请更换拆分方式。", "Maps cannot split by slot item. Choose another layer split.")
               : label("工程需要装备槽图层组。", "This export needs a slot group.")}</p>}
-          <div className="export-profile-actions">
-            {saved && <button className="secondary" type="button" onClick={() => { deleteProfile(profile.id); loadProfile(defaultProfile(path)); }}>{label("删除预设", "Delete profile")}</button>}
-            <button className="secondary" type="button" disabled={!canRun} onClick={() => {
-              if (!canRun || !savedProfile) return;
-              saveProfile(savedProfile); setStatus({ text: label("已更新工程预设。保存工程即可写入文件。", "Profile updated. Save the project to write it to disk."), error: false });
-            }}>{label("保存预设", "Save profile")}</button>
-          </div>
+          {!lighting && <div className="export-profile-actions">
+            {oneOffNotice && !review?.confirm?.warning && <p className="export-preview-note">{oneOffNotice}</p>}
+            {saved && <button className="secondary" type="button" disabled={!!review?.confirm} onClick={() => { deleteProfile(profile.id); loadProfile(defaultProfile(path)); }}>{label("删除预设", "Delete profile")}</button>}
+            <button className="secondary" type="button" disabled={!canRun || !!review?.confirm}
+              onClick={() => void execute("save")}>{label("保存预设", "Save profile")}</button>
+          </div>}
         </fieldset>
-        {status && <output className={status.error ? "export-result field-error" : "export-result"} role={status.error ? "alert" : "status"}>{status.text}</output>}
       </div>
-      {!atlasPreview ? null : review ? <ExportOutputList review={review} busy={busy} back={() => setReview(undefined)} />
+      {!exportDoc ? <aside className="export-preview-pane" role={lightingError ? "alert" : "status"}>
+          {lightingError ? <p className="field-error">{lightingError}</p>
+            : <strong>{bake ? label("正在逐帧烘焙光照…", "Baking lighting for each frame…")
+              : label("正在生成材质贴图…", "Preparing material maps…")}</strong>}
+        </aside>
+        : !atlasPreview ? null : review && review.confirm?.intent !== "save" ? <ExportOutputList review={review} busy={busy} back={() => setReview(undefined)} />
         : previewError ? <aside className="export-preview-pane" role="alert">
           <strong>{previewError === "empty" || previewError === "slot" ? label("请检查图层拆分", "Check the layer split") : label("请检查瓦片集", "Check the tileset")}</strong>
           <p className="field-error">{{
@@ -671,10 +1048,10 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
         : atlasPreview.overLimit ? <aside className="export-preview-pane" role="status">
           <strong>{showSheet ? label("图集超出限制", "Atlas limit exceeded") : label("超过实时预览尺寸", "Live preview size exceeded")}</strong>
           <p className="export-preview-note">{showSheet && !tileTarget && output?.layout === "packed" ? label(
-            "无法在 4096 × 4096 内完成打包。请减小放大倍数、间距或外扩，或更换布局。",
-            "The frames cannot be packed into 4096 × 4096. Reduce the scale, padding or extrusion, or change the layout.") : label(
-            `预计尺寸 ${atlasPreview.width} × ${atlasPreview.height}，超出 4096 × 4096 的预览上限。请减小放大倍数、调整布局或选择单帧。可用「预览输出」核对实际文件。`,
-            `Estimated size ${atlasPreview.width} × ${atlasPreview.height} exceeds the 4096 × 4096 preview limit. Reduce the scale, change the layout or choose one frame. Use Preview output to check actual files.`)}</p>
+            "打包尺寸超过 4096 × 4096 px。请减小倍数、间距或外扩，或更换布局。",
+            "Atlas exceeds 4096 × 4096 px. Reduce scale, padding or extrusion, or change the layout.") : label(
+            `预计 ${atlasPreview.width} × ${atlasPreview.height} px，超过预览上限 4096 × 4096 px。可缩小倍数、调整布局或选单帧，在「输出清单」核对尺寸。`,
+            `Estimated ${atlasPreview.width} × ${atlasPreview.height} px exceeds the 4096 × 4096 px preview limit. Reduce scale, change layout or select one frame. Check sizes in Output files.`)}</p>
         </aside>
         : <aside className="export-preview-pane" aria-label={previewTitle}>
         <div className="export-preview-head">
@@ -682,7 +1059,7 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
           <div className="export-preview-tools">
             <SegmentedControl size="xs" ariaLabel={label("预览缩放", "Preview zoom")} value={previewZoom}
               options={[
-                { value: "fit", label: "Fit" },
+                { value: "fit", label: label("适应", "Fit") },
                 { value: "1", label: "1×" },
                 { value: "2", label: "2×" },
               ]}
@@ -690,6 +1067,15 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
             {showSheet && !!atlasPreview.rects.length && <ToggleChip label={label("框线", "Boxes")} checked={showBounds} onChange={setShowBounds} />}
           </div>
         </div>
+        {channels.length > 0 && <SegmentedControl<MaterialChannel | "diffuse"> size="sm" fullWidth
+          ariaLabel={label("贴图预览", "Map preview")} value={previewChannel ?? "diffuse"} onChange={setPreviewMap}
+          options={[
+            { value: "diffuse", label: label("原图", "Base") },
+            ...channels.map(value => ({ value, label: {
+              normal: label("法线 _n", "Normal _n"), specular: label("高光 _s", "Specular _s"),
+              emission: label("自发光 _e", "Emission _e"),
+            }[value] })),
+          ]} />}
         <div className={"export-preview-stage checker checker-slate" + (previewZoom === "fit" ? " is-fit" : "")}>
           <div className="export-preview-frame" style={previewScaleStyle ?? fitPreviewFrame(atlasPreview.width, atlasPreview.height)}>
             <canvas ref={atlasCanvasRef} className="export-preview-canvas" />
@@ -718,10 +1104,10 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
             onChange={event => setPreviewStep(event.currentTarget.valueAsNumber - 1)} />
           <span>{label("第 " + (previewFrame + 1) + " 帧", "Frame " + (previewFrame + 1))}</span>
         </div>}
-        <div className="export-preview-stats">
+        {!currentPng && <div className="export-preview-stats">
           <div>
             <span>{showSheet ? label("预计图集尺寸", "Est. atlas size") : label("单帧尺寸", "Frame size")}</span>
-            <strong className="mono">{atlasPreview.width}×{atlasPreview.height}</strong>
+            <strong className="mono">{atlasPreview.width}×{atlasPreview.height} px</strong>
           </div>
           {atlasPreview.tiles ? <>
             <div><span>{label("来源帧", "Source frame")}</span>
@@ -746,24 +1132,24 @@ export function ExportDialog({ doc, path, frame, selectedTagId, slotItems, profi
             <span>{label("预计显存", "Est. VRAM")}</span>
             <strong className="mono">{vramLabel}</strong>
           </div>}
-        </div>
+        </div>}
         {profile.target === "gif" && <p className="export-preview-note" role="status">{label(
-          "GIF 会将半透明像素转为不透明。要保留半透明，请选 APNG 或 WebP。",
-          "GIF makes translucent pixels opaque. Choose APNG or WebP to preserve partial transparency.",
+          "GIF 会将半透明像素转为不透明。APNG 和 WebP 可保留半透明。",
+          "GIF makes translucent pixels opaque. APNG and WebP preserve them.",
         )}</p>}
         {tileTags && scope === "all" && <p className="export-preview-note">{label(
-          "每个 Tag 取当前帧。若不在该段内，则取该段首帧。",
-          "Each tag uses the current frame if in range, otherwise its first frame.",
+          "各 Tag 取当前帧，超出范围时取该段首帧。",
+          "Each tag uses the current frame if in range, otherwise its first.",
         )}</p>}
         {showBounds && atlasPreview.deduplicatedCount > 0 && (
           <p className="export-preview-note">
-            {label(`琥珀色框线表示去重复用槽位（节省 ${atlasPreview.deduplicatedCount} 帧空间）`,
-              `Amber outlines mark deduplicated slots (${atlasPreview.deduplicatedCount} duplicate frame(s) merged)`)}
+            {label("琥珀色虚线框标出重复帧共用的位置。", "Amber dashed boxes mark shared frames.")}
           </p>
         )}
       </aside>}
       </div>
-      <ExportActions confirming={!!review?.confirm} working={working} disabled={!canRun || busy || choosing} close={close} execute={execute} />
+      <ExportActions status={status} summary={summary} confirm={review?.confirm} saveWithExport={saveWithExport} nameCopy={nameCopy}
+        working={working} disabled={!canRun || busy || choosing} close={close} execute={execute} />
     </form>
   </Dialog>;
 }
@@ -772,7 +1158,7 @@ const operationLabels: Record<OperationKind, readonly [string, string]> = {
   outline: ["自动描边", "Outline"],
   dropShadow: ["像素投影", "Drop shadow"],
   quantize: ["颜色量化到调色板", "Quantize to palette"],
-  shear: ["像素错切变形", "Pixel shear / skew"],
+  shear: ["像素错切", "Pixel shear"],
   isoCube: ["2:1 等距立方体 / 菱形模板", "2:1 Isometric cube / diamond"],
   hsv: ["HSV 色彩调整", "Adjust HSV"],
   contrast: ["亮度与对比度", "Brightness & contrast"],
@@ -815,7 +1201,7 @@ function operationError(kind: OperationKind, values: OperationValues, doc?: Pixe
     : kind === "isoCube" ? [values.source]
     : kind === "dropShadow" || (kind === "outline" && !values.mode.startsWith("selective")) ? [values.color] : [];
   if (colors.some(hex => !/^#?[a-f\d]{6}([a-f\d]{2})?$/i.test(hex))) {
-    return label("请输入 6 或 8 位 HEX 色值。", "Enter a 6 or 8 digit HEX color.");
+    return label("请输入 6 或 8 位 HEX 色值。", "Enter a HEX color with 6 or 8 digits.");
   }
   if (!doc) return null;
   if (kind === "isoCube") {
@@ -856,14 +1242,14 @@ export function OperationDialog({ kind, preview, fg, bg, cancel, apply, selectio
       : kind === "quantize" ? "bayer4"
       : kind === "shear" ? "bottom"
       : "nearest",
-    scope: "cel",
+    scope: kind === "offset" && doc?.material3d && !doc.material3d.atlas ? "doc" : "cel",
     source: fg,
     color: kind === "dropShadow" ? "#141020" : bg,
   }));
   const access = kind === "scale" || kind === "trim" || kind === "template" ? null : filterAccess(kind, values.mode);
   const targets = useMemo(() => {
     if (!doc || !access) return null;
-    const plan = rasterTargets(doc, rasterScope(values.scope), access);
+    const plan = rasterTargets(doc, rasterScope(values.scope), access, "filter");
     // An isometric template can create an empty cel but cannot bypass a shared lock.
     return kind === "isoCube" && !plan.references ? null : plan;
   }, [doc, kind, values.scope, access]);
@@ -895,12 +1281,12 @@ export function OperationDialog({ kind, preview, fg, bg, cancel, apply, selectio
     { label: label("背景色", "Background"), color: bg },
   ];
   const scopes: [string, string][] = [
-    ["cel", label("当前 Cel", "Current cel")],
-    ["layer", label("当前图层全帧", "Layer frames")],
+    ["cel", selection && kind !== "offset" ? label("当前像素选区", "Pixel selection") : label("当前单元格", "Current cel")],
+    ["layer", label("当前图层全帧", "Layer · all frames")],
     ["doc", label("整个工程", "Whole project")],
   ];
   const scopeControl = (list = scopes) => (
-    <label>{label("作用范围", "Scope")}<SegmentedControl fullWidth size="sm" ariaLabel={label("作用范围", "Scope")}
+    <label className="operation-scope">{label("作用范围", "Scope")}<SegmentedControl fullWidth size="sm" ariaLabel={label("作用范围", "Scope")}
       value={values.scope} options={list.map(([id, text]) => ({ value: id, label: text }))} onChange={(scope) => patch({ scope })} /></label>
   );
   const opIcons: Record<OperationKind, typeof Sparkles> = {
@@ -943,30 +1329,28 @@ export function OperationDialog({ kind, preview, fg, bg, cancel, apply, selectio
             {number(label("Y 偏移", "Offset Y"), "b", -16, 16, "px")}
           </div>
         </div>
-        <ColorChipInput label={label("阴影颜色", "Shadow color")} value={values.color}
-          quickColors={[{ label: label("深墨色", "Ink shadow"), color: "#141020" }, ...quickSwatches]}
-          onChange={(color) => patch({ color })} />
-        <FillSlider label={label("阴影不透明度", "Shadow opacity")} min={5} max={100} value={values.c}
-          displayValue={`${values.c}%`} onChange={(c) => patch({ c })} />
+        <div className="two-fields effect-color-row">
+          <ColorChipInput label={label("阴影颜色", "Shadow color")} value={values.color}
+            quickColors={[{ label: label("深墨色", "Ink shadow"), color: "#141020" }, ...quickSwatches]}
+            onChange={(color) => patch({ color })} />
+          <FillSlider label={label("不透明度", "Opacity")} min={5} max={100} value={values.c}
+            displayValue={`${values.c}%`} onChange={(c) => patch({ c })} />
+        </div>
         {scopeControl()}
       </>;
       break;
     case "shear":
       content = <>
-        <p className="confirm-message" style={{ margin: 0 }}>
-          {label("纯整数最近邻像素错切（零抗锯齿模糊），适合奔跑前倾、受击后仰、摆动草丛与斜投影。",
-            "Integer nearest-neighbor pixel shear with zero blur — ideal for running leans, hit recoil, swaying foliage, and cast shadows.")}
-        </p>
         <div className="two-fields">
-          {number(label("水平错切 X", "Skew X"), "a", -64, 64, "px")}
-          {number(label("垂直错切 Y", "Skew Y"), "b", -64, 64, "px")}
+          {number(label("水平错切", "Skew X"), "a", -64, 64, "px")}
+          {number(label("垂直错切", "Skew Y"), "b", -64, 64, "px")}
         </div>
-        <label>{label("固定锚点", "Stationary anchor")}<SegmentedControl fullWidth size="sm" ariaLabel={label("固定锚点", "Stationary anchor")}
+        <label>{label("固定锚点", "Anchor")}<SegmentedControl fullWidth size="sm" ariaLabel={label("固定锚点", "Anchor")}
           value={values.mode}
           options={[
-            { value: "bottom", label: label("脚底固定", "Bottom") },
-            { value: "center", label: label("居中对称", "Center") },
-            { value: "top", label: label("顶部固定", "Top") },
+            { value: "bottom", label: label("底部", "Bottom") },
+            { value: "center", label: label("中心", "Center") },
+            { value: "top", label: label("顶部", "Top") },
           ]}
           onChange={(mode) => patch({ mode })} /></label>
         {scopeControl()}
@@ -974,35 +1358,34 @@ export function OperationDialog({ kind, preview, fg, bg, cancel, apply, selectio
       break;
     case "isoCube":
       content = <>
-        <p className="confirm-message" style={{ margin: 0 }}>
-          {label("在当前图层绘制标准 2:1 像素等距立方体；将「挤出高度」设为 0 即生成纯平面等距菱形地砖。",
-            "Draws a crisp pixel-art 2:1 isometric cube on the active layer; set Height to 0 for a flat diamond tile.")}
-        </p>
+        <p>{label("在当前图层居中绘制，覆盖重叠像素。", "Replaces overlapping pixels in the center of the active layer.")}</p>
         <div className="two-fields">
           {number(label("菱形宽（偶数）", "Tile width (even)"), "a", Math.min(8, doc?.width ?? 8), doc?.width ?? 256, "px")}
-          {number(label("挤出高度（0=平面）", "Height (0=flat)"), "b", 0, doc?.height ?? 128, "px")}
+          {number(label("挤出高度（0 为平面）", "Height (0 for flat)"), "b", 0, doc?.height ?? 128, "px")}
         </div>
-        <ColorChipInput label={label("基色（自动生成顶/左/右明暗面）", "Base color (auto-shades faces)")} value={values.source}
+        <ColorChipInput label={label("基色", "Base color")} value={values.source}
           quickColors={quickSwatches} onChange={(source) => patch({ source })} />
-        <Check label={label("自动绘制 1px 深色轮廓线", "Draw 1px dark pixel outline")} checked={values.c !== 0}
+        <Check label={label("1 px 深色描边", "1 px dark outline")} checked={values.c !== 0}
           change={(checked) => patch({ c: checked ? 1 : 0 })} />
       </>;
       break;
     case "quantize":
       content = <>
-        <p className="confirm-message" style={{ margin: 0 }}>
-          {label(`将像素量化映射到当前调色板（共 ${doc?.palette.length ?? 0} 色）。`,
-            `Map pixels to the active palette (${doc?.palette.length ?? 0} colors).`)}
-        </p>
-        <label>{label("抖动算法", "Dithering")}<SegmentedControl fullWidth size="sm" ariaLabel={label("抖动算法", "Dithering")}
-          value={values.mode}
-          options={[
-            { value: "none", label: label("无抖动", "None") },
-            { value: "bayer2", label: "Bayer 2×2" },
-            { value: "bayer4", label: "Bayer 4×4" },
-            { value: "floydSteinberg", label: label("误差扩散", "Floyd-S") },
-          ]}
-          onChange={(mode) => patch({ mode })} /></label>
+        <label>
+          <span className="pp-slider-head">{label("抖动算法", "Dithering")}
+            {doc && <small>{label(`当前调色板 · ${doc.palette.length} 色`,
+              `Palette · ${doc.palette.length} ${doc.palette.length === 1 ? "color" : "colors"}`)}</small>}
+          </span>
+          <SegmentedControl fullWidth size="sm" ariaLabel={label("抖动算法", "Dithering")}
+            value={values.mode}
+            options={[
+              { value: "none", label: label("无", "None") },
+              { value: "bayer2", label: "Bayer 2×2" },
+              { value: "bayer4", label: "Bayer 4×4" },
+              { value: "floydSteinberg", label: label("误差扩散", "Diffusion"), title: label("Floyd–Steinberg 误差扩散", "Floyd–Steinberg error diffusion") },
+            ]}
+            onChange={(mode) => patch({ mode })} />
+        </label>
         {values.mode !== "none" && (
           <FillSlider label={label("抖动强度", "Dither strength")} min={0} max={128} value={values.a}
             displayValue={`${Math.round(values.a * 100 / 128)}%`} onChange={(a) => patch({ a })} />
@@ -1010,29 +1393,33 @@ export function OperationDialog({ kind, preview, fg, bg, cancel, apply, selectio
         {scopeControl()}
       </>;
       break;
-    case "outline":
+    case "outline": {
+      const selective = values.mode.startsWith("selective");
       content = <>
         <label>{label("描边位置", "Placement")}<SegmentedControl fullWidth size="md" ariaLabel={label("描边位置", "Placement")}
           value={values.mode}
           options={[
             { value: "outer", label: label("外描边", "Outer"), icon: <OutlinePlacementGlyph mode="outer" /> },
             { value: "inner", label: label("内描边", "Inner"), icon: <OutlinePlacementGlyph mode="inner" /> },
-            { value: "selective-outer", label: label("自适应外", "Sel-Out"), icon: <OutlinePlacementGlyph mode="selective-outer" /> },
-            { value: "selective-inner", label: label("自适应内", "Sel-In"), icon: <OutlinePlacementGlyph mode="selective-inner" /> },
+            { value: "selective-outer", label: label("自适应外", "Auto outer"), title: label("自适应外描边", "Auto outer outline"), icon: <OutlinePlacementGlyph mode="selective-outer" /> },
+            { value: "selective-inner", label: label("自适应内", "Auto inner"), title: label("自适应内描边", "Auto inner outline"), icon: <OutlinePlacementGlyph mode="selective-inner" /> },
           ]}
           onChange={(mode) => patch({ mode })} /></label>
-        <label>{label("邻域连接", "Connectivity")}<SegmentedControl fullWidth size="md" ariaLabel={label("邻域连接", "Connectivity")}
-          value={String(values.a)}
-          options={[
-            { value: "4", label: label("4 邻域（十字）", "4-neighbor"), icon: <NeighborGlyph count={4} /> },
-            { value: "8", label: label("8 邻域（含斜角）", "8-neighbor"), icon: <NeighborGlyph count={8} /> },
-          ]}
-          onChange={(val) => patch({ a: Number(val) })} /></label>
-        {!values.mode.startsWith("selective") && <ColorChipInput label={label("描边颜色", "Outline color")} value={values.color}
-          quickColors={quickSwatches} onChange={(color) => patch({ color })} />}
+        <div className={selective ? undefined : "two-fields"}>
+          <label>{label("连接方式", "Connectivity")}<SegmentedControl fullWidth size="md" ariaLabel={label("连接方式", "Connectivity")}
+            value={String(values.a)}
+            options={[
+              { value: "4", label: label("4 邻域", "4-way"), icon: <NeighborGlyph count={4} /> },
+              { value: "8", label: label("8 邻域", "8-way"), icon: <NeighborGlyph count={8} /> },
+            ]}
+            onChange={(val) => patch({ a: Number(val) })} /></label>
+          {!selective && <ColorChipInput label={label("描边颜色", "Outline color")} value={values.color}
+            quickColors={quickSwatches} onChange={(color) => patch({ color })} />}
+        </div>
         {scopeControl(scopes.slice(0, 2))}
       </>;
       break;
+    }
     case "hsv":
       content = <>
         <FillSlider label={label("色相", "Hue")} trackStyle="hue" min={-360} max={360} value={values.a}
@@ -1104,7 +1491,7 @@ export function OperationDialog({ kind, preview, fg, bg, cancel, apply, selectio
   }
   return <Dialog title={label(...operationLabels[kind])} icon={opIcons[kind]} close={cancel} className="creation-dialog">
     {preview && access && <CreationPreview source={preview} edit={edit} />}
-    <form className="dialog-form" onSubmit={(event) => {
+    <form className="dialog-form operation-form" onSubmit={(event) => {
     event.preventDefault();
     if (!blocked) apply(values);
   }}>{content}
@@ -1139,16 +1526,14 @@ export function SheetSliceDialog({ defaultFps, initialMode = "grid", cancel, onI
 
   const { rects, issue, remainder } = useMemo(() => {
     if (!source) return { rects: [] };
-    try {
-      const { pixels, width, height } = source;
-      if (mode === "smart") return { rects: detectSmartSheetRects(pixels, width, height) };
-      if (!validSide(cellW) || !validSide(cellH)) return { rects: [], issue: canvasSizeError(cellW, cellH) };
-      const grid = { cellW, cellH, offsetX, offsetY, spacingX, spacingY, skipEmpty };
-      const rects = detectSheetGridRects(pixels, width, height, grid);
-      return { rects, remainder: rects.length ? gridRemainder(pixels, width, height, grid) : undefined };
-    } catch (err) {
-      return { rects: [], issue: err instanceof Error ? err.message : String(err) };
-    }
+    const { pixels, width, height } = source;
+    if (mode === "grid" && (!validSide(cellW) || !validSide(cellH))) return { rects: [], issue: canvasSizeError(cellW, cellH) };
+    const grid = { cellW, cellH, offsetX, offsetY, spacingX, spacingY, skipEmpty };
+    const result = mode === "smart" ? tryDetectSmartSheetRects(pixels, width, height)
+      : tryDetectSheetGridRects(pixels, width, height, grid);
+    if (!result.ok) return { rects: [], issue: result.error.message };
+    const rects = result.value;
+    return { rects, remainder: mode === "grid" && rects.length ? gridRemainder(pixels, width, height, grid) : undefined };
   }, [source, mode, cellW, cellH, offsetX, offsetY, spacingX, spacingY, skipEmpty]);
 
   async function loadFile(file: File) {
@@ -1156,19 +1541,19 @@ export function SheetSliceDialog({ defaultFps, initialMode = "grid", cancel, onI
     setSource(null);
     setError(null);
     try {
-      const decoded = await decodeSheetImage(file);
-      const { width, height, pixels } = decoded ?? await decodeLocalImage(file, undefined, checkSheetSize);
+      const result = await tryReadSheetImage(file);
       if (id !== loadId.current) return;
-      const animation = decoded ? (decoded.animated ? "animated" : undefined) : await sheetAnimation(file);
-      if (id !== loadId.current) return;
+      if (!result.ok) return setError(result.error.message);
+      const { width, height, pixels, animation } = result.value;
       const name = file.name.replace(/\.[^.]+$/, "") || "SpriteSheet";
       setSource({ name, width, height, pixels, animation });
       setFrame(0);
       setCellW(height <= 64 ? height : 16);
       setCellH(height <= 64 ? height : 16);
     } catch (err) {
-      if (id === loadId.current) setError(err instanceof RangeError ? err.message
-        : label("无法读取精灵表，请检查图片格式。", "Could not read the sprite sheet. Check the image format."));
+      if (id !== loadId.current) return;
+      recordDiagnostic("sheet.decode", err);
+      setError(label("无法读取精灵表，请检查图片格式。", "Could not read the sprite sheet. Check the image format."));
     }
   }
 
@@ -1187,10 +1572,12 @@ export function SheetSliceDialog({ defaultFps, initialMode = "grid", cancel, onI
     <form className="dialog-form" onSubmit={(event) => {
       event.preventDefault();
       if (!source || !rects.length) return;
-      try {
-        onImport(sliceSheetToDocument(source.name, source.pixels, source.width, source.height, rects, defaultFps));
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+      const result = trySliceSheetToDocument(source.name, source.pixels, source.width, source.height, rects, defaultFps);
+      if (!result.ok) return setError(result.error.message);
+      try { onImport(result.value); }
+      catch (err) {
+        recordDiagnostic("sheet.import", err);
+        setError(label("无法创建工程，请检查切片后重试。", "Could not create the project. Check the slices and retry."));
       }
     }}>
       <input
@@ -1206,18 +1593,17 @@ export function SheetSliceDialog({ defaultFps, initialMode = "grid", cancel, onI
       />
       <div className="sheet-slice-body">
         <div className="sheet-slice-controls">
-          <button type="button" className="secondary sheet-pick-btn" onClick={() => fileRef.current?.click()}>
+          <button type="button" className="secondary sheet-pick-btn" title={source?.name} onClick={() => fileRef.current?.click()}>
             <FolderOpen size={14} aria-hidden="true" />
-            <span>{source ? `${source.name} (${source.width}×${source.height})` : label("选择精灵表图片…", "Choose sprite sheet…")}</span>
+            <span>{source?.name ?? label("选择精灵表…", "Choose sprite sheet…")}</span>
+            {source && <small>{source.width}×{source.height} px</small>}
           </button>
-          <label>{label("切分模式", "Slice mode")}
-            <SegmentedControl fullWidth size="md" ariaLabel={label("切分模式", "Slice mode")} value={mode}
-              options={[
-                { value: "grid", label: label("固定网格", "Grid") },
-                { value: "smart", label: label("智能识别", "Smart detect") },
-              ]}
-              onChange={setMode} />
-          </label>
+          <SegmentedControl fullWidth size="md" ariaLabel={label("切分模式", "Slice mode")} value={mode}
+            options={[
+              { value: "grid", label: label("固定网格", "Grid") },
+              { value: "smart", label: label("智能识别", "Smart detect") },
+            ]}
+            onChange={setMode} />
           {mode === "grid" && <>
             <div className="two-fields">
               <label>{label("单格宽", "Cell W")}<PixelInput name={label("单格宽", "Cell W")} value={cellW} change={setCellW} /></label>
@@ -1233,22 +1619,6 @@ export function SheetSliceDialog({ defaultFps, initialMode = "grid", cancel, onI
             </div>
             <Check label={label("跳过空白格", "Skip empty cells")} checked={skipEmpty} change={setSkipEmpty} />
           </>}
-          {source && !issue && (
-            <div className="sheet-slice-summary mono">
-              {rects.length
-                ? label(`检测到 ${frameCount} · 输出画布 ${maxW}×${maxH}px`, `${frameCount} detected · ${maxW}×${maxH}px`)
-                : mode === "smart" ? label("没有可切片的非透明像素。", "No visible pixels to slice.")
-                : label("未检测到有效切片，请调整格宽或偏移。", "No slices found. Adjust cell size or offset.")}
-            </div>
-          )}
-          {omitted && <div role="status" className="pp-size-warning">
-            {label(`${omitted} 不足一格，其中的像素不会导入。`, `Artwork excluded in partial cells · ${omitted}.`)}
-          </div>}
-          {source?.animation && <div role="status" className="pp-size-warning">
-            {source.animation === "gif"
-              ? label("仅切首帧。导入完整 GIF 请用「打开或导入」。", "Only the first frame is sliced. Use Open or import for the full GIF.")
-              : label("动图仅切首帧。", "Only the first frame of this animation is sliced.")}
-          </div>}
           {framePixels && <div className="sheet-frame">
             <div className="checker checker-slate">
               <Artwork pixels={framePixels} width={maxW} height={maxH} maxSide={192} label={label("切片效果", "Sliced frame")} />
@@ -1257,6 +1627,24 @@ export function SheetSliceDialog({ defaultFps, initialMode = "grid", cancel, onI
               {rects.length > 1 && <input type="range" min={0} max={rects.length - 1} value={frame}
                 aria-label={label("预览帧", "Preview frame")} onChange={(event) => setFrame(event.currentTarget.valueAsNumber)} />}
             </label>
+          </div>}
+        </div>
+        <div className="sheet-slice-output">
+          {source && !issue && (
+            <div className="sheet-slice-summary">
+              {rects.length
+                ? `${frameCount} · ${maxW}×${maxH} px`
+                : mode === "smart" ? label("没有可切片的非透明像素。", "No visible pixels to slice.")
+                : label("没有切片，请调整格宽、格高或偏移。", "No slices found. Adjust cell size or offset.")}
+            </div>
+          )}
+          {omitted && <div role="status" className="pp-size-warning">
+            {label(`${omitted} 不足一格，不会导入。`, `Partial cells skipped · ${omitted}.`)}
+          </div>}
+          {source?.animation && <div role="status" className="pp-size-warning">
+            {source.animation === "gif"
+              ? label("仅切首帧。完整 GIF 请用「打开或导入」。", "First frame only. Use Open or import for the full GIF.")
+              : label("动图仅切首帧。", "Only the first frame is sliced.")}
           </div>}
           {(issue || error) && <p className="field-error" role="alert">{issue ?? error}</p>}
         </div>
@@ -1301,10 +1689,10 @@ export function DitherDialog({ cancel, apply, initial }: Buttons & {
   const makeMatrix = (size: number) => Array.from({ length: size }, (_, y) => Array.from({ length: size }, (_, x) => (x + y) % 2 === 0));
   const [matrix, setMatrix] = useState(() => initial?.map((row) => [...row]) ?? makeMatrix(4));
   return <Dialog title={label("自定义抖动矩阵", "Custom dither matrix")} icon={Grid2X2} close={cancel}><form className="dialog-form" onSubmit={(event) => { event.preventDefault(); apply(matrix); }}>
-    <label>{label("矩阵尺寸", "Matrix size")}<SegmentedControl fullWidth size="md" ariaLabel={label("矩阵尺寸", "Matrix size")}
+    <SegmentedControl fullWidth size="md" ariaLabel={label("矩阵尺寸", "Matrix size")}
       value={String(matrix.length)}
       options={[{ value: "4", label: "4 × 4" }, { value: "8", label: "8 × 8" }]}
-      onChange={(val) => setMatrix(makeMatrix(Number(val)))} /></label>
+      onChange={(val) => setMatrix(makeMatrix(Number(val)))} />
     <div className="dither-matrix" style={{ gridTemplateColumns: "repeat(" + matrix.length + ", 1fr)" }}>
       {matrix.flatMap((row, y) => row.map((value, x) => <button key={x + ":" + y} type="button"
         aria-label={label("第 " + (y + 1) + " 行第 " + (x + 1) + " 列", `Row ${y + 1}, column ${x + 1}`)} aria-pressed={value}
@@ -1312,29 +1700,58 @@ export function DitherDialog({ cancel, apply, initial }: Buttons & {
     </div><FormFooter cancel={cancel} /></form></Dialog>;
 }
 
-export function ConfirmDialog({ title, path, conflict, progress, cancel, answer }: Buttons & {
-  title: string; path: string | null; conflict?: boolean; progress?: { index: number; total: number }; answer: (save: boolean) => void;
+export function ConfirmDialog({ title, path, conflict, recovery, progress, cancel, answer, canSave }: Buttons & {
+  canSave: boolean;
+  title: string; path: string | null; conflict?: boolean; recovery?: CloseRecovery;
+  progress?: { index: number; total: number }; answer: (choice: Answer) => void;
 }) {
   // App keys the prompt by tab, so every subsequent project gets its own guard.
-  const guard = useConfirmationGuard(!!progress && progress.index > 1);
-  return <Dialog title={conflict ? label("保留当前版本？", "Keep this version?") : label("保存更改？", "Save changes?")} close={cancel}>
+  const [discarding, setDiscarding] = useState(false);
+  const focus = useConfirmFocus(discarding);
+  const nextGuard = useConfirmationGuard(!!progress && progress.index > 1);
+  const discardGuard = useConfirmationGuard(discarding);
+  const guard = discarding ? discardGuard : nextGuard;
+  const versions = recovery?.versions;
+  const owned = versions !== undefined;
+  const source = recovery?.sourcePath;
+  const close = () => discarding ? setDiscarding(false) : cancel();
+  return <Dialog className={owned ? "confirm-recovery" : ""} title={discarding ? label("永久丢弃恢复版本？", "Permanently discard recovery versions?")
+    : owned ? label("关闭恢复副本？", "Close recovered copy?")
+    : !canSave ? label("放弃未保存的更改？", "Discard unsaved changes?")
+    : conflict ? label("保留当前版本？", "Keep this version?") : label("保存更改？", "Save changes?")} close={close}>
     <p className="confirm-message" role="alert">
-      {conflict
-        ? label(`“${title}” 的磁盘文件已变化或不可读。另存为可保留当前版本。`,
-          `"${title}" changed on disk or cannot be read. Use Save As to keep this version.`)
-        : label(`“${title}” 有未保存的更改。`, `"${title}" has unsaved changes.`)}
+      {discarding
+        ? label(`丢弃“${title}”的当前更改及全部 ${versions} 个恢复版本，无法撤销。磁盘原稿和其他工程不变。`,
+          `Discard edits to “${title}” and all ${versions} recovery version${versions === 1 ? "" : "s"}? This cannot be undone. The original file and other projects stay intact.`)
+        : owned
+        ? label(`“${title}”尚未另存。保留快照或另存副本后，恢复记录仍在主页的“待恢复”中。`,
+          `“${title}” is unsaved. Keep a snapshot or save a copy to retain its history in Pending recovery on Home.`)
+        : conflict
+        ? label(`“${title}”的磁盘文件已变化或无法读取。另存为可保留当前版本。`,
+          `“${title}” changed on disk or cannot be read. Use Save As to keep this version.`)
+        : label(`“${title}”有未保存的更改。`, `“${title}” has unsaved changes.`)}
+      {versions === 0 && label(" 无法核对版本数，暂不能丢弃。", " Discard is disabled until the version count is verified.")}
+      {source && <small className="confirm-path" title={source}>{label("来源 · ", "Source · ")}{source}</small>}
       {path && <small className="confirm-path" title={path}>{path}</small>}
     </p>
     <div className="dialog-footer" {...confirmationEvents} onPointerDownCapture={guard.onPointerDownCapture}>
       {progress && progress.total > 1 && <span className="confirm-progress" role="status">
         {label("工程", "Project")} {progress.index} / {progress.total}
       </span>}
-      <button type="button" data-initial-focus className="secondary" onClick={cancel}
+      <button type="button" ref={focus.cancel} data-initial-focus={!owned || guard.guarded ? true : undefined} className="secondary" onClick={close}
         onKeyDown={guard.onCancelKeyDown}>{label("取消", "Cancel")}</button>
-      <button type="button" disabled={guard.guarded} className="danger" onClick={() => answer(false)}>
-        {conflict ? label("放弃当前版本", "Discard this version") : label("放弃更改", "Discard changes")}</button>
-      <button type="button" disabled={guard.guarded} className="primary" onClick={() => answer(true)}>
-        {conflict ? label("另存为…", "Save As…") : label("保存", "Save")}</button>
+      {discarding ? <button type="button" disabled={guard.guarded} className="danger" onClick={() => answer("discard")}>
+        {label("确认永久丢弃", "Discard permanently")}</button> : <>
+        <button type="button" ref={focus.trigger} disabled={guard.guarded || versions === 0} className="danger"
+          onClick={() => owned ? setDiscarding(true) : answer("discard")}>
+          {owned ? (versions ? label(`丢弃全部 ${versions} 个恢复版本…`, `Discard all ${versions} recovery version${versions === 1 ? "" : "s"}…`)
+            : label("丢弃全部恢复版本…", "Discard all recovery versions…"))
+            : conflict ? label("放弃当前版本", "Discard this version") : label("放弃更改", "Discard changes")}</button>
+        {canSave && <button type="button" disabled={guard.guarded} className={owned ? "secondary" : "primary"} onClick={() => answer("save")}>
+          {recovery ? label("另存副本…", "Save a copy…") : conflict ? label("另存为…", "Save As…") : label("保存", "Save")}</button>}
+        {owned && <button type="button" data-initial-focus disabled={guard.guarded} className="primary" onClick={() => answer("keep")}>
+          {label("关闭并保留快照", "Close and keep snapshot")}</button>}
+      </>}
     </div>
   </Dialog>;
 }
@@ -1376,23 +1793,23 @@ export function AlignFramesDialog({ doc, selected, initialMode, apply, cancel }:
       </select></label>
       {!valid && <p role="alert">{label("帧范围已变化，请重新选择。", "The frame range changed. Select frames again.")}</p>}
       <label>{alignment}<select aria-label={alignment} value={alignmentMode} onChange={e => setMode(e.target.value as GroundAlignMode)}>
-        <option value="bottom" disabled={single}>{label("对齐到最低轮廓底边", "Align to lowest silhouette edge")}</option>
-        <option value="pivotCenter">{label("底边对齐文档默认锚点并水平居中", "Center and align bottom to document pivot")}</option>
-        {overrides && <option value="framePivotCenter">{label("底边对齐逐帧有效锚点并水平居中", "Center and align bottom to each frame’s pivot")}</option>}
+        <option value="bottom" disabled={single}>{label("对齐最低轮廓底边", "Align to lowest silhouette edge")}</option>
+        <option value="pivotCenter">{label("底边中心对齐文档锚点", "Center bottom edge on document pivot")}</option>
+        {overrides && <option value="framePivotCenter">{label("底边中心对齐各帧锚点", "Center bottom edge on each frame’s pivot")}</option>}
       </select></label>
       {plan.hidden.length > 0 && <label className="check-field" title={plan.hidden.join(", ")}>
         <input type="checkbox" checked={includeHidden} onChange={e => setIncludeHidden(e.currentTarget.checked)} />
         {label(`包括隐藏层（${plan.hidden.length}）`, `Include hidden layers (${plan.hidden.length})`)}
       </label>}
       {plan.protectedLayers.length > 0 && <p className="position-scope" title={plan.protectedLayers.join(", ")}>
-        {label(`跳过锁定或透明度锁定的图层（${plan.protectedLayers.length}）`,
-          `Skipping locked or alpha-locked layers (${plan.protectedLayers.length})`)} · {plan.protectedLayers.slice(0, 3).join(", ")}
+        {label(`跳过 ${plan.protectedLayers.length} 个锁定或透明度锁定图层`,
+          `Skipping ${plan.protectedLayers.length} locked or alpha-locked layer${plan.protectedLayers.length === 1 ? "" : "s"}`)} · {plan.protectedLayers.slice(0, 3).join(", ")}
         {plan.protectedLayers.length > 3 && "…"}
       </p>}
       {valid && !plan.overBudget && <p className="position-scope" role="status"
         title={doc.layers.filter(layer => plan.movedLayers.has(layer.id)).map(layer => layer.name).join(", ")}>
-        {plan.moves.length ? label(`移动 ${plan.movedLayers.size} 个图层中的 ${plan.moves.length} 个单元格`,
-          `Layers to move · ${plan.movedLayers.size} / Cels · ${plan.moves.length}`) : label("没有需要移动的单元格。", "No cels need to move.")}
+        {plan.moves.length ? label(`移动 ${plan.moves.length} 个单元格（${plan.movedLayers.size} 个图层）`,
+          `Move ${plan.moves.length} cel${plan.moves.length === 1 ? "" : "s"} in ${plan.movedLayers.size} layer${plan.movedLayers.size === 1 ? "" : "s"}`) : label("没有需要移动的单元格。", "No cels need to move.")}
       </p>}
       {notice}
       <FormFooter cancel={cancel} label={label("对齐", "Align")} disabled={!canApply} />
@@ -1440,19 +1857,20 @@ export function ColorDialog({
   initialRemap?: boolean;
   apply: (color: string, remapOptions?: { remap: boolean; scope: "project" | "frame" }) => void;
 }) {
-  const [picker, setPicker] = useState(() => pickerFromHex(value));
-  const [input, setInput] = useState(normalizeColor(value));
+  const original = tryNormalizeColor(value);
+  const [picker, setPicker] = useState(() => pickerFromHex(original ?? "#000000"));
+  const [input, setInput] = useState(original ?? value);
   const [remap, setRemap] = useState(initialRemap);
   const [remapScope, setRemapScope] = useState<"project" | "frame">("project");
-  const allowRemap = preview !== undefined && index !== undefined;
-  let canonical: string | null = null;
-  try { canonical = normalizeColor(input); } catch { /* Preserve the partial text while typing. */ }
+  const allowRemap = preview !== undefined && index !== undefined && !!original
+    && Number.isInteger(index) && index >= 0 && index < preview.doc.palette.length;
+  const canonical = tryNormalizeColor(input);
   const currentColor = canonical ?? hexFromPicker(picker);
 
   const stats = useMemo(() => !allowRemap || !remap ? null : recolorStats(preview.doc, index, remapScope === "project"
-    ? { kind: "project" } : { kind: "frame", frameIndex: preview.doc.activeFrame }), [preview, index, remap, remapScope]);
-  const edit = useMemo<PreviewEdit | null>(() => remap && allowRemap && canonical && canonical !== normalizeColor(value)
-    ? { type: "color", index, color: canonical } : null, [remap, allowRemap, index, canonical, value]);
+    ? { kind: "project" } : { kind: "frame", frameIndex: preview.doc.activeFrame }), [preview, index, remap, remapScope, allowRemap]);
+  const edit = useMemo<PreviewEdit | null>(() => remap && allowRemap && canonical && canonical !== original
+    ? { type: "color", index, color: canonical } : null, [remap, allowRemap, index, canonical, original]);
 
   function updateColor(change: Partial<PickerValue>) {
     const next = { ...picker, ...change };
@@ -1503,7 +1921,8 @@ export function ColorDialog({
         aria-invalid={canonical === null} onChange={(event) => {
           const next = event.currentTarget.value;
           setInput(next);
-          try { setPicker(pickerFromHex(normalizeColor(next), picker.hue)); } catch { /* Wait for a complete color. */ }
+          const color = tryNormalizeColor(next);
+          if (color) setPicker(pickerFromHex(color, picker.hue));
         }} /></label>
     </div>
     <label className="color-slider"><span>{label("不透明度 ", "Opacity ")}<output>{Math.round(picker.alpha * 100 / 255)}%</output></span>
@@ -1513,15 +1932,15 @@ export function ColorDialog({
       <div className="color-remap-box">
         <ToggleSwitch
           checked={remap}
-          label={label("实时联动替换画布中对应像素", "Live remap matching canvas pixels")}
+          label={label("同步替换同色像素", "Replace matching pixels")}
           onChange={setRemap}
         />
         {stats && (
           <>
             <SegmentedControl
               fullWidth
-              size="xs"
-              ariaLabel={label("联动替换范围", "Remap scope")}
+              size="sm"
+              ariaLabel={label("替换范围", "Remap scope")}
               value={remapScope}
               options={[
                 { value: "project", label: label("全部帧", "All frames") },
@@ -1531,7 +1950,7 @@ export function ColorDialog({
             />
             <div className="color-remap-meta">
               <span className="color-remap-pair">
-                <i className="color-remap-dot" style={{ background: normalizeColor(value) }} />
+                <i className="color-remap-dot" style={{ background: original ?? undefined }} />
                 <span>→</span>
                 <i className="color-remap-dot" style={{ background: currentColor }} />
               </span>
@@ -1577,9 +1996,8 @@ function LiveFxColor({ value, change }: { value: string; change: (color: string)
   return <ColorChipInput label={label("特效颜色", "Effect color")} value={draft} onChange={next => {
     setDraft(next);
     // Keep partial input out of the preview, including when switching to Sel-out hides the field.
-    let color: string;
-    try { color = normalizeColor(next); } catch { return; }
-    change(color);
+    const color = tryNormalizeColor(next);
+    if (color) change(color);
   }} />;
 }
 
@@ -1602,6 +2020,7 @@ export function LiveFxDialog({ layerId, preview, cancel, apply }: Buttons & {
     <CreationPreview source={preview} edit={edit} />
     <form className="dialog-form" onSubmit={(event) => { event.preventDefault(); apply(list); }}>
       <div className="dialog-scroll fx-list">
+        {!list.length && <p role="status">{label("暂无特效", "No effects yet")}</p>}
         {list.map((effect, index) => <fieldset key={effect.id}>
           <legend>{liveFxName(effect.kind)}</legend>
           <div className="inline-field">
@@ -1615,10 +2034,14 @@ export function LiveFxDialog({ layerId, preview, cancel, apply }: Buttons & {
             </button>
           </div>
           {(effect.kind !== "outline" || effect.mode !== "selOut") &&
-            <LiveFxColor value={effect.color} change={color => change(index, { ...effect, color })} />}
+            <div className={effect.kind === "outline" ? undefined : "two-fields effect-color-row"}>
+              <LiveFxColor value={effect.color} change={color => change(index, { ...effect, color })} />
+              {effect.kind !== "outline" && <FillSlider label={label("不透明度", "Opacity")} value={effect.opacity} min={0} max={100}
+                displayValue={`${effect.opacity}%`} onChange={(opacity) => change(index, { ...effect, opacity })} />}
+            </div>}
           {effect.kind === "outline" ? <div className="fx-fields">
             <SegmentedControl size="sm" ariaLabel={label("着色", "Coloring")} value={effect.mode}
-              options={[{ value: "solid", label: label("单色", "Solid") }, { value: "selOut", label: "Sel-out" }]}
+              options={[{ value: "solid", label: label("单色", "Solid") }, { value: "selOut", label: label("自适应", "Sel-out") }]}
               onChange={(mode) => change(index, { ...effect, mode: mode as typeof effect.mode })} />
             <SegmentedControl size="sm" ariaLabel={label("邻域", "Connectivity")} value={String(effect.connectivity)}
               options={[
@@ -1630,13 +2053,9 @@ export function LiveFxDialog({ layerId, preview, cancel, apply }: Buttons & {
               options={[{ value: "1", label: "1 px" }, { value: "2", label: "2 px" }]}
               onChange={(value) => change(index, { ...effect, thickness: Number(value) as 1 | 2 })} />
             <Check label={label("内描边", "Inner outline")} checked={effect.inner} change={(inner) => change(index, { ...effect, inner })} />
-          </div> : <div className="fx-fields" style={{ display: "grid", gap: 6 }}>
-            {effect.kind === "dropShadow" && <div className="two-fields">
-              <NumberField label="X" unit="px" value={effect.offsetX} min={-16} max={16} change={(offsetX) => change(index, { ...effect, offsetX })} />
-              <NumberField label="Y" unit="px" value={effect.offsetY} min={-16} max={16} change={(offsetY) => change(index, { ...effect, offsetY })} />
-            </div>}
-            <FillSlider label={label("不透明度", "Opacity")} value={effect.opacity} min={0} max={100} displayValue={`${effect.opacity}%`}
-              onChange={(opacity) => change(index, { ...effect, opacity })} />
+          </div> : effect.kind === "dropShadow" && <div className="two-fields">
+            <NumberField label={label("X 偏移", "Offset X")} unit="px" value={effect.offsetX} min={-16} max={16} change={(offsetX) => change(index, { ...effect, offsetX })} />
+            <NumberField label={label("Y 偏移", "Offset Y")} unit="px" value={effect.offsetY} min={-16} max={16} change={(offsetY) => change(index, { ...effect, offsetY })} />
           </div>}
         </fieldset>)}
       </div>
@@ -1671,7 +2090,8 @@ export function BatchDialog({ preview, fg, bg, cancel, apply, hasSelection }: Bu
     frameIds: doc.frames.slice(from - 1, to).map(({ id }) => id), layerIds: [doc.layers[doc.activeLayer].id] }
     : { kind: scope === "visibleLayers" ? "visibleLayers" : "activeLayer" }, [doc, scope, from, to]);
   const access = op.kind === "filter" ? filterAccess(op.filter, op.values?.mode) : "shape";
-  const targets = useMemo(() => rasterTargets(doc, selection, access), [doc, selection, access]);
+  const targets = useMemo(() => rasterTargets(doc, selection, access, op.kind === "filter" ? "filter" : undefined),
+    [doc, selection, access, op.kind]);
   const invalidRange = scope === "range" && from > to;
   const blocked = invalidRange || !targets.ids.length;
   const edit = useMemo<PreviewEdit | null>(() => blocked ? null : op.kind === "filter"
@@ -1685,16 +2105,20 @@ export function BatchDialog({ preview, fg, bg, cancel, apply, hasSelection }: Bu
       event.preventDefault();
       if (!blocked) apply(selection, op);
     }}>
-      <label>{label("范围", "Scope")}<SegmentedControl fullWidth size="sm" ariaLabel={label("范围", "Scope")}
-        value={scope} onChange={setScope} options={[
-          { value: "activeLayer", label: label("当前层全帧", "Layer · all"), title: label("当前图层所有帧", "All frames of active layer") },
-          { value: "range", label: label("当前层帧段", "Layer · range"), title: label("当前图层指定帧段", "Frame range of active layer") },
-          { value: "visibleLayers", label: label("全部可见层", "Visible layers"), title: label("全部可见图层", "All visible layers") },
-        ]} /></label>
-      {scope === "range" && <div className="two-fields">
-        <NumberField label={label("起始帧", "From frame")} min={1} max={doc.frames.length} value={from} change={setFrom} />
-        <NumberField label={label("结束帧", "To frame")} min={1} max={doc.frames.length} value={to} change={setTo} />
-      </div>}
+      <div style={{ display: "grid", gap: 5 }}>
+        <SegmentedControl fullWidth size="sm" ariaLabel={label("范围", "Scope")}
+          value={scope} onChange={setScope} options={[
+            { value: "activeLayer", label: label("当前层全帧", "Layer · all frames"), title: label("当前图层所有帧", "All frames of active layer") },
+            { value: "range", label: label("当前层帧段", "Layer · range"), title: label("当前图层指定帧段", "Frame range of active layer") },
+            { value: "visibleLayers", label: label("全部可见层", "Visible layers"), title: label("全部可见图层", "All visible layers") },
+          ]} />
+        {scope === "range" && <div className="two-fields">
+          <ScrubNumber label={label("起始帧", "From frame")} min={1} max={doc.frames.length} value={from} onChange={setFrom} />
+          <ScrubNumber label={label("结束帧", "To frame")} min={1} max={doc.frames.length} value={to} onChange={setTo} />
+        </div>}
+        {invalidRange ? <p className="field-error" role="status">{label("起始帧不能晚于结束帧。", "Start frame cannot be after end frame.")}</p>
+          : <RasterScopeNotice targets={targets} ignoresSelection={hasSelection} />}
+      </div>
       <Options label={label("操作", "Operation")} value={mode} change={setMode} options={[
         ["translate", label("平移", "Translate")], ["flipX", label("水平翻转", "Flip horizontally")],
         ["flipY", label("垂直翻转", "Flip vertically")], ["rotate", label("顺时针旋转 90°", "Rotate 90° clockwise")],
@@ -1702,11 +2126,9 @@ export function BatchDialog({ preview, fg, bg, cancel, apply, hasSelection }: Bu
         ["clean", label("清理八邻孤点", "Remove 8-way isolated pixels")],
       ]} />
       {mode === "translate" && <><div className="two-fields">
-        <NumberField label="ΔX" min={-MAX_SIDE} max={MAX_SIDE} value={x} change={setX} />
-        <NumberField label="ΔY" min={-MAX_SIDE} max={MAX_SIDE} value={y} change={setY} />
+        <ScrubNumber label={label("位移 X", "Offset X")} unit="px" min={-MAX_SIDE} max={MAX_SIDE} value={x} onChange={setX} />
+        <ScrubNumber label={label("位移 Y", "Offset Y")} unit="px" min={-MAX_SIDE} max={MAX_SIDE} value={y} onChange={setY} />
       </div><Check label={label("循环偏移", "Wrap offset")} checked={wrap} change={setWrap} /></>}
-      {invalidRange ? <small role="status">{label("起始帧不能晚于结束帧。", "The first frame must not follow the last frame.")}</small>
-        : <RasterScopeNotice targets={targets} ignoresSelection={hasSelection} />}
       <FormFooter cancel={cancel} disabled={blocked} />
     </form>
   </Dialog>;
@@ -1722,7 +2144,8 @@ export function SelectionDialog({ kind, cancel, apply }: Buttons & {
     border: label("边界选区", "Selection border"), stroke: label("选区描边", "Stroke selection") };
   return <Dialog title={titles[kind]} close={cancel}>
     <form className="dialog-form" onSubmit={(event) => { event.preventDefault(); apply(size, placement); }}>
-      <NumberField label={label("距离（px）", "Distance (px)")} min={1} max={kind === "border" ? 8 : 16} value={size} change={setSize} />
+      <NumberField label={kind === "border" || kind === "stroke" ? label("宽度", "Width") : label("距离", "Distance")}
+        unit="px" min={1} max={kind === "border" ? 8 : 16} value={size} change={setSize} />
       {kind === "stroke" && <Options label={label("描边位置", "Stroke placement")} value={placement} options={[
         ["inside", label("内侧", "Inside")], ["center", label("居中", "Centered")], ["outside", label("外侧", "Outside")],
       ]} change={(value) => setPlacement(value as SelectionStrokePlacement)} />}
@@ -1745,11 +2168,13 @@ export function BrushDialog({ brushes, captured, cancel, save, pick, remove, und
       if (captured && name.trim() && !full) setLast({ revision: save(name.trim()), message: label("已保存印章", "Stamp saved") });
     }}>
       {brushes.length > 0 && <ul className="brush-slots">{brushes.map((brush) => <li key={brush.id}>
-        <button type="button" onClick={() => pick(brush.id)}>{brush.name} · {brush.w}×{brush.h}</button>
+        <button type="button" onClick={() => pick(brush.id)} data-tip={brush.name}>
+          <span>{brush.name}</span><small>{brush.w}×{brush.h} px</small>
+        </button>
         <button type="button" aria-label={label(`移除 ${brush.name}`, `Remove ${brush.name}`)}
           onClick={() => setLast({ revision: remove(brush.id), message: label("已移除印章", "Stamp removed") })}>{label("移除", "Remove")}</button>
       </li>)}</ul>}
-      {!captured && !brushes.length && <small>{label("先框选像素，再用「编辑 → 捕获印章笔刷」。", "Select pixels, then choose Edit → Capture stamp.")}</small>}
+      {!captured && !brushes.length && <small>{label("先框选像素，再选「编辑 → 捕获印章笔刷」。", "Select pixels, then choose Edit → Capture stamp.")}</small>}
       {last?.revision === revision && <div className="stamp-notice" role="status">
         {last.message}<button type="button" className="secondary" onClick={() => { undo(); setLast(undefined); }}>{label("撤销", "Undo")}</button>
       </div>}
@@ -1766,22 +2191,30 @@ export function BrushDialog({ brushes, captured, cancel, save, pick, remove, und
 
 // Keep the decoded source and a worker copy within 128 MiB of RGBA data, independent of output dimensions.
 const MAX_SAMPLE_PIXELS = 4096 * 4096;
-function checkSampleSize(width: number, height: number) {
-  if (width * height > MAX_SAMPLE_PIXELS) {
-    throw new RangeError(label(
-      `原图 ${width}×${height} px 超过 ${MAX_SAMPLE_PIXELS.toLocaleString()} 像素，请缩小后重试。`,
-      `Source ${width}×${height} px exceeds ${MAX_SAMPLE_PIXELS.toLocaleString()} pixels. Reduce the image size and retry.`));
-  }
-}
 
-async function decodeSample(file: File) {
-  return await decodeSheetImage(file, checkSampleSize) ?? await decodeLocalImage(file, undefined, checkSampleSize);
+function pixelateError(cause: unknown, phase: "decode" | "preview") {
+  const error = toAppError(cause, "INTERNAL");
+  if (phase === "decode" && error.code === "LIMIT_EXCEEDED" && error.params?.limit === MAX_SAMPLE_PIXELS) {
+    const { width, height } = error.params;
+    return label(
+      `原图 ${width}×${height} px 超过 ${MAX_SAMPLE_PIXELS.toLocaleString()} 像素，请缩小后重试。`,
+      `Source ${width}×${height} px exceeds ${MAX_SAMPLE_PIXELS.toLocaleString()} pixels. Reduce the image size and retry.`);
+  }
+  if (error.code === "LIMIT_EXCEEDED" || error.code === "INVALID_INPUT") return toUserMessage(error);
+  recordDiagnostic(phase === "decode" ? "pixelate.decode" : "pixelate.preview", cause);
+  if (error.code === "TIMEOUT" || (cause instanceof DOMException && cause.name === "TimeoutError")) {
+    return label("像素化超时，请缩小原图或目标尺寸后重试。", "Pixelation timed out. Try a smaller source or output size.");
+  }
+  return phase === "decode"
+    ? label("无法读取原图，请检查文件和图片格式。", "Could not read the source. Check the file and image format.")
+    : label("像素化失败，请缩小原图或目标尺寸后重试。", "Pixelation failed. Try a smaller source or output size.");
 }
 
 export function PixelateDialog({ palette, cancel, apply }: Buttons & {
   palette: readonly string[];
   apply: (pixels: Pixels, width: number, height: number, name: string, colors: readonly string[]) => void;
 }) {
+  const fileRef = useRef<HTMLInputElement>(null);
   const sourceRef = useRef(0);
   const [source, setSource] = useState<{ name: string; pixels: Pixels; width: number; height: number }>();
   const [w, setW] = useState(32), [h, setH] = useState(32);
@@ -1803,43 +2236,59 @@ export function PixelateDialog({ palette, cancel, apply }: Buttons & {
     setError("");
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      void runRasterJob(job, [source.pixels], controller.signal).then(([pixels]) => {
+      void tryRunRasterJob(job, [source.pixels], controller.signal).then(output => {
         if (controller.signal.aborted) return;
-        setResult({ pixels, job });
+        if (!output.ok) {
+          if (output.error.kind !== "cancelled") setError(pixelateError(output.error, "preview"));
+          return;
+        }
+        setResult({ pixels: output.value[0], job });
       }).catch(error => {
-        if (!controller.signal.aborted) setError(error instanceof DOMException && error.name === "TimeoutError"
-          ? error.message : label("像素化失败，请缩小原图或目标尺寸后重试。", "Pixelation failed. Try a smaller source or output size."));
+        if (!controller.signal.aborted) setError(pixelateError(error, "preview"));
       });
     }, 50);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [source, job]);
-  return <Dialog title={label("概念图智能像素化", "Pixelate concept image")} icon={Wand2} close={cancel}>
+  return <Dialog className="pixelate-dialog" title={label("概念图智能像素化", "Pixelate concept image")} icon={Wand2} close={cancel}>
     <form className="dialog-form" onSubmit={(event) => {
       event.preventDefault();
       if (!source || !preview) return;
-      const swatches = usePalette && palette.length ? palette : extractPaletteFromPixels([preview.pixels], colors);
+      let swatches = palette;
+      if (!usePalette || !palette.length) {
+        const extracted = tryExtractPaletteFromPixels([preview.pixels], colors);
+        if (!extracted.ok) { setError(toUserMessage(extracted.error)); return; }
+        swatches = extracted.value;
+      }
       apply(preview.pixels, w, h, source.name, swatches);
     }}>
-      <label>{label("源图像", "Source image")}<input type="file" accept="image/png,image/jpeg,image/webp,image/bmp"
+      <input ref={fileRef} hidden type="file" accept="image/png,image/jpeg,image/webp,image/bmp"
         onChange={(event) => {
           const file = event.currentTarget.files?.[0];
           if (!file) return;
+          event.currentTarget.value = "";
           const request = ++sourceRef.current;
           setSource(undefined); setResult(undefined); setError("");
-          void decodeSample(file).then(({ pixels, width, height }) => {
+          void tryReadSheetImage(file, MAX_SAMPLE_PIXELS).then(image => {
             if (request !== sourceRef.current) return;
+            if (!image.ok) { setError(pixelateError(image.error, "decode")); return; }
+            const { pixels, width, height } = image.value;
             setSource({ name: file.name.replace(/\.[^.]+$/, ""), pixels, width, height });
             const ratio = Math.min(1, 64 / Math.max(width, height));
             setW(Math.max(1, Math.round(width * ratio))); setH(Math.max(1, Math.round(height * ratio)));
           }).catch(error => {
-            if (request === sourceRef.current) setError(error instanceof RangeError ? error.message
-              : label("无法读取原图，请检查文件和图片格式。", "Could not read the source. Check the file and image format."));
+            if (request === sourceRef.current) setError(pixelateError(error, "decode"));
           });
-        }} /></label>
-      {source && <small className="pp-section-caption">{label("按原图采样", "Sampling original")} · {source.width}×{source.height} px</small>}
-      <span className="pp-section-caption">{label("目标尺寸", "Output dimensions")}</span>
-      <DimensionPair key={source?.name} w={w} h={h} names={[label("目标宽度", "Target width"), label("目标高度", "Target height")]}
-        change={(width, height) => { setW(width); setH(height); }} />
+        }} />
+      <button type="button" className="secondary sheet-pick-btn" title={source?.name} onClick={() => fileRef.current?.click()}>
+        <FolderOpen size={14} aria-hidden="true" />
+        <span>{source?.name ?? label("选择原图…", "Choose source image…")}</span>
+        {source && <small>{source.width}×{source.height} px</small>}
+      </button>
+      <div className="pixelate-size">
+        <span className="pp-section-caption">{label("目标尺寸", "Output dimensions")}</span>
+        <DimensionPair key={source?.name} w={w} h={h} names={[label("目标宽度", "Target width"), label("目标高度", "Target height")]}
+          change={(width, height) => { setW(width); setH(height); }} />
+      </div>
       <Options label={label("采样方式", "Sampling")} value={sampling} options={[
         ["dominant", label("区域主色", "Dominant color")], ["center", label("中心像素", "Center pixel")],
       ]} change={(value) => setSampling(value as typeof sampling)} />
@@ -1857,17 +2306,17 @@ export function PixelateDialog({ palette, cancel, apply }: Buttons & {
   </Dialog>;
 }
 
-type TextRaster = ReturnType<typeof rasterizePixelText>;
+type TextRaster = PixelTextRaster;
 type TextFont = NonNullable<PixelTextOptions["font"]> | "system";
 export type PixelTextDraft = {
   text: string; font: TextFont; size: number; spacing: number;
   align: NonNullable<PixelTextOptions["align"]>; outline: boolean; shadow: boolean;
 };
 
-function systemPixelText(text: string, options: PixelTextOptions): TextRaster {
+function systemPixelText(text: string, options: PixelTextOptions): Result<TextRaster> {
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d");
-  if (!context) throw new Error(label("无法初始化字体画布。", "Could not initialize the font canvas."));
+  if (!context) throw new AppError("INTERNAL", label("无法初始化字体画布。", "Could not initialize the font canvas."));
   const lines = text.split("\n");
   const font = '12px "Microsoft YaHei", "Noto Sans CJK SC", sans-serif';
   const spacing = options.letterSpacing ?? 1;
@@ -1876,7 +2325,8 @@ function systemPixelText(text: string, options: PixelTextOptions): TextRaster {
   const bodyW = Math.max(1, ...widths), bodyH = Math.max(1, 15 * lines.length);
   const scale = options.scale ?? 1, pad = options.outline?.[3] ? 1 : 0, drop = options.shadow?.[3] ? 1 : 0;
   const w = bodyW * scale + 2 * pad + drop, h = bodyH * scale + 2 * pad + drop;
-  assertPixelTextSize(w, h);
+  const size = validatePixelTextSize(w, h);
+  if (!size.ok) return size;
   canvas.width = bodyW;
   canvas.height = bodyH;
   context.font = font;
@@ -1894,7 +2344,7 @@ function systemPixelText(text: string, options: PixelTextOptions): TextRaster {
       fill[(y + pad) * w + x + pad] = 1;
     }
   }
-  return renderPixelTextMask(fill, w, h, options);
+  return { ok: true, value: renderPixelTextMask(fill, w, h, options) };
 }
 
 export function PixelTextDialog({ fg, bg, cancel, apply, initial, placeNow }: Buttons & {
@@ -1912,12 +2362,25 @@ export function PixelTextDialog({ fg, bg, cancel, apply, initial, placeNow }: Bu
       const missing = [...new Set(Array.from(text).filter(ch => !/[\r\n\t]/.test(ch) && !Object.hasOwn(glyphs, ch)))];
       if (missing.length) return { missing: missing.slice(0, 8).join("") + (missing.length > 8 ? "…" : "") };
     }
-    const color = unpackRgba(parseColor(fg)), edge = unpackRgba(parseColor(bg));
+    const ink = tryParseColor(fg), border = tryParseColor(bg);
+    if (ink === undefined || border === undefined) {
+      return { error: label("请重新选择前景色和背景色。", "Choose the foreground and background colors again.") };
+    }
+    const color = unpackRgba(ink), edge = unpackRgba(border);
     const options: PixelTextOptions = { scale: size, letterSpacing: spacing, align, color,
       outline: outline ? edge : undefined, shadow: shadow ? [0, 0, 0, 255] : undefined };
-    try { return { raster: font === "system" ? systemPixelText(text, options) : rasterizePixelText(text, { ...options, font }) }; }
-    catch (error) { return { error: String(error) }; }
+    try {
+      const result = font === "system" ? systemPixelText(text, options) : rasterizePixelTextResult(text, { ...options, font });
+      return result.ok ? { raster: result.value } : { error: toUserMessage(result.error) };
+    } catch (cause) {
+      const error = toAppError(cause, "INTERNAL");
+      if (error.code === "LIMIT_EXCEEDED" || error.code === "INVALID_INPUT") return { error: toUserMessage(error) };
+      return { error: label("无法预览文字，请尝试其他字体或缩小文字。", "Cannot preview the text. Try another font or a smaller size."), diagnostic: { cause } };
+    }
   }, [text, font, size, spacing, align, fg, bg, outline, shadow]);
+  useEffect(() => {
+    if (preview.diagnostic) recordDiagnostic("pixelText.preview", preview.diagnostic.cause);
+  }, [preview.diagnostic]);
   return <Dialog title={label("像素文字", "Pixel text")} icon={Type} close={cancel}>
     <form className="dialog-form" onSubmit={(event) => {
       event.preventDefault();
@@ -1928,9 +2391,10 @@ export function PixelTextDialog({ fg, bg, cancel, apply, initial, placeNow }: Bu
         ["mini5x7", "Mini 5×7"], ["arcade8x8", "Arcade 8×8"], ["system", label("系统点阵", "System CJK")],
       ]} change={(value) => setFont(value as TextFont)} />
       {preview.missing && <div className="stamp-notice" role="alert">
-        {label(`字体缺少字符「${preview.missing}」`, `Missing glyphs “${preview.missing}”`)}
+        {label(`缺少字符「${preview.missing}」`, `Missing characters “${preview.missing}”`)}
         <button type="button" className="secondary" onClick={() => setFont("system")}>{label("改用系统点阵", "Use System CJK")}</button>
       </div>}
+      <div className="two-fields">
         <label>{label("对齐", "Alignment")}<SegmentedControl fullWidth size="md" ariaLabel={label("对齐", "Alignment")} value={align}
           options={[
             { value: "left", icon: <AlignLeft size={14} />, title: label("居左", "Left") },
@@ -1938,9 +2402,10 @@ export function PixelTextDialog({ fg, bg, cancel, apply, initial, placeNow }: Bu
             { value: "right", icon: <AlignRight size={14} />, title: label("居右", "Right") },
           ]}
           onChange={(value) => setAlign(value as typeof align)} /></label>
-      <div className="two-fields">
-        <NumberField label={label("放大", "Scale")} unit="×" min={1} max={4} value={size} change={setSize} />
-        <NumberField label={label("字距", "Spacing")} unit="px" min={0} max={16} value={spacing} change={setSpacing} />
+        <div className="two-fields">
+          <NumberField label={label("放大", "Scale")} unit="×" min={1} max={4} value={size} change={setSize} />
+          <NumberField label={label("字距", "Spacing")} unit="px" min={0} max={16} value={spacing} change={setSpacing} />
+        </div>
       </div>
       <div className="check-row">
         <Check label={label("背景色描边", "Outline in background color")} checked={outline} change={setOutline} />

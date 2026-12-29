@@ -1,14 +1,7 @@
-
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
-import { extname } from "node:path";
 import test from "node:test";
+import "../drawing/testSetup.mjs";
 
-registerHooks({
-  resolve(specifier, context, next) {
-    return next(specifier.startsWith(".") && !extname(specifier) ? specifier + ".ts" : specifier, context);
-  },
-});
 const { defaultMetadata, defaultTileConfig } = await import("../types.ts");
 const { createPlaybackPlan, getPlaybackPosition, startPlayback } = await import("./playback.ts");
 const { DEFAULT_ONION_SETTINGS, getOnionFrames } = await import("./onion.ts");

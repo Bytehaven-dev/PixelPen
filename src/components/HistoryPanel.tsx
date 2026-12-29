@@ -220,7 +220,7 @@ export function HistoryPanel({
         return <li key={index}>
           <button type="button" ref={cursor === index ? current : null} aria-current={cursor === index ? "step" : undefined}
             data-future={index > cursor} onClick={() => { onCompareSnapshot(null); onJump(index); }}>
-            <span className="pp-history-index" aria-hidden="true">{index}</span>
+            {entry?.label && <span className="pp-history-index" aria-hidden="true">{index}</span>}
             <span className="pp-ellipsis" title={title}>{title}</span>
             {entry?.timestamp !== undefined && Number.isFinite(entry.timestamp) && Math.abs(entry.timestamp) <= 8.64e15 &&
               <span className="pp-history-time">{formatTime.format(entry.timestamp)}</span>}

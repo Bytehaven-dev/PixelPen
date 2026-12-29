@@ -1,22 +1,34 @@
-import { Component, lazy, Suspense } from "react";
-import type { ComponentProps, FunctionComponent, ReactNode } from "react";
+import { Component, createContext, lazy, Suspense, useContext, useLayoutEffect, useRef } from "react";
+import type { ComponentProps, ContextType, ErrorInfo, FunctionComponent, ReactNode } from "react";
+import { RescueContext } from "../app/rescueWorkspace";
+import { recordDiagnostic } from "../core/diagnostics";
 import { Dialog, label } from "../ui";
 
-class ModuleLoadError extends Error {
-  readonly reset: () => void;
+const LoadFailure = createContext<((error: Error) => void) | null>(null);
 
-  constructor(cause: unknown, reset: () => void) {
-    super("Could not load editor module", { cause });
-    this.reset = reset;
-  }
-}
-
-/** React.lazy caches a rejection. Invalidate just the failed type once the fallback has mounted. */
+/** Resolve an unavailable chunk to a fallback. Only a mounted consumer may report it and enable retry. */
 export function retryableLazy<T extends FunctionComponent<any>>(load: () => Promise<{ default: T }>) {
   function create() {
-    return lazy(() => load().catch(cause => {
-      throw new ModuleLoadError(cause, () => { View = create(); });
-    }));
+    let invalidated = false;
+    return lazy<FunctionComponent<ComponentProps<T>>>(async () => {
+      try { return await load(); }
+      catch (cause) {
+        const error = new Error("Could not load editor module", { cause });
+        return { default: function Unavailable() {
+          const report = useContext(LoadFailure);
+          const reported = useRef(false);
+          useLayoutEffect(() => {
+            if (reported.current) return;
+            reported.current = true;
+            // React caches this type. A second consumer must not invalidate a successful retry.
+            if (!invalidated) { invalidated = true; View = create(); }
+            if (report) report(error);
+            else recordDiagnostic("react.panel", error);
+          }, [report]);
+          return report ? null : <span role="alert">{label("无法加载此区域，请重新打开。", "Could not load this panel. Reopen it to retry.")}</span>;
+        } };
+      }
+    });
   }
   let View = create();
   return function Deferred(props: ComponentProps<T>) { return <View {...props} />; };
@@ -31,20 +43,31 @@ type BoundaryProps = {
 
 /** Keep the document, tab strip and save actions mounted if an editor pane fails. */
 export class PanelBoundary extends Component<BoundaryProps> {
+  static contextType = RescueContext;
+  declare context: ContextType<typeof RescueContext>;
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
-  componentDidCatch(error: unknown) {
-    if (error instanceof ModuleLoadError) error.reset();
+  componentDidCatch(error: unknown, info: ErrorInfo) {
+    this.report(error, info.componentStack);
+  }
+  private loadFailed = (error: Error) => {
+    this.setState({ failed: true });
+    this.report(error);
+  };
+  private report(error: unknown, componentStack?: string | null) {
+    // This catch may run before the parent layout effect for a newly selected tab.
+    const id = this.context?.current?.workspace.current.activeTabId;
+    recordDiagnostic(this.props.close ? "react.overlay" : "react.panel", error, id, componentStack);
     this.props.onError?.();
   }
 
   render() {
-    if (!this.state.failed) return this.props.children;
+    if (!this.state.failed) return <LoadFailure.Provider value={this.loadFailed}>{this.props.children}</LoadFailure.Provider>;
     const { close } = this.props;
     if (close) return <Dialog title={label("暂时无法显示此窗口", "Could not display this window")} close={close}>
       <p className="confirm-message" role="alert">{label(
-        "可以重试或返回编辑器。如果仍然打不开，请先保存工程再重启 PixelPen。",
-        "Retry or return to the editor. If the problem persists, save your work before restarting PixelPen.",
+        "若重试后仍无法打开，请保存工程再重启 PixelPen。",
+        "If retrying fails, save your work and restart PixelPen.",
       )}</p>
       <div className="dialog-footer">
         <button type="button" className="secondary" onClick={close}>{label("返回编辑器", "Return to editor")}</button>

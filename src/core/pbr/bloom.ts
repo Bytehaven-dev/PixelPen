@@ -1,7 +1,14 @@
 import { checkPixels } from "../drawing/pixels";
+import { asRangeError, projectError } from "../projectErrors";
 import type { Pixels } from "../types";
 
 export type BloomOptions = { radius: number; intensity: number };
+
+export function bloomIssue(options: BloomOptions) {
+  if (!Number.isFinite(options.radius) || !Number.isFinite(options.intensity)) {
+    return projectError("INVALID_INPUT", "辉光半径与强度须为有限数值。", "Bloom radius and strength must be finite numbers.");
+  }
+}
 
 /** Add a separable box blur of premultiplied emission to a straight-alpha preview in place. */
 export function addEmissionBloom(
@@ -9,9 +16,8 @@ export function addEmissionBloom(
 ): void {
   checkPixels(output, width, height);
   checkPixels(emission, width, height);
-  if (!Number.isFinite(options.radius) || !Number.isFinite(options.intensity)) {
-    throw new RangeError("辉光半径与强度须为有限数值。");
-  }
+  const issue = bloomIssue(options);
+  if (issue) throw asRangeError(issue);
   const radius = Math.max(0, Math.min(8, Math.round(options.radius)));
   const gain = Math.max(0, Math.min(4, options.intensity)) / (2 * radius + 1) ** 2;
   if (!radius || !gain) return;

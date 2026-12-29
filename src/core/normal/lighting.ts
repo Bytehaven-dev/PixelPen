@@ -1,4 +1,5 @@
 import { checkPixels, pixelWords } from "../drawing/pixels";
+import { projectRangeError } from "../projectErrors";
 import type { Pixels } from "../types";
 
 export type PointLightOptions = {
@@ -39,7 +40,7 @@ export function renderPointLight(
   if (normal) checkPixels(normal, width, height);
   const { lx, ly, lz, color = white, ambient = 0.25, specular = 0.22, invertY = false } = light;
   if (!Number.isFinite(lx) || !Number.isFinite(ly) || !Number.isFinite(lz) || lz < 0) {
-    throw new RangeError("A point light needs finite coordinates and nonnegative height.");
+    throw projectRangeError("INVALID_INPUT", "点光源的坐标须为有限数值，高度不能为负。", "A point light needs finite coordinates and nonnegative height.");
   }
 
   const result = new Uint8ClampedArray(diffuse.length);

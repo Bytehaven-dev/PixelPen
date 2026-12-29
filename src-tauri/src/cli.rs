@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::agent_ops::{self, AgentOp, CreateProjectSpec, ImageImportMode};
-use crate::agent_preview::{self, CheckerTheme, PreviewOptions, PreviewView};
+use crate::agent_preview::{self, CheckerTheme, OnionSkin, PreviewOptions, PreviewView};
 use crate::exporters::bmfont::{export_bmfont, BmfontExportOptions};
 use crate::exporters::{ExportOptions, PaletteMode};
 use crate::importers::{aseprite, extension, read_limited};
@@ -17,20 +17,24 @@ use crate::schema::{
     PackingLayout, PackingOptions, PROJECT_EXTENSION,
 };
 use crate::style_pipeline::{self, StylePipelineOptions};
-use crate::sync::{run_profile, run_profiles, sync_workspace, ExportResult};
+use crate::sync::{output_guard::SourceFile, run_profile, run_profiles, sync_workspace, ExportResult};
 use crate::{lint, live_bridge, macro_runner};
 
 const USAGE: &str = "\
 Usage: PixelPen --cli new <out.pxp> --width <w> --height <h> [--name <name>] [--fps <fps>] [--frames <n>] [--palette <#hex,...>] [--layers <a,b>]
        PixelPen --cli import-image <in.png|gif|ase|aseprite> --out <out.pxp> [--mode auto|single|grid|smart-slice] [--cell-w <w> --cell-h <h>]
        PixelPen --cli apply-ops <project.pxp> --ops <ops.json|-> [--out <out.pxp>] [--dry-run]
-       PixelPen --cli render-preview <project.pxp> --out <preview.png> [--frame <idx> | --contact-sheet] [--scale <1-16>] [--grid] [--overlays] [--view color|grayscale|silhouette] [--checker dark|light|none] [--columns <n>] [--base64] [--ops <ops.json|->]
+       PixelPen --cli render-preview <project.pxp> --out <preview.png> [--frame <idx> | --contact-sheet] [--scale <1-16>] [--grid] [--overlays] [--view color|grayscale|silhouette] [--checker dark|light|none] [--columns <n>] [--region <json>] [--onion-skin previous|next|both] [--base64] [--ops <ops.json|->]
        PixelPen --cli live-status
        PixelPen --cli live-inspect [--request <args.json|->]
        PixelPen --cli live-preview [--request <args.json|->] [--out <preview.png>]
+       PixelPen --cli live-compare [--request <args.json|->] [--out <compare.png>]
+       PixelPen --cli live-open --request <args.json|->
        PixelPen --cli live-apply-ops --request <args.json|->
-       PixelPen --cli live-stream [--tab-id <id> [--expected-revision <n>]] [--label <text>]
+       PixelPen --cli live-stream [--tab-id <id> [--expected-revision <n>]] [--label <text>] [--brushes <json>]
          Stream an AgentOp JSON array on stdin, or individual objects followed by {\"action\":\"finish\"}.
+         With --brushes supply tab ID and revision, then stream {\"batches\":[...]} or {\"action\":\"stopBrush\",\"brushId\":\"...\"}.
+         The CLI manages seq. Multi-brush finish always requests whole-draft review. The user chooses whether to save to an eligible original.
        PixelPen --cli export <project.pxp> (--all-profiles | --profile <name> | --target <target> --out <dir>)
        PixelPen --cli export-bmfont <project.pxp> --out <dir> --charset <chars> [--name <font>] [--monospace] [--spacing <px>] [--padding <px>] [--overwrite]
        PixelPen --cli unify-assets <input_file_or_dir> --out <dir> [--size <px>] [--palette <#hex,...> | --palette-from <ref.pxp>] [--smart-slice] [--no-snap-alpha] [--cleanup <n>] [--outline <#hex>] [--sel-out] [--trim <px>] [--no-png]
@@ -239,6 +243,25 @@ fn write_report(
     i32::from(failed)
 }
 
+// Stage both disk and live previews. A direct write truncates every hard link
+// to the destination, which may include the original project.
+fn write_preview(output: &Path, bytes: &[u8], input: Option<&Path>) -> FileResult<()> {
+    let source = input.map(SourceFile::open).transpose()?;
+    if let Some(source) = &source {
+        source.check_output(output)?;
+    }
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::project_io::atomic_write(output, |file| {
+        file.write_all(bytes)?;
+        if let Some(source) = &source {
+            source.check_output(output)?;
+        }
+        Ok(())
+    })
+}
+
 fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
     match command {
         Command::Stream(request) => {
@@ -260,10 +283,7 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
                 let png = reply.as_object_mut().and_then(|obj| obj.remove("pngBase64"))
                     .ok_or("Missing live preview PNG")?;
                 let bytes = base64::engine::general_purpose::STANDARD.decode(png.as_str().ok_or("Invalid PNG")?)?;
-                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&path, bytes)?;
+                write_preview(&path, &bytes, None)?;
                 reply["output"] = json!(path);
             }
             Ok((reply, false))
@@ -274,6 +294,7 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             if let Some(dir) = output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
             }
+            live_bridge::check_agent_output(&output)?;
             target.write(&project)?;
             Ok((
                 json!({
@@ -301,6 +322,7 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             if let Some(dir) = output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
             }
+            live_bridge::check_agent_output(&output)?;
             target.write(&project)?;
             Ok((
                 json!({
@@ -334,7 +356,8 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
                 if let Some(dir) = target_path.parent().filter(|d| !d.as_os_str().is_empty()) {
                     std::fs::create_dir_all(dir)?;
                 }
-                target.write(&project)?;
+                live_bridge::check_agent_output(target_path)?;
+                target.write_from(&project_path, &mut project)?;
             }
             Ok((
                 json!({
@@ -359,10 +382,7 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             let project = open_project(&project_path)?;
             let (rendered, report) = agent_preview::preview_plan(&project, &options, &ops)?;
             if let Some(ref out_path) = output {
-                if let Some(dir) = out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(dir)?;
-                }
-                std::fs::write(out_path, &rendered.png_bytes)?;
+                write_preview(out_path, &rendered.png_bytes, Some(&project_path))?;
             }
             let mut value = json!({
                 "success": true,
@@ -372,6 +392,8 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
                 "scale": rendered.scale,
                 "frames": rendered.frames,
                 "view": options.view,
+                "region": options.region,
+                "onionSkin": options.onion_skin,
                 "report": report,
                 "bytes": rendered.png_bytes.len()
             });
@@ -412,6 +434,7 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             if let Some(dir) = output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
             }
+            live_bridge::check_agent_output(&output)?;
             target.write(&project)?;
             Ok((
                 json!({"success":true, "input":input, "output":output, "version":project.manifest.version,
@@ -422,6 +445,7 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
         Command::Validate { path, rules, fix } => {
             let rules = lint::read_rules(&rules)?;
             if fix {
+                live_bridge::check_agent_output(&path)?;
                 let (projects, fixes) = lint::validate_and_fix(&path, &rules)?;
                 let failed = projects
                     .iter()
@@ -443,15 +467,13 @@ fn execute_workflow(command: Command) -> FileResult<(Value, bool)> {
             deep,
             ascii_frame,
             region,
-        } => {
-            let project = open_project(&path)?;
-            Ok((lint::inspect_project(&project, Some(&path), deep, ascii_frame, region.as_ref())?, false))
-        }
+        } => Ok((lint::inspect_file(&path, deep, ascii_frame, region.as_ref())?, false)),
         Command::Macro { path, definition } => {
             let definition: MacroDef =
                 serde_json::from_slice(&read_limited(&definition, 1024 * 1024)?)?;
             let mut entries = Vec::new();
             let mut failed = false;
+            live_bridge::check_agent_output(&path)?;
             for (path, result) in macro_runner::execute_path(&path, &definition)? {
                 match result {
                     Ok(exports) => {
@@ -694,8 +716,14 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                 Some("--expected-revision") => request["expectedRevision"] = json!(value.parse::<u64>()
                     .map_err(|_| "Expected an unsigned integer revision.")?),
                 Some("--label") => request["label"] = json!(value),
+                Some("--brushes") => request["brushes"] = serde_json::from_str(value)
+                    .map_err(|_| "Expected a JSON brush array.")?,
                 _ => return Err(format!("Unexpected live-stream flag: {flag:?}")),
             }
+        }
+        if request.get("brushes").is_some() && (!request["brushes"].is_array()
+            || !request["tabId"].is_string() || !request["expectedRevision"].is_u64()) {
+            return Err("--brushes requires a JSON array, --tab-id and --expected-revision.".into());
         }
         return Ok(Command::Stream(request));
     }
@@ -703,6 +731,8 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
         Some("live-status") => Some("/status"),
         Some("live-inspect") => Some("/inspect"),
         Some("live-preview") => Some("/preview"),
+        Some("live-compare") => Some("/compare"),
+        Some("live-open") => Some("/open"),
         Some("live-apply-ops") => Some("/apply-ops"),
         _ => None,
     };
@@ -716,7 +746,7 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
             }
             if flag == "--request" && endpoint != "/status" && request.is_none() {
                 request = Some(PathBuf::from(it.next().ok_or("Expected JSON file or - after --request.")?));
-            } else if flag == "--out" && endpoint == "/preview" && output.is_none() {
+            } else if flag == "--out" && matches!(endpoint, "/preview" | "/compare") && output.is_none() {
                 let path = PathBuf::from(it.next().ok_or("Expected .png path after --out.")?);
                 if !extension(&path, "png") {
                     return Err("Expected .png output.".into());
@@ -726,8 +756,8 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                 return Err(format!("Unexpected {verb:?} flag: {flag:?}"));
             }
         }
-        if endpoint == "/apply-ops" && request.is_none() {
-            return Err("live-apply-ops requires --request <args.json|->.".into());
+        if matches!(endpoint, "/apply-ops" | "/open") && request.is_none() {
+            return Err(format!("{verb:?} requires --request <args.json|->."));
         }
         return Ok(Command::Live { endpoint, request, output });
     }
@@ -980,6 +1010,22 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                             .and_then(|s| s.to_str())
                             .ok_or("Expected dark|light|none after --checker.")?;
                         options.checker = enum_value::<CheckerTheme>("--checker", v.to_string())?;
+                    }
+                    "--region" => {
+                        let raw = it
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Expected JSON after --region.")?;
+                        options.region = Some(
+                            serde_json::from_str(raw).map_err(|e| format!("Invalid region: {e}"))?,
+                        );
+                    }
+                    "--onion-skin" => {
+                        let v = it
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Expected previous|next|both after --onion-skin.")?;
+                        options.onion_skin = Some(enum_value::<OnionSkin>("--onion-skin", v.to_string())?);
                     }
                     _ => return Err(format!("Unknown render-preview flag {flag_str:?}.")),
                 }
@@ -1264,6 +1310,15 @@ mod tests {
     }
 
     #[test]
+    fn brush_cli_begin_requires_an_explicit_target_and_revision() {
+        let array = r#"[{"id":"a","frame":0,"layer":"i"},{"id":"b","frame":1,"layer":"i"}]"#;
+        let Command::Stream(req) = parse_strings(&["live-stream","--tab-id","t",
+            "--expected-revision","0","--brushes",array]).unwrap() else { panic!() };
+        assert_eq!(req["brushes"][1]["id"], "b");
+        assert!(parse_strings(&["live-stream","--brushes", array]).is_err());
+    }
+
+    #[test]
     fn schema_describes_every_cli_command_and_alias_once() {
         let schema = agent_ops::schema_json();
         let entries = schema["cliCommands"].as_array().unwrap();
@@ -1273,7 +1328,7 @@ mod tests {
             .collect();
         let expected = BTreeSet::from([
             "new", "import-image", "import-aseprite", "apply-ops", "render-preview",
-            "live-status", "live-inspect", "live-preview", "live-apply-ops", "live-stream",
+            "live-status", "live-inspect", "live-preview", "live-compare", "live-open", "live-apply-ops", "live-stream",
             "export", "export-bmfont", "unify-assets", "batch-export", "validate", "inspect",
             "run-macro", "schema",
         ]);

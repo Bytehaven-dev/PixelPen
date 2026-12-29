@@ -6,16 +6,31 @@ import artGuideLicense from "../../LICENSES/CC-BY-SA-4.0.txt?raw";
 import sampleLicense from "../../LICENSES/CC-BY-4.0.txt?raw";
 import notice from "../../NOTICE?raw";
 import fflateLicense from "../../LICENSES/fflate-MIT.txt?raw";
+import threeLicense from "../../LICENSES/three-MIT.txt?raw";
 import reactLicense from "../../LICENSES/react-MIT.txt?raw";
 import lucideLicense from "../../LICENSES/lucide-react.txt?raw";
 import tauriLicense from "../../LICENSES/tauri-MIT.txt?raw";
 import tauriPlugins from "../../LICENSES/tauri-plugins.spdx?raw";
 import tslibLicense from "../../LICENSES/tslib.txt?raw";
 import { OFFICIAL_RELEASES_BASE, releaseTagUrl } from "../core/updater";
+import { getLocale } from "../core/i18n";
 import { Dialog, label } from "../ui";
 
 // Local builds may share a version number with a release under a different license.
 const releaseUrl = releaseTagUrl(import.meta.env.VITE_RELEASE_TAG ?? "", OFFICIAL_RELEASES_BASE);
+
+function escapePattern(text: string) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Keep short Chinese phrases together instead of splitting a word across lines. */
+function LicenseParagraph({ zh, en, keep = [] }: { zh: string; en: string; keep?: string[] }) {
+  const text = label(zh, en);
+  if (getLocale() === "en-US" || !keep.length) return <>{text}</>;
+  const pattern = new RegExp(`(${keep.map(escapePattern).join("|")})`);
+  return <>{text.split(pattern).map((part, index) =>
+    keep.includes(part) ? <span className="license-keep" key={index}>{part}</span> : part)}</>;
+}
 
 export default function LicenseDialog({ onOpenRelease, onClose }: {
   onOpenRelease: ReleaseOpener;
@@ -23,20 +38,23 @@ export default function LicenseDialog({ onOpenRelease, onClose }: {
 }) {
   return <Dialog title={label("作品商用与开源协议", "Artwork and licensing")} icon={FileText} close={onClose} className="license-dialog">
     <div className="license-body">
-      <h3>{label("你的原创作品可以自由商用", "Your original artwork is free to use commercially")}</h3>
-      <p>{label(
-        "你可以接商稿、卖素材包，也可以把作品用于闭源付费游戏。PixelPen 不收授权费或版税，不要求署名，也不要求公开工程或游戏源码。",
-        "Take commissions, sell asset packs or ship your art in paid, closed-source games. You keep your rights. PixelPen requires no fees, credit or disclosure of project files or game source code.",
-      )}</p>
-      <p>{label(
-        "使用第三方素材、字体、代码或 AI 服务时，仍需遵守各自的授权和条款。",
-        "Third-party assets, fonts, code and AI services remain subject to their own terms.",
-      )}</p>
+      <h3>{label("你的原创作品可自由商用", "Your original art is free to use commercially")}</h3>
+      <p><LicenseParagraph
+        zh="你可以接商稿、卖素材包，也可以把作品用于闭源付费游戏。PixelPen 不收授权费或版税，不要求署名，也不要求公开工程或游戏源码。"
+        en="Take commissions, sell asset packs or ship your art in paid, closed-source games. You keep your rights. PixelPen requires no fees, credit or disclosure of project files or game source code."
+        keep={["不收授权费"]}
+      /></p>
+      <p><LicenseParagraph
+        zh="使用第三方素材、字体、代码或 AI 服务时，仍需遵守各自的授权和条款。"
+        en="Third-party assets, fonts, code and AI services remain subject to their own terms."
+        keep={["AI 服务时"]}
+      /></p>
       <h3>{label("绘画指导与示例素材", "Art guide and samples")}</h3>
-      <p>{label(
-        "Agent 绘画指导和专题采用 CC BY-SA 4.0。分享改编文档须使用相同或兼容许可。参考指导画自己的原创作品，无须署名或公开作品。",
-        "The Agent art guide and topics use CC BY-SA 4.0. Share adaptations under the same or a compatible license. Following the guide does not require credit or publication of your original art.",
-      )}</p>
+      <p><LicenseParagraph
+        zh="Agent 绘画指导和专题采用 CC BY-SA 4.0。分享改编文档须使用相同或兼容许可。参考指导画自己的原创作品，无须署名或公开作品。"
+        en="The Agent art guide and topics use CC BY-SA 4.0. Share adaptations under the same or a compatible license. Following the guide does not require credit or publication of your original art."
+        keep={["原创作品"]}
+      /></p>
       <p>{label(
         "《潮汐灯塔》《林间邮差》《星糖药水》和《精灵加工坊》预设采用 CC BY 4.0，可商用和改编。分享指导或示例时，请署名 PixelPen contributors，附来源和许可链接并标明修改。",
         "Tidewatch, Forest Courier, Starlight Potion and Sprite Tools presets use CC BY 4.0. Commercial use and adaptation are allowed. When sharing guides or samples, credit PixelPen contributors, link to the source and license, and indicate changes.",
@@ -52,7 +70,7 @@ export default function LicenseDialog({ onOpenRelease, onClose }: {
       )}</p>
       <small>Copyright © 2026 PixelPen contributors</small>
       <details>
-        <summary>{label("GNU GPL 第 3 版全文", "GNU GPL version 3 full text")}</summary>
+        <summary>{label("GNU GPL 第 3 版", "GNU GPL version 3")}</summary>
         <pre lang="en">{gpl}</pre>
       </details>
       <details>
@@ -60,11 +78,11 @@ export default function LicenseDialog({ onOpenRelease, onClose }: {
         <pre lang="en">{notice}</pre>
       </details>
       <details>
-        <summary>{label("绘画指导 · CC BY-SA 4.0 全文", "Art guide · CC BY-SA 4.0 full text")}</summary>
+        <summary>{label("绘画指导 · CC BY-SA 4.0", "Art guide · CC BY-SA 4.0")}</summary>
         <pre lang="en">{artGuideLicense}</pre>
       </details>
       <details>
-        <summary>{label("官方示例 · CC BY 4.0 全文", "Official samples · CC BY 4.0 full text")}</summary>
+        <summary>{label("官方示例 · CC BY 4.0", "Official samples · CC BY 4.0")}</summary>
         <pre lang="en">{sampleLicense}</pre>
       </details>
       <h3>{label("第三方组件", "Third-party components")}</h3>
@@ -75,6 +93,7 @@ export default function LicenseDialog({ onOpenRelease, onClose }: {
         ["Tauri · Clipboard Manager, Dialog, Process & Updater", tauriPlugins],
         ["tslib", tslibLicense],
         ["fflate · MIT", fflateLicense],
+        ["Three.js · MIT", threeLicense],
       ].map(([name, terms]) => <details key={name}>
         <summary>{name}</summary>
         <pre lang="en">{terms}</pre>

@@ -7,17 +7,17 @@ use std::{
 use gif::{ColorOutput, DecodeOptions, DisposalMethod};
 use image::{Rgba, RgbaImage};
 
-use crate::{project_io::FileResult, schema::validate_size};
+use crate::{project_io::{FileResult, Kind}, schema::validate_size};
 
 use super::{append_image, color_string, extension, file_name, image_project, MAX_IMPORT_BYTES};
 
 pub fn import(path: &Path) -> FileResult<crate::schema::Project> {
     if !extension(path, "gif") {
-        return Err("请选择 .gif 动图。".into());
+        return Err(Kind::Unsupported.error("请选择 .gif 动图。"));
     }
     let file = File::open(path)?;
     if file.metadata()?.len() > MAX_IMPORT_BYTES {
-        return Err("GIF 大小超出导入上限。".into());
+        return Err(Kind::Limit.error("GIF 大小超出导入上限。"));
     }
     decode(BufReader::new(file), file_name(path))
 }
@@ -26,10 +26,21 @@ fn decode(mut reader: impl Read + Seek, name: String) -> FileResult<crate::schem
     let mut options = DecodeOptions::new();
     options.set_color_output(ColorOutput::RGBA);
     options.check_frame_consistency(true);
-    let error = |error: gif::DecodingError| format!("无法解析 GIF：{error}");
+    let error = |source: gif::DecodingError| {
+        use gif::DecodingError;
+        let kind = match &source {
+            DecodingError::OutOfMemory | DecodingError::MemoryLimit => Kind::Limit,
+            DecodingError::Io(e) if e.kind() != std::io::ErrorKind::UnexpectedEof =>
+                crate::project_io::error::io_kind(e),
+            _ => Kind::CorruptInput,
+        };
+        kind.caused_by(format!("无法解析 GIF：{source}"), source)
+    };
     let mut gif = options.clone().read_info(&mut reader).map_err(error)?;
     let (width, height) = (u32::from(gif.width()), u32::from(gif.height()));
-    validate_size(width, height, 1, 1)?;
+    validate_size(width, height, 1, 1).map_err(|message| {
+        if width == 0 || height == 0 { Kind::CorruptInput.error(message) } else { Kind::Limit.error(message) }
+    })?;
     // gif 0.14 pads our empty global table with two black entries. A third-party
     // animation can use the same table as a real background. Check the whole
     // sequence before applying the legacy full-frame clear, even for early frames.
@@ -78,7 +89,7 @@ fn decode(mut reader: impl Read + Seek, name: String) -> FileResult<crate::schem
         let [left, top, w, h] = [frame.left, frame.top, frame.width, frame.height].map(u32::from);
         if left + w > width || top + h > height || frame.buffer.len() != w as usize * h as usize * 4
         {
-            return Err("GIF 帧尺寸超出逻辑画布。".into());
+            return Err(Kind::CorruptInput.error("GIF 帧尺寸超出逻辑画布。"));
         }
         let saved = (frame.dispose == DisposalMethod::Previous)
             .then(|| image::imageops::crop_imm(&canvas, left, top, w, h).to_image());
@@ -90,11 +101,10 @@ fn decode(mut reader: impl Read + Seek, name: String) -> FileResult<crate::schem
         }
         let duration_ms = u32::from(frame.delay) * 10;
         if !(10..=10000).contains(&duration_ms) {
-            return Err(format!(
+            return Err(Kind::Limit.error(format!(
                 "GIF 第 {} 帧时长为 {duration_ms} 毫秒，超出当前工程支持的 10–10000 毫秒。",
                 project.manifest.frames.len() + 1
-            )
-            .into());
+            )));
         }
         append_image(&mut project, canvas.as_raw().clone(), duration_ms, true)?;
         match frame.dispose {
@@ -118,7 +128,7 @@ fn decode(mut reader: impl Read + Seek, name: String) -> FileResult<crate::schem
     if let gif::Repeat::Finite(extra) = gif.repeat() {
         project.manifest.metadata.animation_plays = Some(u32::from(extra) + 1);
     }
-    project.manifest.validated_buffers()?;
+    project.manifest.validated_buffers().map_err(|msg| Kind::CorruptInput.error(msg))?;
     Ok(project)
 }
 

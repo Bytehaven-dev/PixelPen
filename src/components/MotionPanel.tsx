@@ -5,13 +5,15 @@ import type { VisualSelectOption } from "./ui/Controls";
 import { DitherGlyph } from "./ui/PixelGlyphs";
 import { MotionReview, type MotionReviewProps } from "./MotionReview";
 import type { MotionTarget, MotionTracking } from "../core/motion/motionPath";
-import { generateMotionCels, rasterCelPixels } from "../core/motion/raster";
+import { AppError, type Result } from "../core/errors";
+import { toUserMessage } from "../core/errorMessages";
+import { tryGenerateMotionCels, rasterCelPixels } from "../core/motion/raster";
 import type { FrameRange } from "../core/motion/raster";
-import { generateSecondaryMotion } from "../core/motion/secondaryMotion";
+import { tryGenerateSecondaryMotion } from "../core/motion/secondaryMotion";
 import type { SecondaryEffect, SecondaryMotionOptions, WindWaveOptions } from "../core/motion/secondaryMotion";
-import { generateAfterimageLayer, pixelSmear } from "../core/motion/smear";
+import { tryGenerateAfterimageLayer, tryPixelSmear } from "../core/motion/smear";
 import type { AfterimageOptions, SmearOptions } from "../core/motion/smear";
-import { parseColor, unpackRgba } from "../core/palette/color";
+import { tryParseColor, unpackRgba } from "../core/palette/color";
 import type { Locale } from "../core/settings";
 import { MAX_FRAMES } from "../core/types";
 import type { LayerId, PixelDocument, SelectionMask } from "../core/types";
@@ -41,20 +43,22 @@ type Effect = "afterimage" | "smear" | SecondaryEffect["kind"];
 type Tint = "original" | "single" | "palette";
 type SmearPath = "frames" | "offset" | "rotation";
 
-export function generateMotionPreview(doc: PixelDocument, request: MotionPreviewRequest): MotionPreview {
+export function tryGenerateMotionPreview(doc: PixelDocument, request: MotionPreviewRequest): Result<MotionPreview> {
+  function preview(result: Result<PixelDocument>, frameIndex: number): Result<MotionPreview> {
+    return result.ok ? { ok: true, value: { doc: result.value, frameIndex, request } } : result;
+  }
   switch (request.kind) {
     case "afterimage":
-      return { doc: generateAfterimageLayer(doc, request.layerId, request.options), frameIndex: request.frameIndex, request };
+      return preview(tryGenerateAfterimageLayer(doc, request.layerId, request.options), request.frameIndex);
     case "smear": {
       const { from, to, options, layerName, layerId } = request;
       const source = rasterCelPixels(doc, layerId, from);
       const destination = options.displacement || options.rotation ? null : rasterCelPixels(doc, layerId, to);
-      const preview = source ? generateMotionCels(doc, layerId, { from: to, to }, { layerName, belowSource: true },
-        () => pixelSmear(source, doc.width, doc.height, { ...options, destination })) : doc;
-      return { doc: preview, frameIndex: to, request };
+      return preview(tryGenerateMotionCels(doc, layerId, { from: to, to }, { layerName, belowSource: true },
+        () => source ? tryPixelSmear(source, doc.width, doc.height, { ...options, destination }) : null), to);
     }
     case "secondary":
-      return { doc: generateSecondaryMotion(doc, request.options), frameIndex: request.options.range.from, request };
+      return preview(tryGenerateSecondaryMotion(doc, request.options), request.options.range.from);
   }
 }
 
@@ -121,6 +125,9 @@ export function MotionPanel({
   const active = Math.min(last, Math.max(0, activeFrame));
   const smearFrom = Math.min(last, smearFrames.from ?? Math.max(0, active - 1));
   const smearTo = Math.min(last, smearFrames.to ?? Math.max(1, active));
+  const smearSourceLabel = path === "frames" ? (english ? "Start frame" : "起始帧") : (english ? "Source pose" : "源姿态");
+  const smearOutputLabel = path === "frames" ? (english ? "Destination frame" : "目标帧") : (english ? "Output frame" : "写入帧");
+  const needsTwoFrames = path === "frames" && smearFrom === smearTo;
   const from = Math.min(last, range.from ?? (effect === "hitShake" ? active : 0));
   const to = Math.max(from, Math.min(last, range.to ?? (effect === "hitShake" ? from + shake.length - 1 : last)));
   const isSecondary = effect !== "afterimage" && effect !== "smear";
@@ -131,20 +138,27 @@ export function MotionPanel({
   const amplitudeLabel = english ? "Amplitude (px)" : "振幅（像素）";
   const periodLabel = english ? "Cycle (frames)" : "循环周期（帧）";
 
-  function requestPreview(layerId: LayerId): MotionPreviewRequest {
+  function requestPreview(layerId: LayerId): Result<MotionPreviewRequest> {
     switch (effect) {
       case "afterimage": {
         const tints = ghost.tint === "single" ? [ghost.color] : ghost.tint === "palette" ? doc.palette.slice(0, ghost.steps) : [];
-        return { kind: "afterimage", layerId, frameIndex: ghost.loop ? active : Math.max(1, active), options: {
+        const colors = [];
+        for (const tint of tints) {
+          const packed = tryParseColor(tint);
+          if (packed === undefined) return { ok: false, error: new AppError("INVALID_INPUT",
+            english ? "Check the afterimage tint." : "请检查残影颜色。") };
+          colors.push(unpackRgba(packed));
+        }
+        return { ok: true, value: { kind: "afterimage", layerId, frameIndex: ghost.loop ? active : Math.max(1, active), options: {
           steps: ghost.steps, decay: ghost.decay / 100, loop: ghost.loop,
-          colors: tints.map((hex) => unpackRgba(parseColor(hex))), layerName: names.afterimage,
-        } };
+          colors, layerName: names.afterimage,
+        } } };
       }
       case "smear":
-        return { kind: "smear", layerId, from: smearFrom, to: smearTo, layerName: names.smear, options: {
+        return { ok: true, value: { kind: "smear", layerId, from: smearFrom, to: smearTo, layerName: names.smear, options: {
           dither, displacement: path === "offset" ? offset : undefined,
           rotation: path === "rotation" ? { center: { x: rotation.x, y: rotation.y }, degrees: rotation.degrees } : undefined,
-        } };
+        } } };
       default: {
         let parameters: SecondaryEffect;
         switch (effect) {
@@ -152,10 +166,10 @@ export function MotionPanel({
           case "squashStretch": parameters = { kind: effect, ...squash, amount: squash.amount / 100 }; break;
           case "hitShake": parameters = { kind: effect, ...shake }; break;
         }
-        return { kind: "secondary", options: {
+        return { ok: true, value: { kind: "secondary", options: {
           layerId, range: { from, to }, effect: parameters, sourceFrame: repeatPose ? active : undefined,
           selection: onlySelection ? selection : null, output: { layerName: names[effect] },
-        } };
+        } } };
       }
     }
   }
@@ -164,19 +178,34 @@ export function MotionPanel({
     if (!source) return;
     setError(null);
     try {
-      const generated = generateMotionPreview(doc, requestPreview(source.id));
+      const request = requestPreview(source.id);
+      if (!request.ok) return setError(toUserMessage(request.error));
+      const result = tryGenerateMotionPreview(doc, request.value);
+      if (!result.ok) return setError(toUserMessage(result.error));
+      const generated = result.value;
       if (generated.doc === doc) {
-        setError(english ? "No visible pixels in the selected frames." : "所选帧没有可生成预览的像素。");
+        if (effect === "smear") {
+          setError(path === "frames" ? (english ? "No visible smear. Check the start frame." : "未生成可见拉丝，请检查起始帧。")
+            : (english ? "No visible smear. Check the source pose." : "未生成可见拉丝，请检查源姿态。"));
+        } else {
+          setError(english ? "No visible pixels in the selected frames." : "所选帧没有可生成预览的像素。");
+        }
         return;
       }
       onPreview(generated);
     } catch (error) {
-      setError(error instanceof Error ? error.message : String(error));
+      setError(toUserMessage(error));
     }
   }
 
   const canPreview = source && doc.frames.length > 0 &&
-    (effect !== "afterimage" || last > 0) && (effect !== "smear" || path !== "frames" || smearFrom !== smearTo);
+    (effect !== "afterimage" || last > 0) && (effect !== "smear" || !needsTwoFrames);
+
+  function smearHint() {
+    if (!needsTwoFrames) return english ? `Smear on frame ${smearTo + 1} only` : `仅在第 ${smearTo + 1} 帧生成拉丝`;
+    if (last === 0) return english ? "For one frame, use Offset or Rotation." : "单帧可用指定位移或旋转扫掠。";
+    return english ? "Choose two different frames." : "请选择两个不同的帧。";
+  }
 
   return <section className="pp-motion" aria-label={title} onKeyDown={(event) => {
     if (event.key !== "Escape") return;
@@ -184,7 +213,7 @@ export function MotionPanel({
     event.stopPropagation();
     onClose();
   }}>
-    <header className="pp-panel-head">
+    <header className="dialog-head">
       <h2>{title}</h2>
       <button type="button" className="pp-icon" aria-label={closeLabel} data-tip={closeLabel} onClick={onClose}>
         <X aria-hidden="true" />
@@ -192,7 +221,7 @@ export function MotionPanel({
     </header>
     <div className="pp-motion-body">
       <fieldset className="pp-fieldset">
-        <legend>{english ? "Motion path" : "轨迹弧线"}</legend>
+        <legend>{english ? "Motion path" : "运动轨迹"}</legend>
         <div className="pp-motion-fields">
           <label className="pp-field">{english ? "Tracking target" : "追踪目标"}
             <VisualSelect
@@ -204,7 +233,7 @@ export function MotionPanel({
                 ...sockets.map((socket): VisualSelectOption<string> => ({
                   value: targetValue(socket),
                   label: socket.name,
-                  group: english ? "Sockets" : "挂点 Socket",
+                  group: english ? "Sockets" : "挂点",
                   icon: <MapPin size={13} />,
                 })),
                 ...trackLayers.map((layer): VisualSelectOption<string> => ({
@@ -225,7 +254,7 @@ export function MotionPanel({
         </div>
       </fieldset>
       <fieldset className="pp-fieldset">
-        <legend>{english ? "Generate motion" : "生成动作效果"}</legend>
+        <legend>{english ? "Generate motion" : "生成动作"}</legend>
         <div className="pp-motion-fields">
           <label className="pp-field">{english ? "Effect" : "效果"}
             <VisualSelect
@@ -235,9 +264,9 @@ export function MotionPanel({
               options={[
                 { value: "afterimage", label: names.afterimage, icon: <Sparkles size={13} /> },
                 { value: "smear", label: names.smear, icon: <Wind size={13} /> },
-                { value: "windWave", label: names.windWave, group: english ? "Secondary motion" : "二次物理运动", icon: <Wind size={13} /> },
-                { value: "squashStretch", label: names.squashStretch, group: english ? "Secondary motion" : "二次物理运动", icon: <Activity size={13} /> },
-                { value: "hitShake", label: names.hitShake, group: english ? "Secondary motion" : "二次物理运动", icon: <Zap size={13} /> },
+                { value: "windWave", label: names.windWave, group: english ? "Secondary motion" : "二次运动", icon: <Wind size={13} /> },
+                { value: "squashStretch", label: names.squashStretch, group: english ? "Secondary motion" : "二次运动", icon: <Activity size={13} /> },
+                { value: "hitShake", label: names.hitShake, group: english ? "Secondary motion" : "二次运动", icon: <Zap size={13} /> },
               ]}
               onChange={(next) => { setEffect(next); setError(null); }}
             />
@@ -253,7 +282,7 @@ export function MotionPanel({
                   ? rasterLayers.map((layer): VisualSelectOption<string> => ({ value: layer.id, label: layer.name, icon: <Layers size={13} /> }))
                   : [{ value: "", label: english ? "No raster layer" : "无栅格图层", icon: <Ban size={13} /> }]
               }
-              onChange={(val) => setSource(val)}
+              onChange={(val) => { setSource(val); if (effect === "smear") setError(null); }}
             />
           </label>
           {effect === "afterimage" && <>
@@ -277,7 +306,7 @@ export function MotionPanel({
             </label>
             {ghost.tint === "single" && <div style={{ gridColumn: "1 / -1" }}>
               <ColorChipInput
-                label={english ? "Tint color" : "着色颜色"}
+                label={english ? "Tint color" : "颜色"}
                 value={ghost.color}
                 onChange={(color) => setGhost({ ...ghost, color })}
               />
@@ -285,7 +314,7 @@ export function MotionPanel({
             <div style={{ gridColumn: "1 / -1" }}>
               <ToggleSwitch
                 checked={ghost.loop}
-                label={english ? "Wrap at first frame" : "首帧循环回溯"}
+                label={english ? "Wrap at first frame" : "首帧接续末帧"}
                 onChange={(loop) => setGhost({ ...ghost, loop })}
               />
             </div>
@@ -302,7 +331,7 @@ export function MotionPanel({
                   { value: "offset", label: english ? "Offset" : "指定位移" },
                   { value: "rotation", label: english ? "Rotation" : "旋转扫掠" },
                 ]}
-                onChange={setPath}
+                onChange={(next) => { setPath(next); setError(null); }}
               />
             </label>
             <label className="pp-field" style={{ gridColumn: "1 / -1" }}>{english ? "Dither edge" : "抖动收边"}
@@ -318,18 +347,18 @@ export function MotionPanel({
                 onChange={(val) => setDither((val || undefined) as SmearOptions["dither"])}
               />
             </label>
-            <FrameField label={english ? "Start frame" : "起始帧"} frame={smearFrom} count={doc.frames.length}
-              onChange={(frame) => setSmearFrames({ ...smearFrames, from: frame })} />
-            <FrameField label={english ? "Destination frame" : "目标帧"} frame={smearTo} count={doc.frames.length}
-              onChange={(frame) => setSmearFrames({ ...smearFrames, to: frame })} />
+            <FrameField label={smearSourceLabel} frame={smearFrom} count={doc.frames.length}
+              onChange={(frame) => { setSmearFrames({ ...smearFrames, from: frame }); setError(null); }} />
+            <FrameField label={smearOutputLabel} frame={smearTo} count={doc.frames.length}
+              onChange={(frame) => { setSmearFrames({ ...smearFrames, to: frame }); setError(null); }} />
             {path === "offset" && <>
               <NumberField label="Δ X (px)" value={offset.x} min={-doc.width} max={doc.width} onChange={(x) => setOffset({ ...offset, x })} />
               <NumberField label="Δ Y (px)" value={offset.y} min={-doc.height} max={doc.height} onChange={(y) => setOffset({ ...offset, y })} />
             </>}
             {path === "rotation" && <>
-              <NumberField label={english ? "Center X (px)" : "旋转中心 X"} value={rotation.x} min={0} max={doc.width}
+              <NumberField label={english ? "Center X (px)" : "旋转中心 X (px)"} value={rotation.x} min={0} max={doc.width}
                 onChange={(x) => setRotation({ ...rotation, x })} />
-              <NumberField label={english ? "Center Y (px)" : "旋转中心 Y"} value={rotation.y} min={0} max={doc.height}
+              <NumberField label={english ? "Center Y (px)" : "旋转中心 Y (px)"} value={rotation.y} min={0} max={doc.height}
                 onChange={(y) => setRotation({ ...rotation, y })} />
               <NumberField label={english ? "Angle (°)" : "旋转角度（°）"} value={rotation.degrees} min={-360} max={360}
                 onChange={(degrees) => setRotation({ ...rotation, degrees })} />
@@ -395,6 +424,9 @@ export function MotionPanel({
     </div>
     {error && <p className="pp-motion-error pp-error" role="alert">{error}</p>}
     <div className="pp-motion-footer">
+      {effect === "smear" && <span role="status" style={{ marginInlineEnd: "auto", alignSelf: "center", paddingInlineEnd: 8 }}>
+        {smearHint()}
+      </span>}
       <button type="button" autoFocus className="primary" disabled={!canPreview} onClick={preview}>
         <Play size={13} aria-hidden="true" />{english ? "Generate preview" : "生成预览"}
       </button>

@@ -24,7 +24,11 @@ signal frame_event(event_name: String, payload: String)
 		update_configuration_warnings()
 		if is_node_ready():
 			_configure_paperdoll.call_deferred()
-@export_range(0.0, 16.0, 0.05, "or_greater") var emission_strength := 1.0
+@export_range(0.0, 16.0, 0.05, "or_greater") var emission_strength := 1.0:
+	set(value):
+		emission_strength = value
+		if is_instance_valid(_embedded_emission):
+			_embedded_emission.set_shader_parameter(&"emission_strength", value)
 
 const EMISSION_SHADER := preload("pixelpen_pbr_emission.gdshader")
 const PALETTE_SHADER := preload("pixelpen_palette_swap.gdshader")
@@ -33,10 +37,14 @@ var _sprite: AnimatedSprite2D
 var _paperdoll_rig: PixelPenPaperDollRig
 var _emission_texture: Texture2D
 var _emission_sprite: Sprite2D
+var _embedded_emission: ShaderMaterial
+var _has_emission_metadata := false
+var _has_palette := false
 var _animations: Dictionary = {}
 var _frames: Array = []
 var _document_pivot: Dictionary = {}
 var _rectangles: Dictionary = {}
+var _preview_defaults: Dictionary = {}
 var _last_event_animation: StringName = &""
 var _last_event_frame := -1
 var _last_flip := Vector2.ZERO
@@ -44,6 +52,24 @@ var _last_offset := Vector2.ZERO
 var _last_centered := false
 var _last_use_exported_pivot := false
 var _last_sprite_transform := Transform2D.IDENTITY
+
+
+## An exported scene may also have a hand-configured player. Never replace it
+## or save a new plugin dependency into the user's scene.
+static func bind_exported_sprite(sprite: AnimatedSprite2D) -> void:
+	if not is_instance_valid(sprite) or not sprite.sprite_frames:
+		return
+	for child in sprite.get_children(true):
+		if child is PixelPenMetadataPlayer:
+			return
+	var path := sprite.sprite_frames.resource_path.get_basename() + ".meta.json"
+	if not FileAccess.file_exists(path):
+		return
+	var player := PixelPenMetadataPlayer.new()
+	player.name = &"PixelPenMetadataPlayer"
+	player.metadata_path = path
+	player.add_to_group(&"_pixelpen_auto_players")
+	sprite.add_child(player, false, Node.INTERNAL_MODE_BACK)
 
 
 func _get_configuration_warnings() -> PackedStringArray:
@@ -73,6 +99,8 @@ func _ready() -> void:
 
 
 func _exit_tree() -> void:
+	_restore_preview()
+	_preview_defaults.clear()
 	if is_instance_valid(_sprite):
 		_sprite.animation_changed.disconnect(_on_animation_changed)
 		_sprite.frame_changed.disconnect(_on_frame_changed)
@@ -84,16 +112,47 @@ func _exit_tree() -> void:
 		_emission_sprite.hide()
 		_emission_sprite.queue_free()
 		_emission_sprite = null
+	_embedded_emission = null
 	_sprite = null
 	request_ready()
 
 
+# Automatically bound poses belong to the editor preview. Saving the scene
+# or disabling the plugin must leave the game's own node values intact.
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_EDITOR_PRE_SAVE:
+		_restore_preview()
+	elif what == NOTIFICATION_EDITOR_POST_SAVE and not _preview_defaults.is_empty():
+		_configure_emission()
+		_refresh_frame(false)
+
+
+func _restore_preview() -> void:
+	for node in _preview_defaults:
+		if is_instance_valid(node):
+			var properties: Dictionary = _preview_defaults[node]
+			for key in properties:
+				node.set(key, properties[key])
+
+
 ## Reload after replacing the sidecar in a running game. Reloading applies pose without replaying events.
 func reload_metadata() -> bool:
+	var automatic := is_in_group(&"_pixelpen_auto_players")
+	if automatic and Engine.is_editor_hint():
+		_restore_preview()
+		_preview_defaults.clear()
+		socket_markers.clear()
+		collision_shapes.clear()
+		_rectangles.clear()
+		if not FileAccess.file_exists(metadata_path):
+			queue_free()
+			return false
 	_animations.clear()
 	_frames.clear()
 	_document_pivot = {}
 	_emission_texture = null
+	_has_emission_metadata = false
+	_has_palette = false
 	_configure_emission.call_deferred()
 	if metadata_path.is_empty():
 		_refresh_frame(false)
@@ -136,9 +195,19 @@ func reload_metadata() -> bool:
 		animations[StringName(clip["name"])] = indices
 	_animations = animations
 	_frames = frames
+	if automatic:
+		_bind_matching_nodes()
+		if Engine.is_editor_hint():
+			_preview_defaults[_sprite] = {"offset": _sprite.offset}
+			for marker in socket_markers:
+				_preview_defaults[marker] = {"transform": marker.transform, "visible": marker.visible}
+			for target in collision_shapes:
+				_preview_defaults[target] = {"shape": target.shape, "position": target.position, "disabled": target.disabled}
 	if _is_point(document_pivot):
 		_document_pivot = document_pivot
 	var emission_image: Variant = data.get("emissionImage")
+	_has_emission_metadata = data.has("emissionImage")
+	_has_palette = data.get("lutImage") is String and not data["lutImage"].is_empty()
 	if emission_image is String and not emission_image.is_empty() and emission_image == emission_image.get_file():
 		var texture_path := metadata_path.get_base_dir().path_join(emission_image as String)
 		if ResourceLoader.exists(texture_path, "Texture2D"):
@@ -147,8 +216,41 @@ func reload_metadata() -> bool:
 	return true
 
 
+## Only bind named targets that the game already placed on this sprite.
+## Never manufacture physics bodies or take over a nested sprite's children.
+func _bind_matching_nodes() -> void:
+	var sockets := {}
+	var boxes := {}
+	for frame in _frames:
+		for socket in _items(frame, "sockets"):
+			if socket is Dictionary:
+				sockets[socket.get("id")] = true
+				sockets[socket.get("name")] = true
+		for box in _items(frame, "hitboxes"):
+			if box is Dictionary:
+				boxes[box.get("id")] = true
+				boxes[box.get("name")] = true
+	for child in _sprite.get_children():
+		if child is Marker2D and sockets.has(String(child.name)) and not socket_markers.has(child):
+			socket_markers.append(child)
+		elif child is CollisionObject2D:
+			for shape in child.get_children():
+				if shape is CollisionShape2D and boxes.has(String(shape.name)) and not collision_shapes.has(shape):
+					collision_shapes.append(shape)
+
+
 func get_paperdoll_rig() -> PixelPenPaperDollRig:
 	return _paperdoll_rig if is_instance_valid(_paperdoll_rig) else null
+
+
+## Resolve a playback position through the same sequence used by sockets and events.
+## The atlas may contain only a slice of the original project.
+func source_frame_index(animation: StringName, position: int) -> int:
+	var sequence: Array = _animations.get(animation, [])
+	if position < 0 or position >= sequence.size():
+		return -1
+	var frame: Dictionary = _frames[int(sequence[position])]
+	return int(frame.get("sourceFrameIndex", -1))
 
 
 func _configure_paperdoll() -> void:
@@ -167,8 +269,52 @@ func _configure_paperdoll() -> void:
 		_paperdoll_rig.paperdoll_manifest = paperdoll_manifest
 
 
+func _configure_embedded(embedded: Sprite2D) -> void:
+	# A missing/invalid sidecar must not disable a standalone exported scene.
+	if not _has_emission_metadata:
+		return
+	var automatic := is_in_group(&"_pixelpen_auto_players")
+	var current := embedded.material as ShaderMaterial
+	if Engine.is_editor_hint() and not _preview_defaults.has(embedded):
+		_preview_defaults[embedded] = {"visible": embedded.visible, "material": embedded.material}
+	if current and current != _embedded_emission:
+		# Do not change the saved editor resource or a material shared with a sibling.
+		if Engine.is_editor_hint() or not current.resource_local_to_scene:
+			current = current.duplicate() as ShaderMaterial
+		_embedded_emission = current
+	if _emission_texture == null:
+		embedded.hide()
+		embedded.material = null
+		if _embedded_emission:
+			for key in [&"emission_texture", &"index_texture", &"lut_texture"]:
+				_embedded_emission.set_shader_parameter(key, null)
+		return
+	# Scenes instantiated while emission was off have a sync node but no material.
+	if not _embedded_emission:
+		_embedded_emission = ShaderMaterial.new()
+		_embedded_emission.resource_local_to_scene = true
+		_embedded_emission.shader = EMISSION_SHADER
+		_embedded_emission.set_shader_parameter(&"emission_strength", emission_strength)
+	elif not automatic:
+		_embedded_emission.set_shader_parameter(&"emission_strength", emission_strength)
+	_embedded_emission.set_shader_parameter(&"emission_only", true)
+	_embedded_emission.set_shader_parameter(&"emission_texture", _emission_texture)
+	var skin := _sprite.material as ShaderMaterial
+	var indexed := _has_palette and skin != null
+	_embedded_emission.set_shader_parameter(&"use_palette_lut", indexed)
+	for key in [&"index_texture", &"lut_texture", &"skin_index"]:
+		_embedded_emission.set_shader_parameter(key, skin.get_shader_parameter(key) if indexed else null)
+	embedded.material = _embedded_emission
+	embedded.show()
+
+
 func _configure_emission() -> void:
 	if not is_instance_valid(_sprite):
+		return
+	# The generated scene already draws emission, including LUT and flip sync.
+	var embedded := _sprite.get_node_or_null("PixelPenEmission")
+	if embedded is Sprite2D and embedded.has_meta(&"_pixelpen_embedded"):
+		_configure_embedded(embedded)
 		return
 	if _emission_texture == null:
 		if is_instance_valid(_emission_sprite):

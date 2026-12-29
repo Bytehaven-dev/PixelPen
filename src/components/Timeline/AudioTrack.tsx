@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { AudioWaveform, FolderOpen, Trash2, Volume2, VolumeX } from "lucide-react";
 import { readBinaryFile } from "../../core/bridge";
 import { getLocale } from "../../core/i18n";
+import { recordDiagnostic } from "../../core/diagnostics";
 import { projectRelativeAssetPath, resolveProjectAssetPath } from "../../core/metadata/assetPaths";
 import { decodeAudio, getFrameStartTimes, playAudioScrub, playSyncedAudio, sampleWaveformPeaks } from "../../core/motion/audioSync";
 import { observePlayback } from "../../core/timeline/playback";
@@ -48,7 +49,7 @@ function usePreviewAudioContext(bound: boolean) {
   useEffect(() => () => {
     const context = audio.current;
     audio.current = null;
-    if (context && context.state !== "closed") void context.close().catch(() => {});
+    if (context && context.state !== "closed") void context.close().catch(error => recordDiagnostic("audio.close", error));
   }, [bound]);
   return useCallback(() => audio.current ??= new AudioContext({ latencyHint: "interactive" }), []);
 }
@@ -76,6 +77,7 @@ export function AudioTrack(props: AudioTrackProps) {
   const [scrub, setScrub] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [resumeFailed, setResumeFailed] = useState(false);
   const filePicker = useRef<HTMLInputElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const choice = useRef(0);
@@ -94,19 +96,33 @@ export function AudioTrack(props: AudioTrackProps) {
   const previousFrame = useRef(frameIndex);
 
   useEffect(() => {
+    setResumeFailed(false);
     if (!audio || track?.muted) return;
-    function unlock() {
-      try {
-        const player = context();
-        if (player.state !== "running") void player.resume().catch(() => {});
-      } catch (cause) { setError(errorText(cause)); }
-    }
-    window.addEventListener("pointerdown", unlock, { capture: true, once: true });
-    window.addEventListener("keydown", unlock, { capture: true, once: true });
-    return () => {
+    let disposed = false;
+    let pending = false;
+    let reported = false;
+    function detach() {
       window.removeEventListener("pointerdown", unlock, true);
       window.removeEventListener("keydown", unlock, true);
-    };
+    }
+    async function unlock() {
+      if (pending) return;
+      pending = true;
+      try {
+        const player = context();
+        if (player.state !== "running") await player.resume();
+        if (!disposed) { setResumeFailed(false); detach(); }
+      } catch (cause) {
+        if (disposed) return;
+        if (!reported) recordDiagnostic("audio.resume", cause);
+        reported = true;
+        setResumeFailed(true);
+      } finally { pending = false; }
+    }
+    // Resume can be denied until a later user gesture. Keep listening until one succeeds.
+    window.addEventListener("pointerdown", unlock, true);
+    window.addEventListener("keydown", unlock, true);
+    return () => { disposed = true; detach(); };
   }, [audio, context, track?.muted]);
 
   useEffect(() => {
@@ -259,6 +275,7 @@ export function AudioTrack(props: AudioTrackProps) {
         }}><Trash2 /></TimelineIcon>
       </>}
       {loading && <span role="status">{uiLabel("正在解码…", "Decoding…")}</span>}
+      {resumeFailed && <span role="status">{uiLabel("音频未启动，点击重试。", "Audio paused. Click to retry.")}</span>}
       {(error || resource?.error) && <span role="alert" title={error || resource?.error}>{error || resource?.error}</span>}
     </div>
     <canvas ref={canvas} className="pp-timeline-audio-waveform" height={28} width={Math.max(1, Math.round(viewport.width))}

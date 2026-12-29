@@ -10,11 +10,12 @@
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
-  font-size: 12px;
+  font-size: var(--font-control);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .large-map-preview .map-preview-tools strong {
+  font-size: var(--font-heading);
   overflow: hidden;
   text-overflow: ellipsis;
   margin-right: auto;

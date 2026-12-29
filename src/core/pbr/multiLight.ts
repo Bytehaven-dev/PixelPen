@@ -1,6 +1,8 @@
+import { materialWeight, mixMaterialByte } from "../atlasMaterials";
 import { checkPixels } from "../drawing/pixels";
-import type { Pixels } from "../types";
-import { addEmissionBloom } from "./bloom";
+import { asRangeError, projectError } from "../projectErrors";
+import type { Pixels, Point } from "../types";
+import { addEmissionBloom, bloomIssue } from "./bloom";
 import type { BloomOptions } from "./bloom";
 import type { PbrFrame } from "./materialOps";
 
@@ -21,6 +23,25 @@ export type PbrScene = {
 };
 export type PbrPreset = "daylight" | "dungeonTorch" | "moonlight" | "cyberNeon";
 export const DEFAULT_SPECULAR_COLOR = [64, 64, 64, 255] as const;
+
+// Canvas Y points down. Directional azimuth turns from right towards +Y (up).
+// Keep the existing 5° minimum elevation when dragging to the edge.
+const dragSpan = 85;
+export function directionFromHandle(point: Point, width: number, height: number) {
+  const x = (point.x - width / 2) / (width / 2);
+  const y = (height / 2 - point.y) / (height / 2);
+  return {
+    azimuth: (Math.atan2(y, x) * 180 / Math.PI + 360) % 360,
+    elevation: 90 - Math.min(1, Math.hypot(x, y)) * dragSpan,
+  };
+}
+
+export function directionalHandle({ azimuth, elevation }: Pick<PbrDirectionalLight, "azimuth" | "elevation">,
+  width: number, height: number) {
+  const angle = azimuth * Math.PI / 180;
+  const radius = (90 - elevation) / dragSpan;
+  return { lx: width * (1 + Math.cos(angle) * radius) / 2, ly: height * (1 - Math.sin(angle) * radius) / 2 };
+}
 
 /** Preset point positions are canvas fractions; height and radius are fractions of its longest side. */
 export const PBR_PRESETS: Readonly<Record<PbrPreset, Readonly<PbrScene>>> = {
@@ -63,10 +84,32 @@ export function createPbrScene(preset: PbrPreset, width: number, height: number)
 const white = [255, 255, 255] as const;
 const components = Int32Array.from({ length: 256 }, (_, byte) => byte === 128 ? 0 : 2 * byte - 255);
 const unit = (value: number) => Math.max(0, Math.min(1, value));
-const colorScale = (color: LightColor, intensity: number): LightColor => {
-  if (!Number.isFinite(intensity) || color.some((channel) => !Number.isFinite(channel))) {
-    throw new RangeError("光照颜色和强度须为有限数值。");
+/** Check the complete scene before queueing, including disabled lights and effects. */
+export function lightingSceneIssue(scene: PbrScene) {
+  const points = scene.points ?? [];
+  if (points.length > 3) return projectError("LIMIT_EXCEEDED", "最多可配置三盏点光源。", "Use at most three point lights.");
+  if (scene.directional && ![scene.directional.azimuth, scene.directional.elevation].every(Number.isFinite)) {
+    return projectError("INVALID_INPUT", "方向光角度须为有限数值。", "Directional light angles must be finite numbers.");
   }
+  for (const { lx, ly, lz, radius } of points) {
+    if (![lx, ly, lz, radius].every(Number.isFinite) || lz < 0 || radius <= 0) {
+      return projectError("INVALID_INPUT", "点光源须设置有限坐标、非负高度与正数半径。",
+        "Use finite coordinates, non-negative height and a positive radius for point lights.");
+    }
+  }
+  const ambient = { color: scene.ambientColor ?? white, intensity: scene.ambient };
+  for (const light of [ambient, scene.directional, scene.rim, ...points]) {
+    if (light && (!Number.isFinite(light.intensity) || light.color?.length !== 3 || !light.color.every(Number.isFinite))) {
+      return projectError("INVALID_INPUT", "光照颜色和强度须为有限数值。", "Light color values and intensity must be finite numbers.");
+    }
+  }
+  if (scene.crt && typeof scene.crt === "object" && ![scene.crt.scanline ?? 0, scene.crt.grille ?? 0].every(Number.isFinite)) {
+    return projectError("INVALID_INPUT", "扫描线和栅格强度须为有限数值。", "Scanline and grille strengths must be finite numbers.");
+  }
+  if (scene.bloom) return bloomIssue(scene.bloom);
+}
+
+const colorScale = (color: LightColor, intensity: number): LightColor => {
   const gain = Math.max(0, intensity);
   return [unit(color[0] / 255) * gain, unit(color[1] / 255) * gain, unit(color[2] / 255) * gain];
 };
@@ -89,20 +132,18 @@ function specularLobe(smoothness: number): Float32Array {
 
 function prepareLights(scene: PbrScene): PreparedLight[] {
   const points = scene.points ?? [];
-  if (points.length > 3) throw new RangeError("最多可配置三盏点光源。");
   const lights: PreparedLight[] = [];
   if (scene.directional) {
     const { azimuth, elevation, color, intensity } = scene.directional;
-    if (!Number.isFinite(azimuth) || !Number.isFinite(elevation)) throw new RangeError("方向光角度须为有限数值。");
-    const a = azimuth * Math.PI / 180;
+    const a = (azimuth % 360) * Math.PI / 180;
     const e = Math.max(0, Math.min(90, elevation)) * Math.PI / 180;
     const plane = Math.cos(e);
-    if (intensity !== 0) lights.push({ x: Math.cos(a) * plane, y: Math.sin(a) * plane, z: Math.sin(e), color: colorScale(color, intensity) });
+    // Tiny positive sin/cos residues at cardinal angles can enable an entire specular lobe.
+    const axis = (v: number) => Math.abs(v) < 1e-12 ? 0 : v;
+    if (intensity !== 0) lights.push({ x: axis(Math.cos(a) * plane), y: axis(Math.sin(a) * plane),
+      z: Math.sin(e), color: colorScale(color, intensity) });
   }
   for (const { lx, ly, lz, radius, intensity, color } of points) {
-    if (![lx, ly, lz, radius].every(Number.isFinite) || lz < 0 || radius <= 0) {
-      throw new RangeError("点光源须设置有限坐标、非负高度与正数半径。");
-    }
     if (intensity !== 0) lights.push({ x: lx, y: ly, z: lz, color: colorScale(color, intensity), radiusSquared: radius ** 2 });
   }
   return lights;
@@ -122,6 +163,8 @@ export function renderMultiLight(frame: PbrFrame, width: number, height: number,
   if (normal) checkPixels(normal, width, height);
   if (emission) checkPixels(emission, width, height);
   if (specular) checkPixels(specular, width, height);
+  const issue = lightingSceneIssue(scene);
+  if (issue) throw asRangeError(issue);
   const lights = prepareLights(scene);
   const ambient = colorScale(scene.ambientColor ?? white, scene.ambient);
   const rim = scene.rim?.intensity ? colorScale(scene.rim.color, scene.rim.intensity) : null;
@@ -141,13 +184,19 @@ export function renderMultiLight(frame: PbrFrame, width: number, height: number,
       if (alpha && (lights.length || rim)) {
         let nx = 0, ny = 0, nz = 1;
         if (normal?.[i + 3] && (normal[i] !== 128 || normal[i + 1] !== 128 || normal[i + 2] !== 255)) {
-          const r = components[normal[i]], g = components[normal[i + 1]], b = components[normal[i + 2]];
+          const weight = materialWeight(normal[i + 3], alpha);
+          const r = components[mixMaterialByte(128, normal[i], weight)];
+          const g = components[mixMaterialByte(128, normal[i + 1], weight)];
+          const b = components[mixMaterialByte(255, normal[i + 2], weight)];
           const length = Math.sqrt(r * r + g * g + b * b);
           if (length) { nx = r / length; ny = g * invertY / length; nz = b / length; }
         }
-        const mask = (specular?.[i + 3] ?? 0) / 255;
-        const strength = defaultSpecular + ((specular?.[i] ?? defaultSpecular) - defaultSpecular) * mask;
-        const smoothness = Math.round(defaultSmoothness + ((specular?.[i + 1] ?? defaultSmoothness) - defaultSmoothness) * mask);
+        let strength: number = defaultSpecular, smoothness: number = defaultSmoothness;
+        if (specular?.[i + 3]) {
+          const weight = materialWeight(specular[i + 3], alpha);
+          strength = mixMaterialByte(defaultSpecular, specular[i], weight);
+          smoothness = mixMaterialByte(defaultSmoothness, specular[i + 1], weight);
+        }
         const lobe = specularLobes[smoothness] ?? specularLobe(smoothness);
         for (const light of lights) {
           let { x: lx, y: ly, z: lz } = light;

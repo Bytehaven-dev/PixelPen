@@ -16,7 +16,7 @@ export function syncProfilesLabel(): string {
 export type TemplateKind = keyof typeof TEMPLATE_SIZE;
 const templateTitles: Record<TemplateKind, readonly [string, string]> = {
   sprite: ["空白画布", "Blank canvas"],
-  autotile: ["47 格自动瓦片预设", "47-tile preset"],
+  autotile: ["47 格自动瓦片模板", "47-tile template"],
   dungeon: ["地下城瓦片地图", "Dungeon tilemap"],
   ui: ["UI 九宫格", "UI nine-slice"],
 };
@@ -155,11 +155,14 @@ function positionMenu(pane: HTMLElement, anchor: HTMLElement | MenuPoint, titleb
   if (focused instanceof HTMLButtonElement && pane.contains(focused)) revealMenuItem(pane, focused);
 }
 
+type LiveMenuItems = readonly (NonNullable<MenuItem> & { commandId: string })[];
+
 function MenuPane({
-  items, anchor, titlebar, nested = false, align, ariaLabel, badges, onCloseAll, onCloseSelf, onRegisterBox, dismiss,
+  items: baseItems, anchor, titlebar, nested = false, align, ariaLabel, badges, liveItems, onCloseAll, onCloseSelf, onRegisterBox, dismiss,
 }: {
   items: MenuItem[];
   badges?: ReadonlyMap<string, ReactNode>;
+  liveItems?: LiveMenuItems;
   anchor: HTMLElement | MenuPoint;
   titlebar: Element | null;
   nested?: boolean;
@@ -173,6 +176,17 @@ function MenuPane({
   const box = useRef<HTMLDivElement>(null);
   const [submenu, setSubmenu] = useState<SubmenuState | null>(null);
   const hasBadges = !!badges;
+  // The open menu owns focus and scroll. Live commands can arrive or expire independently.
+  const items = liveItems?.length ? [...baseItems, null, ...liveItems] : baseItems;
+  const focusedCommand = useRef<string | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    const id = focusedCommand.current;
+    if (!id || liveItems?.some(item => item.commandId === id)) return;
+    focusedCommand.current = undefined;
+    // A removed button loses focus to the body. Never activate its replacement.
+    if (document.activeElement === document.body) box.current?.focus({ preventScroll: true });
+  }, [liveItems]);
 
   useLayoutEffect(() => {
     const element = box.current!;
@@ -201,7 +215,7 @@ function MenuPane({
       observer.disconnect();
       window.removeEventListener("resize", reposition);
     };
-  }, [anchor, align, items, nested, titlebar, hasBadges, onRegisterBox, dismiss]);
+  }, [anchor, align, baseItems, nested, titlebar, hasBadges, onRegisterBox, dismiss]);
 
   function openSubmenu(index: number, button: HTMLButtonElement, children: MenuItem[]) {
     setSubmenu({ index, trigger: button, items: children });
@@ -270,7 +284,8 @@ function MenuPane({
         <button
           type="button"
           tabIndex={-1}
-          key={i}
+          key={i < baseItems.length ? i : item.commandId}
+          onFocus={liveItems ? () => { focusedCommand.current = i < baseItems.length ? undefined : item.commandId; } : undefined}
           data-menu-idx={i}
           data-submenu-open={submenu?.index === i ? "true" : undefined}
           role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
@@ -326,8 +341,9 @@ function MenuPane({
   </>;
 }
 
-export function Popup({ menu, close, ariaLabel, badges }: {
+export function Popup({ menu, close, ariaLabel, badges, liveItems }: {
   menu: MenuState; close: () => void; ariaLabel?: string; badges?: ReadonlyMap<string, ReactNode>;
+  liveItems?: LiveMenuItems;
 }) {
   const boxes = useRef(new Set<HTMLDivElement>());
   const previousFocus = useRef<HTMLElement | null>(null);
@@ -370,6 +386,7 @@ export function Popup({ menu, close, ariaLabel, badges }: {
       ariaLabel={ariaLabel ?? menu.anchor?.getAttribute("aria-label") ?? menu.anchor?.textContent ?? undefined}
       items={menu.items}
       badges={badges}
+      liveItems={liveItems}
       anchor={menu.anchor ? menu.anchor : menu}
       titlebar={menu.anchor?.closest(".titlebar") ?? null}
       align={menu.align}

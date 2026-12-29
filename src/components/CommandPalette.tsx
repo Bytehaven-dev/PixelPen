@@ -168,6 +168,12 @@ export function CommandPalette({ mode, items, locale, bindings, onMode, onClose 
     const chord = eventChord(event.nativeEvent);
     const action = chord && canSwitchMode(chord) && bindings.get(chord);
     const nextMode = action === "quickNavigate" ? "navigate" : action === "commandPalette" ? "commands" : null;
+    // The key held on the opener can repeat after focus moves to the search box.
+    if (event.repeat && (nextMode || event.key === "Enter" || event.key === "Escape")) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     const count = filtered.length;
     // A key can arrive before the scroll event. Check actual viewport bounds, not the overscan range.
     const list = listRef.current!;
@@ -179,7 +185,7 @@ export function CommandPalette({ mode, items, locale, bindings, onMode, onClose 
       if (nextMode === mode) onClose();
       else switchMode(nextMode);
     } else if (event.key === "Escape") {
-      if (!event.repeat) onClose();
+      onClose();
     } else if (event.key === "Tab") {
       reset(scopes[(scopes.indexOf(scope) + (event.shiftKey ? -1 : 1) + scopes.length) % scopes.length], query);
     } else if (event.key === "Enter") execute(filtered[current]);
@@ -217,7 +223,7 @@ export function CommandPalette({ mode, items, locale, bindings, onMode, onClose 
         <input ref={inputRef} type="text" role="combobox" aria-expanded="true" aria-autocomplete="list"
           aria-controls={id} aria-activedescendant={active >= first && active < last ? id + "-" + active : undefined}
           value={query} aria-label={title} onChange={(event) => reset(scope, event.currentTarget.value)}
-          placeholder={nav ? en ? "Frame #, layer, tag, marker, event or project…" : "输入帧号，或搜索图层、标签、备注、事件…" : t("palette.placeholder")} />
+          placeholder={nav ? en ? "Search by frame number or name…" : "输入帧号或名称定位…" : t("palette.placeholder")} />
         {query && <button type="button" className="pp-icon" aria-label={en ? "Clear" : "清空搜索"}
           onClick={() => reset(scope, "")}><X size={14} /></button>}
         <button className="pp-palette-mode" onClick={() => switchMode(nav ? "commands" : "navigate")}>
@@ -238,6 +244,10 @@ export function CommandPalette({ mode, items, locale, bindings, onMode, onClose 
               const position = first + offset;
               const selected = position === active;
               const modeStart = item.kind === "command" ? item.title.lastIndexOf(" · ") : -1;
+              const category = item.categoryLabel ?? item.category;
+              const target = item.preview?.target;
+              const detail = target?.kind === "layer" && !target.path && item.detail === category
+                ? undefined : item.folder ?? item.detail;
               return <button key={item.id} id={id + "-" + position} type="button" tabIndex={-1}
                 role="option" aria-selected={selected} aria-setsize={filtered.length} aria-posinset={position + 1}
                 data-palette-index={position} title={item.detail || (item.kind === "command" ? item.category + " › " + item.title : item.title)}
@@ -246,12 +256,12 @@ export function CommandPalette({ mode, items, locale, bindings, onMode, onClose 
                 onMouseMove={(event) => { if (!selected && (event.movementX || event.movementY)) setIndex(position); }}
                 onClick={() => execute(item)}>
                 {item.icon && <span className="pp-palette-icon" aria-hidden="true"><item.icon size={14} /></span>}
-                <span className="pp-palette-cat">{item.categoryLabel ?? item.category}</span>
-                <span className="pp-palette-name">{modeStart < 0 ? item.title
+                <span className="pp-palette-cat">{category}</span>
+                <span className="pp-palette-name" title={target ? item.title : undefined}>{modeStart < 0 ? item.title
                   : <>{item.title.slice(0, modeStart + 3)}<span>{item.title.slice(modeStart + 3)}</span></>}</span>
                 {item.badges}
-                {item.detail && <span className="pp-palette-detail" dir={item.kind === "project" && !item.folder ? "rtl" : "auto"}>
-                  {item.folder ?? item.detail}
+                {detail && <span className="pp-palette-detail" dir={item.kind === "project" && !item.folder ? "rtl" : "auto"}>
+                  {detail}
                 </span>}
                 {item.checked && <Check size={13} className="pp-palette-check" aria-label={t("palette.current")} />}
                 {item.shortcut && <kbd className="mono">{item.shortcut}</kbd>}
@@ -268,8 +278,8 @@ export function CommandPalette({ mode, items, locale, bindings, onMode, onClose 
       <div className="pp-palette-footer">
         <span>{active < 0 && filtered.length ? "—" : active + 1} / {filtered.length}</span>
         <kbd>Tab</kbd>{en ? "Filter" : "切换分类"}
-        <kbd>↑ ↓</kbd>{en ? "Select" : "选择"}
-        <kbd>Enter</kbd>{nav ? en ? "Go" : "定位" : en ? "Run" : "执行"}
+        {active < 0 && filtered.length > 0 && <><kbd>↑ ↓</kbd>{en ? "Select" : "选择"}</>}
+        {active >= 0 && <><kbd>Enter</kbd>{nav ? en ? "Go" : "定位" : en ? "Run" : "执行"}</>}
         <kbd>Esc</kbd>{en ? "Close" : "关闭"}
       </div>
     </section>

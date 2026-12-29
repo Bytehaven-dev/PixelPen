@@ -1,6 +1,7 @@
-import { frameViewportReader } from "../compositor";
+import { tryFrameViewportReader } from "../compositor";
+import type { Result } from "../errors";
 import { MAX_EDITABLE_MAP_SIDE } from "../types";
-import type { PixelDocument, Rect } from "../types";
+import type { PixelDocument, Pixels, Rect } from "../types";
 
 // Raster documents are limited to 1024. A 256-cell tile grid may be far larger.
 // Keep the supported 4096² map editable, without extending full-frame allocations beyond it.
@@ -20,13 +21,22 @@ export function mapViewportBounds(doc: Pick<PixelDocument, "width" | "height">,
 }
 
 /** Yield between tiles so another scroll, frame change, or close can cancel pending work. */
-export function* mapViewportTiles(doc: PixelDocument, frame: number, area: Rect) {
-  const read = frameViewportReader(doc, frame, { forExport: true }, 1024 * 1024);
+export function* tryMapViewportTiles(doc: PixelDocument, frame: number, area: Rect): Generator<Rect & { pixels: Pixels }, Result<void>> {
+  const read = tryFrameViewportReader(doc, frame, { forExport: true }, 1024 * 1024);
   const edge = 128;
   for (let y = 0; y < area.h; y += edge) {
     for (let x = 0; x < area.w; x += edge) {
       const w = Math.min(edge, area.w - x), h = Math.min(edge, area.h - y);
-      yield { x, y, w, h, pixels: read({ x: area.x + x, y: area.y + y, w, h }) };
+      const pixels = read({ x: area.x + x, y: area.y + y, w, h });
+      if (!pixels.ok) return pixels;
+      yield { x, y, w, h, pixels: pixels.value };
     }
   }
+  return { ok: true, value: undefined };
+}
+
+/** Direct iteration historically reports a failed tile on next(). */
+export function* mapViewportTiles(doc: PixelDocument, frame: number, area: Rect) {
+  const result = yield* tryMapViewportTiles(doc, frame, area);
+  if (!result.ok) throw result.error;
 }

@@ -1,3 +1,4 @@
+use crate::project_io::{FileResult, Kind};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -21,15 +22,15 @@ pub struct PartExport<'a> {
     pub files: Vec<String>,
 }
 
-pub fn parts(manifest: &ProjectManifest) -> Result<Vec<Part<'_>>, String> {
+pub fn parts(manifest: &ProjectManifest) -> FileResult<Vec<Part<'_>>> {
     if let Some(slot) = manifest.layers.iter().find(|layer| {
         layer.kind == LayerKind::Group && layer.group_mode == Some(GroupMode::Slot)
             && (layer.parent_id.is_some() || layer.clipping_mask == Some(true))
     }) {
-        return Err(format!(
+        return Err(Kind::InvalidInput.error(format!(
             "装备槽「{0}」必须是顶层非剪贴组才能分件导出。 / Move equipment slot “{0}” to the top level and remove clipping before exporting parts.",
             slot.name
-        ));
+        )));
     }
     let mut parts = Vec::new();
     let mut names = Vec::new();
@@ -78,7 +79,7 @@ pub fn serialize(
     exports: &[PartExport<'_>],
     target: ExportTarget,
     frame_range: (usize, usize),
-) -> Result<Vec<u8>, String> {
+) -> FileResult<Vec<u8>> {
     let item = |part: &Part<'_>| {
         let references: Vec<_> = exports
             .iter()
@@ -103,11 +104,22 @@ pub fn serialize(
             .visible
             .then(|| members.iter().rfind(|part| part.layer.visible))
             .flatten();
-        slots.push(json!({
+        let mut entry = json!({
             "id": slot.id, "name": slot.name, "zOrder": z_order,
             "activeItem": active.map(|part| part.layer.id.as_str()),
             "items": members.into_iter().map(item).collect::<Vec<_>>(),
-        }));
+        });
+        // Keep the original source indices. Multiple playback positions can refer
+        // to the same source frame, and a cropped export need not start at zero.
+        let orders: serde_json::Map<_, _> = slot
+            .frame_order
+            .range(frame_range.0..=frame_range.1)
+            .map(|(source, order)| (source.to_string(), json!(order)))
+            .collect();
+        if !orders.is_empty() {
+            entry["frameOrder"] = Value::Object(orders);
+        }
+        slots.push(entry);
     }
     let base_layers: Vec<Value> = parts
         .iter()

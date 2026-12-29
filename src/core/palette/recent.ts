@@ -1,4 +1,4 @@
-import { formatColor, parseColor } from "./color";
+import { formatColor, parseColor, tryParseColor } from "./color";
 import { defaultPicker } from "./eyedropper";
 import type { PickerOptions } from "./eyedropper";
 
@@ -9,7 +9,9 @@ function readColors(raw: unknown, limit = Infinity) {
   if (Array.isArray(raw)) {
     for (const item of raw) {
       if (typeof item !== "string") continue;
-      try { colors.add(formatColor(parseColor(item))); } catch { continue; }
+      const value = tryParseColor(item);
+      if (value === undefined) continue;
+      colors.add(formatColor(value));
       if (colors.size === limit) break;
     }
   }
@@ -19,13 +21,14 @@ function readColors(raw: unknown, limit = Infinity) {
 export function readColorPreferences(raw: string | null): ColorPreferences {
   const defaults = { recent: [], favorites: [], picker: defaultPicker };
   if (!raw) return defaults;
-  try {
-    const data = JSON.parse(raw);
-    return { recent: readColors(data.recent, 12), favorites: readColors(data.favorites), picker: {
-      source: data.picker?.source === "layer" ? "layer" : "visible",
-      loupe: data.picker?.loupe !== false, keepAlpha: data.picker?.keepAlpha === true,
-    } };
-  } catch { return defaults; }
+  let data;
+  try { data = JSON.parse(raw); } catch { return defaults; }
+  if (!data || typeof data !== "object") return defaults;
+  return { recent: readColors(data.recent, 12), favorites: readColors(data.favorites), picker: {
+    source: data.picker?.source === "layer" ? "layer" : "visible",
+    ...(data.picker?.skin === "display" ? { skin: "display" } : {}),
+    loupe: data.picker?.loupe !== false, keepAlpha: data.picker?.keepAlpha === true,
+  } };
 }
 
 export function toggleFavorite(colors: string[], value: string) {

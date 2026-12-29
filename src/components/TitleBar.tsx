@@ -4,6 +4,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Cpu, Download, History, Menu, Minimize2, Moon, PanelLeftOpen, Redo2, RefreshCw, Search, Sun, Undo2 } from "lucide-react";
 import { getLocale, t } from "../core/i18n";
+import { trackSubscription } from "../app/subscription";
+import { recordDiagnostic } from "../core/diagnostics";
 import {
   isInteractiveDragTarget,
   shouldCollapseMenuBar,
@@ -120,9 +122,10 @@ export function TitleBar(props: TitleBarProps) {
       if (!active) return;
       setMaxButtonState({ hover: Boolean(payload?.hover), active: Boolean(payload?.active) });
     });
+    const release = trackSubscription("titlebar.maxButton", unlistenPromise);
     return () => {
       active = false;
-      void unlistenPromise.then((unlisten) => unlisten()).catch(() => {});
+      release();
     };
   }, [runtime, platform]);
 
@@ -147,14 +150,14 @@ export function TitleBar(props: TitleBarProps) {
       const button = maxButtonRef.current;
       if (!button || overlayBlocked || fullscreen) {
         setMaxButtonState((state) => state.hover || state.active ? { hover: false, active: false } : state);
-        void invoke("set_snap_overlay_rect", { rect: null }).catch(() => {});
+        void invoke("set_snap_overlay_rect", { rect: null }).catch(error => recordDiagnostic("titlebar.hideSnap", error, null));
         return;
       }
       const box = button.getBoundingClientRect();
       const rect = box.width > 0 && box.height > 0 && box.left >= 0 && box.right <= edge
         ? { x: box.left, y: box.top, width: box.width, height: box.height }
         : null;
-      void invoke("set_snap_overlay_rect", { rect }).catch(() => {});
+      void invoke("set_snap_overlay_rect", { rect }).catch(error => recordDiagnostic("titlebar.snapRect", error, null));
     };
 
     layout();
@@ -175,7 +178,7 @@ export function TitleBar(props: TitleBarProps) {
   useEffect(() => {
     if (!runtime || platform !== "windows") return;
     return () => {
-      void invoke("set_snap_overlay_rect", { rect: null }).catch(() => {});
+      void invoke("set_snap_overlay_rect", { rect: null }).catch(error => recordDiagnostic("titlebar.clearSnap", error, null));
     };
   }, [runtime, platform]);
 
@@ -192,7 +195,7 @@ export function TitleBar(props: TitleBarProps) {
     if (event.detail === 1) {
       event.preventDefault();
       window.getSelection()?.removeAllRanges();
-      void getCurrentWindow().startDragging().catch(() => {});
+      void getCurrentWindow().startDragging().catch(error => recordDiagnostic("titlebar.drag", error, null));
     }
   }
 

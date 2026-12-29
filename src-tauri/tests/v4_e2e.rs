@@ -1,10 +1,8 @@
 // Release acceptance via the real CLI and independent format readers.
-#[allow(dead_code)]
-#[path = "../src/project_io.rs"]
-mod project_io;
-#[allow(dead_code)]
-#[path = "../src/schema.rs"]
-mod schema;
+use pixelpen_test_support::{project_io, schema};
+
+#[path = "support/binary.rs"]
+mod binary;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,9 +23,7 @@ use serde_json::{json, Value};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 fn cli(args: &[&OsStr]) -> Output {
-    let binary = std::env::var_os("PIXELPEN_QA_EXE")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_pixelpen").into());
-    Command::new(binary)
+    Command::new(binary::bin())
         .arg("--cli")
         .args(args)
         .output()
@@ -140,16 +136,44 @@ fn only_pxp_ext_and_new_project_header_are_accepted() {
 }
 
 #[test]
-#[cfg_attr(not(local_legacy), ignore = "requires fox-v1.pxloom and fox-3.0-v2.pxloom")]
 fn rejects_renamed_legacy_projects() {
+    fn check(path: &Path) {
+        let error = project_io::open_project(path).unwrap_err();
+        assert!(error.to_string().contains("工程格式"), "{path:?}: {error}");
+        let result = report(cli(&[OsStr::new("inspect"), path.as_os_str()]), 1);
+        assert!(result["error"].as_str().unwrap().contains("工程格式"));
+    }
+
     let temp = tempfile::tempdir().unwrap();
     for (generation, name) in [(1, "fox-v1.pxloom"), (2, "fox-3.0-v2.pxloom")] {
-        let bytes = fs::read(Path::new("../tests/fixtures").join(name)).unwrap();
-        let renamed = temp.path().join(format!("old-{generation}.pxp"));
-        fs::write(&renamed, bytes).unwrap();
-        assert!(project_io::open_project(&renamed).unwrap_err().to_string().contains("工程格式"));
-        let result = report(cli(&[OsStr::new("inspect"), renamed.as_os_str()]), 1);
-        assert!(result["error"].as_str().unwrap().contains("工程格式"));
+        // V1 addressed cels by frame/layer indices. V2 introduced stable IDs.
+        let mut header = json!({
+            "format": "pixel-loom", "version": generation, "name": "legacy",
+            "width": 1, "height": 1, "fps": 8, "activeFrame": 0, "activeLayer": 0,
+            "palette": ["#ff0000"], "layers": [{"name": "ink", "visible": true, "opacity": 100}],
+            "frames": 1
+        });
+        let cel = if generation == 1 {
+            "cels/0/0.rgba"
+        } else {
+            header["layers"][0]["id"] = json!("lyr_0");
+            header["layers"][0]["kind"] = json!("raster");
+            header["frames"] = json!([{
+                "id": "frm_0", "durationMs": 125, "cels": {"lyr_0": "cel_0_0"}, "events": []
+            }]);
+            "cels/cel_0_0.rgba"
+        };
+        let generated = temp.path().join(format!("old-{generation}.pxp"));
+        write_zip(&generated, &header, BTreeMap::from([(cel.into(), vec![255, 0, 0, 255])]));
+        check(&generated);
+
+        // Check any original archive available on this machine as well.
+        let archive = Path::new("../tests/fixtures").join(name);
+        if archive.try_exists().unwrap() {
+            let renamed = temp.path().join(format!("original-{generation}.pxp"));
+            fs::copy(archive, &renamed).unwrap();
+            check(&renamed);
+        }
     }
 }
 
@@ -620,6 +644,74 @@ fn tilemap_formats_keep_transforms_and_collision_metadata() {
 }
 
 #[test]
+fn pbr_emission_survives_transparent_pixels_trim_and_dedup() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("glow.pxp");
+    let mut meta = manifest(4, 2);
+    meta["frames"] = json!([
+        frame("f0", 90, json!({"art":"cel"})),
+        frame("f1", 90, json!({"art":"cel"})),
+        frame("f2", 90, json!({})),
+        frame("f3", 90, json!({"art":"cel"}))
+    ]);
+    meta["materialMaps"] = json!({
+        "normalEnabled":false, "emissionEnabled":true, "specularEnabled":true,
+        "cels":{"normal":{}, "specular":{}, "emission":{"f0":"a","f1":"b","f2":"a","f3":"a"}}
+    });
+    let mut ink = vec![0; 32];
+    ink[4..8].copy_from_slice(&[20, 60, 80, 64]);
+    let mut a = vec![0; 32];
+    a[4..8].copy_from_slice(&[250, 60, 10, 137]);
+    a[28..32].copy_from_slice(&[55, 190, 240, 210]);
+    let mut b = a.clone();
+    b[7] = 180;
+    write_zip(
+        &path,
+        &meta,
+        BTreeMap::from([
+            ("cels/cel.rgba".into(), ink.clone()),
+            ("materials/emission/a.rgba".into(), a.clone()),
+            ("materials/emission/b.rgba".into(), b.clone()),
+        ]),
+    );
+    let single = export(&path, "png-sheet", &["--frame", "0"]);
+    assert_eq!(image::open(single.join("qa_e.png")).unwrap().into_rgba8().as_raw(), &a);
+    let sequence = export(&path, "png-sequence", &[]);
+    assert_eq!(
+        image::open(sequence.join("qa_default_02_e.png")).unwrap().into_rgba8().as_raw(),
+        &b
+    );
+    let dir = export(&path, "godot-spriteframes", &["--trim", "--dedup", "--extrude", "1"]);
+    let scene = fs::read_to_string(dir.join("qa_pbr.tscn")).unwrap();
+    assert!(scene.contains("path=\"qa.tres\"") && scene.contains("path=\"qa_e.png\""));
+    assert!(!scene.contains("addons/") && !scene.contains(".meta.json"));
+    let resource = fs::read_to_string(dir.join("qa.tres")).unwrap();
+    assert!(resource.contains("specular_shininess = 0.5"));
+    let data = read_json(&dir.join("qa.meta.json"));
+    let frames = data["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 4);
+    assert_ne!(frames[0]["rect"], frames[1]["rect"]);
+    assert_eq!(frames[0]["rect"], frames[3]["rect"]);
+    let sheet = image::open(dir.join("qa.png")).unwrap().into_rgba8();
+    let glow = image::open(dir.join("qa_e.png")).unwrap().into_rgba8();
+    for (index, f) in frames.iter().enumerate() {
+        assert_eq!(f["empty"], false);
+        assert_eq!(f["spriteSourceSize"], json!({"x":1,"y":0,"w":3,"h":2}));
+        let original = atlas_frame(&sheet, f, false);
+        if index == 2 {
+            assert!(original.as_raw().iter().all(|v| *v == 0));
+        } else {
+            assert_eq!(original.as_raw(), &ink);
+        }
+        let expected = if index == 1 { &b } else { &a };
+        assert_eq!(atlas_frame(&glow, f, false).as_raw(), expected);
+        let x = field(&f["rect"], "x");
+        let y = field(&f["rect"], "y");
+        assert_eq!(&glow.get_pixel(x + 3, y + 2).0, &expected[28..32]);
+    }
+}
+
+#[test]
 fn pbr_channels_share_atlas_coordinates_and_paperdoll_lists_hidden_items() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("paper.pxp");
@@ -707,6 +799,7 @@ fn pbr_channels_share_atlas_coordinates_and_paperdoll_lists_hidden_items() {
     assert_eq!(json["outfitPresets"][0]["activeItems"]["clothes"], "shirt");
     for item in items {
         let files = item["exports"][0]["files"].as_array().unwrap();
+        assert!(files.iter().any(|file| file.as_str().unwrap().ends_with("_pbr.tscn")));
         assert!(files
             .iter()
             .any(|file| file.as_str().unwrap().ends_with(".tres")));

@@ -1,4 +1,5 @@
 import type { Pixels, Point } from "../types";
+import { AppError, type Result } from "../errors";
 import { getLocale } from "../i18n";
 import { mod } from "../drawing/geometry";
 import { checkPixels, checkSize, pixelWords } from "../drawing/pixels";
@@ -18,17 +19,29 @@ type Planes = { words: Uint32Array<ArrayBuffer>; mask?: Uint8Array };
 // Covers a full 1024² selection, both EPX passes and the largest single-axis
 // handle shear. Check before allocating either expanded plane or the output.
 export const MAX_TRANSFORM_BYTES = 160 * 1024 * 1024;
-export function checkTransformBudget(source: Pick<PixelRaster, "width" | "height" | "mask">,
-  width: number, height: number, expand: boolean) {
-  checkSize(width, height);
+function invalidTransform(zh: string, en: string): Result<never> {
+  return { ok: false, error: new AppError("INVALID_INPUT", getLocale() === "en-US" ? en : zh) };
+}
+
+export function tryCheckTransformBudget(source: Pick<PixelRaster, "width" | "height" | "mask">,
+  width: number, height: number, expand: boolean): Result<void> {
+  if (![source.width, source.height, width, height].every(n => Number.isSafeInteger(n) && n > 0)) {
+    return invalidTransform("选区宽高必须为正整数。", "Selection dimensions must be positive integers.");
+  }
   const bytesPerPixel = source.mask ? 5 : 4;
   const input = source.width * source.height;
   const total = (input * (expand ? 1 + 4 + 16 : 1) + width * height) * bytesPerPixel;
   if (!Number.isSafeInteger(total) || total > MAX_TRANSFORM_BYTES) {
-    throw new RangeError(getLocale() === "en-US"
+    return { ok: false, error: new AppError("LIMIT_EXCEEDED", getLocale() === "en-US"
       ? "Transform exceeds the 160 MiB working memory limit. Reduce the selection or angle."
-      : "变换所需临时内存超过 160 MiB，请缩小选区或减小变换角度。");
+      : "变换所需临时内存超过 160 MiB，请缩小选区或减小变换角度。") };
   }
+  return { ok: true, value: undefined };
+}
+
+export function checkTransformBudget(...args: Parameters<typeof tryCheckTransformBudget>) {
+  const checked = tryCheckTransformBudget(...args);
+  if (!checked.ok) throw new RangeError(checked.error.message);
 }
 
 function readPlanes(raster: PixelRaster): Planes {
@@ -179,6 +192,17 @@ function rotationPlan(raster: PixelRaster, angleDeg: number) {
   return { turns, residual, cos, sin, width, height };
 }
 
+/** Quarter turns use an exact permutation, without the enlarged EPX planes. */
+export function tryCheckRotation(image: PixelRaster, angle: number, method: "nearest" | "rotsprite"): Result<void> {
+  if (!Number.isFinite(angle)) return invalidTransform("请输入有效的旋转角度。", "Enter a finite rotation angle.");
+  const plan = rotationPlan(image, angle);
+  if (!plan.residual || (image.width === 1 && image.height === 1)) {
+    if (!mod(plan.turns, 4)) return { ok: true, value: undefined };
+    return tryCheckTransformBudget(image, image.width, image.height, false);
+  }
+  return tryCheckTransformBudget(image, plan.width, plan.height, method === "rotsprite");
+}
+
 function withOffset(source: PixelRaster, result: PixelRaster): RotatedRaster {
   return {
     ...result,
@@ -211,15 +235,15 @@ function centralSample(at: number, size: number): number {
 const nearestShift = (value: number) => Math.sign(value) * Math.round(Math.abs(value));
 
 /** Shear horizontally and then vertically about a pivot in canvas edge coordinates. */
-export function skewRaster(
+export function trySkewRaster(
   raster: PixelRaster, origin: Point, pivot: Point, skewX: number, skewY: number,
   method: "nearest" | "rotsprite",
-): RotatedRaster {
-  if (![skewX, skewY, pivot.x, pivot.y].every(Number.isFinite)) {
-    throw new RangeError("The shear factors and pivot must be finite.");
+): Result<RotatedRaster> {
+  if (![skewX, skewY, pivot.x, pivot.y, origin.x, origin.y].every(Number.isFinite)) {
+    return invalidTransform("请检查斜切量与轴心坐标。", "The shear factors and pivot must be finite.");
   }
   const input = readPlanes(raster);
-  if (!skewX && !skewY) return { ...raster, offset: { x: 0, y: 0 } };
+  if (!skewX && !skewY) return { ok: true, value: { ...raster, offset: { x: 0, y: 0 } } };
 
   const scale = method === "rotsprite" ? 8 : 1;
   const highW = raster.width * scale;
@@ -243,13 +267,14 @@ export function skewRaster(
     bottom = Math.max(bottom, yFirst, yLast);
   }
   if (![left, top, right, bottom].every(Number.isSafeInteger)) {
-    throw new RangeError("The shear exceeds the supported raster coordinates.");
+    return invalidTransform("斜切超出坐标范围，请减小斜切量。", "The shear exceeds the supported raster coordinates.");
   }
 
   const offset = { x: Math.floor(left / scale) + 0, y: Math.floor(top / scale) + 0 };
   const width = Math.floor(right / scale) - offset.x + 1;
   const height = Math.floor(bottom / scale) - offset.y + 1;
-  checkTransformBudget(raster, width, height, scale === 8);
+  const budget = tryCheckTransformBudget(raster, width, height, scale === 8);
+  if (!budget.ok) return budget;
   const expanded = scale === 8 ? scale2x(scale2x(raster)) : raster;
   const source = scale === 8 ? readPlanes(expanded) : input;
   const sampleCenter = (coordinate: number, localPivot: number) => {
@@ -264,7 +289,7 @@ export function skewRaster(
     if (sx < 0 || sx >= highW || sy < 0 || sy >= highH) return -1;
     return scale === 8 ? epxSampleIndex(source, expanded.width, expanded.height, sx, sy) : sy * highW + sx;
   });
-  return { ...result, offset };
+  return { ok: true, value: { ...result, offset } };
 }
 
 /** Three EPX passes, a bijective rotation on the 8x lattice, and center sampling. */

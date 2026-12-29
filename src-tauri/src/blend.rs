@@ -2,15 +2,9 @@ use std::{borrow::Cow, collections::HashMap};
 
 use image::RgbaImage;
 
-#[cfg(not(test))]
 use crate::live_fx;
-// cli_e2e includes this module directly, without the application's main.rs.
-#[cfg(test)]
-#[path = "live_fx.rs"]
-mod live_fx;
-
 use crate::schema::{
-    BlendMode, Frame, GroupMode, Layer, LayerKind, Project, TILE_FLIP_H, TILE_FLIP_V,
+    AttachmentZOrder, BlendMode, Frame, GroupMode, Layer, LayerKind, Project, TILE_FLIP_H, TILE_FLIP_V,
     TILE_INDEX_MASK, TILE_ROT_90,
 };
 
@@ -205,22 +199,37 @@ pub fn composite_frame<P: AsRef<[u8]>>(
     frame_index: usize,
     options: CompositeOptions<'_>,
 ) -> Result<Vec<u8>, &'static str> {
+    composite_layers(project, frame_index, options, None)
+}
+
+/// Height layers supply neutral blend modes, no effects and accumulated biases.
+/// Reuse the regular stack and tile sampler without copying the project stores.
+pub(crate) fn composite_layers<P: AsRef<[u8]>>(
+    project: &Project<P>,
+    frame_index: usize,
+    options: CompositeOptions<'_>,
+    height_layers: Option<&[Layer]>,
+) -> Result<Vec<u8>, &'static str> {
     let frame = project
         .manifest
         .frames
         .get(frame_index)
         .ok_or("帧索引无效。")?;
     let mut children: HashMap<Option<&str>, Vec<&Layer>> = HashMap::new();
-    for layer in &project.manifest.layers {
+    for layer in height_layers.unwrap_or(&project.manifest.layers) {
         children
             .entry(layer.parent_id.as_deref())
             .or_default()
             .push(layer);
     }
+    if let Some(roots) = children.get_mut(&None) {
+        order_root_stacks(roots, frame_index);
+    }
     let render = FrameRenderer {
         project,
         frame,
         children,
+        height_pass: height_layers.is_some(),
         colors: variant_colors(project, options.variant_id)?,
     };
     let mut output = vec![0; project.manifest.cel_byte_len()];
@@ -235,10 +244,31 @@ pub fn composite_frame<P: AsRef<[u8]>>(
     Ok(output)
 }
 
+/// Keep each clipping chain with its base. Leading orphan clips must remain orphans.
+fn order_root_stacks(roots: &mut Vec<&Layer>, frame: usize) {
+    if !roots.iter().any(|layer| layer.frame_order.contains_key(&frame)) {
+        return;
+    }
+    let mut bands = [Vec::new(), Vec::new(), Vec::new()];
+    let mut band = 0;
+    for layer in roots.drain(..) {
+        if layer.clipping_mask != Some(true) {
+            band = match layer.frame_order.get(&frame) {
+                Some(AttachmentZOrder::Back) => 0,
+                None => 1,
+                Some(AttachmentZOrder::Front) => 2,
+            };
+        }
+        bands[band].push(layer);
+    }
+    roots.extend(bands.into_iter().flatten());
+}
+
 struct FrameRenderer<'a, P> {
     project: &'a Project<P>,
     frame: &'a Frame,
     children: HashMap<Option<&'a str>, Vec<&'a Layer>>,
+    height_pass: bool,
     colors: Option<HashMap<u32, u32>>,
 }
 
@@ -325,7 +355,7 @@ impl<P: AsRef<[u8]>> FrameRenderer<'_, P> {
         mask: Option<&[u8]>,
     ) -> Result<bool, &'static str> {
         let mut colors = self.colors.as_ref();
-        let pixels: Cow<'_, [u8]> = match layer.kind {
+        let mut pixels: Cow<'_, [u8]> = match layer.kind {
             LayerKind::Reference => return Ok(false),
             LayerKind::Group => {
                 colors = None;
@@ -353,6 +383,12 @@ impl<P: AsRef<[u8]>> FrameRenderer<'_, P> {
         };
         if pixels.len() != output.len() {
             return Err("像素缓冲区的 RGBA 尺寸不一致。");
+        }
+        if self.height_pass && matches!(layer.kind, LayerKind::Raster | LayerKind::Tilemap) {
+            let gray = (128 + 7 * i16::from(layer.height_bias.unwrap_or_default())) as u8;
+            for pixel in pixels.to_mut().as_chunks_mut::<4>().0 {
+                pixel[..3].copy_from_slice(&[gray, 0, 0]);
+            }
         }
         if has_live_fx(layer) {
             let mut bytes = pixels.into_owned();
@@ -711,6 +747,11 @@ mod tests {
             (digest ^ u32::from(*byte)).wrapping_mul(16777619)
         });
         assert_eq!(digest, input.digest);
+        if let Some(dir) = std::env::var_os("PIXELPEN_BLEND_FIXTURES") {
+            use std::io::Write;
+            let path = std::path::PathBuf::from(dir).join("blend-v4.rgba");
+            std::fs::File::create_new(path).unwrap().write_all(&output).unwrap();
+        }
         if std::env::var("PIXELPEN_PRINT_ROLE2_RGBA").as_deref() == Ok("1") {
             use std::fmt::Write;
             let mut hex = String::with_capacity(output.len() * 2);

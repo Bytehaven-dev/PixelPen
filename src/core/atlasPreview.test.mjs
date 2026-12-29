@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildAtlasPreview } from "./atlasPreview.ts";
+import { buildAtlasPreview, buildTilePreview } from "./atlasPreview.ts";
 
 const options = { layout: "stripH", scale: 8, dedup: false, trim: false, extrude: 0, padding: 0, pot: false };
 function linked(size, count) {
@@ -64,4 +64,67 @@ test("direct nearest-neighbor blits preserve trim, edge extrusion and transparen
   assert.equal(layout.pixels.length, 0);
   assert.deepEqual(layout.rects, preview.rects);
   assert.equal(layout.vramBytes, preview.vramBytes);
+});
+
+test("merged atlas trim and dedup include independent light beyond the silhouette", () => {
+  const doc = linked(4, 4);
+  const ink = doc.celStore.get("ink");
+  ink.fill(0);
+  ink.set([90, 70, 40, 64], 4 * 5);
+  doc.materialMaps = { normalEnabled: false, specularEnabled: false, emissionEnabled: true,
+    cels: { normal: {}, specular: {}, emission: { f0: "e0", f1: "e1", f2: "e2", f3: "e3" } } };
+  for (const [key, strength, red] of [["e0", 100, 255], ["e1", 170, 255], ["e2", 100, 210], ["e3", 100, 255]]) {
+    const light = new Uint8ClampedArray(4 * 4 * 4);
+    light.set([80, 60, 40, strength], 4 * 5);
+    light.set([red, 30, 10, 200], 4 * 15);
+    doc.celStore.set(key, light);
+  }
+  const packing = { ...options, scale: 2, trim: true, dedup: true, layerSplit: "merged" };
+  const combined = buildAtlasPreview(doc, packing);
+  assert.deepEqual(combined.rects.map(r => r.slot), [0, 1, 2, 0]);
+  assert.deepEqual([combined.width, combined.height], [18, 6]);
+  assert.equal(combined.pixels[4 * (5 * 18 + 5) + 3], 0, "no light baked into base pixels");
+  assert.equal(buildAtlasPreview(doc, { ...packing, trim: false }).uniqueSlots, 3);
+  assert.deepEqual(buildAtlasPreview(doc, packing, { layoutOnly: true }).rects, combined.rects);
+  const lights = buildAtlasPreview(doc, packing, { previewChannel: "emission" });
+  assert.deepEqual(lights.rects, combined.rects);
+  assert.deepEqual([...lights.pixels.slice(0, 4)], [80, 60, 40, 100]);
+  assert.deepEqual([...lights.pixels.slice(4 * (5 * 18 + 5), 4 * (5 * 18 + 6))], [255, 30, 10, 200]);
+  const part = buildAtlasPreview(doc, { ...packing, layerSplit: "byTopLevelLayer" }, { previewChannel: "emission" });
+  assert.deepEqual([...part.pixels.slice(0, 4)], [80, 60, 40, 64]);
+  for (const preview of [buildAtlasPreview(doc, packing, { diffuseOnly: true }),
+    buildAtlasPreview(doc, { ...packing, layerSplit: "byTopLevelLayer" })]) {
+    assert.deepEqual([preview.width, preview.height, preview.uniqueSlots], [2, 2, 1]);
+  }
+  ink.fill(0);
+  const glow = buildAtlasPreview(doc, packing);
+  assert.equal(glow.rects[0].empty, false);
+  assert.deepEqual([glow.width, glow.height], [18, 6]);
+  for (let i = 0; i < 4; i++) {
+    const light = doc.celStore.get("e" + i);
+    light.fill(0);
+    light[0] = i;
+  }
+  assert.equal(buildAtlasPreview(doc, packing).uniqueSlots, 1, "empty crops discard hidden RGB");
+  assert.equal(buildAtlasPreview(doc, { ...packing, trim: false }).uniqueSlots, 4);
+  doc.materialMaps.emissionEnabled = false;
+  assert.equal(buildAtlasPreview(doc, packing).rects[0].empty, true);
+});
+
+test("atlas and tileset channel previews resolve neutral fill and extrude the same edges", () => {
+  const doc = linked(2, 1);
+  doc.tileConfig = { gridW: 2, gridH: 2, autoTileMode: "none" };
+  doc.materialMaps = { normalEnabled: true, specularEnabled: true, emissionEnabled: false,
+    cels: { normal: {}, specular: { f0: "glass" }, emission: {} } };
+  const gloss = new Uint8ClampedArray(16);
+  gloss.set([250, 245, 64, 255]);
+  doc.celStore.set("glass", gloss);
+  const packing = { ...options, scale: 2, extrude: 1 };
+  for (const previewChannel of ["normal", "specular"]) {
+    const atlas = buildAtlasPreview(doc, packing, { previewChannel });
+    const tiles = buildTilePreview(doc, packing, { frame: 0 }, undefined, false, false, previewChannel);
+    assert.deepEqual(atlas.pixels, tiles.pixels);
+    assert.deepEqual([...atlas.pixels.slice(0, 4)], previewChannel === "normal" ? [128,128,255,255] : [250,245,64,255]);
+    assert.deepEqual([...atlas.pixels.slice(-4)], previewChannel === "normal" ? [128,128,255,255] : [64,64,64,255]);
+  }
 });

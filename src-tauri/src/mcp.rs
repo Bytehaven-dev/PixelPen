@@ -1,5 +1,16 @@
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use crate::project_io::operation::Operation;
+
+mod runtime;
+mod pool;
+mod output;
+mod local;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -10,85 +21,135 @@ use crate::exporters::bmfont::{export_bmfont, BmfontExportOptions};
 use crate::lint::{self, Rules};
 use crate::{art_guide, live_bridge};
 use crate::macro_runner;
-use crate::project_io::{open_project, FileResult, ProjectTarget};
+use crate::project_io::{error, open_project, AppError, FileResult, ProjectTarget};
 use crate::schema::{
     EngineOptions, ExportProfile, ExportTarget, LayerSplit, MacroDef, PackingLayout, PackingOptions,
 };
 use crate::style_pipeline::{self, StylePipelineOptions};
 use crate::sync::{output_guard::SourceFile, run_mcp_profiles, sync_workspace};
 
-const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSION: &str = "2025-06-18";
 
-/// Starts the embedded JSON-RPC 2.0 stdio MCP Server (`PixelPen --mcp`).
-/// stdout is reserved exclusively for newline-delimited JSON-RPC messages; logs go to stderr.
-pub fn run_stdio() -> i32 {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    run_io(BufReader::new(stdin.lock()), stdout.lock())
+/// Type-tagged JSON-RPC request id so `1` and `"1"` never collide in the in-flight table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RequestIdKey {
+    String(String),
+    Number(String),
+    Null,
+    Other(String),
 }
 
-pub fn run_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let bytes = match reader.read_line(&mut line) {
-            Ok(n) => n,
-            Err(err) => {
-                let _ = writeln!(io::stderr(), "[pixelpen-mcp] stdin error: {err}");
-                return 1;
-            }
-        };
-        if bytes == 0 {
-            return 0;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // Support optional Content-Length framed LSP/MCP transports cleanly if a client sends them
-        let payload = if trimmed.to_ascii_lowercase().starts_with("content-length:") {
-            let len: usize = trimmed
-                .split_once(':')
-                .and_then(|(_, v)| v.trim().parse().ok())
-                .unwrap_or(0);
-            loop {
-                let mut hdr = String::new();
-                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr.trim().is_empty() {
-                    break;
-                }
-            }
-            let mut buf = vec![0u8; len];
-            if len == 0 || reader.read_exact(&mut buf).is_err() {
-                continue;
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        } else {
-            trimmed.to_string()
-        };
-
-        let request: Value = match serde_json::from_str(&payload) {
-            Ok(v) => v,
-            Err(err) => {
-                let resp = jsonrpc_error(Value::Null, -32700, format!("Parse error: {err}"));
-                if write_json_line(&mut writer, &resp).is_err() {
-                    return 1;
-                }
-                continue;
-            }
-        };
-
-        if let Some(response) = handle_jsonrpc_message(&request) {
-            if write_json_line(&mut writer, &response).is_err() {
-                return 1;
-            }
+impl RequestIdKey {
+    fn from_value(value: &Value) -> Self {
+        match value {
+            Value::String(text) => Self::String(text.clone()),
+            Value::Number(number) => Self::Number(number.to_string()),
+            Value::Null => Self::Null,
+            other => Self::Other(other.to_string()),
         }
     }
 }
 
-fn write_json_line(writer: &mut impl Write, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *writer, value)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
+struct ToolCall {
+    id: Value,
+    key: RequestIdKey,
+    flag: AtomicBool,
+    live: Option<live_bridge::ClientConnection>,
+    operation: Arc<Operation>,
+    local_id: Option<String>,
+    received: Instant,
+    progress: Option<Value>,
+}
+
+impl ToolCall {
+    fn cancel(&self) {
+        self.operation.cancel();
+        self.flag.store(true, Ordering::Release);
+        if let Some(connection) = &self.live {
+            connection.cancel();
+        }
+    }
+}
+
+type InFlight = Arc<Mutex<HashMap<RequestIdKey, Arc<ToolCall>>>>;
+type DispatchFn = dyn Fn(&str, Value, &ToolCall) -> Value + Send + Sync + 'static;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Shutdown still needs the outstanding handles to withdraw the work.
+    mutex.lock().unwrap_or_else(|poisoned| {
+        crate::diagnostics::record("mcp.shutdown.lock");
+        poisoned.into_inner()
+    })
+}
+
+/// Starts the embedded JSON-RPC 2.0 stdio MCP Server (`PixelPen --mcp`).
+/// stdout is reserved exclusively for newline-delimited JSON-RPC messages; logs go to stderr.
+pub fn run_stdio() -> i32 {
+    runtime::serve_stdio(Arc::new(dispatch_request))
+}
+
+fn dispatch_request(name: &str, args: Value, call: &ToolCall) -> Value {
+    dispatch_call(name, args, Some(&call.flag), call.live.as_ref())
+}
+
+#[cfg(test)]
+pub fn run_io<R: BufRead, W: Write + Send + 'static>(reader: R, writer: W) -> i32 {
+    run_io_with_calls(reader, writer, dispatch_request)
+}
+
+/// Shared implementation of [`run_io`]. Tests inject their own dispatch to hold a tool call
+/// open with channels/barriers without adding test-only tools to the production catalog.
+#[cfg(test)]
+fn run_io_with_dispatch<R, W, F>(reader: R, writer: W, dispatch: F) -> i32
+where
+    R: BufRead,
+    W: Write + Send + 'static,
+    F: Fn(&str, Value, &AtomicBool) -> Value + Send + Sync + 'static,
+{
+    run_io_with_calls(reader, writer, move |name, args, call| dispatch(name, args, &call.flag))
+}
+
+#[cfg(test)]
+fn run_io_with_calls<R, W, F>(mut reader: R, writer: W, dispatch: F) -> i32
+where
+    R: BufRead,
+    W: Write + Send + 'static,
+    F: Fn(&str, Value, &ToolCall) -> Value + Send + Sync + 'static,
+{
+    runtime::serve(|_| runtime::next_request(&mut reader), writer, Arc::new(dispatch))
+}
+
+fn progress_notification(token: &Value, progress: u64, total: Option<u64>) -> Value {
+    let mut params = json!({ "progressToken": token, "progress": progress });
+    if let Some(total) = total {
+        params["total"] = json!(total);
+    }
+    json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": params })
+}
+
+fn structured_error(payload: &Value) -> Value {
+    let mut result = tool_ok_json(payload);
+    result["isError"] = Value::Bool(true);
+    result
+}
+
+fn busy(stage: &str) -> Value {
+    structured_error(&json!({
+        "ok":false, "code":"BUSY", "stage":stage, "retryAfterMs":100,
+        "error":"BUSY: MCP capacity reached. No work was admitted.", "admitted":false
+    }))
+}
+
+// Serde can also decode structs from positional arrays. Check the named
+// arguments before scheduling so the worker sees the same autoFix/dryRun
+// fields that determined its read or write lane.
+fn tool_call_name(params: &Value) -> Result<&str, &'static str> {
+    if params.get("arguments").is_some_and(|args| !args.is_object()) {
+        return Err("Expected a tool arguments object.");
+    }
+    params.get("name").and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or("Expected a tool name.")
 }
 
 pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
@@ -96,7 +157,7 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
     let Some(method) = msg.get("method").and_then(Value::as_str) else {
         return id.map(|req_id| jsonrpc_error(req_id, -32600, "Missing JSON-RPC method".into()));
     };
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let params = &msg["params"];
 
     // Notifications (no id) require no response per JSON-RPC 2.0
     if id.is_none() || method.starts_with("notifications/") {
@@ -134,31 +195,37 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
                     "shoulder-elbow-wrist and hip-knee-ankle. Read gestures from palm orientation and contact. Project foot placement ",
                     "from the ground plane and check which faces of gear are visible as it turns. ",
                     "For props check symmetry of paired parts and light each side separately. ",
-                    "For open or unsaved art check pixelpen_live_status and pixelpen_live_inspect. Respect readOnly. ",
+                    "For open or unsaved art check pixelpen_live_status and pixelpen_live_inspect. Respect readOnly. Errors carry a stable code field alongside the message. ",
                     "Pin the requested tabId, else session.agentTabId, else the original active tab. Never change focus. ",
-                    "When asked to draw or refine, start pixelpen_live_stream immediately with tabId and expectedRevision. Append strokes as generated, ",
-                    "never replay a precomputed drawing. Inspect drafts via pixelpen_live_preview with tabId and streamId, ",
-                    "using view silhouette for pose, grayscale for values and color at scale 1 before finish. ",
+                    "When asked to draw or refine, start pixelpen_live_stream immediately with tabId and expectedRevision. Begin may first add layers, frames, tags or palette setup before strokes. ",
+                    "Use a single brush for simple work. For collaboration check tab.brushPolicy, begin with brushes and no ops, then have one coordinator append ordered batches in a shared stream. Respect stopped brushes. ",
+                    "Append strokes as generated, never replay a precomputed drawing. Send heartbeat while thinking so the stream does not expire. Inspect drafts via pixelpen_live_preview with tabId and streamId, ",
+                    "using view silhouette for pose, grayscale for values and color at scale 1 before finish. Use pixelpen_live_compare for a before/after image and change regions. ",
                     "Check actual draft colors with pixelpen_live_inspect(tabId, streamId, deep=true) via project.frameDiagnostics[].uniqueColors. ",
-                    "Only report saving to the original file when finish returns autosave.kind=project. ",
+                    "A stream can require per-step confirmation or scoped approval. Multi-brush finish always requests whole-draft review. The user decides whether to apply and save. Respect changed locks, scope and manual takeover. ",
+                    "Only report saving to the original file when finish returns autosave.kind=project. A draft or recovery is a separate copy. ",
+                    "Before each live write choose a new operationId (e.g. UUID). After disconnect or timeout query pixelpen_live_control action=status. ",
+                    "Do not replay unknown outcomes. cancelRequest withdraws one unclaimed operation. stopStream retains the accepted draft. ",
+                    "Disk tools accept local.<unique-id> within this MCP process only. Query these IDs through the same control tool. ",
                     "Stop on CANCELLED. Reinspect on conflict. Reserve pixelpen_live_apply_ops for structure or explicit batches. ",
-                    "For files use pixelpen_inspect, pixelpen_render_preview and pixelpen_apply_ops. See pixelpen_schema."
+                    "For files use pixelpen_inspect, pixelpen_render_preview and pixelpen_apply_ops. See pixelpen_schema. ",
+                    "Protocol 2025-06-18: tool results may carry structuredContent mirroring content[0].text, and every tool declares a title, ",
+                    "annotations (readOnlyHint, destructiveHint, idempotentHint, openWorldHint) and an object outputSchema. ",
+                    "Add _meta.progressToken to tools/call params for notifications/progress; cancel an in-flight call with ",
+                    "notifications/cancelled and its requestId. Discover per-topic guides via resources/templates/list: ",
+                    "pixelpen://guide/{topic} and pixelpen://guide-en/{topic}."
                 )
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => {
-            let name = params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+        "tools/list" => Ok(json!({ "tools": annotate_tools(tool_definitions()) })),
+        "tools/call" => tool_call_name(params).map(|name| {
             let args = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            Ok(dispatch_tool(name, args))
-        }
+            dispatch_tool(name, args, None)
+        }).map_err(|error| (-32602, error.into())),
         "resources/list" => Ok(json!({
             "resources": [
                 {
@@ -172,28 +239,40 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
                     "name": "PixelPen Pixel Art Workshop",
                     "description": "Pixel art overview with offline links and topic keys for pixelpen_art_guide.",
                     "mimeType": "text/markdown"
+                },
+                {
+                    "uri": "pixelpen://diagnostics",
+                    "name": "PixelPen MCP Diagnostics",
+                    "description": "Current process queue depths, capacity, cancellations, busy responses and timing. Excludes file paths and payloads.",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uri": "pixelpen://guide-en",
+                    "name": "PixelPen Pixel Art Workshop (English)",
+                    "description": "Condensed English art guide overview.",
+                    "mimeType": "text/markdown"
+                }
+            ]
+        })),
+        "resources/templates/list" => Ok(json!({
+            "resourceTemplates": [
+                {
+                    "uriTemplate": "pixelpen://guide/{topic}",
+                    "name": "PixelPen Pixel Art Workshop Topic",
+                    "description": "One offline art guide topic by key, matching the pixelpen_art_guide topic values: overview, character, style, light, motion, materials, nature, projection, scenes.",
+                    "mimeType": "text/markdown"
+                },
+                {
+                    "uriTemplate": "pixelpen://guide-en/{topic}",
+                    "name": "PixelPen Pixel Art Workshop Topic (English)",
+                    "description": "Condensed English edition of one art guide topic by key: overview, character, style, light, motion, materials, nature, projection, scenes.",
+                    "mimeType": "text/markdown"
                 }
             ]
         })),
         "resources/read" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            match uri {
-                "pixelpen://schema" => Ok(json!({
-                    "contents": [{
-                        "uri": uri,
-                        "mimeType": "application/json",
-                        "text": serde_json::to_string_pretty(&agent_ops::schema_json()).unwrap_or_default()
-                    }]
-                })),
-                "pixelpen://guide" => Ok(json!({
-                    "contents": [{
-                        "uri": uri,
-                        "mimeType": "text/markdown",
-                        "text": art_guide::SKILL
-                    }]
-                })),
-                _ => Err((-32602, format!("Unknown resource URI: {uri:?}"))),
-            }
+            read_resource(uri)
         }
         _ => Err((-32601, format!("Method not found: {method}"))),
     };
@@ -212,36 +291,174 @@ fn jsonrpc_error(id: Value, code: i32, message: String) -> Value {
     })
 }
 
-fn tool_ok_json(value: &Value) -> Value {
+fn resource_contents(uri: &str, mime_type: &str, text: &str) -> Value {
     json!({
+        "contents": [{
+            "uri": uri,
+            "mimeType": mime_type,
+            "text": text
+        }]
+    })
+}
+
+/// Resolves the three exact resources plus the `pixelpen://guide/{topic}` and
+/// `pixelpen://guide-en/{topic}` templates. Unknown or empty topics are JSON-RPC -32602.
+fn read_resource(uri: &str) -> Result<Value, (i32, String)> {
+    match uri {
+        // The stdio session supplies its own live snapshot before this
+        // stateless handler. A direct in-process call has no running pools.
+        "pixelpen://diagnostics" => Ok(resource_contents(
+            uri, "application/json", r#"{"scope":"mcp","groups":[],"active":false}"#,
+        )),
+        "pixelpen://schema" => Ok(resource_contents(
+            uri,
+            "application/json",
+            &serde_json::to_string_pretty(&agent_ops::schema_json()).unwrap_or_default(),
+        )),
+        "pixelpen://guide" => Ok(resource_contents(uri, "text/markdown", art_guide::SKILL)),
+        "pixelpen://guide-en" => Ok(resource_contents(uri, "text/markdown", art_guide::EN_SKILL)),
+        _ => {
+            let (topic, lang) = if let Some(topic) = uri.strip_prefix("pixelpen://guide/") {
+                (topic, art_guide::GuideLang::Zh)
+            } else if let Some(topic) = uri.strip_prefix("pixelpen://guide-en/") {
+                (topic, art_guide::GuideLang::En)
+            } else {
+                return Err((-32602, format!("Unknown resource URI: {uri:?}")));
+            };
+            if topic.is_empty() {
+                return Err((-32602, format!("Missing guide topic in resource URI: {uri:?}")));
+            }
+            let Some((_, text)) = art_guide::lookup(Some(topic), lang) else {
+                return Err((
+                    -32602,
+                    format!(
+                        "Unknown guide topic {topic:?}. Choose one of: {}",
+                        art_guide::TOPICS
+                            .iter()
+                            .map(|(key, _)| *key)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ));
+            };
+            Ok(resource_contents(uri, "text/markdown", text))
+        }
+    }
+}
+
+fn tool_ok_json(value: &Value) -> Value {
+    let mut result = json!({
         "content": [{
             "type": "text",
             "text": serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
         }],
         "isError": false
-    })
+    });
+    // 2025-06-18 structured output: only JSON object results get structuredContent, and it is
+    // the exact object the text block serialises.
+    if value.is_object() {
+        result["structuredContent"] = value.clone();
+    }
+    result
 }
 
 fn tool_err(message: impl Into<String>) -> Value {
-    let msg = message.into();
-    json!({
-        "content": [{
-            "type": "text",
-            "text": serde_json::to_string_pretty(&json!({"ok": false, "error": msg})).unwrap_or(msg)
-        }],
-        "isError": true
-    })
+    structured_error(&crate::agent_errors::coded(&message.into()))
 }
 
-fn dispatch_tool(name: &str, args: Value) -> Value {
+fn failure_payload(err: &AppError, fallback: &str) -> Value {
+    // Preserve all fields from the desktop, including operation receipts. File
+    // errors carry their own type and may have arbitrary localized display text.
+    let mut payload = if let Some(live) = err.downcast_ref::<live_bridge::LiveClientError>() {
+        live.0.clone()
+    } else {
+        json!({"ok":false, "code":error::classify(err), "error":err.to_string()})
+    };
+    crate::agent_errors::normalize_code(&mut payload, fallback);
+    payload
+}
+
+/// The original report and its ordering remain available to clients handling
+/// partial success. Promote only failure fields, never a row's path or files.
+fn summarize_failures(report: &mut Value, rows: &str, fallback: &str) -> bool {
+    let mut first = None;
+    if let Some(items) = report[rows].as_array_mut() {
+        for (index, item) in items.iter_mut().enumerate() {
+            if item["success"] != false && item["status"] != "failed" {
+                continue;
+            }
+            if !item["error"].is_string() {
+                item["error"] = json!("A batch item failed. Check the item report.");
+            }
+            crate::agent_errors::normalize_code(item, fallback);
+            first.get_or_insert(index);
+        }
+    }
+    let Some(index) = first else { return false };
+    for field in ["code", "error", "details", "retryable"] {
+        if let Some(value) = report[rows][index].get(field) {
+            report[field] = value.clone();
+        }
+    }
+    true
+}
+
+fn batch_result(mut report: Value, rows: &str, fallback: &str) -> Value {
+    if summarize_failures(&mut report, rows, fallback) {
+        report["ok"] = json!(false);
+        structured_error(&report)
+    } else {
+        tool_ok_json(&report)
+    }
+}
+
+fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+fn dispatch_tool(name: &str, args: Value, cancelled: Option<&AtomicBool>) -> Value {
+    dispatch_call(name, args, cancelled, None)
+}
+
+fn valid_control(args: &Value) -> bool {
+    let Some(fields) = args.as_object() else { return false };
+    match args["action"].as_str() {
+        Some("status" | "cancelRequest") => fields.len() == 2 &&
+            args["operationId"].as_str().is_some_and(|id| local::valid_id(id) && !id.starts_with(local::PREFIX)),
+        Some("stopStream") => fields.len() == 3 && ["tabId", "streamId"].iter().all(|k|
+            args[*k].as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 256)),
+        _ => false,
+    }
+}
+
+fn dispatch_call(name: &str, args: Value, cancelled: Option<&AtomicBool>, connection: Option<&live_bridge::ClientConnection>) -> Value {
+    if matches!(name, "pixelpen_live_stream" | "pixelpen_live_apply_ops") {
+        if args.get("operationId").is_some_and(|v| !v.as_str().is_some_and(|id|
+            local::valid_id(id) && !id.starts_with(local::PREFIX))) {
+            return tool_err("INVALID_ARGS: Use a unique 1-96 character ASCII operationId containing letters, digits, dots, underscores or hyphens. The local. prefix is reserved.");
+        }
+        if args.get("approvalTimeoutMs").is_some_and(|v|
+            !v.as_u64().is_some_and(|ms| (1..=180_000).contains(&ms))) {
+            return tool_err("INVALID_ARGS: approvalTimeoutMs must be an integer in 1..180000.");
+        }
+    }
     let outcome: FileResult<Value> = match name {
         "pixelpen_schema" => Ok(tool_ok_json(&agent_ops::schema_json())),
         "pixelpen_art_guide" => {
             let topic = args.get("topic").map_or(Some("overview"), Value::as_str);
-            let Some((name, text)) = art_guide::TOPICS.iter().find(|(key, _)| Some(*key) == topic) else {
-                return tool_err("Unknown art topic. Choose one of the advertised topic values.");
+            let lang = match args.get("lang").and_then(Value::as_str).unwrap_or("zh") {
+                "zh" => art_guide::GuideLang::Zh,
+                "en" => art_guide::GuideLang::En,
+                other => {
+                    return tool_err(format!(
+                        "INVALID_ARGS: Unsupported lang {other:?}. Use zh or en."
+                    ));
+                }
             };
-            Ok(tool_ok_json(&json!({"topic":name, "guide":text})))
+            let Some((name, text)) = art_guide::lookup(topic, lang) else {
+                return tool_err("INVALID_ARGS: Unknown art topic. Choose one of the advertised topic values.");
+            };
+            Ok(tool_ok_json(&json!({"topic":name, "lang": lang.code(), "guide":text})))
         }
         "pixelpen_create_project" => handle_create_project(args),
         "pixelpen_import_asset" => handle_import_asset(args),
@@ -249,30 +466,41 @@ fn dispatch_tool(name: &str, args: Value) -> Value {
         "pixelpen_apply_ops" => handle_apply_ops(args),
         "pixelpen_render_preview" => handle_render_preview(args),
         "pixelpen_validate" => handle_validate(args),
-        "pixelpen_run_macro" => handle_run_macro(args),
+        "pixelpen_run_macro" => handle_run_macro(args, cancelled),
         "pixelpen_export" => handle_export(args),
         "pixelpen_export_bmfont" => handle_export_bmfont(args),
         "pixelpen_unify_assets" => handle_unify_assets(args),
         "pixelpen_batch_sync" => handle_batch_sync(args),
-        "pixelpen_live_status" => live_bridge::client_get_status().map(|v| tool_ok_json(&v)),
-        "pixelpen_live_inspect" => live_bridge::client_request("/inspect", &args).map(|v| tool_ok_json(&v)),
-        "pixelpen_live_stream" => live_bridge::client_request("/stream", &args).map(|mut reply| {
+        "pixelpen_live_control" => {
+            if !valid_control(&args) {
+                return tool_err("INVALID_ARGS: Use status or cancelRequest with operationId, or stopStream with tabId and streamId.");
+            }
+            live_bridge::client_request_live("/control", &args, connection).map(|v| tool_ok_json(&v))
+        }
+        "pixelpen_live_status" => live_bridge::client_request_live("/status", &args, connection).map(|mut v| {
+            if let Some(status) = v.as_object_mut() {
+                status.insert("mcpVersion".into(), json!(env!("CARGO_PKG_VERSION")));
+            }
+            tool_ok_json(&v)
+        }),
+        "pixelpen_live_inspect" => live_bridge::client_request_live("/inspect", &args, connection).map(|v| tool_ok_json(&v)),
+        "pixelpen_live_stream" => live_bridge::client_request_live("/stream", &args, connection).map(|mut reply| {
             if args["action"] == "begin" && reply["streamId"].is_string() {
                 reply["artDirection"] = json!(art_guide::DRAWING_CUE);
             }
             tool_ok_json(&reply)
         }),
-        "pixelpen_live_apply_ops" => live_bridge::client_request("/apply-ops", &args).map(|v| tool_ok_json(&v)),
-        "pixelpen_live_preview" => live_bridge::client_request("/preview", &args).and_then(|mut v| {
-            let png = v.as_object_mut().and_then(|obj| obj.remove("pngBase64"))
-                .filter(Value::is_string).ok_or("Missing live preview PNG")?;
-            image_result(v, png)
-        }),
-        _ => return tool_err(format!("Unknown PixelPen MCP tool: {name:?}")),
+        "pixelpen_live_apply_ops" => live_bridge::client_request_live("/apply-ops", &args, connection).map(|v| tool_ok_json(&v)),
+        "pixelpen_live_preview" => live_bridge::client_request_live("/preview", &args, connection)
+            .and_then(|reply| live_image_result(reply, "Missing live preview PNG")),
+        "pixelpen_live_open" => live_bridge::client_request_live("/open", &args, connection).map(|v| tool_ok_json(&v)),
+        "pixelpen_live_compare" => live_bridge::client_request_live("/compare", &args, connection)
+            .and_then(|reply| live_image_result(reply, "Missing live compare PNG")),
+        _ => return tool_err(format!("NOT_FOUND: Unknown PixelPen MCP tool: {name:?}")),
     };
     match outcome {
         Ok(val) => val,
-        Err(err) => tool_err(err.to_string()),
+        Err(err) => structured_error(&failure_payload(&err, "INVALID_INPUT")),
     }
 }
 
@@ -292,8 +520,10 @@ fn handle_create_project(args: Value) -> FileResult<Value> {
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
     {
+        crate::project_io::operation::checkpoint()?;
         std::fs::create_dir_all(dir)?;
     }
+    live_bridge::check_agent_output(&parsed.output_path)?;
     target.write(&project)?;
     Ok(tool_ok_json(&json!({
         "ok": true,
@@ -328,7 +558,7 @@ fn handle_import_asset(args: Value) -> FileResult<Value> {
     let cell_size = match (parsed.cell_w, parsed.cell_h) {
         (Some(w), Some(h)) => Some((w, h)),
         (None, None) => None,
-        _ => return Err("请同时提供格宽和格高。 / Provide both cellW and cellH together.".into()),
+        _ => return Err(error::Kind::InvalidArgs.error("请同时提供格宽和格高。 / Provide both cellW and cellH together.")),
     };
     let target = ProjectTarget::capture(&parsed.output_path)?;
     let project = agent_ops::import_image_project(&parsed.input_path, parsed.mode, cell_size)?;
@@ -337,8 +567,10 @@ fn handle_import_asset(args: Value) -> FileResult<Value> {
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
     {
+        crate::project_io::operation::checkpoint()?;
         std::fs::create_dir_all(dir)?;
     }
+    live_bridge::check_agent_output(&parsed.output_path)?;
     target.write(&project)?;
     Ok(tool_ok_json(&json!({
         "ok": true,
@@ -363,8 +595,7 @@ fn handle_inspect(args: Value) -> FileResult<Value> {
         region: Option<agent_preview::PixelRegion>,
     }
     let parsed: Args = serde_json::from_value(args)?;
-    let project = open_project(&parsed.path)?;
-    let info = lint::inspect_project(&project, Some(&parsed.path), parsed.deep, parsed.ascii_frame, parsed.region.as_ref())?;
+    let info = lint::inspect_file(&parsed.path, parsed.deep, parsed.ascii_frame, parsed.region.as_ref())?;
     Ok(tool_ok_json(&info))
 }
 
@@ -381,7 +612,7 @@ fn handle_apply_ops(args: Value) -> FileResult<Value> {
     }
     let parsed: Args = serde_json::from_value(args)?;
     if parsed.ops.is_empty() {
-        return Err("ops 数组不能为空。".into());
+        return Err(error::Kind::InvalidArgs.error("ops 数组不能为空。"));
     }
     let dst = parsed.output_path.as_deref().unwrap_or(&parsed.path);
     let target = (!parsed.dry_run).then(|| ProjectTarget::capture(dst)).transpose()?;
@@ -389,9 +620,11 @@ fn handle_apply_ops(args: Value) -> FileResult<Value> {
     let report = agent_ops::apply_ops(&mut project, &parsed.ops, parsed.dry_run)?;
     if let Some(target) = target {
         if let Some(dir) = dst.parent().filter(|d| !d.as_os_str().is_empty()) {
+            crate::project_io::operation::checkpoint()?;
             std::fs::create_dir_all(dir)?;
         }
-        target.write(&project)?;
+        live_bridge::check_agent_output(dst)?;
+        target.write_from(&parsed.path, &mut project)?;
     }
     Ok(tool_ok_json(&json!({
         "ok": true,
@@ -417,11 +650,12 @@ fn handle_render_preview(args: Value) -> FileResult<Value> {
     let (rendered, report) = agent_preview::preview_plan(&project, &parsed.options, &parsed.ops)?;
     if let Some(ref out_path) = parsed.output_path {
         if !out_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
-            return Err("outputPath must end in .png".into());
+            return Err(error::Kind::InvalidArgs.error("outputPath must end in .png"));
         }
         let source = SourceFile::open(&parsed.path)?;
         source.check_output(out_path)?;
         if let Some(dir) = out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            crate::project_io::operation::checkpoint()?;
             std::fs::create_dir_all(dir)?;
         }
         crate::project_io::atomic_write(out_path, |file| {
@@ -438,20 +672,36 @@ fn handle_render_preview(args: Value) -> FileResult<Value> {
         "scale": rendered.scale,
         "frames": rendered.frames,
         "view": parsed.options.view,
+        "region": parsed.options.region,
+        "onionSkin": parsed.options.onion_skin,
         "bytes": rendered.png_bytes.len(),
         "report": report
     });
     image_result(summary, Value::String(rendered.png_base64()))
 }
 
+fn live_image_result(mut reply: Value, missing: &str) -> FileResult<Value> {
+    let png = reply.as_object_mut().and_then(|obj| obj.remove("pngBase64"));
+    match png.filter(Value::is_string) {
+        Some(png) => image_result(reply, png),
+        None => Ok(structured_error(&crate::agent_errors::envelope(missing, "INVALID_RESPONSE"))),
+    }
+}
+
 fn image_result(summary: Value, png: Value) -> FileResult<Value> {
-    Ok(json!({
+    let text = serde_json::to_string_pretty(&summary)?;
+    let mut result = json!({
         "content": [
-            { "type": "text", "text": serde_json::to_string_pretty(&summary)? },
+            { "type": "text", "text": text },
             { "type": "image", "data": png, "mimeType": "image/png" }
         ],
         "isError": false
-    }))
+    });
+    // The summary is an object, so structuredContent mirrors content[0].text exactly.
+    if summary.is_object() {
+        result["structuredContent"] = summary;
+    }
+    Ok(result)
 }
 
 fn handle_validate(args: Value) -> FileResult<Value> {
@@ -466,6 +716,7 @@ fn handle_validate(args: Value) -> FileResult<Value> {
     }
     let parsed: Args = serde_json::from_value(args)?;
     if parsed.auto_fix {
+        live_bridge::check_agent_output(&parsed.path)?;
         let (projects, fixes) = lint::validate_and_fix(&parsed.path, &parsed.rules)?;
         let passed = !projects
             .iter()
@@ -487,7 +738,7 @@ fn handle_validate(args: Value) -> FileResult<Value> {
     }
 }
 
-fn handle_run_macro(args: Value) -> FileResult<Value> {
+fn handle_run_macro(args: Value, cancelled: Option<&AtomicBool>) -> FileResult<Value> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Args {
@@ -496,24 +747,35 @@ fn handle_run_macro(args: Value) -> FileResult<Value> {
         definition: MacroDef,
     }
     let parsed: Args = serde_json::from_value(args)?;
+    if is_cancelled(cancelled) {
+        return Err(error::Kind::Cancelled.error("CANCELLED: macro cancelled before execution"));
+    }
+    live_bridge::check_agent_output(&parsed.path)?;
+    let results = macro_runner::execute_path(&parsed.path, &parsed.definition)?;
     let mut entries = Vec::new();
-    let mut all_ok = true;
-    for (file_path, res) in macro_runner::execute_path(&parsed.path, &parsed.definition)? {
-        match res {
+    for (file_path, res) in results {
+        // Best-effort cancellation: stop assembling the report as soon as the client cancelled.
+        // The worker sees the same flag and stays silent, so this is never sent as a response.
+        if is_cancelled(cancelled) {
+            return Err(error::Kind::Cancelled.error("CANCELLED: macro cancelled"));
+        }
+        let mut entry = match res {
             Ok(exports) => {
-                let ok = exports.iter().all(|e| e.success);
-                all_ok &= ok;
-                entries.push(json!({"path": file_path, "success": ok, "exports": exports}));
+                let mut entry = json!({"exports": exports});
+                let failed = summarize_failures(&mut entry, "exports", "EXPORT_FAILED");
+                entry["success"] = json!(!failed);
+                entry
             }
             Err(err) => {
-                all_ok = false;
-                entries.push(json!({"path": file_path, "success": false, "error": err.to_string()}));
+                let mut entry = failure_payload(&err, "INVALID_INPUT");
+                entry["success"] = json!(false);
+                entry
             }
-        }
+        };
+        entry["path"] = json!(file_path);
+        entries.push(entry);
     }
-    let mut response = tool_ok_json(&json!({ "ok": all_ok, "entries": entries }));
-    response["isError"] = json!(!all_ok);
-    Ok(response)
+    Ok(batch_result(json!({"ok":true, "entries":entries}), "entries", "BATCH_FAILED"))
 }
 
 fn handle_export(args: Value) -> FileResult<Value> {
@@ -550,15 +812,38 @@ fn handle_export(args: Value) -> FileResult<Value> {
     }
     let parsed: Args = serde_json::from_value(args)?;
     let project = open_project(&parsed.path)?;
+    // As in the CLI, a saved profile owns its output plan. Silently dropping
+    // a supplied destination or selecting every profile can overwrite files
+    // outside the requested export.
+    let temporary = parsed.target.is_some() || parsed.output_dir.is_some()
+        || parsed.base_name.is_some() || parsed.scale.is_some() || parsed.trim
+        || parsed.dedup || parsed.padding.is_some() || parsed.extrude.is_some()
+        || parsed.pot || parsed.columns.is_some() || parsed.layout.is_some();
+    if (parsed.all_profiles && parsed.profile.is_some())
+        || (temporary && (parsed.all_profiles || parsed.profile.is_some()))
+    {
+        return Err(error::Kind::InvalidArgs.error(
+            "Choose allProfiles=true, one saved profile, or target + outputDir with temporary export options.",
+        ));
+    }
     let results = if parsed.all_profiles {
+        if project.manifest.export_profiles.is_empty() {
+            return Ok(tool_err("NOT_FOUND: The project has no saved export profiles."));
+        }
         run_mcp_profiles(&project, &project.manifest.export_profiles, &parsed.path)?
     } else if let Some(name) = parsed.profile {
-        let profile = project
+        let mut matches = project
             .manifest
             .export_profiles
             .iter()
-            .find(|p| p.id == name || p.name == name)
-            .ok_or_else(|| format!("找不到名为 {name:?} 的导出预设。"))?;
+            .filter(|p| p.id == name || p.name == name);
+        let Some(profile) = matches.next() else {
+            let message = format!("找不到名为 {name:?} 的导出预设。");
+            return Ok(structured_error(&crate::agent_errors::envelope(&message, "NOT_FOUND")));
+        };
+        if matches.next().is_some() {
+            return Err(error::Kind::InvalidArgs.error("More than one export profile matches. Use a unique profile ID."));
+        }
         run_mcp_profiles(&project, std::slice::from_ref(profile), &parsed.path)?
     } else if let (Some(target), Some(output_dir)) = (parsed.target, parsed.output_dir) {
         let mut packing = PackingOptions {
@@ -586,7 +871,7 @@ fn handle_export(args: Value) -> FileResult<Value> {
                 packing.extrude = 1;
             }
         }
-        crate::atlas::validate_options(&packing)?;
+        crate::atlas::validate_options(&packing).map_err(|msg| error::Kind::InvalidArgs.error(msg))?;
         let temp = ExportProfile {
             id: "mcp".into(),
             name: "MCP export".into(),
@@ -599,12 +884,9 @@ fn handle_export(args: Value) -> FileResult<Value> {
         };
         run_mcp_profiles(&project, &[temp], &parsed.path)?
     } else {
-        return Err("请提供 allProfiles=true、profile 名称，或 target + outputDir。".into());
+        return Err(error::Kind::InvalidArgs.error("请提供 allProfiles=true、profile 名称，或 target + outputDir。"));
     };
-    let ok = results.iter().all(|r| r.success);
-    let mut response = tool_ok_json(&json!({ "ok": ok, "results": results }));
-    response["isError"] = json!(!ok);
-    Ok(response)
+    Ok(batch_result(json!({"ok":true, "results":results}), "results", "EXPORT_FAILED"))
 }
 
 fn handle_export_bmfont(args: Value) -> FileResult<Value> {
@@ -634,9 +916,7 @@ fn handle_unify_assets(args: Value) -> FileResult<Value> {
         options.outline_color = Some(style_pipeline::SEL_OUT_COLOR.to_owned());
     }
     let report = style_pipeline::run_pipeline(&options)?;
-    let mut response = tool_ok_json(&serde_json::to_value(&report)?);
-    response["isError"] = json!(report.failed > 0);
-    Ok(response)
+    Ok(batch_result(serde_json::to_value(report)?, "entries", "BATCH_FAILED"))
 }
 
 fn handle_batch_sync(args: Value) -> FileResult<Value> {
@@ -651,13 +931,7 @@ fn handle_batch_sync(args: Value) -> FileResult<Value> {
     }
     let parsed: Args = serde_json::from_value(args)?;
     let report = sync_workspace(Path::new(&parsed.root), parsed.changed_only, parsed.all_profiles)?;
-    let any_failed = report
-        .entries
-        .iter()
-        .any(|entry| entry.status == crate::schema::BatchSyncStatus::Failed);
-    let mut response = tool_ok_json(&serde_json::to_value(report)?);
-    response["isError"] = json!(any_failed);
-    Ok(response)
+    Ok(batch_result(serde_json::to_value(report)?, "entries", "BATCH_FAILED"))
 }
 
 fn tool_definitions() -> Value {
@@ -692,6 +966,11 @@ fn tool_definitions() -> Value {
         "overlays": { "type": "boolean", "default": false },
         "checker": { "type": "string", "enum": ["dark", "light", "none"], "default": "dark" },
         "columns": { "type": "integer", "minimum": 1 },
+        "region": { "type":"object", "additionalProperties":false, "required":["x","y","w","h"],
+            "description":"Crop the render to this rectangle of canvas pixels before scaling. Default scale follows the region, making close-ups cheap. visualDiff still compares the full frame.",
+            "properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"w":{"type":"integer","minimum":1},"h":{"type":"integer","minimum":1}} },
+        "onionSkin": { "type":"string", "enum":["previous","next","both"],
+            "description":"Animation motion check: blend the adjacent frame at reduced alpha under the current frame. Not allowed with contactSheet." },
         "ops": { "type":"array", "items":{"type":"object"}, "description":"Optional AgentOp batch to simulate on a copy before rendering. Never committed." }
     });
     let inspect = json!({
@@ -715,14 +994,45 @@ fn tool_definitions() -> Value {
     };
     let mut disk_preview = preview.clone();
     disk_preview["outputPath"] = json!({"type":"string","description":"Optional .png path."});
-    json!([
+    let operation_id = json!({
+        "type":"string", "minLength":1, "maxLength":96, "pattern":"^[a-zA-Z0-9._-]+$",
+        "description":"Generate a unique ID (UUID recommended) before each write. Retain it for status checks. The local. prefix is reserved for disk tools."
+    });
+    let brush_id = json!({"type":"string","minLength":1,"maxLength":32,"pattern":"^[A-Za-z0-9_-]+$"});
+    let brushes = json!({
+        "type":"array","minItems":2,"maxItems":agent_ops::MAX_BRUSHES,
+        "description":"Optional on begin only. Supply tabId and expectedRevision, omit ops. Check live_status tab.brushPolicy first (default limit 3, user limit 1..8). Unique IDs. Use distinct frames, distinct raster layer IDs or disjoint rectangles on a shared frame and layer. Keep a single brush for simple tasks.",
+        "items":{"type":"object","additionalProperties":false,"required":["id","frame","layer"],"properties":{
+            "id":brush_id,
+            "name":{"type":"string","minLength":1,"maxLength":32,"description":"Short user-facing task name in the user's language. Omit to display the layer and target."},
+            "frame":{"type":"integer","minimum":0,"description":"Zero-based frame index."},
+            "layer":{"type":"string","minLength":1,"description":"Exact raster layer ID from live_inspect."},
+            "bounds":{"type":"object","additionalProperties":false,"required":["x","y","w","h"],
+                "description":"Canvas coordinates. Omit for the whole layer. Each brush remains subject to the current writeScope.",
+                "properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},
+                              "w":{"type":"integer","minimum":1},"h":{"type":"integer","minimum":1}}}
+        }}
+    });
+    let batches = json!({
+        "type":"array","minItems":1,"maxItems":agent_ops::MAX_BRUSHES,
+        "description":"Collaborative append only. One coordinator sends ordered groups of active brush IDs, each at most once per step. Omit top-level ops. Maximum 256 total raster ops. Omit frame and layer inside groups. Bounds include mirror destinations. Crossing them rejects the whole step. Flood fill stays inside the brush rectangle. All groups share one draft and one seq=nextSeq.",
+        "items":{"type":"object","additionalProperties":false,"required":["brushId","ops"],"properties":{
+            "brushId":brush_id,
+            "name":{"type":"string","minLength":1,"maxLength":32,"description":"When this brush changes task, send its new short task name with the first strokes. Keep its brushId and target. Omit to retain the current name."},
+            "ops":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","required":["op"],
+                "properties":{"frame":false,"layer":false,"op":{"type":"string","enum":[
+                    "drawGrid","setPixels","drawLine","drawRect","drawEllipse","floodFill","clearRect"]}}}}
+        }}
+    });
+    let mut tools = json!([
         {
             "name": "pixelpen_art_guide",
             "description": "Read art guidance offline without a canvas. Choose overview for critique and scope, character for pose, gestures, stance, proportions and expression, style for matching references, costume and footwear, light for color budgets, shading and pixel edges, motion for timing, contacts and turns, materials for props and icons, nature for water and effects, projection for perspective, foot placement and grids, or scenes for tiles, composition and UI.",
-            "annotations": { "readOnlyHint": true, "openWorldHint": false },
             "inputSchema": { "type":"object", "additionalProperties": false, "properties": {
                 "topic": { "type":"string", "default":"overview",
-                    "enum": art_guide::TOPICS.iter().map(|(key, _)| *key).collect::<Vec<_>>() }
+                    "enum": art_guide::TOPICS.iter().map(|(key, _)| *key).collect::<Vec<_>>() },
+                "lang": { "type":"string", "enum":["zh","en"], "default":"zh",
+                    "description":"zh returns the full guide; en returns the condensed English edition." }
             }}
         },
         {
@@ -770,7 +1080,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pixelpen_apply_ops",
-            "description": "Atomically apply an array of AgentOp mutations to a .pxp file on disk: drawGrid (palette ASCII grid), setPixels, drawLine, drawRect, drawEllipse, floodFill, shiftCel, flipCel, outline, dropShadow, quantizeToPalette, remapPalette, addLayer/addFrame, setTags, upsertBox/upsertSocket/setPivot, etc. Supports dryRun.",
+            "description": "Atomically apply an array of AgentOp mutations to a .pxp file on disk: drawGrid (palette ASCII grid), setPixels, drawLine, drawRect, drawEllipse, floodFill, clearRect (all with optional mirrorX/mirrorY), shiftCel, flipCel, rotateCel, copyCel, shiftRegion, flipRegion, copyRegion, outline, dropShadow, cleanup/autoTrim/generateNormals (optional frame/layer scope), quantizeToPalette, remapPalette, addLayer/addFrame, moveLayer/duplicateLayer, setTags, upsertBox/upsertSocket/removeSocket/setPivot, upsertExportProfile/removeExportProfile, etc. Supports dryRun.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -791,7 +1101,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pixelpen_validate",
-            "description": "Lint a .pxp project or workspace folder against asset rules (canvas size, atlas memory, palette-only, required tags, hitbox bounds, sync freshness). Returns suggestedOp hints and supports autoFix=true.",
+            "description": "Lint a .pxp project or workspace folder against asset rules (canvas size, atlas memory, palette-only, visible color budget, isolated pixels, required tags, hitbox/pivot/socket bounds, sync freshness). Returns suggestedOp hints and supports autoFix=true.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
@@ -806,7 +1116,11 @@ fn tool_definitions() -> Value {
                             "enforcePaletteOnly": { "type": "boolean" },
                             "requiredTags": { "type": "array", "items": { "type": "string" } },
                             "forbidOutOfBoundsHitbox": { "type": "boolean" },
-                            "requireFreshSync": { "type": "boolean" }
+                            "requireFreshSync": { "type": "boolean" },
+                            "maxUniqueColors": { "type": "integer", "minimum": 1, "description": "Visible distinct RGBA colors allowed per composite frame, ignoring fully transparent pixels." },
+                            "maxIsolatedPixels": { "type": "integer", "minimum": 1, "description": "Eight-neighbor isolated visible pixels allowed per composite frame." },
+                            "pivotInBounds": { "type": "boolean" },
+                            "socketFrameBounds": { "type": "boolean" }
                         }
                     }
                 }
@@ -829,7 +1143,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pixelpen_export",
-            "description": "Export a .pxp project to Godot 4, Unity 2D, Unreal Paper2D, Tiled, LDtk, Aseprite JSON, PNG Sheet/Sequence, GIF, APNG, or WebP.",
+            "description": "Export a .pxp project to Godot 4, Unity 2D, Unreal Paper2D, Tiled, LDtk, Aseprite JSON, PNG Sheet/Sequence, GIF, APNG, or WebP. Choose allProfiles=true, a unique saved profile name or ID, or target + outputDir. Only the last mode accepts temporary export options.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
@@ -908,12 +1222,21 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pixelpen_live_status",
-            "description": "Query the currently running PixelPen desktop GUI window (active tab, open file paths, assigned agentTabId, drawing progress, active frame/layer, dirty flags) over the authenticated local live bridge.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "description": "Query the running PixelPen desktop GUI (active tab, open paths, assigned agentTabId, drawing progress, frame/layer, dirty flags). Check tab.brushPolicy.maxBrushes and suggestedBrushes before planning. Check tab.drawing.brushes for stopped brushes. Optional tab.writeScope limits writes to selected pixels, zero-based frames and one layerId. Use only raster strokes there. Never edit a scoped project via disk tools.",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "verificationId": {
+                        "type": "string",
+                        "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+                        "description": "Only when explicitly verifying this client, pass the one-time UUID v4 copied from PixelPen's connection hub. Otherwise omit it."
+                    }
+                }
+            }
         },
         {
             "name": "pixelpen_live_inspect",
-            "description": "Read an open tab including unsaved edits. Returns tabId, revision, project structure and optional exact pixels. Use project.activeLayerId and explicit frame for edits. For draft color counts supply tabId, streamId and deep=true. Read project.frameDiagnostics[].uniqueColors (distinct visible RGBA values after compositing).",
+            "description": "Read an open tab including unsaved edits. Returns tabId, revision, project structure and optional exact pixels. Use project.activeLayerId and explicit frame for edits unless writeScope restricts the target. Then use writeScope.layerId and frames, request region for regionMask (1=selected), and stop on valid=false or WRITE_SCOPE. For draft color counts supply tabId, streamId and deep=true. Read project.frameDiagnostics[].uniqueColors (distinct visible RGBA values after compositing).",
             "inputSchema": live(with_draft(inspect), &[])
         },
         {
@@ -922,159 +1245,192 @@ fn tool_definitions() -> Value {
             "inputSchema": live(with_draft(preview), &[])
         },
         {
+            "name": "pixelpen_live_open",
+            "description": "Open a .pxp project from disk in the desktop app as a tab without changing its pixels. Returns tabId, path, revision and created (false when that path was already open and its tab is reused). Use the returned tabId with live_inspect, live_preview or live_stream.",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false, "required": ["path"],
+                "properties": { "path": { "type": "string", "description": "Absolute or desktop-resolvable path of a .pxp file on disk." } }
+            }
+        },
+        {
+            "name": "pixelpen_live_compare",
+            "description": "See exactly what changed as a side-by-side before/after PNG (baseline left, current right) plus a visualDiff report with changed regions, dominant color transitions and visible color counts. Baseline is the tab's previous committed Agent revision, the pre-stream document when streamId is given, or baselinePath on disk.",
+            "inputSchema": live(with_draft(json!({
+                "baselinePath": { "type":"string", "description":"Optional .pxp file used as the baseline instead of the previous revision." },
+                "frame": { "type": "integer", "minimum": 0 },
+                "view": { "type":"string", "enum":["color", "grayscale", "silhouette"], "default":"color" },
+                "scale": { "type": "integer", "minimum": 1, "maximum": 16 },
+                "grid": { "type": "boolean", "default": false },
+                "overlays": { "type": "boolean", "default": false },
+                "checker": { "type": "string", "enum": ["dark", "light", "none"], "default": "dark" },
+                "region": { "type":"object", "additionalProperties":false, "required":["x","y","w","h"],
+                    "properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"w":{"type":"integer","minimum":1},"h":{"type":"integer","minimum":1}} }
+            })), &[])
+        },
+        {
             "name": "pixelpen_live_stream",
-            "description": "Default for drawing and refinement. Follow the brief and pixelpen_art_guide. Begin with tabId and expectedRevision, optionally one stroke. Append small groups as generated. Keep returned tabId and streamId, seq=nextSeq on append/finish. Inspect via pixelpen_live_preview with both IDs. Each accepted group saves a recovery draft. Finish commits ONE undo step and saves a clean versioned project if safe. Check autosave.kind (project, recovery, draft, none, discarded) and autosave.error. Only project means the original file was written. Cancel discards the draft. Never restart after CANCELLED. After 3 idle minutes partial work is kept in the tab with recovery.",
+            "description": "Default for drawing and refinement. Follow the brief and pixelpen_art_guide. Begin with tabId and expectedRevision. Append small groups as generated, preserving tabId, streamId and seq=nextSeq. Use ops for single-brush work. For collaboration check tab.brushPolicy, begin with brushes and no ops, then append batches through one coordinator. stopBrush keeps accepted strokes and nextSeq. Multi-brush finish always requests whole-draft review, even after all brushes stop. The user chooses whether to apply changes and whether to save to an eligible original. Heartbeat keeps the draft active. Inspect the draft using both IDs. Respect step confirmations, scoped approval and final review. Never widen scope or resume a revoked grant. Accepted strokes save a separate recovery draft. Applied changes form one undo step. Check autosave.kind (project, recovery, draft, none, discarded) and autosave.error. Only project confirms original-file saving. Use live_control stopStream to retain the accepted draft. Legacy cancel may discard it. Stop on CANCELLED. Query an uncertain operationId with live_control before taking any further action. Never automatically replay an unknown outcome.",
             "inputSchema": live(json!({
-                "action": { "type":"string", "enum":["begin","append","finish","cancel"] },
+                "action": { "type":"string", "enum":["begin","append","finish","cancel","heartbeat","stopBrush"] },
+                "brushes": brushes,
+                "batches": batches,
+                "brushId":{"type":"string","minLength":1,"maxLength":32,"pattern":"^[A-Za-z0-9_-]+$",
+                    "description":"stopBrush only. Supply tabId, streamId and brushId without seq or ops. Keeps this brush's strokes. Do not append to a stopped brush. Finish can still be used after all brushes stop."},
                 "label": { "type":"string", "description":"Optional title at begin only." },
                 "streamId": { "type":"string", "description":"Required after begin." },
                 "seq": { "type":"integer", "minimum":1, "description":"Required on append/finish. Copy the preceding nextSeq." },
                 "ops": { "type":"array", "minItems":1, "maxItems":256, "items":{"type":"object"},
-                    "description":"Optional for begin, required for append. drawLine, drawGrid, setPixels, drawRect, drawEllipse, floodFill or clearRect." }
+                    "description":"Single brush only. Optional for begin, required for single-brush append. begin accepts setup ops addLayer, updateLayer, addFrame, updateFrame, setTags and setPalette before drawing ops. Drawing ops: drawLine, drawGrid, setPixels, drawRect, drawEllipse, floodFill, clearRect. heartbeat takes no ops or seq." }
             }), &["action"])
         },
         {
             "name": "pixelpen_live_apply_ops",
-            "description": "Submit a complete batch, optionally with timed playback. For real-time drawing during generation choose pixelpen_live_stream. Use the assigned session.agentTabId when applicable. Pin tabId and expectedRevision from live_inspect. Returns playback, changed and confirmed revision. Never retry a cancelled batch automatically.",
+            "description": "Submit an explicitly requested batch or structural edit. For real-time drawing use pixelpen_live_stream. Pin tabId and expectedRevision from live_inspect. Respect confirmation and write scope. Returns playback, changed and confirmed tab revision. A tab edit alone does not confirm a disk save. Use operationId to check uncertain outcomes via live_control. Never automatically replay cancelled or unknown writes.",
             "inputSchema": live(json!({
                 "ops": { "type": "array", "minItems":1, "items": { "type": "object" } },
                 "dryRun": { "type": "boolean", "default": false },
                 "durationMs": { "type": "integer", "minimum": 0, "maximum": 12000, "description": "Optional stroke playback time in milliseconds. Omit for desktop speed, 0 for immediate. No effect on dry runs." },
                 "label": { "type": "string", "description": "Drawing task and undo history label." }
             }), &["ops"])
+        },
+        {
+            "name": "pixelpen_live_control",
+            "description": "Query status with operationId before acting after a lost response. cancelRequest attempts to withdraw one operation before acceptance. A committing unit can finish. Check state, terminal, committed units and autosave before proceeding. stopStream requires tabId and streamId and preserves the accepted draft without applying it. Use local. IDs only for disk operations on this MCP process. Unknown outcomes must not be replayed automatically.",
+            "inputSchema": {
+                "type":"object", "additionalProperties":false, "required":["action"],
+                "properties":{
+                    "action":{"type":"string","enum":["status","cancelRequest","stopStream"]},
+                    "operationId":operation_id,
+                    "tabId":{"type":"string","minLength":1,"maxLength":256},
+                    "streamId":{"type":"string","minLength":1,"maxLength":256}
+                },
+                "oneOf":[
+                    {"properties":{"action":{"enum":["status","cancelRequest"]},"tabId":false,"streamId":false},"required":["operationId"]},
+                    {"properties":{"action":{"const":"stopStream"},"operationId":false},"required":["tabId","streamId"]}
+                ]
+            }
         }
-    ])
+    ]);
+    for tool in tools.as_array_mut().expect("MCP catalog") {
+        let name = tool["name"].as_str().unwrap_or_default();
+        if matches!(name, "pixelpen_live_apply_ops" | "pixelpen_live_stream") {
+            let props = &mut tool["inputSchema"]["properties"];
+            props["operationId"] = operation_id.clone();
+            props["operationId"]["not"] = json!({"pattern":"^local[.]"});
+            props["approvalTimeoutMs"] = json!({
+                "type":"integer","minimum":1,"maximum":180000,
+                "description":"Optional review window in milliseconds. The desktop enforces its absolute deadline and still requires approval."
+            });
+        } else if !name.starts_with("pixelpen_live_") && !matches!(name, "pixelpen_schema" | "pixelpen_art_guide") {
+            tool["inputSchema"]["properties"]["operationId"] = json!({
+                "type":"string","minLength":7,"maxLength":96,"pattern":"^local[.][a-zA-Z0-9._-]+$",
+                "description":"Optional local.<unique-id>. Query status or cancelRequest with pixelpen_live_control on this MCP process. Reusing the same ID and arguments returns its receipt. After restart inspect the files before proceeding."
+            });
+        }
+    }
+    tools
+}
+
+/// Declaration order mirrors `tool_definitions()` so reviewers can diff the two lists.
+struct ToolAnnotation {
+    name: &'static str,
+    title: &'static str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+}
+
+/// MCP 2025-06-18 tool annotations, table-driven so every advertised tool gets a complete,
+/// consistent set. Write-side idempotency is chosen by effect:
+/// - generators that rebuild the same outputs from the same project (export, bmfont, batch
+///   sync, validate/autoFix) are idempotent;
+/// - mutators (apply_ops, run_macro, live_stream, live_apply_ops) and project creators are
+///   not; they change state or refuse to run twice;
+/// - live_open reuses an already-open tab, so it is idempotent.
+const TOOL_ANNOTATIONS: &[ToolAnnotation] = &[
+    // Read-only tools.
+    ToolAnnotation { name: "pixelpen_art_guide", title: "PixelPen Art Guide", read_only: true, destructive: false, idempotent: true },
+    ToolAnnotation { name: "pixelpen_schema", title: "PixelPen Agent Schema", read_only: true, destructive: false, idempotent: true },
+    // Project writers.
+    ToolAnnotation { name: "pixelpen_create_project", title: "Create PixelPen Project", read_only: false, destructive: true, idempotent: false },
+    ToolAnnotation { name: "pixelpen_import_asset", title: "Import Asset into PixelPen", read_only: false, destructive: true, idempotent: false },
+    ToolAnnotation { name: "pixelpen_inspect", title: "Inspect PixelPen Project", read_only: true, destructive: false, idempotent: true },
+    ToolAnnotation { name: "pixelpen_apply_ops", title: "Apply PixelPen Ops", read_only: false, destructive: true, idempotent: false },
+    // An optional outputPath can replace an existing PNG. Hints apply to the whole tool.
+    ToolAnnotation { name: "pixelpen_render_preview", title: "Render PixelPen Preview", read_only: false, destructive: true, idempotent: true },
+    ToolAnnotation { name: "pixelpen_validate", title: "Validate PixelPen Assets", read_only: false, destructive: true, idempotent: true },
+    ToolAnnotation { name: "pixelpen_run_macro", title: "Run PixelPen Macro", read_only: false, destructive: true, idempotent: false },
+    ToolAnnotation { name: "pixelpen_export", title: "Export PixelPen Project", read_only: false, destructive: true, idempotent: true },
+    ToolAnnotation { name: "pixelpen_export_bmfont", title: "Export PixelPen BMFont", read_only: false, destructive: true, idempotent: true },
+    ToolAnnotation { name: "pixelpen_unify_assets", title: "Unify PixelPen Assets", read_only: false, destructive: true, idempotent: false },
+    ToolAnnotation { name: "pixelpen_batch_sync", title: "Batch Sync PixelPen Workspace", read_only: false, destructive: true, idempotent: true },
+    // Live bridge tools.
+    ToolAnnotation { name: "pixelpen_live_status", title: "PixelPen Live Status", read_only: true, destructive: false, idempotent: true },
+    ToolAnnotation { name: "pixelpen_live_inspect", title: "Inspect Live PixelPen Tab", read_only: true, destructive: false, idempotent: true },
+    ToolAnnotation { name: "pixelpen_live_preview", title: "Preview Live PixelPen Tab", read_only: true, destructive: false, idempotent: true },
+    ToolAnnotation { name: "pixelpen_live_open", title: "Open Project in PixelPen", read_only: false, destructive: false, idempotent: true },
+    ToolAnnotation { name: "pixelpen_live_compare", title: "Compare Live PixelPen Tab", read_only: true, destructive: false, idempotent: true },
+    ToolAnnotation { name: "pixelpen_live_stream", title: "Stream Live PixelPen Drawing", read_only: false, destructive: true, idempotent: false },
+    ToolAnnotation { name: "pixelpen_live_apply_ops", title: "Apply Live PixelPen Ops", read_only: false, destructive: true, idempotent: false },
+    ToolAnnotation { name: "pixelpen_live_control", title: "Check or Stop a PixelPen Operation", read_only: false, destructive: false, idempotent: true },
+];
+
+/// Adds top-level `title`, complete `annotations` and `outputSchema` to every tool in the
+/// catalog. Unknown or malformed entries never panic: named unknowns get a readable title
+/// and the conservative write-side profile (not read-only, destructive, not idempotent).
+fn annotate_tools(mut tools: Value) -> Value {
+    if let Some(array) = tools.as_array_mut() {
+        for tool in array {
+            let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            let Some(object) = tool.as_object_mut() else {
+                continue;
+            };
+            let known = TOOL_ANNOTATIONS.iter().find(|entry| entry.name == name);
+            let title = known
+                .map(|entry| entry.title.to_owned())
+                .unwrap_or_else(|| humanize_tool_name(&name));
+            let (read_only, destructive, idempotent) = known
+                .map(|entry| (entry.read_only, entry.destructive, entry.idempotent))
+                .unwrap_or((false, true, false));
+            object.insert(
+                "annotations".to_owned(),
+                json!({
+                    "title": title,
+                    "readOnlyHint": read_only,
+                    "destructiveHint": destructive,
+                    "idempotentHint": idempotent,
+                    "openWorldHint": false
+                }),
+            );
+            object.insert("title".to_owned(), Value::String(title));
+            object.insert("outputSchema".to_owned(), json!({ "type": "object" }));
+        }
+    }
+    tools
+}
+
+/// `pixelpen_custom_magic_tool` -> `Custom Magic Tool`; falls back to the raw name.
+fn humanize_tool_name(name: &str) -> String {
+    let base = name.strip_prefix("pixelpen_").unwrap_or(name);
+    let mut title = String::new();
+    for part in base.split(['_', '-']).filter(|part| !part.is_empty()) {
+        if !title.is_empty() {
+            title.push(' ');
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            title.extend(first.to_uppercase());
+            title.push_str(chars.as_str());
+        }
+    }
+    if title.is_empty() {
+        name.to_owned()
+    } else {
+        title
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mcp_initialize_list_create_draw_preview_and_validate_end_to_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let pxp = dir.path().join("slime.pxp");
-        let preview = dir.path().join("slime_preview.png");
-
-        let init = handle_jsonrpc_message(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": { "protocolVersion": "2024-11-05" }
-        }))
-        .unwrap();
-        assert_eq!(init["result"]["serverInfo"]["name"], "pixelpen");
-
-        let tools = handle_jsonrpc_message(&json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list"
-        }))
-        .unwrap();
-        assert!(tools["result"]["tools"].as_array().unwrap().len() >= 12);
-
-        let created = handle_jsonrpc_message(&json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "pixelpen_create_project",
-                "arguments": {
-                    "outputPath": pxp,
-                    "name": "Slime",
-                    "width": 16,
-                    "height": 16,
-                    "frames": 2,
-                    "palette": ["#181425", "#38b764", "#a7f070", "#ffffff"]
-                }
-            }
-        }))
-        .unwrap();
-        assert_eq!(created["result"]["isError"], false);
-
-        let drawn = handle_jsonrpc_message(&json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "pixelpen_apply_ops",
-                "arguments": {
-                    "path": pxp,
-                    "ops": [
-                        {
-                            "op": "drawGrid",
-                            "frame": 0,
-                            "x": 4,
-                            "y": 6,
-                            "legend": { ".": null, "#": "@0", "G": "@1", "H": "@2", "W": "@3" },
-                            "rows": [
-                                "..####..",
-                                ".#GGGG#.",
-                                "#GGHHGG#",
-                                "#GWGGWG#",
-                                "#GGGGGG#",
-                                ".######."
-                            ]
-                        },
-                        {
-                            "op": "setTags",
-                            "tags": [{ "name": "idle", "from": 0, "to": 1 }]
-                        },
-                        {
-                            "op": "upsertBox",
-                            "kind": "hitbox",
-                            "name": "body",
-                            "fromFrame": 0,
-                            "toFrame": 1,
-                            "rect": { "x": 4, "y": 6, "w": 8, "h": 6 }
-                        }
-                    ]
-                }
-            }
-        }))
-        .unwrap();
-        assert_eq!(drawn["result"]["isError"], false, "drawn failed: {drawn}");
-
-        let rendered = handle_jsonrpc_message(&json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "pixelpen_render_preview",
-                "arguments": {
-                    "path": pxp,
-                    "outputPath": preview,
-                    "scale": 8,
-                    "grid": true,
-                    "overlays": true
-                }
-            }
-        }))
-        .unwrap();
-        assert_eq!(rendered["result"]["isError"], false);
-        assert_eq!(rendered["result"]["content"][1]["type"], "image");
-        assert_eq!(rendered["result"]["content"][1]["mimeType"], "image/png");
-        assert!(preview.is_file());
-
-        let validated = handle_jsonrpc_message(&json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {
-                "name": "pixelpen_validate",
-                "arguments": {
-                    "path": pxp,
-                    "rules": {
-                        "enforcePaletteOnly": true,
-                        "requiredTags": ["idle"],
-                        "forbidOutOfBoundsHitbox": true
-                    }
-                }
-            }
-        }))
-        .unwrap();
-        let val_text = validated["result"]["content"][0]["text"].as_str().unwrap();
-        let val_json: Value = serde_json::from_str(val_text).unwrap();
-        assert_eq!(val_json["ok"], true);
-    }
-}
+mod tests;

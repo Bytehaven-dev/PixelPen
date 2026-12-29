@@ -13,7 +13,7 @@ function Parameters({ step, update, t }: { step: MacroStep; update: (step: Macro
       return <div className="macro-outline">
         <VisualSelect size="xs" ariaLabel={t("描边模式", "Outline mode")} value={step.mode}
           options={[
-            { value: "selOut", label: t("自适应", "Sel-out") },
+            { value: "selOut", label: t("自适应", "Adaptive") },
             { value: "solid", label: t("纯色", "Solid") },
           ]}
           onChange={(mode) => update({ ...step, mode })} />
@@ -48,15 +48,15 @@ function Parameters({ step, update, t }: { step: MacroStep; update: (step: Macro
       value={step.margin} unit="px" onChange={(margin) => update({ ...step, margin })} />;
     case "generateNormals": return <ScrubNumber compact label={t("斜面宽度", "Bevel")} min={1} max={16}
       value={step.bevel} unit="px" onChange={(bevel) => update({ ...step, bevel })} />;
-    case "syncAllProfiles": return <small>{t("将写入导出目录", "Writes to disk")}</small>;
+    case "syncAllProfiles": return <small>{t("写入文件", "Writes files")}</small>;
   }
 }
 
 export function macroStepNames(t: Translate): Record<MacroStep["kind"], string> {
   return {
-    outline: t("自动描边", "Outline"), cleanup: t("清理八邻连通块", "Clean 8-connected islands"),
+    outline: t("自动描边", "Outline"), cleanup: t("清理杂点", "Remove specks"),
     autoTrim: t("自动裁边", "Auto-trim"), generateNormals: t("全帧生成法线", "Generate normals"),
-    syncAllProfiles: t("同步全部导出预设", "Sync export profiles"),
+    syncAllProfiles: t("同步全部导出预设", "Sync all profiles"),
   };
 }
 
@@ -88,19 +88,21 @@ export function MacroSteps({ draft, change, t }: {
       const repeated = draft.steps.some((row) => row.id !== id && row.definition.kind === step.kind);
       const params = enabled && <Parameters t={t} step={step} update={(definition) => patch(index, { definition })} />;
       return <li key={id} className="pp-macro-step" data-enabled={enabled}>
-        <div className="macro-step-row">
+        <div className="macro-step-row" title={step.kind === "cleanup"
+          ? t("斜角相邻的像素也算相连", "Diagonally adjacent pixels count as connected") : undefined}>
           <ToggleSwitch checked={enabled} label={label} disabled={!enabled && enabledCount >= MAX_MACRO_STEPS}
             onChange={(enabled) => patch(index, { enabled })} />
           {step.kind !== "outline" && params}
           <div className="macro-step-tools">
             {repeated && <button className="pp-icon" aria-label={t("删除步骤", "Remove step") + " · " + label}
+              title={t("删除步骤", "Remove step")}
               onClick={() => change({ ...draft, steps: draft.steps.filter((row) => row.id !== id) })}><Trash2 /></button>}
             {enabled && step.kind !== "syncAllProfiles" && <button className="pp-icon" disabled={draft.steps.length >= MAX_MACRO_STEPS}
               aria-label={t("复制步骤", "Duplicate step") + " · " + label} title={t("复制步骤", "Duplicate step")}
               onClick={() => duplicate(index)}><CopyPlus /></button>}
-            <button className="pp-icon" disabled={!index} aria-label={t("上移步骤", "Move up") + " · " + label}
+            <button className="pp-icon" disabled={!index} title={t("上移步骤", "Move up")} aria-label={t("上移步骤", "Move up") + " · " + label}
               onClick={() => move(index, -1)}><ChevronUp /></button>
-            <button className="pp-icon" disabled={index === draft.steps.length - 1} aria-label={t("下移步骤", "Move down") + " · " + label}
+            <button className="pp-icon" disabled={index === draft.steps.length - 1} title={t("下移步骤", "Move down")} aria-label={t("下移步骤", "Move down") + " · " + label}
               onClick={() => move(index, 1)}><ChevronDown /></button>
           </div>
         </div>

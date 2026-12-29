@@ -30,7 +30,15 @@ export default function FootCheckDialog({ doc, variant, initial, onDone }: Props
   const anchor = useRef<Partial<Record<Foot, { id: string; enabled: boolean }>>>({});
   const ruler = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    ruler.current?.querySelector<HTMLElement>('[aria-current="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    // Hovering a result must not scroll the dialog and move the row away from the pointer.
+    const strip = ruler.current;
+    if (!strip || strip.scrollWidth <= strip.clientWidth) return;
+    const current = strip.querySelector('[aria-current="true"]')?.getBoundingClientRect();
+    if (!current) return;
+    const bounds = strip.getBoundingClientRect();
+    const left = bounds.left + (strip.querySelector(".fc-track b")?.getBoundingClientRect().width ?? 0);
+    if (current.left < left) strip.scrollLeft += current.left - left;
+    else if (current.right > bounds.right) strip.scrollLeft += current.right - bounds.right;
   }, [index]);
   const pixels = useMemo(() => compositeFrame(doc, index, { forExport: true, variantId: variant }), [doc, index, variant]);
   const report = useMemo(() => {
@@ -74,7 +82,7 @@ export default function FootCheckDialog({ doc, variant, initial, onDone }: Props
             delete anchor.current[foot];
             setPlan({ ...plan, [foot]: { socketId: e.target.value, frames: [] } });
           }}>
-            <option value="">{label("选择挂点", "Choose socket")}</option>
+            <option value="">{label("选择挂点", "Socket…")}</option>
             {sockets.map(s => <option key={s.id} value={s.id} disabled={plan[foot === "left" ? "right" : "left"].socketId === s.id}>
               {s.name}
             </option>)}
@@ -120,14 +128,13 @@ export default function FootCheckDialog({ doc, variant, initial, onDone }: Props
               <span className="fc-meter"><i style={{ width: row.distance / max * 100 + "%" }} /></span>
               <strong>{px(row.distance)} px</strong><ArrowUpRight size={14} />
             </button>)}
-          </div> : <p>{!sockets.length ? label("在引擎检查器中添加脚底挂点，设置各帧位置。", "Set up sole sockets and their positions in the Engine inspector.")
-            : !report.tracks.some(t => t.socket) ? label("选择左脚或右脚挂点。", "Choose a socket for either foot.")
-            : !report.rows.length ? label("在下方标记连续两帧以上的接地时段。", "Mark at least two consecutive contact frames below.")
+          </div> : <p>{!sockets.length ? label("请添加脚底挂点，设置各帧位置。", "Add foot sockets and set their positions for each frame.")
+            : !report.tracks.some(t => t.socket) ? label("请选择左脚或右脚挂点。", "Choose a socket for either foot.")
+            : !report.rows.length ? label("请标记至少两个连续接地帧。", "Mark at least two consecutive contact frames.")
             : label("所有接地段都在容差内。", "All contacts are within tolerance.")}</p>}
         </section>
       </div>
       <div className="fc-heading"><b>{label("接地帧", "Contact frames")}</b>
-        <span>{label("点击标记或取消，按住 Shift 连选", "Click to toggle · Shift for a range")}</span>
         <button type="button" className="pp-button" onClick={() => onDone(plan, "sockets")}><MapPin size={13}/>{label("管理挂点", "Manage sockets")}</button>
       </div>
       <div className="fc-scroll" ref={ruler}>
@@ -140,6 +147,7 @@ export default function FootCheckDialog({ doc, variant, initial, onDone }: Props
             {doc.frames.map((f, i) => {
               const sample = positions.get(i);
               return <button type="button" key={f.id} disabled={!socket} data-issue={sample?.exceeds}
+                title={socket ? label("点击切换接地状态，按住 Shift 连选", "Click to toggle contact. Shift-click for a range.") : undefined}
                 aria-label={footName(foot) + " · " + frameName(i)} aria-pressed={!!sample || unknown.has(i)}
                 onClick={e => mark(foot, i, e.shiftKey)}>{unknown.has(i) ? "?" : sample?.exceeds ? "!" : sample ? "●" : "·"}</button>;
             })}

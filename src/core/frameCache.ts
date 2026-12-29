@@ -1,15 +1,20 @@
-import { compositeFrame, prepareStrokeComposite, prepareStrokeData } from "./compositor";
+import { compositeFrame, prepareStrokeComposite, prepareStrokeData, rasterPixels } from "./compositor";
+import { recordDiagnostic } from "./diagnostics";
+import { AppError } from "./errors";
 import type { StrokePreparation } from "./compositor";
 import { isLayerEffectivelyVisible } from "./layers/tree";
+import { frameOrderKey } from "./layers/frameOrder";
 import { onWorkerMessageError } from "./workerEvents";
 import type { LayerId, PixelDocument, Pixels } from "./types";
 
 export const FRAME_CACHE_BYTES = 32 * 1024 * 1024;
 const WORKER_INPUT_LIMIT = 48 * 1024 * 1024;
+const PREFETCH_TIMEOUT_MS = 15_000;
 
 export type FrameSource = { doc: PixelDocument; layer: LayerId; variant: string | null };
 export type FrameRequest = { frame: number; source?: FrameSource };
-export type FrameReply = { frame: number; data: StrokePreparation };
+export type FrameReply = { frame: number; data: StrokePreparation }
+  | { frame: number; error: { code: "INTERNAL"; message: string } };
 
 function sizeOf({ pixels, plan }: StrokePreparation) {
   let bytes = pixels.byteLength + (plan.rootPrefix?.byteLength ?? 0);
@@ -87,10 +92,11 @@ export function createFrameCache(source: FrameSource, storage: number | ReturnTy
     // including hidden ones. Other invisible inputs cannot affect this composite.
     const sources = ids.map((cel, i) => cel === null || (!visible[i] && cel !== id) ? null : [cel,
       identity(doc.layers[i].kind === "tilemap" ? doc.tilemapStore?.get(cel) : doc.celStore.get(cel))]);
-    const exact = JSON.stringify([context, sources]);
+    const order = frameOrderKey(doc.layers, frame);
+    const exact = JSON.stringify([context, order, sources]);
     const linked = id != null && ids.some((other, i) => i !== target && other === id);
     sources[target] = null;
-    value = { exact, background: linked ? undefined : JSON.stringify([context, sources]) };
+    value = { exact, background: linked ? undefined : JSON.stringify([context, order, sources]) };
     keys.set(frame, value);
     return value;
   }
@@ -118,8 +124,7 @@ export function createFrameCache(source: FrameSource, storage: number | ReturnTy
     let data: StrokePreparation;
     if (prior?.data) {
       const cels = doc.frames[frame].cels;
-      const pixels = Object.hasOwn(cels, layer) ? doc.celStore.get(cels[layer]) : null;
-      if (pixels === undefined) throw new RangeError("图层 Cel 像素缺失。");
+      const pixels = rasterPixels(doc, cels, layer);
       const base = prepareStrokeComposite(doc, prior.frame, layer, options, prior.data);
       data = { ...prior.data, pixels: base.render(pixels).pixels };
     } else {
@@ -136,7 +141,7 @@ export function createFrameCache(source: FrameSource, storage: number | ReturnTy
       ? { ...l, visible: false } : l);
     if (filtered.every((l, i) => l === doc.layers[i])) return get(frame).pixels;
     const cells = doc.frames[frame].cels;
-    const maskKey = JSON.stringify(["onion", context, onlyLayers.map(id =>
+    const maskKey = JSON.stringify(["onion", context, frameOrderKey(doc.layers, frame), onlyLayers.map(id =>
       [id, Object.hasOwn(cells, id) ? identity(doc.celStore.get(cells[id])) : 0])]);
     const hit = pool.lookup(maskKey);
     if (hit) return hit.pixels;
@@ -146,51 +151,79 @@ export function createFrameCache(source: FrameSource, storage: number | ReturnTy
   }
 
   let worker: Worker | undefined;
-  let busy = false;
+  let pending: { frame: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   let disabled = false;
   let wanted: number[] = [];
+  function clearPending() {
+    if (pending) clearTimeout(pending.timeout);
+    pending = undefined;
+  }
   function stop() {
-    worker?.terminate();
+    const previous = worker;
     worker = undefined;
-    busy = false;
+    clearPending();
     wanted = [];
+    previous?.terminate();
+  }
+
+  function failed(error: unknown) {
+    disabled = true;
+    stop();
+    recordDiagnostic("compositor.prefetch", error);
   }
 
   function dispatch() {
-    if (busy || disabled || typeof Worker === "undefined") return;
+    if (pending || disabled || typeof Worker === "undefined") return;
     const frame = wanted.find(i => !entries.has(key(i).exact) && !background(i));
     if (frame === undefined) return;
-    const failed = () => { disabled = true; stop(); };
     try {
       const initial = !worker;
       if (!worker) {
         if (!canPrefetch(doc)) { disabled = true; return; }
         const instance = worker = new Worker(new URL("./frameCache.worker.ts", import.meta.url), { type: "module" });
         instance.onmessage = ({ data: reply }: MessageEvent<FrameReply>) => {
-          if (instance !== worker) return;
-          busy = false;
+          if (instance !== worker || !pending || reply?.frame !== pending.frame) return;
+          clearPending();
+          if ("error" in reply) return failed(reply.error);
           if (wanted.includes(reply.frame)) {
+            const data = reply.data;
+            if (!(data?.pixels instanceof Uint8ClampedArray) || data.pixels.length !== doc.width * doc.height * 4
+              || !(data.plan?.changedLayers instanceof Set) || !data.plan.changedLayers.has(layer)
+              || !(data.plan.children instanceof Map)
+              || !(data.plan.staticSources instanceof Map) || !(data.plan.clipPrefixes instanceof Map)) {
+              return failed(new AppError("INVALID_RESPONSE", "Invalid frame prefetch data."));
+            }
             wanted = wanted.filter(i => i !== reply.frame);
-            put(reply.frame, reply.data);
+            put(reply.frame, data);
           }
           dispatch();
         };
-        instance.onerror = event => { event.preventDefault(); failed(); };
-        onWorkerMessageError(instance, failed);
+        instance.onerror = event => {
+          event.preventDefault();
+          if (instance === worker) failed(event.error);
+        };
+        onWorkerMessageError(instance, () => {
+          if (instance === worker) failed(new AppError("INVALID_RESPONSE", "Unreadable frame prefetch reply."));
+        });
       }
-      busy = true;
+      const request = { frame, timeout: setTimeout(() => {
+        if (pending === request) failed(new AppError("TIMEOUT", "Frame prefetch timed out."));
+      }, PREFETCH_TIMEOUT_MS) };
+      pending = request;
       worker.postMessage({ frame, source: initial ? source : undefined } satisfies FrameRequest);
-    } catch { failed(); } // Always retain the synchronous compositor as a fallback.
+    } catch (error) { failed(error); } // Always retain the synchronous compositor as a fallback.
   }
 
   function prefetch(current: number, upcoming?: readonly number[]) {
     const count = doc.frames.length;
-    if (count < 2 || !entries.size) return;
+    if (disabled || count < 2 || !entries.size) return;
+    if (!Number.isInteger(current) || !doc.frames[current]) return stop();
     const currentSize = entries.get(key(current).exact)?.bytes ?? doc.width * doc.height * 4;
     const capacity = Math.max(0, Math.floor(budget / currentSize) - 1);
     wanted = (upcoming ?? [1, 2, -1, 3, 4, 5].map(d => (current + d + count) % count))
       .slice(0, capacity)
-      .filter(i => i !== current && Object.keys(doc.frames[i].cels).length > 0);
+      .filter(i => i !== current && Number.isInteger(i) && doc.frames[i] && Object.keys(doc.frames[i].cels).length > 0);
+    if (!wanted.length && pending) return stop();
     dispatch();
   }
 

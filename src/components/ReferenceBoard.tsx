@@ -1,7 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { ClipboardPaste, FlipHorizontal2, FolderOpen, Minus, Pipette, Plus, X } from "lucide-react";
 import { decodeLocalImage } from "../Artwork";
+import { readBinaryFile } from "../core/bridge";
 import { sampleHex } from "../core/palette/eyedropper";
 import type { Pixels, Rect } from "../core/types";
 import type { ControlBarPosition } from "../core/settings";
@@ -14,6 +15,7 @@ export type ReferenceBoardProps = {
   onClose: () => void;
   onPickColor: (hex: string, secondary: boolean) => void;
   readNativeImage?: () => Promise<ClipboardImage>;
+  nativeDrop?: React.Ref<(path: string) => void>;
   copiedImage: () => ClipboardImage | null;
 };
 
@@ -77,7 +79,7 @@ function referenceLayout(stage: HTMLElement, grid: HTMLElement) {
   return { area, placement };
 }
 
-export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, copiedImage }: ReferenceBoardProps) {
+export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, nativeDrop, copiedImage }: ReferenceBoardProps) {
   const [image, setImage] = useState<RefImageData | null>(null);
   const [box, setBox] = useState(initialBoard);
   const limits = useRef(initialBoard);
@@ -192,6 +194,11 @@ export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, co
   function loadFile(file: File) {
     void loadImage(() => decodeLocalImage(file), file.name || undefined);
   }
+
+  useImperativeHandle(nativeDrop, () => (path: string) => {
+    const type = /\.gif$/i.test(path) ? "image/gif" : "image/png";
+    void loadImage(async () => decodeLocalImage(new Blob([await readBinaryFile(path)], { type })), path.split(/[\\/]/).pop());
+  });
 
   async function readClipboard() {
     if (readNativeImage) return readNativeImage();

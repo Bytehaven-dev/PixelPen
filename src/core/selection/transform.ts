@@ -1,10 +1,13 @@
 import type { Color, Pixels, Point, Rect, SelectionMask } from "../types";
+import { AppError, type Result } from "../errors";
+import { getLocale } from "../i18n";
 import { checkPixelPoint, intersectRects } from "../drawing/geometry";
 import { checkPixels, PixelEditor, readColor } from "../drawing/pixels";
 import type { PixelEdit } from "../drawing/pixels";
+import { normalTransform } from "../normal/encoding";
 import { createSelectionMask, isSelected } from "./mask";
 import type { ActiveSelection } from "./mask";
-import { flipRaster, resizeNearest, rotateNearest, rotateRasterQuarter, rotateRotSprite, skewRaster } from "./rotsprite";
+import { flipRaster, resizeNearest, rotateNearest, rotateRasterQuarter, rotateRotSprite, tryCheckRotation, tryCheckTransformBudget, trySkewRaster } from "./rotsprite";
 import type { FlipAxis, PixelRaster } from "./rotsprite";
 
 export type FloatingSelection = {
@@ -97,28 +100,75 @@ function placeRotation(floating: FloatingSelection, result: PixelRaster): Floati
   }, pivot);
 }
 
-export function rotateFloatingQuarter(floating: FloatingSelection, clockwiseTurns: number): FloatingSelection {
-  const next = placeRotation(floating, rotateRasterQuarter(raster(floating), clockwiseTurns));
+export function tryRotateFloatingQuarter(floating: FloatingSelection, turns: number, normalInvertY?: boolean): Result<FloatingSelection> {
+  if (!Number.isSafeInteger(turns)) return { ok: false, error: new AppError("INVALID_INPUT", getLocale() === "en-US"
+    ? "Use a whole number of quarter turns." : "旋转次数必须是整数。") };
+  const budget = tryCheckRotation(raster(floating), (turns % 4) * 90, "nearest");
+  return budget.ok ? { ok: true, value: rotateFloatingQuarter(floating, turns, normalInvertY) } : budget;
+}
+
+export function rotateFloatingQuarter(floating: FloatingSelection, clockwiseTurns: number, normalInvertY?: boolean): FloatingSelection {
+  const result = rotateRasterQuarter(raster(floating), clockwiseTurns);
+  if (normalInvertY !== undefined && result.pixels !== floating.pixels) {
+    normalTransform((clockwiseTurns % 4) * 90, normalInvertY).apply(result.pixels);
+  }
+  const next = placeRotation(floating, result);
   const source = floating.rotationSource;
   return !source || next === floating ? next : {
     ...next, rotationSource: { raster: source.raster, degrees: (source.degrees + (clockwiseTurns % 4) * 90) % 360 },
   };
 }
 
+export function tryRotateFloating(
+  floating: FloatingSelection, angleDeg: number, method: RotationMethod = "rotsprite", normalInvertY?: boolean,
+): Result<FloatingSelection> {
+  if (angleDeg % 360 === 0) return { ok: true, value: floating };
+  const source = floating.rotationSource;
+  const budget = tryCheckRotation(source?.raster ?? raster(floating), ((source?.degrees ?? 0) + angleDeg) % 360, method);
+  return budget.ok ? { ok: true, value: rotateFloating(floating, angleDeg, method, normalInvertY) } : budget;
+}
+
 export function rotateFloating(
-  floating: FloatingSelection, angleDeg: number, method: RotationMethod = "rotsprite",
+  floating: FloatingSelection, angleDeg: number, method: RotationMethod = "rotsprite", normalInvertY?: boolean,
 ): FloatingSelection {
   if (angleDeg % 360 === 0) return floating;
   const image = floating.rotationSource?.raster ?? raster(floating);
   const degrees = ((floating.rotationSource?.degrees ?? 0) + angleDeg) % 360;
   const result = method === "nearest" ? rotateNearest(image, degrees) : rotateRotSprite(image, degrees);
+  if (normalInvertY !== undefined && degrees !== 0) {
+    // A 1x1 raster can stay in place while its normal still turns. Keep the
+    // original bytes available for the next drag and for an exact round trip.
+    if (result.pixels === image.pixels) result.pixels = image.pixels.slice();
+    normalTransform(degrees, normalInvertY).apply(result.pixels);
+  }
   const next = placeRotation(floating, result);
   return degrees % 90 === 0 || next === floating ? next : { ...next, rotationSource: { raster: image, degrees } };
 }
 
-export function flipFloating(floating: FloatingSelection, axis: FlipAxis): FloatingSelection {
+export function tryFlipFloating(floating: FloatingSelection, axis: FlipAxis, normalInvertY?: boolean): Result<FloatingSelection> {
+  const source = raster(floating);
+  const budget = tryCheckTransformBudget(source, source.width, source.height, false);
+  return budget.ok ? { ok: true, value: flipFloating(floating, axis, normalInvertY) } : budget;
+}
+
+export function flipFloating(floating: FloatingSelection, axis: FlipAxis, normalInvertY?: boolean): FloatingSelection {
   const { x, y } = floating.bounds;
-  return replaceRaster(flipRaster(raster(floating), axis), { x, y }, floating.pivot);
+  const result = flipRaster(raster(floating), axis);
+  if (normalInvertY !== undefined) normalTransform(axis === "horizontal" ? "x" : "y", normalInvertY).apply(result.pixels);
+  return replaceRaster(result, { x, y }, floating.pivot);
+}
+
+export function tryScaleFloating(floating: FloatingSelection, target: Rect): Result<FloatingSelection> {
+  const { x, y, w, h } = target;
+  if (![x, y, x - floating.bounds.x, y - floating.bounds.y].every(Number.isSafeInteger)) {
+    return { ok: false, error: new AppError("INVALID_INPUT", getLocale() === "en-US"
+      ? "Selection coordinates must be integers." : "选区坐标必须是整数。") };
+  }
+  if (w !== floating.bounds.w || h !== floating.bounds.h) {
+    const budget = tryCheckTransformBudget(floating.scaleSource ?? raster(floating), w, h, false);
+    if (!budget.ok) return budget;
+  }
+  return { ok: true, value: scaleFloating(floating, target) };
 }
 
 export function scaleFloating(floating: FloatingSelection, target: Rect): FloatingSelection {
@@ -132,13 +182,21 @@ export function scaleFloating(floating: FloatingSelection, target: Rect): Floati
 }
 
 /** Factors are pixels of displacement per perpendicular pixel, applied X then Y about the pivot. */
-export function skewFloating(
+export function trySkewFloating(
   floating: FloatingSelection, skewX: number, skewY: number, method: RotationMethod = "rotsprite",
-): FloatingSelection {
+): Result<FloatingSelection> {
   const { bounds, pivot } = floating;
-  const result = skewRaster(raster(floating), bounds, pivot, skewX, skewY, method);
-  if (result.pixels === floating.pixels) return floating;
-  return replaceRaster(result, { x: bounds.x + result.offset.x, y: bounds.y + result.offset.y }, pivot);
+  const skew = trySkewRaster(raster(floating), bounds, pivot, skewX, skewY, method);
+  if (!skew.ok) return skew;
+  const result = skew.value;
+  const origin = { x: bounds.x + result.offset.x, y: bounds.y + result.offset.y };
+  return { ok: true, value: result.pixels === floating.pixels ? floating : replaceRaster(result, origin, pivot) };
+}
+
+export function skewFloating(...args: Parameters<typeof trySkewFloating>): FloatingSelection {
+  const result = trySkewFloating(...args);
+  if (!result.ok) throw new RangeError(result.error.message);
+  return result.value;
 }
 
 function sourceOver(source: Color, destination: Color): Color {

@@ -75,9 +75,9 @@ pub(crate) fn execute_file(path: &Path, definition: &MacroDef) -> FileResult<Vec
         ProjectTarget::capture(path)?;
         let mut claims = OutputClaims::default();
         let (disk_version, outputs) = inspect_macro_source(path, definition, &mut claims, &mut Vec::new())?;
-        if let Some(error) = claims.errors.into_values().next() { return Err(error.into()); }
+        if let Some(error) = claims.errors.into_values().next() { return Err(error); }
         return execute_entry(&FolderEntry {
-            path: path.to_owned(), relative_path: path.to_owned(), disk_version, outputs, error: None,
+            path: path.to_owned(), relative_path: path.to_owned(), disk_version, outputs, error: None, failure_kind: None,
         }, definition);
     }
     let (mut project, target) = ProjectTarget::open(path)?;
@@ -93,14 +93,19 @@ pub(crate) fn execute_path(
         return Ok(vec![(path.to_owned(), execute_file(path, definition))]);
     }
     let entries = plan_entries(path, definition, None, true)?;
-    Ok(entries.into_iter().map(|entry| {
+    let mut results = Vec::with_capacity(entries.len());
+    for entry in entries {
+        crate::project_io::operation::checkpoint()?;
         let result = execute_entry(&entry, definition);
-        (entry.path, result)
-    }).collect())
+        results.push((entry.path, result));
+    }
+    Ok(results)
 }
 
 fn execute_entry(entry: &FolderEntry, definition: &MacroDef) -> FileResult<Vec<ExportResult>> {
-    if let Some(error) = &entry.error { return Err(error.clone().into()); }
+    if let Some(error) = &entry.error {
+        return Err(entry.failure_kind.unwrap_or(crate::project_io::Kind::External).error(error));
+    }
     let (mut project, target) = ProjectTarget::open(&entry.path)?;
     if disk_version(&entry.path)? != entry.disk_version { return Err("PIXELPEN_FILE_CHANGED".into()); }
     // A directory alias or output can change while earlier entries are running.
@@ -141,15 +146,20 @@ fn execute_bound(
     validate_steps(definition)?;
     if let Some(target) = save_project { target.verify()?; }
     let mut batches = Vec::new();
+    let mut planned_meta = std::collections::HashMap::new();
     let mut modifies = false;
     for (index, step) in definition.steps.iter().enumerate() {
+        crate::project_io::operation::checkpoint()?;
         if let StepEffect::Transform(changed) = apply_transform(project, step)? {
             modifies |= changed;
             continue;
         }
         for (profile_index, profile) in project.manifest.export_profiles.iter().enumerate() {
-            let stage = MacroBatch::stage(project, profile, profile_index, source_path)
-                .map_err(|e| format!("{} · {e}", profile.name))?;
+            let stage = MacroBatch::stage(project, profile, profile_index, source_path, &mut planned_meta)
+                .map_err(|error| {
+                    let message = format!("{} · {error}", profile.name);
+                    error.context(message)
+                })?;
             batches.push((stage, index + 1 == definition.steps.len()));
         }
     }
@@ -218,8 +228,8 @@ fn apply_transform(project: &mut Project, step: &MacroStep) -> FileResult<StepEf
         MacroStep::Cleanup { max_island_size } => {
             edit_raster_cels(project, false, |image| cleanup(image, *max_island_size))?
         }
-        MacroStep::AutoTrim { margin } => trim_canvas(project, *margin)?,
-        MacroStep::GenerateNormals { bevel } => generate_normals(project, *bevel)?,
+        MacroStep::AutoTrim { margin } => trim_canvas(project, *margin, None)?,
+        MacroStep::GenerateNormals { bevel } => generate_normals(project, *bevel, None)?,
         MacroStep::SyncAllProfiles => return Ok(StepEffect::Sync),
     };
     Ok(StepEffect::Transform(changed))
@@ -240,6 +250,10 @@ pub(crate) struct FolderEntry {
     pub disk_version: String,
     pub outputs: Vec<FolderOutput>,
     error: Option<String>,
+    // Preserve the actual preflight disposition in a local/MCP batch. The
+    // GUI sends approved inputs back for a fresh check, never a trusted code.
+    #[serde(skip)]
+    failure_kind: Option<crate::project_io::Kind>,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -269,17 +283,28 @@ fn inspect_macro_source(
         }
     }
     let mut outputs = Vec::new();
+    // Keep registering the entire project even if an importer or an existing
+    // destination fails inspection. A sibling project must not take its place.
+    let mut inspected: Result<(), String> = Ok(());
     for (index, paths) in files {
         let profile = &project.manifest.export_profiles[index];
         let keyed = keyed_outputs(paths.into_iter().collect())?;
-        for (file, key) in &keyed {
+        inspected = inspected.and_then(|_| keyed.iter().try_for_each(|(file, key)| {
+            // Folder approval only covers writes. Existing .meta files are inputs.
+            if file.extension().is_some_and(|ext| ext == "meta")
+                && crate::exporters::unity::prefab::existing_guid(file)?.is_some()
+            {
+                return Ok(());
+            }
             outputs.push(FolderOutput {
                 profile: profile.name.clone(), path: file.clone(), key: key.clone(),
                 version: macro_output_version(file)?,
             });
-        }
+            Ok(())
+        }));
         owners.push(claims.register_keyed(Some(path), profile, Ok(keyed)));
     }
+    inspected?;
     if version != disk_version(path)? { return Err("PIXELPEN_FILE_CHANGED".into()); }
     Ok((version, outputs))
 }
@@ -303,6 +328,7 @@ fn plan_entries(
     let mut claims = OutputClaims::default();
     let mut owner_lists = Vec::new();
     for asset in crate::workspace_scan::asset_paths(&root)? {
+        crate::project_io::operation::checkpoint()?;
         if asset.kind != crate::schema::WorkspaceAssetKind::Pxp { continue; }
         let path = asset.path;
         let expected = if let Some(chosen) = &mut selected {
@@ -310,9 +336,9 @@ fn plan_entries(
             Some(version)
         } else { None };
         let mut owners = Vec::new();
-        let (disk_version, outputs, error) = match inspect_macro_source(&path, definition, &mut claims, &mut owners) {
-            Ok((version, files)) => (version, files, None),
-            Err(error) if selected.is_none() => (String::new(), Vec::new(), Some(error.to_string())),
+        let (disk_version, outputs, error, failure_kind) = match inspect_macro_source(&path, definition, &mut claims, &mut owners) {
+            Ok((version, files)) => (version, files, None, None),
+            Err(error) if selected.is_none() => (String::new(), Vec::new(), Some(error.to_string()), Some(error.kind)),
             Err(error) => return Err(error),
         };
         if expected.is_some_and(|value| value != disk_version) {
@@ -321,19 +347,20 @@ fn plan_entries(
         owner_lists.push(owners);
         entries.push(FolderEntry {
             relative_path: path.strip_prefix(&root)?.to_path_buf(),
-            path, disk_version, outputs, error,
+            path, disk_version, outputs, error, failure_kind,
         });
     }
     if mark_conflicts {
         for (entry, owners) in entries.iter_mut().zip(owner_lists) {
             if let Some(error) = owners.iter().find_map(|owner| claims.errors.get(owner)) {
-                entry.error = Some(error.clone());
+                entry.error = Some(error.to_string());
+                entry.failure_kind = Some(error.kind);
             }
         }
     }
     if let Some(remaining) = selected {
         if !remaining.is_empty() { return Err("工程缺失，请重新预览。 / Project missing. Review again.".into()); }
-        if let Some(error) = claims.errors.into_values().next() { return Err(error.into()); }
+        if let Some(error) = claims.errors.into_values().next() { return Err(error); }
         for entry in &entries {
             if disk_version(&entry.path)? != entry.disk_version { return Err("PIXELPEN_FILE_CHANGED".into()); }
         }
@@ -353,12 +380,15 @@ pub(crate) async fn preview_folder_macro(
 pub(crate) struct FolderResult {
     disk_version: String,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reports: Option<Vec<ExportResult>>,
 }
 
 fn export_errors(reports: &[ExportResult]) -> Option<String> {
     let mut errors = reports.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
     if errors.is_empty() { return None; }
-    let files = reports.iter().flat_map(|r| &r.files).cloned().collect::<Vec<_>>();
+    // Failed rows list files that could not be restored, already named in the error.
+    let files = reports.iter().filter(|r| r.success).flat_map(|r| &r.files).cloned().collect::<Vec<_>>();
     if !files.is_empty() { errors.push(format!("已导出文件 / Already exported: {}", files.join(", "))); }
     Some(errors.join("\n"))
 }
@@ -369,13 +399,28 @@ pub(crate) async fn run_folder_macro_file(
 ) -> Result<FolderResult, String> {
     run_file(move || {
         let results = execute_entry(&entry, &definition)?;
-        Ok(FolderResult { disk_version: disk_version(&entry.path)?, error: export_errors(&results) })
+        let error = export_errors(&results);
+        Ok(FolderResult {
+            disk_version: disk_version(&entry.path)?,
+            reports: error.is_some().then_some(results),
+            error,
+        })
     }).await
 }
 
-fn trim_canvas(project: &mut Project, margin: u32) -> FileResult<bool> {
+fn trim_canvas(project: &mut Project, margin: u32, scope: Option<&str>) -> FileResult<bool> {
     let manifest = &project.manifest;
     let (width, height) = (manifest.width, manifest.height);
+    // The scope selects the pixels that determine the bounds. The crop
+    // itself changes the shared canvas, including every material and grid.
+    let scoped = scope
+        .map(|query| crate::agent_ops::resolve_raster_layer_id(project, Some(query)))
+        .transpose()?
+        .map(|layer| {
+            manifest.frames.iter()
+                .filter_map(|frame| frame.cels.get(&layer).map(String::as_str))
+                .collect::<BTreeSet<_>>()
+        });
     let raster_layers: BTreeSet<_> = manifest
         .layers
         .iter()
@@ -385,12 +430,13 @@ fn trim_canvas(project: &mut Project, margin: u32) -> FileResult<bool> {
     let tile_layers: BTreeMap<String, (u32, u32)> = manifest
         .layers
         .iter()
+        .filter(|layer| layer.kind == LayerKind::Tilemap)
         .filter_map(|layer| {
             let set = manifest
                 .tilesets
                 .iter()
                 .find(|set| Some(set.id.as_str()) == layer.tileset_id.as_deref())?;
-            (layer.kind == LayerKind::Tilemap).then(|| (layer.id.clone(), (set.tile_w, set.tile_h)))
+            Some((layer.id.clone(), (set.tile_w, set.tile_h)))
         })
         .collect();
     let mut materials = manifest.effective_material_maps().into_owned();
@@ -411,6 +457,9 @@ fn trim_canvas(project: &mut Project, margin: u32) -> FileResult<bool> {
         .collect();
     let mut bounds = None;
     for id in &cels {
+        if scoped.as_ref().is_some_and(|ids| !ids.contains(id.as_str())) {
+            continue;
+        }
         let pixels = project
             .cel_store
             .get(id)
@@ -431,7 +480,7 @@ fn trim_canvas(project: &mut Project, margin: u32) -> FileResult<bool> {
             );
         }
     }
-    for frame in &manifest.frames {
+    for frame in manifest.frames.iter().filter(|_| scoped.is_none()) {
         for (layer, id) in &frame.cels {
             let Some(&(tw, th)) = tile_layers.get(layer) else {
                 continue;
@@ -463,10 +512,11 @@ fn trim_canvas(project: &mut Project, margin: u32) -> FileResult<bool> {
     let Some(mut bounds) = bounds else {
         return Ok(false);
     };
-    if manifest
-        .layers
-        .iter()
-        .any(|layer| !layer.live_fx.is_empty())
+    if scoped.is_none()
+        && manifest
+            .layers
+            .iter()
+            .any(|layer| !layer.live_fx.is_empty())
         && u64::from(width) * u64::from(height) <= 4 * 1024 * 1024
     {
         let renderer = FrameRenderer::new(project, None, None);
@@ -663,6 +713,7 @@ pub(crate) fn edit_raster_cels(
     let mut replaced = BTreeMap::new();
     let mut serial = 0;
     for id in ids {
+        crate::project_io::operation::checkpoint()?;
         let raw = project.cel_store.get(&id).ok_or("宏无法读取光栅 Cel。")?;
         let image = RgbaImage::from_raw(manifest.width, manifest.height, raw.clone())
             .ok_or("宏的光栅缓冲尺寸无效。")?;
@@ -716,7 +767,7 @@ fn prune_cels(project: &mut Project) -> FileResult<()> {
     Ok(())
 }
 
-fn cleanup(image: &RgbaImage, limit: u32) -> RgbaImage {
+pub(crate) fn cleanup(image: &RgbaImage, limit: u32) -> RgbaImage {
     let (w, h) = (image.width() as usize, image.height() as usize);
     let mut result = image.clone();
     let mut visited = vec![false; w * h];
@@ -755,59 +806,191 @@ fn cleanup(image: &RgbaImage, limit: u32) -> RgbaImage {
     result
 }
 
-fn generate_normals(project: &mut Project, bevel: u32) -> FileResult<bool> {
-    let manifest = &project.manifest;
+pub(crate) fn auto_trim(project: &mut Project, margin: u32, layer: Option<&str>) -> FileResult<bool> {
+    trim_canvas(project, margin, layer)
+}
+
+pub(crate) fn generate_normals(project: &mut Project, bevel: u32, only_frame: Option<usize>) -> FileResult<bool> {
+    use crate::schema::{AttachmentZOrder, LayerKind};
+    use std::hash::{DefaultHasher, Hasher};
+
+    // Only the normal step uses the sprite silhouette. Other macro steps and
+    // project saves must keep the original 3D visibility and layer selection.
+    let sprite = project.manifest.sprite_view().map(|view| project.with_manifest(view));
+    let manifest = sprite.as_ref().map_or(&project.manifest, |p| &p.manifest);
+    if only_frame.is_some_and(|frame| frame >= manifest.frames.len()) {
+        return Err("generateNormals 帧索引越界。".into());
+    }
     if manifest.width > MAX_SIDE || manifest.height > MAX_SIDE {
         return Err("生成法线需要工程画布的宽高均不超过 1024 像素。".into());
     }
-    let mut maps = manifest.effective_material_maps().into_owned();
-    let render = FrameRenderer::new(project, None, None);
-    let mut generated = BTreeMap::new();
-    let mut last_id = None;
-    let mut serial = 0;
-    let frame_area = (manifest.width * manifest.height) as usize;
+    // A linked frame can occur anywhere in the selection. Order overrides can
+    // change coverage and height even when every source cel is identical.
+    let layers: Vec<_> = manifest.layers.iter()
+        .filter(|l| l.visible && l.opacity > 0 && l.kind != LayerKind::Reference)
+        .collect();
+    let mut batches = BTreeMap::new();
     for (i, frame) in manifest.frames.iter().enumerate() {
-        let raw = bevel_normals(&render.diffuse(i)?, bevel).into_raw();
-        // Retain existing references (even nonconsecutive links) whenever the
-        // frame's normals already match. Never edit a shared buffer in place.
-        if maps.cels.normal.get(&frame.id).and_then(|id| project.cel_store.get(id)) == Some(&raw) {
-            last_id = None;
+        if only_frame.is_some_and(|only| only != i) {
             continue;
         }
-        let id = if let Some(id) = last_id.filter(|id| generated.get(id) == Some(&raw)) {
+        let key: Vec<_> = layers.iter().map(|layer| {
+            let order = match layer.frame_order.get(&i) {
+                None => 0,
+                Some(AttachmentZOrder::Front) => 1,
+                Some(AttachmentZOrder::Back) => 2,
+            };
+            (frame.cels.get(&layer.id), order)
+        }).collect();
+        batches.entry(key).or_insert_with(Vec::new).push(i);
+    }
+
+    let mut maps = manifest.effective_material_maps().into_owned();
+    let render = FrameRenderer::new(project, None, None);
+    let sprite_render = sprite.as_ref().map(|view| FrameRenderer::new(view, None, None));
+    let height_layers = normal_height_layers(&manifest.layers);
+    let mut generated = BTreeMap::new();
+    let mut by_content = BTreeMap::<u64, Vec<String>>::new();
+    let mut serial = 0;
+    let mut changed = false;
+    let frame_area = (manifest.width * manifest.height) as usize;
+    for indices in batches.into_values() {
+        let i = indices[0];
+        let diffuse = match &sprite_render {
+            Some(renderer) => renderer.diffuse(i)?,
+            None => render.diffuse(i)?,
+        };
+        if !diffuse.pixels().any(|p| p[3] != 0) {
+            // No silhouette: keep both missing and hand-painted frames intact.
+            continue;
+        }
+        changed |= !maps.normal_enabled;
+        let offsets = if let Some(layers) = &height_layers {
+            let field = crate::blend::composite_layers(project, i, Default::default(), Some(layers))?;
+            Some(field.as_chunks::<4>().0.iter().map(|p| {
+                ((f64::from(p[0]) - 128.0) * f64::from(p[3]) / (7.0 * 255.0)) as f32
+            }).collect::<Vec<_>>())
+        } else {
+            None
+        };
+        let raw = bevel_normals(
+            &diffuse, bevel, &manifest.tile_config, maps.normal_invert_y, offsets.as_deref(),
+        ).into_raw();
+        let mut matching = None;
+        let mut replace = Vec::new();
+        let mut checked = BTreeMap::new();
+        for index in indices {
+            let frame = &manifest.frames[index].id;
+            if let Some(id) = maps.cels.normal.get(frame)
+                && *checked.entry(id.clone()).or_insert_with(|| project.cel_store.get(id) == Some(&raw))
+            {
+                matching = Some(id.clone());
+                continue;
+            }
+            replace.push(frame);
+        }
+        if replace.is_empty() {
+            continue;
+        }
+        // Different inputs can still yield the same normal. Confirm bytes on
+        // hash hits, and never overwrite a shared source buffer in place.
+        let id = if let Some(id) = matching {
             id
         } else {
-            if generated.len() >= MAX_UNIQUE_CEL_PIXELS / frame_area {
-                return Err("宏生成的法线像素超出工程总量上限。".into());
+            let mut hash = DefaultHasher::new();
+            hash.write(&raw);
+            let bucket = by_content.entry(hash.finish()).or_default();
+            if let Some(id) = bucket.iter().find(|id| generated.get(*id) == Some(&raw)) {
+                id.clone()
+            } else {
+                if generated.len() >= MAX_UNIQUE_CEL_PIXELS / frame_area {
+                    return Err("宏生成的法线像素超出工程总量上限。".into());
+                }
+                while project.cel_store.contains_key(&format!("macro-normal-{serial}")) {
+                    serial += 1;
+                }
+                let id = insert_cel(&mut generated, "macro-normal", &mut serial, raw);
+                bucket.push(id.clone());
+                id
             }
-            while project
-                .cel_store
-                .contains_key(&format!("macro-normal-{serial}"))
-            {
-                serial += 1;
-            }
-            insert_cel(&mut generated, "macro-normal", &mut serial, raw)
         };
-        maps.cels.normal.insert(frame.id.clone(), id.clone());
-        last_id = Some(id);
+        changed = true;
+        for frame in replace {
+            maps.cels.normal.insert(frame.clone(), id.clone());
+        }
     }
-    if generated.is_empty() && maps.normal_enabled { return Ok(false); }
+    if !changed { return Ok(false); }
     maps.normal_enabled = true;
+    let previous_maps = project.manifest.material_maps.take();
+    let previous_normal = std::mem::take(&mut project.manifest.normal_map);
     project.manifest.set_material_maps(maps);
+    // Validate actual final references before publishing any generated pixels.
+    if let Err(error) = prune_cels(project) {
+        project.manifest.material_maps = previous_maps;
+        project.manifest.normal_map = previous_normal;
+        return Err(error);
+    }
     project.cel_store.extend(generated);
-    prune_cels(project)?;
     Ok(true)
 }
 
-fn bevel_normals(image: &RgbaImage, bevel: u32) -> RgbaImage {
-    let (width, height) = (image.width() as usize, image.height() as usize);
+fn normal_height_layers(layers: &[crate::schema::Layer]) -> Option<Vec<crate::schema::Layer>> {
+    use crate::schema::Layer;
+
+    if !layers.iter().any(|l| l.visible && l.height_bias.unwrap_or_default() != 0) {
+        return None;
+    }
+    let by_id: BTreeMap<_, _> = layers.iter().map(|l| (&l.id, l)).collect();
+    Some(layers.iter().map(|layer| {
+        let mut bias = i32::from(layer.height_bias.unwrap_or_default());
+        let mut parent = layer.parent_id.as_ref();
+        for _ in 0..layers.len() {
+            let Some(group) = parent.and_then(|id| by_id.get(id)) else { break };
+            bias += i32::from(group.height_bias.unwrap_or_default());
+            parent = group.parent_id.as_ref();
+        }
+        // Only copy fields that affect coverage. Reference images, effects and
+        // color blending are excluded from the editor's height pass.
+        Layer {
+            id: layer.id.clone(),
+            parent_id: layer.parent_id.clone(),
+            kind: layer.kind,
+            visible: layer.visible,
+            opacity: layer.opacity,
+            clipping_mask: layer.clipping_mask,
+            group_mode: layer.group_mode,
+            frame_order: layer.frame_order.clone(),
+            tileset_id: layer.tileset_id.clone(),
+            height_bias: Some(bias.clamp(-16, 16) as i8),
+            ..Default::default()
+        }
+    }).collect())
+}
+
+fn bevel_normals(
+    image: &RgbaImage, bevel: u32, tile: &crate::schema::TileConfig, invert_y: bool,
+    offsets: Option<&[f32]>,
+) -> RgbaImage {
+    // Match the editor's distance field. Include the gradient's adjacent sample
+    // and repeat tiny patterns as many times as the bevel reaches.
+    let radius = bevel as usize + 1;
+    let pad_x = if tile.wrap_x { radius } else { 0 };
+    let pad_y = if tile.wrap_y { radius } else { 0 };
+    let (width, height) = (image.width() as usize + 2 * pad_x, image.height() as usize + 2 * pad_y);
+    let samples = |size: u32, pad: usize| -> Vec<u32> {
+        (0..size as usize + 2 * pad)
+            .map(|i| (i as i32 - pad as i32).rem_euclid(size as i32) as u32)
+            .collect()
+    };
+    let columns = samples(image.width(), pad_x);
+    let rows = samples(image.height(), pad_y);
     let stride = width + 2;
     let mut vertical = vec![0usize; stride * (height + 2)];
     let mut heights = vec![0.0f32; vertical.len()];
     for x in 1..=width {
         let mut nearest = 0;
         for y in 1..=height {
-            if image.get_pixel((x - 1) as u32, (y - 1) as u32)[3] == 0 {
+            if image.get_pixel(columns[x - 1], rows[y - 1])[3] == 0 {
                 nearest = y;
             }
             vertical[y * stride + x] = (y - nearest).pow(2);
@@ -853,16 +1036,23 @@ fn bevel_normals(image: &RgbaImage, bevel: u32) -> RgbaImage {
             let distance = ((vertical[row + nearest] + x.abs_diff(nearest).pow(2)) as f64).sqrt();
             let t = ((distance - 0.5) / bevel).clamp(0.0, 1.0);
             heights[row + x] = (bevel * t * t * (3.0 - 2.0 * t)) as f32;
+            if distance != 0.0 && let Some(offsets) = offsets {
+                let sample = rows[y - 1] as usize * image.width() as usize + columns[x - 1] as usize;
+                heights[row + x] += offsets[sample];
+            }
         }
     }
+    let origin = (pad_y + 1) * stride + pad_x + 1;
+    // Apply the direction before rounding to keep shallow slopes byte-exact.
+    let y_direction = if invert_y { -0.5 } else { 0.5 };
     RgbaImage::from_fn(image.width(), image.height(), |x, y| {
         let alpha = image.get_pixel(x, y)[3];
         if alpha == 0 {
             return Rgba([0; 4]);
         }
-        let i = (y as usize + 1) * stride + x as usize + 1;
+        let i = origin + y as usize * stride + x as usize;
         let nx = (f64::from(heights[i - 1]) - f64::from(heights[i + 1])) * 0.5;
-        let ny = (f64::from(heights[i + stride]) - f64::from(heights[i - stride])) * 0.5;
+        let ny = (f64::from(heights[i + stride]) - f64::from(heights[i - stride])) * y_direction;
         let z = (nx * nx + ny * ny + 1.0).sqrt().recip();
         let encode = |n: f64| ((n * 0.5 + 0.5) * 255.0).round() as u8;
         Rgba([encode(nx * z), encode(ny * z), encode(z), alpha])
@@ -870,9 +1060,9 @@ fn bevel_normals(image: &RgbaImage, bevel: u32) -> RgbaImage {
 }
 
 #[tauri::command]
-pub async fn run_macro(request: Request<'_>) -> Result<Response, String> {
+pub async fn run_macro(request: Request<'_>) -> Result<Response, RunMacroError> {
     let data = copy_request_body(request)?;
-    run_file(move || {
+    run_file::<_, RunMacroError>(move || {
         let (project, definition, path) = decode_macro_packet(&data)?;
         let mut owned = project.into_owned();
         let reports = execute(
@@ -881,15 +1071,64 @@ pub async fn run_macro(request: Request<'_>) -> Result<Response, String> {
             path.as_deref().map(Path::new),
             None,
         )?;
-        if let Some(error) = export_errors(&reports) { return Err(error.into()); }
-        project_response(&owned)
+        Ok(macro_response(&owned, reports))
     })
-    .await
+    .await?
+}
+
+// Keep the existing string rejection for previews and preflight errors. Only
+// desktop execution can fail after a previous profile has already committed.
+#[derive(Debug, serde::Serialize)]
+#[serde(untagged)]
+pub enum RunMacroError {
+    Message(String),
+    Publication { code: &'static str, detail: Vec<ExportResult> },
+}
+
+impl From<crate::project_io::CommandError> for RunMacroError {
+    fn from(error: crate::project_io::CommandError) -> Self {
+        Self::Message(error.into())
+    }
+}
+
+fn macro_response(project: &Project, reports: Vec<ExportResult>) -> Result<Response, RunMacroError> {
+    if reports.iter().any(|report| !report.success) {
+        return Err(RunMacroError::Publication { code: "EXPORT_FAILED", detail: reports });
+    }
+    project_response(project).map_err(|error| {
+        if reports.is_empty() {
+            RunMacroError::from(crate::project_io::CommandError::from(error))
+        } else {
+            // Publication succeeded, but sending the transformed project failed.
+            RunMacroError::Publication { code: error.code(), detail: reports }
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_macro_error_keeps_commits_and_uncertain_rollbacks_separate() {
+        let project = crate::exporters::test_support::project();
+        let row = |id: &str, success: bool| ExportResult {
+            profile_id: id.into(), profile_name: id.into(), success, elapsed_ms: 1,
+            files: vec![format!("{id}.png")],
+            error: (!success).then(|| "rollback failed".to_owned()),
+            code: (!success).then_some("IO"),
+        };
+        let error = macro_response(&project, vec![row("a", true), row("b", false)]).err().unwrap();
+        let payload = serde_json::to_value(error).unwrap();
+        assert_eq!(payload["code"], "EXPORT_FAILED");
+        assert_eq!(payload["detail"][0]["success"], true);
+        assert_eq!(payload["detail"][0]["files"][0], "a.png");
+        assert_eq!(payload["detail"][1]["success"], false);
+        assert_eq!(payload["detail"][1]["profileId"], "b");
+        assert_eq!(payload["detail"][1]["files"][0], "b.png");
+        assert!(macro_response(&project, vec![row("a", true)]).is_ok());
+        assert!(macro_response(&project, vec![]).is_ok());
+    }
 
     #[test]
     fn file_protection_macro_both_save_branches_keep_external_versions() {
@@ -1001,6 +1240,67 @@ mod tests {
     }
 
     #[test]
+    fn normal_bake_tracks_slot_order_and_skips_blank_frames_without_detaching_links() {
+        use crate::schema::{AttachmentZOrder, GroupMode, Layer, MaterialMapsData};
+
+        let mut project = crate::exporters::test_support::project();
+        let manifest = &mut project.manifest;
+        manifest.width = 9;
+        manifest.height = 7;
+        manifest.active_frame = 0;
+        manifest.active_layer = 0;
+        manifest.tags.clear();
+        manifest.metadata = Default::default();
+        manifest.tile_config.wrap_x = true;
+        manifest.tile_config.wrap_y = true;
+        let raster = |id: &str| Layer {
+            id: id.into(), name: id.into(), visible: true, opacity: 100, ..Default::default()
+        };
+        manifest.layers = vec![
+            raster("base"),
+            Layer {
+                kind: LayerKind::Group,
+                group_mode: Some(GroupMode::Slot),
+                frame_order: [(1, AttachmentZOrder::Back)].into(),
+                height_bias: Some(4),
+                ..raster("slot")
+            },
+            Layer {
+                parent_id: Some("slot".into()), height_bias: Some(2), ..raster("ridge")
+            },
+        ];
+        manifest.frames.truncate(5);
+        for (i, frame) in manifest.frames.iter_mut().enumerate() {
+            frame.id = format!("f{i}");
+            frame.cels.clear();
+            if i < 3 {
+                frame.cels = [("base".into(), "base".into()), ("ridge".into(), "top".into())].into();
+            }
+        }
+        let mut maps = MaterialMapsData { normal_invert_y: true, ..Default::default() };
+        maps.cels.normal.insert("f3".into(), "hand".into());
+        manifest.set_material_maps(maps);
+        let mut top = vec![0; 9 * 7 * 4];
+        top[..9 * 3 * 4].fill(255);
+        project.cel_store = [
+            ("base".into(), vec![255; 9 * 7 * 4]),
+            ("top".into(), top),
+            ("hand".into(), vec![61; 9 * 7 * 4]),
+        ].into();
+        assert!(!generate_normals(&mut project, 3, Some(3)).unwrap());
+        assert!(!project.manifest.normal_map.enabled);
+        assert!(generate_normals(&mut project, 3, None).unwrap());
+        let track = &project.manifest.normal_map.cels;
+        assert_eq!(track["f0"], track["f2"]);
+        assert_ne!(track["f0"], track["f1"]);
+        assert_eq!(&project.cel_store[&track["f0"]][..4], &[128, 7, 168, 255]);
+        assert_eq!(&project.cel_store[&track["f1"]][..4], &[128, 128, 255, 255]);
+        assert_eq!(track["f3"], "hand");
+        assert!(!track.contains_key("f4"));
+        assert!(!generate_normals(&mut project, 3, None).unwrap());
+    }
+
+    #[test]
     fn cleanup_at_one_preserves_diagonals_even_at_low_alpha() {
         let mut image = RgbaImage::new(2, 2);
         image.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
@@ -1021,7 +1321,7 @@ mod tests {
         }
         let clean = cleanup(&image, 1);
         assert_eq!(clean.get_pixel(0, 0)[3], 0);
-        let normals = bevel_normals(&clean, 3);
+        let normals = bevel_normals(&clean, 3, &Default::default(), false, None);
         assert_eq!(normals.get_pixel(4, 2).0, [128, 128, 255, 128]);
         assert!(normals.get_pixel(3, 2)[0] < 128);
         assert_eq!(normals.get_pixel(0, 0)[3], 0);

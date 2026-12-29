@@ -7,7 +7,7 @@ use flate2::{Decompress, FlushDecompress, Status};
 use serde_json::json;
 
 use crate::{
-    project_io::FileResult,
+    project_io::{FileResult, Kind},
     schema::{
         validate_size, AnimationDirection, AnimationTag, BlendMode, BoxKind, Layer, LayerKind,
         MetadataBox, Pivot, Project, Rect, Slice9, MAX_FRAMES, MAX_LAYERS, MAX_UNIQUE_CEL_PIXELS,
@@ -24,7 +24,7 @@ const MAX_PALETTE_COLORS: usize = 65_536;
 
 pub fn import(path: &Path) -> FileResult<Project> {
     if !extension(path, "ase") && !extension(path, "aseprite") {
-        return Err("请选择 .ase 或 .aseprite 工程。".into());
+        return Err(Kind::Unsupported.error("请选择 .ase 或 .aseprite 工程。"));
     }
     let bytes = read_limited(path, MAX_IMPORT_BYTES)?;
     decode(&bytes, file_name(path))
@@ -35,7 +35,7 @@ struct Bytes<'a>(&'a [u8]);
 impl<'a> Bytes<'a> {
     fn take(&mut self, count: usize) -> FileResult<&'a [u8]> {
         if count > self.0.len() {
-            return Err("Aseprite 文件已截断，或数据块长度无效。".into());
+            return Err(Kind::CorruptInput.error("Aseprite 文件已截断，或数据块长度无效。"));
         }
         let (data, rest) = self.0.split_at(count);
         self.0 = rest;
@@ -60,7 +60,7 @@ impl<'a> Bytes<'a> {
     fn string(&mut self) -> FileResult<String> {
         let len = usize::from(self.u16()?);
         Ok(std::str::from_utf8(self.take(len)?)
-            .map_err(|_| "Aseprite 名称不是有效的 UTF-8。")?
+            .map_err(|source| Kind::CorruptInput.caused_by("Aseprite 名称不是有效的 UTF-8。", source))?
             .into())
     }
 }
@@ -81,17 +81,23 @@ impl Header {
         let length = data.0.len();
         let mut header = Bytes(data.take(HEADER_BYTES)?);
         if header.u32()? as usize != length || header.u16()? != 0xa5e0 {
-            return Err("Aseprite 文件头标识或长度无效。".into());
+            return Err(Kind::CorruptInput.error("Aseprite 文件头标识或长度无效。"));
         }
         let frame_count = usize::from(header.u16()?);
         let width = u32::from(header.u16()?);
         let height = u32::from(header.u16()?);
-        validate_size(width, height, 1, frame_count)?;
+        validate_size(width, height, 1, frame_count).map_err(|message| {
+            if width == 0 || height == 0 || frame_count == 0 {
+                Kind::CorruptInput.error(message)
+            } else {
+                Kind::Limit.error(message)
+            }
+        })?;
         let pixel_bytes = match header.u16()? {
             8 => 1,
             16 => 2,
             32 => 4,
-            _ => return Err("Aseprite 色深须为 Indexed、Grayscale 或 RGBA。".into()),
+            _ => return Err(Kind::Unsupported.error("Aseprite 色深须为 Indexed、Grayscale 或 RGBA。")),
         };
         let flags = header.u32()?;
         let speed = header.u16()?;
@@ -152,7 +158,7 @@ struct Import {
 
 pub fn decode(bytes: &[u8], name: String) -> FileResult<Project> {
     if bytes.len() as u64 > MAX_IMPORT_BYTES {
-        return Err("Aseprite 文件大小超出导入上限。".into());
+        return Err(Kind::Limit.error("Aseprite 文件大小超出导入上限。"));
     }
     let mut data = Bytes(bytes);
     let header = Header::read(&mut data)?;
@@ -175,7 +181,7 @@ pub fn decode(bytes: &[u8], name: String) -> FileResult<Project> {
         document.read_frame(&mut data, index)?;
     }
     if !data.0.is_empty() {
-        return Err("Aseprite 文件包含多余的帧数据。".into());
+        return Err(Kind::CorruptInput.error("Aseprite 文件包含多余的帧数据。"));
     }
     document.to_project(name)
 }
@@ -185,10 +191,10 @@ impl Import {
         let frame_len = (data.u32()? as usize)
             .checked_sub(4)
             .filter(|&len| len >= FRAME_HEADER_BYTES - 4)
-            .ok_or("Aseprite 帧长度无效。")?;
+            .ok_or_else(|| Kind::CorruptInput.error("Aseprite 帧长度无效。"))?;
         let mut frame = Bytes(data.take(frame_len)?);
         if frame.u16()? != 0xf1fa {
-            return Err("Aseprite 帧头标识无效。".into());
+            return Err(Kind::CorruptInput.error("Aseprite 帧头标识无效。"));
         }
         let old_count = usize::from(frame.u16()?);
         let delay = frame.u16()?;
@@ -203,11 +209,11 @@ impl Import {
             delay
         };
         if !(10..=10000).contains(&delay) || count > frame.0.len() / 6 {
-            return Err(format!(
+            let kind = if count > frame.0.len() / 6 { Kind::CorruptInput } else { Kind::Limit };
+            return Err(kind.error(format!(
                 "Aseprite 第 {} 帧的块数量或时长（{delay} 毫秒）超出工程上限。",
                 frame_index + 1
-            )
-            .into());
+            )));
         }
         let mut legacy_palette = None;
         let mut new_palette = None;
@@ -216,7 +222,7 @@ impl Import {
             let chunk_len = (frame.u32()? as usize)
                 .checked_sub(4)
                 .filter(|len| *len >= 2)
-                .ok_or("Aseprite 数据块长度无效。")?;
+                .ok_or_else(|| Kind::CorruptInput.error("Aseprite 数据块长度无效。"))?;
             let mut chunk = Bytes(frame.take(chunk_len)?);
             let kind = chunk.u16()?;
             if kind != 0x2020 {
@@ -242,15 +248,15 @@ impl Import {
                     }
                 }
                 0x2019 => {
-                    let palette = new_palette.get_or_insert_with(|| {
-                        self.palettes.last().expect("initial palette").clone()
-                    });
+                    let initial = self.palettes.last()
+                        .ok_or_else(|| Kind::Internal.error("Aseprite 初始调色板缺失。"))?;
+                    let palette = new_palette.get_or_insert_with(|| initial.clone());
                     read_palette(&mut chunk, palette, self.header.pixel_bytes == 1)?;
                 }
                 0x0004 | 0x0011 => {
-                    let palette = legacy_palette.get_or_insert_with(|| {
-                        self.palettes.last().expect("initial palette").clone()
-                    });
+                    let initial = self.palettes.last()
+                        .ok_or_else(|| Kind::Internal.error("Aseprite 初始调色板缺失。"))?;
+                    let palette = legacy_palette.get_or_insert_with(|| initial.clone());
                     read_legacy_palette(&mut chunk, palette, kind == 0x0011)?;
                 }
                 0x2022 => self
@@ -260,7 +266,7 @@ impl Import {
             }
         }
         if !frame.0.is_empty() {
-            return Err("Aseprite 帧大小与数据块数量不一致。".into());
+            return Err(Kind::CorruptInput.error("Aseprite 帧大小与数据块数量不一致。"));
         }
         if let Some(palette) = new_palette.or(legacy_palette) {
             self.has_palette = true;
@@ -280,13 +286,13 @@ impl Import {
     fn read_layer(&mut self, data: &mut Bytes<'_>) -> FileResult<()> {
         let index = self.layers.len();
         if index >= MAX_LAYERS {
-            return Err("Aseprite 图层数量超出上限。".into());
+            return Err(Kind::Limit.error("Aseprite 图层数量超出上限。"));
         }
         let flags = data.u16()?;
         let kind = match data.u16()? {
             0 => LayerKind::Raster,
             1 => LayerKind::Group,
-            _ => return Err("Aseprite 导入目前支持普通图层和图层组。".into()),
+            _ => return Err(Kind::Unsupported.error("Aseprite 导入目前支持普通图层和图层组。")),
         };
         let level = usize::from(data.u16()?);
         data.take(4)?;
@@ -295,12 +301,12 @@ impl Import {
         data.take(3)?;
         let name = data.string()?;
         if level > self.ancestors.len() {
-            return Err("Aseprite 图层父子层级无效。".into());
+            return Err(Kind::CorruptInput.error("Aseprite 图层父子层级无效。"));
         }
         self.ancestors.truncate(level);
         let parent = self.ancestors.last().copied();
         if parent.is_some_and(|parent| self.layers[parent].kind != LayerKind::Group) {
-            return Err("Aseprite 子图层缺少有效的父图层组。".into());
+            return Err(Kind::CorruptInput.error("Aseprite 子图层缺少有效的父图层组。"));
         }
         let use_group_attributes = kind != LayerKind::Group || self.header.flags & 2 != 0;
         let opacity =
@@ -339,10 +345,10 @@ impl Import {
         let z_index = data.i16()?;
         data.take(5)?;
         if layer >= MAX_LAYERS || self.cels.contains_key(&(frame, layer)) {
-            return Err("Aseprite Cel 图层无效或在帧中重复。".into());
+            return Err(Kind::CorruptInput.error("Aseprite Cel 图层无效或在帧中重复。"));
         }
         if z_index != 0 {
-            return Err("Aseprite Cel 使用独立 Z 顺序，当前工程无法保留该顺序。".into());
+            return Err(Kind::Unsupported.error("Aseprite Cel 使用独立 Z 顺序，当前工程无法保留该顺序。"));
         }
         let image = match kind {
             1 => CelImage::Linked(usize::from(data.u16()?)),
@@ -354,9 +360,9 @@ impl Import {
                     .source_pixels
                     .checked_add(count)
                     .filter(|&total| total <= MAX_UNIQUE_CEL_PIXELS)
-                    .ok_or("Aseprite Cel 的总像素数超出上限。")?;
+                    .ok_or_else(|| Kind::Limit.error("Aseprite Cel 的总像素数超出上限。"))?;
                 if count == 0 {
-                    return Err("Aseprite Cel 图片的宽高必须大于 0。".into());
+                    return Err(Kind::CorruptInput.error("Aseprite Cel 图片的宽高必须大于 0。"));
                 }
                 let bytes = count * self.header.pixel_bytes;
                 let pixels = if kind == 0 {
@@ -367,12 +373,12 @@ impl Import {
                     let encoded = data.take(data.0.len())?;
                     let result = decoder
                         .decompress(encoded, &mut pixels, FlushDecompress::Finish)
-                        .map_err(|_| "Aseprite Cel 的 Zlib 数据损坏。")?;
+                        .map_err(|source| Kind::CorruptInput.caused_by("Aseprite Cel 的 Zlib 数据损坏。", source))?;
                     if result != Status::StreamEnd
                         || decoder.total_out() != bytes as u64
                         || decoder.total_in() != encoded.len() as u64
                     {
-                        return Err("Aseprite Cel 的 Zlib 解压长度无效。".into());
+                        return Err(Kind::CorruptInput.error("Aseprite Cel 的 Zlib 解压长度无效。"));
                     }
                     pixels.truncate(bytes);
                     pixels
@@ -383,10 +389,10 @@ impl Import {
                     pixels,
                 }
             }
-            _ => return Err("Aseprite Cel 类型不受支持。".into()),
+            _ => return Err(Kind::Unsupported.error("Aseprite Cel 类型不受支持。")),
         };
         if !data.0.is_empty() {
-            return Err("Aseprite Cel 块大小与内容不一致。".into());
+            return Err(Kind::CorruptInput.error("Aseprite Cel 块大小与内容不一致。"));
         }
         self.cels.insert(
             (frame, layer),
@@ -410,7 +416,7 @@ impl Import {
                 0 => AnimationDirection::Forward,
                 1 => AnimationDirection::Reverse,
                 2 => AnimationDirection::Pingpong,
-                _ => return Err("Aseprite 标签含 PixelPen 无法表示的播放方向。".into()),
+                _ => return Err(Kind::Unsupported.error("Aseprite 标签含 PixelPen 无法表示的播放方向。")),
             };
             let repeat = data.u16()?;
             data.take(6)?;
@@ -425,7 +431,7 @@ impl Import {
                 color: color_string([r, g, b, 255]),
             };
             if from > to || to >= self.header.frame_count {
-                return Err("Aseprite 标签包含无效的帧区间。".into());
+                return Err(Kind::CorruptInput.error("Aseprite 标签包含无效的帧区间。"));
             }
             if repeat > 1 {
                 self.tag_plays.insert(tag.id.clone(), repeat);
@@ -459,7 +465,7 @@ impl Import {
                 .layers
                 .get(layer)
                 .filter(|layer| layer.kind == LayerKind::Raster)
-                .ok_or("Aseprite Cel 引用了不存在的普通图层。")?;
+                .ok_or_else(|| Kind::CorruptInput.error("Aseprite Cel 引用了不存在的普通图层。"))?;
             let source_frame = self.image_source(frame, layer)?;
             let palette = if self.header.pixel_bytes == 1 {
                 self.frame_palette[frame]
@@ -471,7 +477,7 @@ impl Import {
                 String::clone(id)
             } else {
                 if project.cel_store.len() >= MAX_UNIQUE_CEL_PIXELS / (canvas_len / 4) {
-                    return Err("Aseprite 展开后的画布总像素数超出上限。".into());
+                    return Err(Kind::Limit.error("Aseprite 展开后的画布总像素数超出上限。"));
                 }
                 let mut canvas = vec![0; canvas_len];
                 self.blit(&mut canvas, cel, (source_frame, layer), palette)?;
@@ -498,7 +504,7 @@ impl Import {
                 .collect();
         }
         import_slices(&mut project, &self.slices);
-        project.manifest.validated_buffers()?;
+        project.manifest.validated_buffers().map_err(|msg| Kind::CorruptInput.error(msg))?;
         Ok(project)
     }
 
@@ -507,10 +513,10 @@ impl Import {
             match self.cels.get(&(frame, layer)).map(|cel| &cel.image) {
                 Some(CelImage::Pixels { .. }) => return Ok(frame),
                 Some(CelImage::Linked(next)) => frame = *next,
-                None => return Err("Aseprite Linked Cel 引用了不存在的图像帧。".into()),
+                None => return Err(Kind::CorruptInput.error("Aseprite Linked Cel 引用了不存在的图像帧。")),
             }
         }
-        Err("Aseprite Linked Cel 存在循环引用。".into())
+        Err(Kind::CorruptInput.error("Aseprite Linked Cel 存在循环引用。"))
     }
 
     fn blit(
@@ -526,7 +532,7 @@ impl Import {
             pixels,
         } = &self.cels[&source].image
         else {
-            return Err("Aseprite Linked Cel 缺少图像。".into());
+            return Err(Kind::CorruptInput.error("Aseprite Linked Cel 缺少图像。"));
         };
         let (left, top) = (i32::from(placement.left), i32::from(placement.top));
         for y in 0..i32::from(*height) {
@@ -544,7 +550,7 @@ impl Import {
                         let index = pixels[from];
                         let mut pixel = *self.palettes[palette]
                             .get(usize::from(index))
-                            .ok_or("Aseprite Cel 使用了越界的调色板索引。")?;
+                            .ok_or_else(|| Kind::CorruptInput.error("Aseprite Cel 使用了越界的调色板索引。"))?;
                         if index == self.header.transparent && !self.backgrounds[source.1] {
                             pixel[3] = 0;
                         }
@@ -577,7 +583,7 @@ fn blend_mode(value: u16) -> FileResult<BlendMode> {
         14 => Color,
         15 => Luminosity,
         16 => Add,
-        _ => return Err(format!("Aseprite 混合模式 {value} 在 PixelPen 中没有等价模式。").into()),
+        _ => return Err(Kind::Unsupported.error(format!("Aseprite 混合模式 {value} 在 PixelPen 中没有等价模式。"))),
     })
 }
 
@@ -587,7 +593,7 @@ fn read_palette(data: &mut Bytes<'_>, palette: &mut Palette, indexed: bool) -> F
     let end = data.u32()? as usize;
     data.take(8)?;
     if start > end || end >= size || size > if indexed { 256 } else { MAX_PALETTE_COLORS } {
-        return Err("Aseprite 调色板索引区间无效。".into());
+        return Err(Kind::CorruptInput.error("Aseprite 调色板索引区间无效。"));
     }
     palette.resize(size, [0, 0, 0, 255]);
     for pixel in &mut palette[start..=end] {
@@ -617,12 +623,12 @@ fn read_legacy_palette(
         let end = start + count;
         for pixel in palette
             .get_mut(start..end)
-            .ok_or("Aseprite 旧调色板索引越界。")?
+            .ok_or_else(|| Kind::CorruptInput.error("Aseprite 旧调色板索引越界。"))?
         {
             let src = data.take(3)?;
             for (dest, &channel) in pixel[..3].iter_mut().zip(src) {
                 if six_bit && channel > 63 {
-                    return Err("Aseprite 旧调色板色值超出 6 位范围。".into());
+                    return Err(Kind::CorruptInput.error("Aseprite 旧调色板色值超出 6 位范围。"));
                 }
                 *dest = if six_bit {
                     (channel << 2) | (channel >> 4)
@@ -664,13 +670,13 @@ fn read_slice(data: &mut Bytes<'_>, frames: usize) -> FileResult<Slice> {
     data.take(4)?;
     let name = data.string()?;
     if count > frames || count > data.0.len() / 20 {
-        return Err("Aseprite 切片关键帧数量无效。".into());
+        return Err(Kind::CorruptInput.error("Aseprite 切片关键帧数量无效。"));
     }
     let mut keys: Vec<SliceKey> = Vec::with_capacity(count);
     for _ in 0..count {
         let frame = data.u32()? as usize;
         if frame >= frames || keys.last().is_some_and(|key| key.frame >= frame) {
-            return Err("Aseprite 切片关键帧区间无效或顺序有误。".into());
+            return Err(Kind::CorruptInput.error("Aseprite 切片关键帧区间无效或顺序有误。"));
         }
         let rect = read_rect(data)?;
         let center = (flags & 1 != 0).then(|| read_rect(data)).transpose()?;

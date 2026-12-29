@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { strFromU8, unzipSync } from "fflate";
+import { decodeBundledSample } from "../sampleArchive.ts";
 import { inspectPixels } from "../artCheck.ts";
 import { compositeFrame } from "../compositor.ts";
 import { image } from "../drawing/testSetup.mjs";
@@ -11,23 +11,7 @@ import { applyExtractedPalette, extractPalette, removeUnusedColors } from "./ops
 
 const rules = { enforcePaletteOnly: true, requiredTags: [] };
 function harbor() {
-  const files = unzipSync(readFileSync(new URL("../../../src-tauri/assets/harbor.pxp", import.meta.url)));
-  const doc = JSON.parse(strFromU8(files["project.json"]));
-  doc.celStore = new Map();
-  doc.tilemapStore = new Map();
-  doc.tilePixelStore = new Map();
-  for (const [path, data] of Object.entries(files)) {
-    const [kind, file] = path.split("/");
-    if (!file) continue;
-    const id = file.split(".")[0];
-    if (kind === "cels") doc.celStore.set(id, new Uint8ClampedArray(data));
-    if (kind === "tilesets") doc.tilePixelStore.set(id, new Uint8ClampedArray(data));
-    if (kind === "tilemaps") {
-      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-      doc.tilemapStore.set(id, Uint32Array.from({ length: data.length / 4 }, (_, i) => view.getUint32(i * 4, true)));
-    }
-  }
-  return doc;
+  return decodeBundledSample(readFileSync(new URL("../../../src-tauri/assets/harbor.pxp", import.meta.url)));
 }
 
 test("Tidewatch keeps the tile-only swatch and all eight composites after cleanup and extraction", () => {

@@ -11,6 +11,7 @@ type Props = {
   entries: FolderMacroEntry[];
   modifies: boolean;
   exportsFiles: boolean;
+  normals: boolean;
   onCancel: () => void;
   onConfirm: (selected: FolderMacroEntry[]) => void;
   t: (zh: string, en: string) => string;
@@ -58,7 +59,7 @@ export function FolderMacroResults({ entries, t }: Pick<FolderMacroReport, "entr
   </section>;
 }
 
-export function FolderMacroReview({ root, entries, modifies, exportsFiles, onCancel, onConfirm, t }: Props) {
+export function FolderMacroReview({ root, entries, modifies, exportsFiles, normals, onCancel, onConfirm, t }: Props) {
   const [excluded, setExcluded] = useState(new Set<string>());
   const [expanded, setExpanded] = useState(new Set<string>());
   const plan = useMemo(() => planFolderMacro(entries, excluded), [entries, excluded]);
@@ -69,20 +70,21 @@ export function FolderMacroReview({ root, entries, modifies, exportsFiles, onCan
     <h3 id="folder-review-title"><FolderOpen size={15} />{t("文件夹批处理 · 含子目录", "Batch folder · Includes subfolders")}</h3>
     <div className="folder-review-path mono">{root}</div>
     <div className="folder-review-summary">
-      <strong>{t(`已选 ${count} 个工程 · 排除 ${skipped} 个`, `${count} projects selected · ${skipped} excluded`)}
-        {exportsFiles && t(` · ${plan.files} 个输出文件`, ` · ${plan.files} output files`)}</strong>
+      <strong>{t(`已选 ${count} 个工程 · 排除 ${skipped} 个`, `${count} ${count === 1 ? "project" : "projects"} selected · ${skipped} excluded`)}
+        {exportsFiles && t(` · ${plan.files} 个输出文件`, ` · ${plan.files} output ${plan.files === 1 ? "file" : "files"}`)}</strong>
       <button type="button" className="pp-button" disabled={!available.length}
         onClick={() => setExcluded(new Set(all ? available.map(item => item.path) : []))}>
         {all ? t("取消全选", "Clear all") : t("全选可用", "Select all available")}
       </button>
     </div>
     <div className="folder-review-warning">
-      {modifies ? t("将改写所选 PXP 原稿，请先备份。", "Selected PXP originals will be rewritten. Back them up first.")
+      {modifies ? t("将改写所选 PXP 原稿，请先备份。", "Back up selected PXP originals. They will be overwritten.")
         : t("保留 PXP 原稿。", "PXP originals will be kept.")}
-      {exportsFiles && t("同步全部预设，同名输出将被覆盖。", " All profiles will sync and replace matching outputs.")}
+      {normals && t("重算会覆盖已有 2D 法线。", " Regeneration overwrites existing 2D normals.")}
+      {exportsFiles && t("同步全部预设将覆盖同名输出文件。", " Syncing all profiles overwrites matching files.")}
     </div>
-    {plan.duplicate && <div role="alert" className="folder-review-conflict">
-      <AlertTriangle size={14} />{t("输出路径冲突，请取消勾选冲突工程。", "Output conflict. Deselect conflicting projects.")} {plan.duplicate}
+    {plan.duplicate && <div role="alert" aria-description={plan.duplicate} className="folder-review-conflict">
+      <AlertTriangle size={14} />{t("输出路径冲突，请取消勾选冲突工程。", "Output paths conflict. Deselect conflicting projects.")}
     </div>}
     <ul className="folder-review-list">
       {!entries.length && <li>{t("此目录下没有 PXP 工程。", "No PXP projects in this folder.")}</li>}
@@ -99,7 +101,6 @@ export function FolderMacroReview({ root, entries, modifies, exportsFiles, onCan
             <strong>{entry.relativePath}</strong>
             <span>{entry.error || (!checked ? t("已排除", "Excluded") : modifies ? t("改写原稿", "Rewrite original") : t("仅同步", "Sync only"))}</span>
           </label>
-          {conflict && <div className="folder-review-conflict">{t("路径冲突", "Path conflict")} · {entry.outputs.find(o => plan.duplicateKeys.has(o.key))?.path}</div>}
           {!!entry.outputs.length && <details onToggle={event => {
             const open = event.currentTarget.open;
             setExpanded(previous => {
@@ -108,11 +109,17 @@ export function FolderMacroReview({ root, entries, modifies, exportsFiles, onCan
               return next;
             });
           }}>
-            <summary>{t(`查看 ${entry.outputs.length} 个输出文件`, `Show ${entry.outputs.length} output files`)}</summary>
-            {expanded.has(entry.path) && entry.outputs.map((output, index) => <div key={index} className={checked && plan.duplicateKeys.has(output.key) ? "folder-review-conflict" : ""}>
-              {output.profile} · {output.path}
-            </div>)}
+            <summary>{t("输出文件", "Output files")} · {entry.outputs.length}</summary>
+            {expanded.has(entry.path) && entry.outputs.map((output, index) => {
+              const duplicate = checked && plan.duplicateKeys.has(output.key);
+              return <div key={index} className={duplicate ? "folder-review-conflict" : ""}>
+                {duplicate && t("路径冲突 · ", "Path conflict · ")}{output.profile} · {output.path}
+              </div>;
+            })}
           </details>}
+          {conflict && !expanded.has(entry.path) && <div className="folder-review-conflict">
+            {t("路径冲突", "Path conflict")} · {entry.outputs.find(o => plan.duplicateKeys.has(o.key))?.path}
+          </div>}
         </li>;
       })}
     </ul>

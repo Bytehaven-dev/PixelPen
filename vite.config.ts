@@ -11,7 +11,7 @@ export default defineConfig({
       for (const credit of [
         "Meta Platforms, Inc. and affiliates.", "Lucide Icons and Contributors", "Cole Bemis",
         "Tauri Apps Contributors", "The Tauri Programme in the Commons Conservancy",
-        "Microsoft Corporation.", "Arjun Barrett",
+        "Microsoft Corporation.", "Arjun Barrett", "three.js authors",
       ]) {
         if (!chunks.some(chunk => chunk.code.includes(credit))) {
           this.error(`Missing bundled third-party notice for ${credit}`);
@@ -43,6 +43,10 @@ export default defineConfig({
             {
               name: "animation",
               test: /[\\/]src[\\/]core[\\/](layers|timeline)[\\/]/,
+            },
+            {
+              name: "bridge",
+              test: /[\\/]src[\\/]core[\\/]bridge\.ts$/,
             },
             {
               name: "tauri-api",

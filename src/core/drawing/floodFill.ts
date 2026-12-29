@@ -3,9 +3,10 @@ import type { PaintOptions } from "./brushes";
 import { colorSample, findColorRegion } from "./colorRegion";
 import type { ColorRegionOptions } from "./colorRegion";
 import { checkTolerance } from "./color";
+import { checkPixelPoint } from "./geometry";
 import { PixelEditor, pixelWords } from "./pixels";
 import type { PixelEdit } from "./pixels";
-import { resolveAxis, symmetryPoints } from "./symmetry";
+import { createSymmetryProjector, resolveAxis } from "./symmetry";
 
 export type FloodFillOptions = ColorRegionOptions & PaintOptions;
 
@@ -17,7 +18,14 @@ export function floodFill(
   checkTolerance(options.tolerance ?? 0);
   let changed = 0;
   const seeds = new Set<number>();
-  const points = symmetryPoints(seed, width, height, options.symmetry);
+  checkPixelPoint(seed);
+  const points: (Point & { ink: Color })[] = [];
+  const project = createSymmetryProjector<Color>(width, height, options.symmetry, (x, y, ink, orient) => {
+    points.push({ x, y, ink: orient ? orient(ink) : ink });
+  }, options.normalInvertY);
+  project(seed.x, seed.y, color);
+  // A connected region can be hit by several oriented seeds. The first one owns the overlap.
+  const filled = options.normalInvertY !== undefined && points.length > 1 ? new Uint8Array(width * height) : undefined;
   const colors = points.length > 1 && !options.regionOffset ? pixelWords(sample) : null;
   let previous: { color: number; region: Uint8Array } | undefined;
   for (const point of points) {
@@ -31,7 +39,9 @@ export function floodFill(
     const region = findColorRegion(sample, width, height, { x, y }, options);
     if (colors) previous = { color: colors[index], region };
     for (let i = 0; i < region.length; i++) {
-      if (region[i] && edit.write(i, color, options.alphaLock)) changed++;
+      if (!region[i] || filled?.[i]) continue;
+      if (filled) filled[i] = 1;
+      if (edit.write(i, point.ink, options.alphaLock)) changed++;
     }
   }
   return { ...edit.finish(), changed };

@@ -1,12 +1,34 @@
+use crate::project_io::FileResult;
 use std::collections::HashMap;
 use std::fmt::Write;
 
 use serde_json::json;
 
 use super::tiled::{TileTopology, PEERS};
-use super::{json_bytes, slice_borders, SheetExport};
+use super::{slice_borders, SheetExport};
 use crate::atlas::{Rect, TileSheet};
 use crate::schema::AutoTileMode;
+
+pub const EMISSION_SCENE_SUFFIX: &str = "_pbr.tscn";
+const EMISSION_SHADER: &str =
+    include_str!("../../../plugins/godot/addons/pixelpen_runtime/pixelpen_pbr_emission.gdshader");
+const PALETTE_SHADER: &str =
+    include_str!("../../../plugins/godot/addons/pixelpen_runtime/pixelpen_palette_swap.gdshader");
+const SHADER_LICENSE: &str =
+    include_str!("../../../plugins/godot/addons/pixelpen_runtime/LICENSE.md");
+const EMISSION_SYNC: &str = include_str!("godot_emission.gd");
+
+/// Convert resolved PixelPen strength/smoothness to achromatic specular RGB
+/// and shininess in A. Diffuse retains the silhouette's actual coverage.
+pub(crate) fn pack_canvas_specular(pixels: &mut [u8]) {
+    for p in pixels.chunks_exact_mut(4) {
+        if p[3] != 0 {
+            p[3] = p[1];
+            p[1] = p[0];
+            p[2] = p[0];
+        }
+    }
+}
 
 pub fn sprite_frames(export: &SheetExport<'_>, res_prefix: Option<&str>) -> Vec<u8> {
     let mut text = String::from("[gd_resource type=\"SpriteFrames\" format=3]\n\n");
@@ -73,9 +95,146 @@ pub fn sprite_frames(export: &SheetExport<'_>, res_prefix: Option<&str>) -> Vec<
     text.into_bytes()
 }
 
-pub fn sprite_metadata(export: &SheetExport<'_>) -> Result<Vec<u8>, String> {
+pub(crate) fn generated_scene(base: &str, text: &str) -> bool {
+    // Before fingerprints, only accept the complete generated scene, including
+    // its bindings and embedded code. Recover variable fields from the old pose.
+    let legacy = || -> Option<String> {
+        let frames = text.lines().nth(2)?.strip_prefix("[ext_resource type=\"SpriteFrames\" path=")?
+            .strip_suffix(" id=\"Frames\"]")?;
+        let path = serde_json::from_str::<String>(frames).ok()?;
+        let prefix = path.strip_suffix(&format!("{base}.tres"))?;
+        let (x, y) = text.lines().find_map(|line| line.strip_prefix("offset = Vector2("))?
+            .strip_suffix(')')?.split_once(", ")?;
+        let tag = text.lines().find_map(|line| line.strip_prefix("animation = &"))?;
+        let animation = serde_json::from_str::<String>(tag).ok()?;
+        Some(scene_text(
+            base, Some(prefix), text.lines().any(|line| line.ends_with(" id=\"Emission\"]")),
+            text.lines().any(|line| line.ends_with(" id=\"Indices\"]")),
+            (x.parse().ok()?, y.parse().ok()?), &animation,
+            text.lines().any(|line| line.starts_with("autoplay = ")),
+        ))
+    };
+    // The embedded scripts may themselves use CRLF on Windows.
+    legacy().is_some_and(|scene| text.replace("\\r\\n", "\\n").lines()
+        .eq(scene.replace("\\r\\n", "\\n").lines()))
+}
+
+pub fn emission_scene(export: &SheetExport<'_>, prefix: Option<&str>) -> Option<Vec<u8>> {
+    export.emission_image()?;
+    sprite_scene(export, prefix)
+}
+
+/// A previously exported scene may already be instanced by the game. Keep
+/// its nodes and optional runtime binding even when the glow is turned off.
+pub(crate) fn sprite_scene(export: &SheetExport<'_>, prefix: Option<&str>) -> Option<Vec<u8>> {
+    let clip = export.clips.first()?;
+    // Match the runtime's default pose before it applies any per-frame pivots.
+    let (px, py) = export.pivot_px();
+    let x = f64::from(export.manifest.width * export.scale) * 0.5 - px;
+    let y = f64::from(export.manifest.height * export.scale) * 0.5 - py;
+    Some(scene_text(
+        export.base, prefix, export.emission_image().is_some(), export.has_lut,
+        (x, y), &clip.name, clip.frame_indices.len() > 1,
+    ).into_bytes())
+}
+
+fn scene_text(
+    base: &str, prefix: Option<&str>, emission: bool, has_lut: bool,
+    (x, y): (f64, f64), animation: &str, autoplay: bool,
+) -> String {
+    let mut text = String::from("[gd_scene format=3]\n\n");
+    let mut external = |kind: &str, file: &str, id: &str| {
+        writeln!(
+            text,
+            r#"[ext_resource type="{kind}" path={} id="{id}"]"#,
+            resource_path(file, prefix)
+        )
+        .unwrap();
+    };
+    external("SpriteFrames", &format!("{base}.tres"), "Frames");
+    if emission {
+        external("Texture2D", &format!("{base}_e.png"), "Emission");
+    }
+    if has_lut {
+        external("Texture2D", &format!("{base}.png"), "Indices");
+        external("Texture2D", &format!("{base}_lut.png"), "Palette");
+    }
+
+    let palette_inputs = r#"shader_parameter/index_texture = ExtResource("Indices")
+shader_parameter/lut_texture = ExtResource("Palette")
+shader_parameter/skin_index = 0
+"#;
+    if has_lut {
+        // Decode the index atlas before the standard CanvasTexture light pass.
+        let lit = PALETTE_SHADER.replace("render_mode unshaded;", "");
+        write!(text, r#"
+[sub_resource type="Shader" id="Decode"]
+code = {}
+
+[sub_resource type="ShaderMaterial" id="Skin"]
+resource_local_to_scene = true
+shader = SubResource("Decode")
+{palette_inputs}"#, quoted(&lit)).unwrap();
+    }
+    if emission {
+        let shader = format!("/* PixelPen shaders\n{SHADER_LICENSE}\n*/\n{EMISSION_SHADER}");
+        writeln!(text, r#"
+[sub_resource type="Shader" id="Light"]
+code = {}
+
+[sub_resource type="ShaderMaterial" id="Glow"]
+resource_local_to_scene = true
+shader = SubResource("Light")
+shader_parameter/emission_only = true
+shader_parameter/emission_texture = ExtResource("Emission")
+shader_parameter/emission_strength = 1.0"#, quoted(&shader)).unwrap();
+        if has_lut {
+            text.push_str("shader_parameter/use_palette_lut = true\n");
+            text.push_str(palette_inputs);
+        }
+    }
+    // User names are scene data only. Never interpolate project data into code.
+    writeln!(text, r#"
+[sub_resource type="GDScript" id="Sync"]
+script/source = {}
+
+[node name="PixelPenSprite" type="AnimatedSprite2D"]
+texture_filter = 1
+sprite_frames = ExtResource("Frames")"#, quoted(EMISSION_SYNC)).unwrap();
+    if has_lut {
+        text.push_str("material = SubResource(\"Skin\")\n");
+    }
+    writeln!(text, "offset = Vector2({x}, {y})").unwrap();
+    writeln!(text, "animation = &{}", quoted(animation)).unwrap();
+    if autoplay {
+        writeln!(text, "autoplay = {}", quoted(animation)).unwrap();
+    }
+    text.push_str(r#"
+[node name="PixelPenEmission" type="Sprite2D" parent="."]
+"#);
+    if emission {
+        text.push_str("material = SubResource(\"Glow\")\n");
+    } else {
+        text.push_str("visible = false\n");
+    }
+    text.push_str(r#"script = SubResource("Sync")
+metadata/_pixelpen_embedded = true
+
+"#);
+    for signal in ["frame_changed", "animation_changed", "sprite_frames_changed"] {
+        writeln!(text, r#"[connection signal="{signal}" from="." to="PixelPenEmission" method="_sync_frame"]"#).unwrap();
+    }
+    text
+}
+
+#[cfg(test)]
+pub fn sprite_metadata(export: &SheetExport<'_>) -> FileResult<Vec<u8>> {
+    super::json_bytes(&sprite_descriptor(export)?)
+}
+
+pub(crate) fn sprite_descriptor(export: &SheetExport<'_>) -> FileResult<serde_json::Value> {
     let (x, y) = export.pivot_px();
-    json_bytes(&json!({
+    Ok(json!({
         "schemaVersion": "1.0", "image": export.image(),
         "normalImage": export.normal_image(), "lutImage": export.lut_image(),
         "emissionImage": export.emission_image(), "specularImage": export.specular_image(),
@@ -188,6 +347,8 @@ fn texture(
     }
     if specular.is_some() {
         text.push_str("specular_texture = ExtResource(\"Specular\")\n");
+        // Godot's default of 1.0 can hide differences between specular maps under a point light.
+        text.push_str("specular_shininess = 0.5\n");
     }
     text.push_str("texture_filter = 1\n\n");
 }
@@ -215,6 +376,87 @@ mod tests {
 
     use super::*;
     use crate::exporters::test_support::{context, fixture_atlas, project, test_clips};
+
+    #[test]
+    fn emission_scene_reuses_sprite_frames_and_embeds_only_static_code() {
+        let project = project();
+        let mut clips = test_clips();
+        clips[0].name = "行走 \"夜\"\n二".into();
+        let mut atlas = fixture_atlas(true);
+        assert!(emission_scene(&context(&project, &atlas, &clips), None).is_none());
+        atlas.emission_sheet = Some(atlas.sheet.clone());
+        let scene = emission_scene(&context(&project, &atlas, &clips), None).unwrap();
+        let scene = String::from_utf8(scene).unwrap();
+        assert!(scene.contains("path=\"Fixture.tres\""));
+        assert!(scene.contains("path=\"Fixture_e.png\""));
+        assert!(scene.contains("shader_parameter/emission_only = true"));
+        assert!(scene.contains("resource_local_to_scene = true"));
+        assert!(scene.contains("metadata/_pixelpen_embedded = true"));
+        assert!(scene.contains("offset = Vector2(12, 12)"));
+        assert!(scene.contains("bind_exported_sprite"));
+        assert!(scene.contains(&format!("animation = &{}", quoted(&clips[0].name))));
+        assert!(scene.contains(&format!("autoplay = {}", quoted(&clips[0].name))));
+        assert!(scene.contains(&format!("script/source = {}", quoted(EMISSION_SYNC))));
+        assert!(!scene.contains("addons/") && !scene.contains(".meta.json"));
+        assert!(!scene.contains("_lut.png"));
+    }
+
+    #[test]
+    fn emission_scene_handles_single_frame_and_indexed_atlases_in_subfolders() {
+        let project = project();
+        let mut clips = test_clips();
+        clips[0].frame_indices.truncate(1);
+        let mut atlas = fixture_atlas(false);
+        atlas.emission_sheet = Some(atlas.sheet.clone());
+        let mut export = context(&project, &atlas, &clips);
+        export.has_lut = true;
+        let scene = String::from_utf8(emission_scene(&export, Some("res://道具/")).unwrap()).unwrap();
+        for suffix in [".tres", "_e.png", ".png", "_lut.png"] {
+            assert!(scene.contains(&format!("path=\"res://道具/Fixture{suffix}\"")));
+        }
+        assert_eq!(scene.matches("shader_parameter/lut_texture = ").count(), 2);
+        assert!(scene.contains("shader_parameter/use_palette_lut = true"));
+        assert!(!scene.contains("autoplay = "));
+    }
+
+    #[test]
+    fn sprite_frames_and_tilesets_set_shininess_only_with_a_specular_map() {
+        let project = project();
+        let clips = test_clips();
+        let topology = TileTopology::new(AutoTileMode::None, 1, 1).unwrap();
+        for (normal, specular) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut atlas = fixture_atlas(normal);
+            atlas.specular_sheet = specular.then(|| atlas.sheet.clone());
+            let frames = sprite_frames(&context(&project, &atlas, &clips), None);
+            let tiles = TileSheet {
+                cell: atlas.size(),
+                sheet: atlas.sheet,
+                normal_sheet: atlas.normal_sheet,
+                emission_sheet: None,
+                specular_sheet: atlas.specular_sheet,
+                columns: 1,
+                count: 1,
+                margin: 0,
+                spacing: 0,
+            };
+            let tile_set = tileset("Fixture", &tiles, &topology, None, false);
+            for bytes in [frames, tile_set] {
+                let text = String::from_utf8(bytes).unwrap();
+                let canvas = text
+                    .split("\n\n")
+                    .find(|block| block.starts_with("[sub_resource type=\"CanvasTexture\""))
+                    .unwrap();
+                assert_eq!(text.contains("path=\"Fixture_s.png\" id=\"Specular\""), specular);
+                assert_eq!(canvas.contains("normal_texture = ExtResource(\"Normal\")"), normal);
+                if specular {
+                    assert!(canvas.contains("specular_texture = ExtResource(\"Specular\")"));
+                    assert!(canvas.lines().any(|line| line == "specular_shininess = 0.5"));
+                } else {
+                    assert!(!text.contains("specular_"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn pivot_overrides_use_the_source_frame_and_keep_the_document_default() {

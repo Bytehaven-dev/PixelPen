@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { ComparisonFrame } from "./ComparisonFrame";
-import { loadRecoverySnapshot, loadRestorePoint } from "../core/bridge";
+import { tryLoadRecoverySnapshot, loadRestorePoint, type RecoverySnapshot } from "../core/bridge";
+import { toUserMessage } from "../core/errorMessages";
 import { getLocale } from "../core/i18n";
 import type { PixelDocument } from "../core/types";
 import { label as t } from "../ui";
@@ -14,23 +15,25 @@ export const restoreDate = (ms: number) => new Date(ms).toLocaleString(getLocale
 
 export const restoreError = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-export function useRestorePreview(id?: string, version?: number) {
-  const [result, setResult] = useState<{ id: string; version?: number; doc?: PixelDocument; error?: string }>();
+export function useRestorePreview(id?: string, version?: number, source?: RecoverySnapshot) {
+  const [result, setResult] = useState<{ id: string; version?: number; source?: object; doc?: PixelDocument; error?: string }>();
   useEffect(() => {
     setResult(undefined);
     if (!id) return;
     let stale = false;
     const timer = window.setTimeout(() => {
-      const reading = version === undefined ? loadRestorePoint(id) : loadRecoverySnapshot(id, version);
-      void reading.then((doc) => {
-        if (!stale) setResult({ id, version, doc });
+      const reading = version === undefined
+        ? loadRestorePoint(id).then(value => ({ ok: true as const, value }))
+        : tryLoadRecoverySnapshot(id, version, source);
+      void reading.then(result => {
+        if (!stale) setResult({ id, version, source, ...(result.ok ? { doc: result.value } : { error: toUserMessage(result.error) }) });
       }).catch((error) => {
-        if (!stale) setResult({ id, version, error: restoreError(error) });
+        if (!stale) setResult({ id, version, source, error: restoreError(error) });
       });
     }, 75);
     return () => { stale = true; clearTimeout(timer); };
-  }, [id, version]);
-  return result && result.id === id && result.version === version ? result : undefined;
+  }, [id, version, source]);
+  return result && result.id === id && result.version === version && result.source === source ? result : undefined;
 }
 
 export function RestorePreview({ doc, title, current }: { doc: PixelDocument; title: string; current?: PixelDocument }) {
@@ -43,7 +46,10 @@ export function RestorePreview({ doc, title, current }: { doc: PixelDocument; ti
         <ComparisonFrame doc={item} index={index} maxSide={260} />
       </div>
       <figcaption>{caption}</figcaption>
-      <small>{item.width} × {item.height} · {item.layers.length} {t("层", "layers")} · {item.frames.length} {t("帧", "frames")}</small>
+      <small>
+        <span>{item.width}×{item.height}</span>
+        <span>{item.layers.length} {t("层", item.layers.length === 1 ? "layer" : "layers")} · {item.frames.length} {t("帧", item.frames.length === 1 ? "frame" : "frames")}</span>
+      </small>
     </figure>;
   }
   return <div className="restore-preview">

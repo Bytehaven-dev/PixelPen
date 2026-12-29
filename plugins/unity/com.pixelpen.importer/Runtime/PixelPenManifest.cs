@@ -1,9 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using UnityEngine;
 
-namespace PixelPen.Editor
+namespace PixelPen
 {
     [Serializable]
     internal sealed class PixelPenManifest
@@ -58,6 +59,7 @@ namespace PixelPen.Editor
         public sealed class Frame
         {
             public string name;
+            public int sourceFrameIndex;
             public Bounds rect;
             public ImageSize sourceSize;
             public Bounds spriteSourceSize;
@@ -136,6 +138,47 @@ namespace PixelPen.Editor
             return string.Equals(file, Path.GetFileName(stem) + suffix + ".png", StringComparison.OrdinalIgnoreCase);
         }
 
+        internal void Populate(PixelPenSpriteData data, TextAsset source, PaperDollManifest paperDoll = default,
+            IReadOnlyDictionary<string, Sprite> partSprites = null)
+        {
+            var convertedFrames = frames.Select(frame => new PixelPenSpriteData.Frame
+            {
+                sourceFrameIndex = frame.sourceFrameIndex,
+                durationMs = frame.durationMs,
+                sprite = partSprites == null ? null : partSprites[frame.name],
+                spriteOffset = frame.pivotOffset / ppu,
+                sourceSize = frame.sourceSize.Value,
+                sourcePivot = GetSourcePivot(frame),
+                hasSourcePivot = true,
+                hitboxes = (frame.hitboxes ?? Array.Empty<PixelPenManifest.Box>()).Select(box => new PixelPenSpriteData.Hitbox
+                {
+                    id = box.id, name = box.name, kind = box.kind, rect = box.rect.Value
+                }).ToArray(),
+                events = (frame.events ?? Array.Empty<FrameEvent>()).Select(item => new PixelPenSpriteData.FrameEvent
+                {
+                    name = item.name, payload = item.payload ?? ""
+                }).ToArray(),
+                sockets = (frame.sockets ?? Array.Empty<PixelPenManifest.Socket>()).Select(socket => new PixelPenSpriteData.Socket
+                {
+                    id = socket.id, name = socket.name, position = new Vector2(socket.x, socket.y), angle = socket.angle
+                }).ToArray()
+            }).ToArray();
+            var convertedTags = tags.Select(tag => new PixelPenSpriteData.Tag
+            {
+                name = tag.name, frameIndices = tag.frameIndices, loop = tag.loop
+            }).ToArray();
+            data.ReplaceImport(ppu, pivot, source, convertedFrames, convertedTags, paperDoll);
+        }
+
+        internal static PixelPenManifest Read(TextAsset source)
+        {
+            var parsed = new PixelPenManifest();
+            try { JsonUtility.FromJsonOverwrite(source.text, parsed); }
+            catch (ArgumentException) { return null; }
+            return parsed.IsValid(null) ? parsed : null;
+        }
+
+#if UNITY_EDITOR
         internal static bool TryLoad(string stem, out PixelPenManifest manifest)
         {
             string path = stem + Extension;
@@ -162,10 +205,11 @@ namespace PixelPen.Editor
             }
         }
 
+#endif
         private bool IsValid(string stem)
         {
             if (schemaVersion != "1.0" || !(ppu > 0f) || float.IsInfinity(ppu) ||
-                !string.Equals(image, Path.GetFileName(stem) + ".png", StringComparison.OrdinalIgnoreCase) ||
+                (stem != null && !string.Equals(image, Path.GetFileName(stem) + ".png", StringComparison.OrdinalIgnoreCase)) ||
                 size.w <= 0 || size.w > 4096 || size.h <= 0 || size.h > 4096 ||
                 frames == null || frames.Length == 0 || tags == null || tags.Length == 0)
                 return false;

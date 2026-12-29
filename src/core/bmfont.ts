@@ -1,11 +1,11 @@
 import { compositeFrame } from "./compositor";
+import { defaultExportBase } from "./exportProfile";
+import { spriteBaseView } from "./material3d/maps";
 import type { PixelDocument, Pixels } from "./types";
 
 /** Use the same browser-safe stem for the descriptor and both downloads. */
 export function bmfontDownloadStem(name: string): string {
-  const stem = name.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "");
-  if (!stem) return "PixelFont";
-  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(stem) ? "_" + stem : stem;
+  return defaultExportBase(name.trim(), "PixelFont");
 }
 
 export type BmfontPreset = {
@@ -144,9 +144,10 @@ export function buildBmfontAtlas(doc: PixelDocument, options: BmfontOptions): Bm
   // never make us retain an array of full-canvas composites.
   const atlasPixels = new Uint8ClampedArray(atlasWidth * atlasHeight * 4);
   const glyphs: BmfontGlyph[] = [];
+  const view = spriteBaseView(doc);
   for (let i = 0; i < count; i++) {
     const ch = chars[i];
-    const frame = compositeFrame(doc, i, { forExport: true });
+    const frame = compositeFrame(view, i, { forExport: true });
     const bounds = findOpaqueBounds(frame, doc.width, doc.height);
     const src = bounds && !options.autoAdvance ? { x: 0, y: 0, w: doc.width, h: doc.height }
       : bounds ?? { x: 0, y: 0, w: 0, h: 0 };

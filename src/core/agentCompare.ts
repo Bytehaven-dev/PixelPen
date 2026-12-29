@@ -28,19 +28,25 @@ export function pairFrames(before: PixelDocument, after: PixelDocument): FramePa
 // allocates fresh buffers, so object identity alone would mark every cel as edited.
 export function firstReviewFrame({ before, after, initialId }: AgentReview, pairs: FramePair[]): number {
   const initial = Math.max(0, pairs.findIndex(pair => pair.id === initialId));
-  const unchanged = new Set<string>();
-  const words = (doc: PixelDocument, id: string) => {
+  // Raster pixels and tile grids can use the same cel ID in different stores.
+  const tileLayers = (doc: PixelDocument) => new Set(doc.layers?.filter(l => l.kind === "tilemap").map(l => l.id));
+  const beforeTiles = tileLayers(before), afterTiles = before.layers === after.layers ? beforeTiles : tileLayers(after);
+  const unchangedPixels = new Set<string>(), unchangedGrids = new Set<string>();
+  const words = (doc: PixelDocument, id: string, grid: boolean) => {
+    if (grid) return doc.tilemapStore?.get(id);
     const pixels = doc.celStore.get(id);
-    return pixels ? pixelWords(pixels) : doc.tilemapStore?.get(id);
+    return pixels && pixelWords(pixels);
   };
   function changed(pair: FramePair) {
     if (pair.before < 0 || pair.after < 0) return true;
     const a = before.frames[pair.before].cels, b = after.frames[pair.after].cels;
     if (Object.keys(a).length !== Object.keys(b).length) return true;
     for (const [layer, id] of Object.entries(a)) {
-      if (id !== b[layer]) return true;
+      const grid = beforeTiles.has(layer);
+      if (id !== b[layer] || grid !== afterTiles.has(layer)) return true;
+      const unchanged = grid ? unchangedGrids : unchangedPixels;
       if (unchanged.has(id)) continue;
-      const x = words(before, id), y = words(after, id);
+      const x = words(before, id, grid), y = words(after, id, grid);
       if (x !== y) {
         if (!x || !y || x.length !== y.length) return true;
         for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return true;

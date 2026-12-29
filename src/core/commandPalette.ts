@@ -1,3 +1,6 @@
+import type { EditChannel } from "./materialControls";
+import type { Locale } from "./settings";
+
 export type CommandPaletteItem = {
   id: string;
   title: string;
@@ -9,6 +12,32 @@ export type CommandPaletteItem = {
   disabled?: boolean;
   run: () => void;
 };
+
+/** Exact bilingual names keep editing ahead of partial matches and same-name actions. */
+export function materialEditorCommands(is3D: boolean, locale: Locale) {
+  const en = locale === "en-US";
+  const category = (is3D ? "3D" : "2D") + (en ? " material" : " 材质");
+  function entry(key: EditChannel | undefined, zh: string, english: string, ...names: string[]) {
+    return { id: "material:" + (key ?? "editor"), key, category,
+      title: en ? english : zh, aliases: [zh, english, ...names] };
+  }
+  const commands = [
+    entry(undefined, "材质与光照", "Materials & lighting", "材质", "编辑材质", "材质工作区", "光照", "编辑光照",
+      "material", "materials", "edit material", "lighting", "light", "PBR"),
+    entry("normal", "编辑法线", "Edit normals", "法线", "法线贴图", "手绘法线", "法线画笔",
+      "normal", "normals", "normal map", "edit normal", "edit normal map", "normal brush"),
+    entry("diffuse", is3D ? "编辑底色" : "编辑基础色", "Edit base color", "基础色", "底色", "base", "base color", "diffuse", "albedo"),
+    entry("emission", "编辑自发光", "Edit emission", "自发光", "emission", "emissive"),
+  ];
+  if (is3D) commands.push(
+    entry("height", "编辑高度", "Edit height", "高度", "高度图", "height", "height map"),
+    entry("roughness", "编辑粗糙度", "Edit roughness", "粗糙度", "roughness"),
+    entry("metallic", "编辑金属度", "Edit metallic", "金属度", "金属感", "metallic", "metalness"),
+    entry("ao", "编辑环境光遮蔽", "Edit ambient occlusion", "遮蔽", "环境遮蔽", "环境光遮蔽", "AO", "ambient occlusion"),
+  );
+  else commands.push(entry("specular", "编辑高光", "Edit specular", "高光", "specular", "highlights"));
+  return commands;
+}
 
 type MenuNode<T> = {
   text: string;
@@ -61,6 +90,7 @@ const nameGroups = [
   ["2D 光照预览", "2D lighting preview"],
   ["历史记录", "历史", "操作历史", "History", "Edit history"],
   ["导出与引擎预设", "Export and engine profiles", "导出", "Export"],
+  ["导出当前帧 PNG", "Export current frame as PNG", "导出 PNG", "单张 PNG", "单帧 PNG", "导出图片", "Export PNG", "Save as PNG", "Single PNG"],
   ["导入精灵表", "Import sprite sheet", "固定网格", "Fixed grid"],
   ["打开或导入", "Open or import", "打开工程", "Open project", "导入 GIF 动画", "Import animated GIF"],
   ["工作区布局", "Workspace layout"],

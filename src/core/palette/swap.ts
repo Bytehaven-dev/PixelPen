@@ -1,5 +1,8 @@
 import type { PaletteVariant, PixelDocument } from "../types";
-import { formatColor, parseColor, readColor, writeColor } from "./color";
+import type { Result } from "../errors";
+import { asRangeError, projectError } from "../projectErrors";
+import { invalid } from "../validation";
+import { formatColor, parseColor, readColor, tryParseColor, writeColor } from "./color";
 import type { PackedRGBA32, RgbaImage } from "./color";
 
 export function findPaletteVariant(
@@ -21,17 +24,29 @@ export function buildPaletteSwap(
 }
 
 export function upsertPaletteVariant(doc: PixelDocument, variant: PaletteVariant): PixelDocument {
-  if (!variant.id.trim()) throw new RangeError("配色变体须有 ID。");
-  const colors = doc.palette.map((color, index) => formatColor(parseColor(variant.colors[index] ?? color)));
+  const result = tryUpsertPaletteVariant(doc, variant);
+  if (!result.ok) throw asRangeError(result.error);
+  return result.value;
+}
+
+export function tryUpsertPaletteVariant(doc: PixelDocument, variant: PaletteVariant): Result<PixelDocument> {
+  if (typeof variant.id !== "string" || !variant.id.trim()) return { ok: false, error: projectError("INVALID_INPUT",
+    "配色变体须有 ID。", "A palette variant needs an ID.") };
+  const colors: string[] = [];
+  for (const [i, base] of doc.palette.entries()) {
+    const color = tryParseColor(variant.colors[i] ?? base);
+    if (color === undefined) return invalid("INVALID_INPUT", "palette.hex", "colors", {}, i + 1);
+    colors.push(formatColor(color));
+  }
   const next = { ...variant, colors };
   const paletteVariants = doc.paletteVariants.slice();
   const index = paletteVariants.findIndex((item) => item.id === variant.id);
   const previous = paletteVariants[index];
   if (previous && previous.name === variant.name && previous.colors.length === colors.length &&
-    colors.every((color, i) => parseColor(previous.colors[i]) === parseColor(color))) return doc;
+    colors.every((color, i) => parseColor(previous.colors[i]) === parseColor(color))) return { ok: true, value: doc };
   if (index < 0) paletteVariants.push(next);
   else paletteVariants[index] = next;
-  return { ...doc, paletteVariants };
+  return { ok: true, value: { ...doc, paletteVariants } };
 }
 
 export function removePaletteVariant(doc: PixelDocument, variantId: string): PixelDocument {
@@ -54,17 +69,30 @@ export type ShaderLut = {
 export function generateShaderLut(
   image: RgbaImage, palette: readonly string[], variants: readonly PaletteVariant[] = [],
 ): ShaderLut {
+  const result = tryGenerateShaderLut(image, palette, variants);
+  if (!result.ok) throw asRangeError(result.error);
+  return result.value;
+}
+
+export function tryGenerateShaderLut(
+  image: RgbaImage, palette: readonly string[], variants: readonly PaletteVariant[] = [],
+): Result<ShaderLut> {
   const { width, height, pixels } = image;
   if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0
     || pixels.length !== width * height * 4) {
-    throw new RangeError("索引图的 RGBA 像素尺寸无效。");
+    return { ok: false, error: projectError("INVALID_INPUT", "索引图的 RGBA 像素尺寸无效。", "Invalid RGBA index image dimensions.") };
   }
-  if (palette.length === 0 || palette.length > 256) throw new RangeError("Shader LUT 须包含 1 到 256 种主色。");
-  const base = palette.map(parseColor);
+  if (palette.length === 0 || palette.length > 256) return { ok: false,
+    error: projectError(palette.length ? "LIMIT_EXCEEDED" : "INVALID_INPUT",
+      "Shader LUT 须包含 1 到 256 种主色。", "A shader LUT needs 1 to 256 base colors.") };
+  const base: PackedRGBA32[] = [];
   const indices = new Map<PackedRGBA32, number>();
-  base.forEach((color, i) => {
+  for (const [i, hex] of palette.entries()) {
+    const color = tryParseColor(hex);
+    if (color === undefined) return invalid("INVALID_INPUT", "palette.hex", "colors", {}, i + 1);
+    base.push(color);
     if (!indices.has(color)) indices.set(color, i);
-  });
+  }
   const encoded = new Uint8ClampedArray(pixels.length);
   for (let i = 0; i < pixels.length; i += 4) {
     if (pixels[i + 3] === 0) continue;
@@ -73,7 +101,9 @@ export function generateShaderLut(
     if (slot === undefined) {
       const x = (i / 4) % width;
       const y = Math.floor(i / 4 / width);
-      throw new RangeError(`像素 (${x}, ${y}) 的色值 ${formatColor(color)} 不在主调色板中。`);
+      return { ok: false, error: projectError("INVALID_INPUT",
+        `像素 (${x}, ${y}) 的色值 ${formatColor(color)} 不在主调色板中。`,
+        `Pixel (${x}, ${y}) uses ${formatColor(color)}, which is missing from the base palette.`) };
     }
     encoded[i] = slot;
     encoded[i + 3] = pixels[i + 3];
@@ -81,19 +111,21 @@ export function generateShaderLut(
 
   const lut = new Uint8ClampedArray(base.length * (variants.length + 1) * 4);
   base.forEach((color, i) => writeColor(lut, i * 4, color));
-  variants.forEach((variant, row) => {
-    base.forEach((color, i) => {
+  for (const [row, variant] of variants.entries()) {
+    for (const [i, color] of base.entries()) {
       const target = variant.colors[i];
-      writeColor(lut, ((row + 1) * base.length + i) * 4, target === undefined ? color : parseColor(target));
-    });
-  });
-  return {
+      const rgba = target === undefined ? color : tryParseColor(target);
+      if (rgba === undefined) return invalid("INVALID_INPUT", "palette.hex", "colors", {}, i + 1);
+      writeColor(lut, ((row + 1) * base.length + i) * 4, rgba);
+    }
+  }
+  return { ok: true, value: {
     indexImage: { width, height, pixels: encoded },
     lutImage: { width: base.length, height: variants.length + 1, pixels: lut },
     rows: [null, ...variants.map((variant) => variant.id)],
     godotShader: GODOT_LUT_SHADER,
     unityShader: UNITY_URP_2D_LUT_SHADER,
-  };
+  } };
 }
 
 export const GODOT_LUT_SHADER = `shader_type canvas_item;

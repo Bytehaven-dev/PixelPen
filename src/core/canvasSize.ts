@@ -1,5 +1,5 @@
 import { getLocale } from "./i18n";
-import { projectPixelCount, projectPixelError } from "./projectBudget";
+import { tryProjectPixelCount, projectPixelError } from "./projectBudget";
 import { visibleBounds } from "./motion/raster";
 import { getMaterialMaps, MATERIAL_CHANNELS, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS, referencedCelIds } from "./types";
 import type { PixelDocument, Point, Rect } from "./types";
@@ -12,6 +12,26 @@ export function validSide(n: number) {
   return Number.isInteger(n) && n >= 1 && n <= MAX_SIDE;
 }
 
+/** A saved brush keeps its original dimensions and pixels when the canvas changes.
+ * Split only links to transformed cels. Several brushes can share the same stamp. */
+export function canvasBrushes(doc: PixelDocument) {
+  const brushes = doc.customBrushes;
+  if (!brushes?.length) return brushes;
+  const canvas = new Set(referencedCelIds(doc));
+  const copies = new Map<string, string>();
+  const reserved = new Set(brushes.map(brush => brush.celId));
+  let serial = 0;
+  return brushes.map(brush => {
+    if (!canvas.has(brush.celId)) return brush;
+    let celId = copies.get(brush.celId);
+    if (!celId) {
+      do { celId = "stamp_" + serial++; } while (canvas.has(celId) || reserved.has(celId) || doc.celStore.has(celId));
+      copies.set(brush.celId, celId);
+    }
+    return { ...brush, celId };
+  });
+}
+
 export function canvasSizeError(width: number, height: number, cels: number | PixelDocument = 0) {
   const en = getLocale() === "en-US";
   if (!validSide(width) || !validSide(height)) {
@@ -22,16 +42,14 @@ export function canvasSizeError(width: number, height: number, cels: number | Pi
     if (cels.layers.some(layer => layer.kind === "tilemap")) {
       return en ? "Rasterize the tilemap before transforming the canvas." : "画布变换需要先将瓦片地图转换为栅格。";
     }
-    try {
-      const pixels = projectPixelCount({ ...cels, width, height });
-      if (pixels <= MAX_UNIQUE_CEL_PIXELS) return "";
-      const count = referencedCelIds(cels).length;
-      // Report the actionable Cel count only when it describes every buffer.
-      if (pixels !== width * height * count) return projectPixelError(pixels);
-      cels = count;
-    } catch (error) {
-      return error instanceof Error ? error.message : String(error);
-    }
+    const measured = tryProjectPixelCount({ ...cels, width, height, customBrushes: canvasBrushes(cels) });
+    if (!measured.ok) return measured.error.message;
+    const pixels = measured.value;
+    if (pixels <= MAX_UNIQUE_CEL_PIXELS) return "";
+    const count = referencedCelIds(cels).length;
+    // Report the actionable Cel count only when it describes every buffer.
+    if (pixels !== width * height * count) return projectPixelError(pixels);
+    cels = count;
   }
   const total = width * height * cels;
   if (total > MAX_UNIQUE_CEL_PIXELS) {

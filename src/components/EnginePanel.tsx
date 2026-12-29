@@ -1,6 +1,7 @@
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Box, Crosshair, Eye, EyeOff, Film, Flag, Grid2X2, MapPin, Paperclip, Plus, RefreshCw, Settings2, Trash2 } from "lucide-react";
 import { SegmentedControl, ToggleSwitch, VisualSelect } from "./ui/Controls";
@@ -11,18 +12,28 @@ import {
   setSlice9, setSliceMargin, setSocketAttachment, setSocketKeyframe, updateBox, updateFrameEvent, updateSocket,
 } from "../core/metadata";
 import { projectRelativeAssetPath } from "../core/metadata/assetPaths";
-import { loadSocketAttachmentAsset } from "../core/metadata/attachments";
+import { recordDiagnostic } from "../core/diagnostics";
+import { toUserMessage } from "../core/errorMessages";
+import { type AppError, toAppError } from "../core/errors";
+import { getLocale } from "../core/i18n";
+import { setFrameOrder } from "../core/layers/frameOrder";
+import { FrameOrderControls } from "./FrameOrderControls";
+import { tryLoadSocketAttachmentAsset, watchSocketAttachmentAsset } from "../core/metadata/attachments";
 import type { SocketAttachmentAsset } from "../core/metadata/attachments";
 import { layoutSlice9 } from "../core/metadata/slice9";
 import { PROJECT_EXTENSION } from "../core/types";
 import type { BoxKind, FrameEvent, FrameId, GameMetadata, JsonValue, MetadataBox, PixelDocument, Pixels, Slice9, SocketAttachment } from "../core/types";
-import { parseProjectJson } from "../core/projectJson";
+import { tryParseProjectJson } from "../core/projectJson";
 import { label as uiLabel, syncProfilesLabel } from "../ui";
 import { BOX_COLORS, BOX_LABEL_PAIRS, boxKindLabel, useSocketAttachmentAssets } from "./MetadataOverlay";
 
+const ButtonFitDialog = lazy(() => import("./ButtonFitDialog"));
+
 export type EnginePanelProps = {
   doc: PixelDocument;
+  variantId?: string | null;
   frameIndex: number;
+  selectedFrameIds?: readonly FrameId[];
   /** Full-size, composited RGBA8 for the current frame. */
   previewPixels: Pixels | null;
   hiddenIds: ReadonlySet<string>;
@@ -48,26 +59,26 @@ const row: CSSProperties = { display: "flex", alignItems: "center", gap: 4, minW
 const fieldRow: CSSProperties = { display: "grid", gridAutoColumns: "minmax(0, 1fr)", gridAutoFlow: "column", gap: 5 };
 const entry: CSSProperties = { ...stack, padding: 5, border: "1px solid var(--rule)", borderRadius: 5 };
 const quiet: CSSProperties = { fontSize: 11, color: "var(--muted)" };
-type Commit = (raw: string) => boolean | number | void;
+type Commit = (raw: string) => boolean | number | void | { ok: false; error: AppError };
 
 function Field({ label, value, commit, numeric = false, hint = true }: {
   label: string; value: string | number; commit: Commit; numeric?: boolean; hint?: boolean;
 }) {
   const model = String(value);
   const [draft, setDraft] = useState(model);
-  const [invalid, setInvalid] = useState(false);
+  const [invalid, setInvalid] = useState<boolean | string>(false);
   const skipBlur = useRef(false);
   useEffect(() => { setDraft(model); setInvalid(false); }, [model]);
   return <label style={{ display: "block", flex: "1 1 0", minWidth: 0, ...quiet }}>
     {hint && label}
     <input type={numeric ? "number" : "text"} step={numeric ? "any" : undefined} className="mono panel-field"
-      aria-label={label} aria-invalid={invalid || undefined} title={invalid ? uiLabel("请输入有效值", "Enter a valid value") : label} value={draft}
+      aria-label={label} aria-invalid={invalid ? true : undefined} title={invalid ? uiLabel("请输入有效值", "Enter a valid value") : label} value={draft}
       onChange={(event) => { setDraft(event.currentTarget.value); setInvalid(false); }}
       onBlur={() => {
         if (skipBlur.current) { skipBlur.current = false; return; }
         if (draft === model) return;
         const result = commit(draft);
-        setInvalid(result === false);
+        setInvalid(typeof result === "object" ? result.error.message : result === false);
         if (typeof result === "number") setDraft(String(result));
       }}
       onKeyDown={(event) => {
@@ -85,6 +96,7 @@ function Field({ label, value, commit, numeric = false, hint = true }: {
           event.currentTarget.blur();
         }
       }} />
+    {typeof invalid === "string" && <span role="alert" className="field-error">{invalid}</span>}
   </label>;
 }
 
@@ -169,12 +181,9 @@ function BoxProperties({ box, change }: { box: MetadataBox; change(props: Metada
           change(Object.fromEntries(Object.entries(props).map(([oldKey, val]) => [oldKey === key ? name : oldKey, val])));
         }} />
         <Field label={uiLabel(key + " 的 JSON 值", `JSON value for ${key}`)} value={JSON.stringify(value)} hint={false} commit={(raw) => {
-          try {
-            const parsed = parseProjectJson<JsonValue>(raw);
-            change({ ...props, [key]: parsed });
-          } catch {
-            return false;
-          }
+          const parsed = tryParseProjectJson<JsonValue>(raw);
+          if (!parsed.ok) return parsed;
+          change({ ...props, [key]: parsed.value });
         }} />
         <IconAction label={uiLabel("删除属性 " + key, "Delete property " + key)} action={() => {
           const next = { ...props };
@@ -193,47 +202,73 @@ function BoxProperties({ box, change }: { box: MetadataBox; change(props: Metada
 
 type AttachmentDraft = Omit<SocketAttachment, "socketId">;
 
-function AttachmentBinding({ attachment, asset, projectPath, change }: {
+function AttachmentBinding({ attachment, asset, projectPath, frames, frameIndex, selectedFrameIds, change }: {
   attachment?: SocketAttachment;
   asset?: SocketAttachmentAsset;
   projectPath?: string | null;
+  frames: PixelDocument["frames"];
+  frameIndex: number;
+  selectedFrameIds?: readonly FrameId[];
   change(value: AttachmentDraft | null): void;
 }) {
   const [feedback, setFeedback] = useState("");
   const [loading, setLoading] = useState(false);
-  const alive = useRef(false);
+  const request = useRef<AbortController | null>(null);
   const latest = useRef({ change, attachment, projectPath });
   useLayoutEffect(() => { latest.current = { change, attachment, projectPath }; }, [change, attachment, projectPath]);
-  useEffect(() => {
-    alive.current = true;
-    return () => { alive.current = false; };
-  }, []);
+  const source = attachment?.sourcePath;
+  useLayoutEffect(() => {
+    setFeedback("");
+    setLoading(false);
+    const release = source && watchSocketAttachmentAsset(source, projectPath,
+      () => setFeedback(""), error => setFeedback(toUserMessage(error)));
+    return () => {
+      request.current?.abort();
+      request.current = null;
+      if (release) release();
+    };
+  }, [source, projectPath]);
 
   async function chooseFile(reload = false) {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
     setLoading(true);
     setFeedback("");
     try {
-      if (reload && attachment) {
-        await loadSocketAttachmentAsset(attachment.sourcePath, projectPath);
+      const path = reload ? source
+        : await open({ multiple: false, filters: [{ name: "PixelPen / PNG", extensions: [PROJECT_EXTENSION, "png"] }] });
+      if (typeof path !== "string" || signal.aborted) return;
+      const loaded = await tryLoadSocketAttachmentAsset(path, reload ? projectPath : undefined, signal);
+      if (signal.aborted) return;
+      if (!loaded.ok) {
+        if (loaded.error.severity === "error") recordDiagnostic("attachment.pick", loaded.error);
+        if (loaded.error.kind !== "cancelled") setFeedback(toUserMessage(loaded.error));
         return;
       }
-      const path = await open({ multiple: false, filters: [{ name: "PixelPen / PNG", extensions: [PROJECT_EXTENSION, "png"] }] });
-      if (typeof path !== "string" || !alive.current) return;
-      await loadSocketAttachmentAsset(path);
-      if (!alive.current) return;
+      if (reload) return;
       const owner = latest.current.projectPath;
       const sourcePath = (owner && projectRelativeAssetPath(owner, path)) || path;
       const current = latest.current.attachment;
       if (attachment && !current) return;
       if (current?.sourcePath === sourcePath) return;
-      latest.current.change({
+      // Commit this binding before another picker resolving in the same turn
+      // reads its row's metadata snapshot and replaces the attachment list.
+      flushSync(() => latest.current.change({
         sourcePath, visible: true, zOrder: current?.zOrder ?? "front",
+        ...(current?.frameOrder && { frameOrder: current.frameOrder }),
         offsetX: current?.offsetX ?? 0, offsetY: current?.offsetY ?? 0, angleOffset: current?.angleOffset ?? 0,
-      });
-    } catch (error) {
-      if (alive.current) setFeedback(uiLabel("无法读取附件 · ", "Failed to load attachment · ") + (error instanceof Error ? error.message : String(error)));
+      }));
+    } catch (cause) {
+      const error = toAppError(cause);
+      if (error.severity === "error") recordDiagnostic("attachment.pick", error);
+      if (!signal.aborted && error.kind !== "cancelled") setFeedback(toUserMessage(error));
     } finally {
-      if (alive.current) setLoading(false);
+      if (request.current === controller) {
+        request.current = null;
+        setLoading(false);
+      }
     }
   }
 
@@ -262,13 +297,24 @@ function AttachmentBinding({ attachment, asset, projectPath, change }: {
         <IconAction label={uiLabel("显示挂点附件", "Show socket attachment")} pressed={attachment.visible} action={() => patch({ visible: !attachment.visible })}>
           {attachment.visible ? <Eye /> : <EyeOff />}
         </IconAction>
-        <IconAction label={uiLabel("解除附件绑定", "Remove attachment")} action={() => { setFeedback(""); change(null); }}><Trash2 /></IconAction>
+        <IconAction label={uiLabel("解除附件绑定", "Remove attachment")} action={() => {
+          request.current?.abort();
+          setFeedback("");
+          change(null);
+        }}><Trash2 /></IconAction>
       </>}
     </div>
     {feedback && <span role="alert" style={{ ...quiet, color: BOX_COLORS.hitbox, overflowWrap: "anywhere" }}>{feedback}</span>}
     {attachment && <>
       <span style={{ ...quiet, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
         data-tip={attachment.sourcePath}>{attachment.sourcePath.split(/[\\/]/).at(-1)}</span>
+      <span style={quiet}>{uiLabel("逐帧遮挡 · 默认沿用附件层位", "Draw order · defaults to attachment order")}</span>
+      <FrameOrderControls frames={frames} frameIndex={frameIndex} selectedFrameIds={selectedFrameIds}
+        frameOrder={attachment.frameOrder} attachmentDefault={attachment.zOrder} english={getLocale() === "en-US"}
+        onChange={(indices, order) => {
+          const updated = setFrameOrder(attachment, frames.length, indices, order);
+          if (updated !== attachment) change(updated);
+        }} />
       {asset && asset.frameCount > 1 && <VisualSelect
         size="sm"
         ariaLabel={uiLabel("附件动画帧", "Attachment frame")}
@@ -310,6 +356,7 @@ export function EnginePanel(props: EnginePanelProps) {
   const pivotOverride = Boolean(meta.framePivots?.[frameIndex]);
   const attachmentAssets = useSocketAttachmentAssets(meta.socketAttachments, props.projectPath);
   const slice = meta.slice9;
+  const [checkingButtons, setCheckingButtons] = useState(false);
   const boxes = getBoxesAtFrame(meta, frameIndex);
   const [showOtherBoxes, setShowOtherBoxes] = useState(false);
   const otherCount = meta.boxes.length - boxes.length;
@@ -406,6 +453,15 @@ export function EnginePanel(props: EnginePanelProps) {
         </p>}
         {props.previewPixels ? <SlicePreviews pixels={props.previewPixels} width={width} height={height} slice={slice} />
           : <p style={quiet}>{uiLabel("当前帧无像素预览", "No pixel preview for this frame")}</p>}
+        <button type="button" className="secondary" style={{ width: "100%", marginTop: 6 }}
+          disabled={!frame || slice.l + slice.r >= width || slice.t + slice.b >= height}
+          onClick={() => { props.onBeginFrameEdit?.(); setCheckingButtons(true); }}>
+          <Grid2X2 />{uiLabel("按钮多语言试排…", "Check button labels…")}
+        </button>
+        {checkingButtons && frame && <Suspense fallback={null}>
+          <ButtonFitDialog doc={doc} frameIndex={frameIndex} variantId={props.variantId}
+            slice={slice} onClose={() => setCheckingButtons(false)} />
+        </Suspense>}
       </>}
     </section>
 
@@ -529,6 +585,7 @@ export function EnginePanel(props: EnginePanelProps) {
               }}>{keyed ? uiLabel("删除关键帧", "Remove key") : uiLabel("设为关键帧", "Set key")}</button>
             </div>
             <AttachmentBinding attachment={attachment} asset={attachment && attachmentAssets.get(attachment.sourcePath)}
+              frames={doc.frames} frameIndex={frameIndex} selectedFrameIds={props.selectedFrameIds}
               projectPath={props.projectPath} change={(value) => edit(setSocketAttachment(meta, socket.id, value), uiLabel("编辑挂点预览附件", "Edit socket attachment"))} />
           </div>;
         })}
@@ -559,8 +616,8 @@ export function EnginePanel(props: EnginePanelProps) {
       <div style={stack}>
         {!doc.exportProfiles.length && <p style={quiet}>{uiLabel("暂无导出预设", "No export profiles")}</p>}
         {doc.exportProfiles.map((profile) => <div key={profile.id} style={entry}>
-          <div style={{ whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }} title={profile.outputDir}>
-            {profile.name}<span style={quiet}> · {profile.target}</span>
+          <div className="profile-summary" title={profile.outputDir}>
+            <span>{profile.name}</span><span>{profile.target}</span>
           </div>
           <ToggleSwitch
             checked={profile.autoSyncOnSave}
@@ -569,7 +626,7 @@ export function EnginePanel(props: EnginePanelProps) {
             onChange={(checked) => props.onAutoSyncChange?.(profile.id, checked)}
           />
         </div>)}
-        <div style={row}>
+        <div style={{ ...row, flexWrap: "wrap" }}>
           {props.onManageProfiles && <button type="button" className="secondary" onClick={props.onManageProfiles}>{uiLabel("管理预设", "Manage profiles")}</button>}
           {props.onSyncProfiles && <button type="button" className="secondary" onClick={props.onSyncProfiles}
             data-tip={syncProfilesLabel()} aria-label={syncProfilesLabel()}

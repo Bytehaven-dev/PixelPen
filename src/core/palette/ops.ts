@@ -1,14 +1,19 @@
+import { invalid } from "../validation";
+import type { Result } from "../errors";
+import { asRangeError, projectError } from "../projectErrors";
 import { compositeFrame } from "../compositor";
 import type { DocPatchCommand } from "../history";
 import { isLayerEffectivelyVisible } from "../layers/tree";
 import { TILE_INDEX_MASK } from "../types";
 import type { CelId, Color, LayerId, PixelDocument, Pixels } from "../types";
-import { formatColor, packRgba, parseColor, readColor, unpackRgba, writeColor } from "./color";
+import { formatColor, packRgba, parseColor, readColor, tryParseColor, unpackRgba, writeColor } from "./color";
 import type { PackedRGBA32 } from "./color";
 import { rasterTargets } from "../selection/rasterTargets";
 
-function checkIndex(index: number, length: number): void {
-  if (!Number.isInteger(index) || index < 0 || index >= length) throw new RangeError("调色板槽位无效。");
+export function paletteSlotIssue(index: number, length: number) {
+  if (!Number.isInteger(index) || index < 0 || index >= length) {
+    return projectError("INVALID_INPUT", "调色板槽位无效。请重新选择色块。", "Invalid palette slot. Select the swatch again.");
+  }
 }
 
 /** Reorder the base and each skin together. Strings are newly inserted swatches. */
@@ -22,7 +27,8 @@ function changeSlots(doc: PixelDocument, slots: readonly (number | string)[]): P
 }
 
 export function addPaletteColor(doc: PixelDocument, color: string, index = doc.palette.length): PixelDocument {
-  checkIndex(index, doc.palette.length + 1);
+  const issue = paletteSlotIssue(index, doc.palette.length + 1);
+  if (issue) throw asRangeError(issue);
   const slots: (number | string)[] = doc.palette.map((_, i) => i);
   slots.splice(index, 0, formatColor(parseColor(color)));
   return changeSlots(doc, slots);
@@ -45,27 +51,62 @@ export function appendUniqueColors(doc: PixelDocument, values: readonly string[]
 }
 
 export function removePaletteColor(doc: PixelDocument, index: number): PixelDocument {
-  checkIndex(index, doc.palette.length);
-  return changeSlots(doc, doc.palette.map((_, i) => i).filter((i) => i !== index));
+  const result = tryRemovePaletteColor(doc, index);
+  if (!result.ok) throw asRangeError(result.error);
+  return result.value;
+}
+
+function changedPalette(doc: PixelDocument, expected: readonly string[]) {
+  if (doc.palette !== expected) return projectError("INVALID_INPUT", "调色板已更改，请重新选择色块。",
+    "The palette changed. Select the swatch again.");
+}
+
+export function tryRemovePaletteColor(doc: PixelDocument, index: number, expected = doc.palette): Result<PixelDocument> {
+  const issue = changedPalette(doc, expected) ?? paletteSlotIssue(index, doc.palette.length);
+  if (issue) return { ok: false, error: issue };
+  return { ok: true, value: changeSlots(doc, doc.palette.map((_, i) => i).filter((i) => i !== index)) };
 }
 
 export function reorderPaletteColor(doc: PixelDocument, from: number, to: number): PixelDocument {
-  checkIndex(from, doc.palette.length);
-  checkIndex(to, doc.palette.length);
-  if (from === to) return doc;
+  const result = tryReorderPaletteColor(doc, from, to);
+  if (!result.ok) throw asRangeError(result.error);
+  return result.value;
+}
+
+export function tryReorderPaletteColor(doc: PixelDocument, from: number, to: number, expected = doc.palette): Result<PixelDocument> {
+  const issue = changedPalette(doc, expected) ?? paletteSlotIssue(from, doc.palette.length) ?? paletteSlotIssue(to, doc.palette.length);
+  if (issue) return { ok: false, error: issue };
+  if (from === to) return { ok: true, value: doc };
   const slots = doc.palette.map((_, i) => i);
   slots.splice(from, 1);
   slots.splice(to, 0, from);
-  return changeSlots(doc, slots);
+  return { ok: true, value: changeSlots(doc, slots) };
 }
 
 export function setPaletteColor(doc: PixelDocument, index: number, color: string): PixelDocument {
-  checkIndex(index, doc.palette.length);
-  const rgba = parseColor(color);
-  if (parseColor(doc.palette[index]) === rgba) return doc;
+  const result = trySetPaletteColor(doc, index, color);
+  if (!result.ok) throw asRangeError(result.error);
+  return result.value;
+}
+
+function swatchChange(doc: PixelDocument, index: number, color: string): Result<{ source: PackedRGBA32; target: PackedRGBA32 }> {
+  const issue = paletteSlotIssue(index, doc.palette.length);
+  if (issue) return { ok: false, error: issue };
+  const source = tryParseColor(doc.palette[index]), target = tryParseColor(color);
+  if (source === undefined) return { ok: false, error: projectError("CORRUPT_PROJECT",
+    "调色板中的原色值无效。", "The original palette color is invalid.") };
+  if (target === undefined) return invalid("INVALID_INPUT", "palette.hex", "colors", {}, index + 1);
+  return { ok: true, value: { source, target } };
+}
+
+export function trySetPaletteColor(doc: PixelDocument, index: number, color: string): Result<PixelDocument> {
+  const change = swatchChange(doc, index, color);
+  if (!change.ok) return change;
+  const { source, target } = change.value;
+  if (source === target) return { ok: true, value: doc };
   const palette = doc.palette.slice();
-  palette[index] = formatColor(rgba);
-  return { ...doc, palette };
+  palette[index] = formatColor(target);
+  return { ok: true, value: { ...doc, palette } };
 }
 
 function hue([r, g, b]: Color): number {
@@ -99,8 +140,17 @@ export type RecolorScope =
   | { kind: "layer"; layerId: LayerId }
   | { kind: "cel"; layerId: LayerId; frameIndex: number };
 
-function rasterCelIds(doc: PixelDocument, scope: RecolorScope): Set<CelId> {
-  const layers = doc.layers.filter((layer) =>
+/** Protect hidden artwork in the sprite picker. Keep every layer in this temporary
+ * view so linked cels and skin mappings still account for all references. */
+export function visibleRecolorView(doc: PixelDocument): PixelDocument {
+  const layers = doc.layers.map((layer, i) =>
+    layer.kind === "raster" && !layer.locked && !isLayerEffectivelyVisible(doc.layers, i)
+      ? { ...layer, locked: true } : layer);
+  return { ...doc, layers };
+}
+
+function rasterCelIds(doc: PixelDocument, scope: RecolorScope, sourceLayers = doc.layers): Set<CelId> {
+  const layers = sourceLayers.filter((layer) =>
     layer.kind === "raster" && (scope.kind === "project" || scope.kind === "frame" || layer.id === scope.layerId));
   const ids = new Set<CelId>();
   const frames = scope.kind === "cel" || scope.kind === "frame" ? [doc.frames[scope.frameIndex]] : doc.frames;
@@ -115,21 +165,37 @@ function rasterCelIds(doc: PixelDocument, scope: RecolorScope): Set<CelId> {
 
 function recolorTargets(doc: PixelDocument, scope: RecolorScope) {
   const frame = scope.kind === "frame" || scope.kind === "cel" ? doc.frames[scope.frameIndex] : undefined;
-  return rasterTargets(doc, {
+  const layerId = scope.kind === "layer" || scope.kind === "cel" ? scope.layerId : undefined;
+  let layers = doc.layers;
+  if (doc.material3d) {
+    // Ordinary artwork contributes to base color. Each data channel has its own pixel values.
+    const data = new Set(Object.values(doc.material3d.layers));
+    data.delete(doc.material3d.layers.base);
+    const active = layerId ?? doc.layers[doc.activeLayer]?.id;
+    layers = data.has(active) ? layers.filter(layer => layer.id === active) : layers.filter(layer => !data.has(layer.id));
+  }
+  const { ids, alphaLocked, linkedOutside } = rasterTargets(doc, {
     kind: "selection",
     frameIds: scope.kind === "frame" || scope.kind === "cel" ? (frame ? [frame.id] : []) : undefined,
-    layerIds: scope.kind === "layer" || scope.kind === "cel" ? [scope.layerId] : undefined,
+    layerIds: layerId !== undefined ? [layerId] : doc.material3d ? layers.map(layer => layer.id) : undefined,
   }, "color");
+  if (doc.material3d && linkedOutside) {
+    // A shared cel can also be referenced by another channel in a different frame.
+    const allowed = new Set(layers);
+    const protectedIds = rasterCelIds(doc, { kind: "project" }, doc.layers.filter(layer => !allowed.has(layer)));
+    return { ids: ids.filter(id => !protectedIds.has(id)), alphaLocked, layers };
+  }
+  return { ids, alphaLocked, layers };
 }
 
 /** Count source pixels once per buffer. Report links only for matching, writable buffers. */
 export function recolorStats(doc: PixelDocument, index: number, scope: RecolorScope) {
   const source = parseColor(doc.palette[index]);
-  const { ids, alphaLocked } = recolorTargets(doc, scope);
+  const { ids, alphaLocked, layers } = recolorTargets(doc, scope);
   const writable = new Set(ids);
   const matches = new Set<CelId>();
   let count = 0, skipped = 0, preserved = 0;
-  for (const id of rasterCelIds(doc, scope)) {
+  for (const id of rasterCelIds(doc, scope, layers)) {
     const pixels = celPixels(doc, id);
     let hits = 0;
     for (let i = 0; i < pixels.length; i += 4) if (readColor(pixels, i) === source) hits++;
@@ -175,7 +241,7 @@ function replaceMatching(pixels: Pixels, source: PackedRGBA32, target: PackedRGB
 
 function celPixels(doc: PixelDocument, id: CelId): Pixels {
   const pixels = doc.celStore.get(id);
-  if (!pixels) throw new RangeError("图层 Cel 像素缺失。");
+  if (!pixels || pixels.length !== doc.width * doc.height * 4) throw invalid("CORRUPT_PROJECT", "project.layerData", "celStore").error;
   return pixels;
 }
 
@@ -194,12 +260,16 @@ function* projectColorSources(doc: PixelDocument, visibleOnly = false, skip?: Re
         if (layer.kind !== "tilemap" || layer.tilesetId !== set.id) continue;
         for (const frame of doc.frames) if (frame.cels[layer.id]) grids.add(frame.cels[layer.id]);
       }
-      for (const id of grids) for (const cell of doc.tilemapStore?.get(id) ?? []) placed.add(cell & TILE_INDEX_MASK);
+      for (const id of grids) {
+        const cells = doc.tilemapStore?.get(id);
+        if (!cells) throw invalid("CORRUPT_PROJECT", "project.tileGrid", "tilemapStore").error;
+        for (const cell of cells) placed.add(cell & TILE_INDEX_MASK);
+      }
     }
     for (const { celId, index } of set.tiles) {
       if (seen.has(celId) || (placed && !placed.has(index))) continue;
       const pixels = doc.tilePixelStore?.get(celId);
-      if (!pixels || pixels.length !== set.tileW * set.tileH * 4) throw new RangeError("工程瓦片像素缺失或尺寸无效。");
+      if (!pixels || pixels.length !== set.tileW * set.tileH * 4) throw invalid("CORRUPT_PROJECT", "project.tilePixels", "tilePixelStore").error;
       seen.add(celId);
       yield pixels;
     }
@@ -287,16 +357,19 @@ function recolorBuffers(doc: PixelDocument, source: PackedRGBA32, target: Packed
   const after = new Map<CelId, Pixels>();
   const { ids, alphaLocked } = recolorTargets(doc, scope);
   const preserved = ((target & 0xffffff00) | (source & 255)) >>> 0;
+  let lockedTarget: PackedRGBA32 | undefined;
   for (const id of ids) {
-    if (alphaLocked.has(id) && !(source & 255)) continue;
+    const locked = alphaLocked.has(id);
+    if (locked && !(source & 255)) continue;
     const original = celPixels(doc, id);
-    const updated = replaceMatching(original, source, alphaLocked.has(id) ? preserved : target);
+    const updated = replaceMatching(original, source, locked ? preserved : target);
     if (updated !== original) {
+      if (locked && preserved !== target) lockedTarget = preserved;
       before.set(id, original);
       after.set(id, updated);
     }
   }
-  return { before, after };
+  return { before, after, lockedTarget };
 }
 
 /** The live picker previews the default skin. Avoid scanning other frames' pixels on every drag. */
@@ -312,20 +385,28 @@ export function recolorFramePreview(doc: PixelDocument, index: number, color: st
 export function liveRecolor(
   doc: PixelDocument, index: number, color: string, scope: RecolorScope = { kind: "project" },
 ): DocPatchCommand | null {
-  checkIndex(index, doc.palette.length);
-  const source = parseColor(doc.palette[index]);
-  const target = parseColor(color);
-  if (source === target) return null;
+  const result = tryLiveRecolor(doc, index, color, scope);
+  if (!result.ok) throw asRangeError(result.error);
+  return result.value;
+}
+
+export function tryLiveRecolor(
+  doc: PixelDocument, index: number, color: string, scope: RecolorScope = { kind: "project" },
+): Result<DocPatchCommand | null> {
+  const change = swatchChange(doc, index, color);
+  if (!change.ok) return change;
+  const { source, target } = change.value;
+  if (source === target) return { ok: true, value: null };
 
   const palette = doc.palette.slice();
   palette[index] = formatColor(target);
-  const { before, after } = recolorBuffers(doc, source, target, scope);
+  const { before, after, lockedTarget } = recolorBuffers(doc, source, target, scope);
   const patch: DocPatchCommand = {
     kind: "docPatch",
     before: { palette: doc.palette, celStore: before },
     after: { palette, celStore: after },
   };
-  if (!doc.paletteVariants?.length) return patch;
+  if (!doc.paletteVariants?.length) return { ok: true, value: patch };
 
   // Palette swaps are keyed by the first occurrence of the source RGBA, not by cel.
   // Keep that mapping for protected buffers, tiles and independent frames outside the edit.
@@ -333,24 +414,33 @@ export function liveRecolor(
   const owner = bases.indexOf(source), destination = bases.indexOf(target);
   const keepSource = owner === index && !!(source & 255)
     && usedKeys(projectColorSources(doc, false, after), new Set([source])).has(source);
-  // A target already present outside the palette must not acquire a new tint either.
-  const usedTarget = destination < 0 && !!(target & 255)
-    && usedKeys(projectColorSources(doc), new Set([target])).has(target);
-  if (keepSource && destination >= 0) {
+  // Alpha lock can produce a second exact RGBA key. Preserve its skin without
+  // tinting a pre-existing off-palette color or overriding an authored slot.
+  const extra = lockedTarget !== undefined && !bases.includes(lockedTarget) ? lockedTarget : undefined;
+  const candidates = new Set<PackedRGBA32>();
+  if (destination < 0 && (target & 255)) candidates.add(target);
+  if (extra !== undefined) candidates.add(extra);
+  const used = usedKeys(projectColorSources(doc), candidates);
+  const reuse = keepSource && destination >= 0;
+  if (reuse && extra === undefined) {
     patch.after.palette = doc.palette;
-    return patch; // Both slots already exist, so only the selected pixels need to move.
+    return { ok: true, value: patch };
   }
-  if (keepSource) patch.after.palette = [...doc.palette, palette[index]];
-  if (keepSource || usedTarget || destination >= 0 || owner !== index) {
+  const nextPalette = keepSource ? doc.palette.slice() : palette;
+  if (keepSource && !reuse) nextPalette.push(palette[index]);
+  if (extra !== undefined) nextPalette.push(formatColor(extra));
+  patch.after.palette = nextPalette;
+  if (keepSource || used.has(target) || destination >= 0 || owner !== index || extra !== undefined) {
     patch.before.paletteVariants = doc.paletteVariants;
     patch.after.paletteVariants = doc.paletteVariants.map(variant => {
       const colors = doc.palette.map((base, i) => variant.colors[i] ?? base);
-      colors[keepSource ? colors.length : index] = destination >= 0 ? variant.colors[destination] ?? doc.palette[destination]
-        : usedTarget ? palette[index] : variant.colors[owner] ?? palette[index];
+      const inherit = (key: PackedRGBA32) => used.has(key) ? formatColor(key) : variant.colors[owner] ?? formatColor(key);
+      if (!reuse) colors[keepSource ? colors.length : index] = destination >= 0 ? colors[destination] : inherit(target);
+      if (extra !== undefined) colors.push(inherit(extra));
       return { ...variant, colors };
     });
   }
-  return patch;
+  return { ok: true, value: patch };
 }
 
 export type PaletteExtraction = {
@@ -408,7 +498,7 @@ export function applyExtractedPalette(doc: PixelDocument, options: PaletteExtrac
 type ColorSample = { channels: Color; count: number };
 const HISTOGRAM_BINS = 16 ** 4;
 
-function gatherSamples(buffers: Iterable<ArrayLike<number>>, maxColors: number): ColorSample[] {
+function gatherSamples(buffers: Iterable<ArrayLike<number>>, maxColors: number): Result<ColorSample[]> {
   const exact = new Map<PackedRGBA32, number>();
   let buckets: Float64Array | undefined;
   function accumulate(bins: Float64Array, color: PackedRGBA32, count: number): void {
@@ -425,7 +515,10 @@ function gatherSamples(buffers: Iterable<ArrayLike<number>>, maxColors: number):
   }
 
   for (const pixels of buffers) {
-    if (pixels.length % 4 !== 0) throw new RangeError("提取调色板需要完整的 RGBA 像素。");
+    if (!Number.isSafeInteger(pixels?.length) || pixels.length < 0 || pixels.length % 4 !== 0) {
+      return { ok: false, error: projectError("INVALID_INPUT", "提取调色板需要完整的 RGBA 像素。",
+        "Palette extraction requires complete RGBA pixels.") };
+    }
     for (let i = 0; i < pixels.length; i += 4) {
       if (pixels[i + 3] === 0) continue;
       const color = readColor(pixels, i);
@@ -443,7 +536,7 @@ function gatherSamples(buffers: Iterable<ArrayLike<number>>, maxColors: number):
       }
     }
   }
-  if (!buckets) return [...exact].map(([color, count]) => ({ channels: unpackRgba(color), count }));
+  if (!buckets) return { ok: true, value: [...exact].map(([color, count]) => ({ channels: unpackRgba(color), count })) };
 
   const samples: ColorSample[] = [];
   for (let bin = 0; bin < buckets.length; bin += 5) {
@@ -456,7 +549,7 @@ function gatherSamples(buffers: Iterable<ArrayLike<number>>, maxColors: number):
       count,
     });
   }
-  return samples;
+  return { ok: true, value: samples };
 }
 
 type ColorBox = { samples: ColorSample[]; range: number; channel: number; count: number };
@@ -490,11 +583,20 @@ function colorCentroid({ samples, count }: ColorBox): PackedRGBA32 {
 
 /** Visible RGBA values in encounter order, or weighted median cut if over the limit. */
 export function extractPaletteFromPixels(buffers: Iterable<ArrayLike<number>>, maxColors = 256): string[] {
-  if (!Number.isSafeInteger(maxColors) || maxColors < 1) throw new RangeError("目标色数须为正整数。");
-  const samples = gatherSamples(buffers, maxColors);
+  const result = tryExtractPaletteFromPixels(buffers, maxColors);
+  if (!result.ok) throw asRangeError(result.error);
+  return result.value;
+}
+
+export function tryExtractPaletteFromPixels(buffers: Iterable<ArrayLike<number>>, maxColors = 256): Result<string[]> {
+  if (!Number.isSafeInteger(maxColors) || maxColors < 1) return { ok: false, error: projectError("INVALID_INPUT",
+    "目标色数须为正整数。", "The target number of colors must be a positive integer.") };
+  const collected = gatherSamples(buffers, maxColors);
+  if (!collected.ok) return collected;
+  const samples = collected.value;
   if (samples.length <= maxColors) {
-    return samples.map(({ channels: [r, g, b, a] }) =>
-      formatColor(packRgba(Math.round(r), Math.round(g), Math.round(b), Math.round(a))));
+    return { ok: true, value: samples.map(({ channels: [r, g, b, a] }) =>
+      formatColor(packRgba(Math.round(r), Math.round(g), Math.round(b), Math.round(a)))) };
   }
   const boxes = [colorBox(samples)];
   while (boxes.length < maxColors) {
@@ -515,5 +617,5 @@ export function extractPaletteFromPixels(buffers: Iterable<ArrayLike<number>>, m
     }
     boxes.splice(splitIndex, 1, colorBox(samples.slice(0, midpoint)), colorBox(samples.slice(midpoint)));
   }
-  return [...new Set(boxes.map(colorCentroid))].map(formatColor);
+  return { ok: true, value: [...new Set(boxes.map(colorCentroid))].map(formatColor) };
 }

@@ -2,8 +2,10 @@ import { useId, useRef, useState } from "react";
 import { Download, Layers, Palette, Shuffle, Sparkles } from "lucide-react";
 import { CollapseChevron, CollapsibleSection, VisualSelect } from "./ui/Controls";
 import type { VisualSelectOption } from "./ui/Controls";
-import { applyOutfitPreset, captureOutfitPreset, randomizeOutfit, selectSlotItem } from "../core/layers/slots";
+import { tryApplyOutfitPreset, tryCaptureOutfitPreset, tryRandomizeOutfit, trySelectSlotItem } from "../core/layers/slots";
 import { groupLayersByParent, topVisibleLayer } from "../core/layers/tree";
+import { isOrderSlot, setSlotFrameOrder } from "../core/layers/frameOrder";
+import { FrameOrderControls } from "./FrameOrderControls";
 import type { Locale } from "../core/settings";
 import type { PixelDocument } from "../core/types";
 import "./panels.css";
@@ -11,11 +13,14 @@ import "./panels.css";
 export type PaperDollChange = {
   doc: PixelDocument;
   variantId: string | null;
-  action: "selectSlotItem" | "selectVariant" | "saveOutfit" | "applyOutfit" | "randomizeOutfit";
+  action: "selectSlotItem" | "selectVariant" | "saveOutfit" | "applyOutfit" | "randomizeOutfit" | "slotFrameOrder";
 };
 
 export type PaperDollPanelProps = {
   doc: PixelDocument;
+  frameIndex?: number;
+  selectedFrameIds?: readonly string[];
+  onBeginFrameEdit?(): void;
   variantId: string | null;
   collapsed: boolean;
   onCollapsedChange: (collapsed: boolean) => void;
@@ -25,23 +30,31 @@ export type PaperDollPanelProps = {
 };
 
 export function PaperDollPanel({
-  doc, variantId, collapsed, onCollapsedChange, onChange, onExport, locale = "zh-CN",
+  doc, frameIndex = doc.activeFrame, selectedFrameIds, onBeginFrameEdit,
+  variantId, collapsed, onCollapsedChange, onChange, onExport, locale = "zh-CN",
 }: PaperDollPanelProps) {
   const english = locale === "en-US";
   const id = useId();
   const heading = useRef<HTMLButtonElement>(null);
   const [name, setName] = useState("");
+  const [error, setError] = useState("");
   const [presetId, setPresetId] = useState("");
+  const [orderId, setOrderId] = useState("");
   const title = english ? "Paper doll" : "纸娃娃换装";
   const presets = doc.outfitPresets ?? [];
   const currentPreset = presets.some((preset) => preset.id === presetId) ? presetId : "";
   const slots = doc.layers.filter((layer) => layer.kind === "group" && layer.groupMode === "slot").reverse();
+  const orderSlots = slots.filter(isOrderSlot);
+  const orderSlot = orderSlots.find(slot => slot.id === orderId) ?? orderSlots[0];
   const children = groupLayersByParent(doc.layers);
   const hasItems = slots.some((slot) => children.get(slot.id)?.length);
 
   function savePreset() {
     if (!name.trim() || !slots.length) return;
-    const updated = captureOutfitPreset(doc, name, variantId);
+    const result = tryCaptureOutfitPreset(doc, name, variantId);
+    if (!result.ok) return setError(result.error.message);
+    setError("");
+    const updated = result.value;
     setPresetId(updated.outfitPresets?.at(-1)?.id ?? "");
     setName("");
     onChange({ doc: updated, variantId, action: "saveOutfit" });
@@ -49,7 +62,10 @@ export function PaperDollPanel({
 
   function applyPreset() {
     if (!currentPreset) return;
-    onChange({ ...applyOutfitPreset(doc, currentPreset), action: "applyOutfit" });
+    const result = tryApplyOutfitPreset(doc, currentPreset);
+    if (!result.ok) return setError(result.error.message);
+    setError("");
+    onChange({ ...result.value, action: "applyOutfit" });
   }
 
   return <section className={"inspector-card pp-paper-doll" + (collapsed ? " is-collapsed" : "")} aria-label={title} onKeyDown={(event) => {
@@ -67,6 +83,7 @@ export function PaperDollPanel({
     </header>
     <CollapsibleSection id={id} open={!collapsed}>
       <div className="pp-paper-body">
+      {error && <p className="field-error" role="alert">{error}</p>}
       {!slots.length && <p className="pp-muted">{english ? "No equipment slots in this project" : "当前工程没有装备槽"}</p>}
       {slots.length > 0 && <div className="pp-slot-list" role="group" aria-label={english ? "Equipment slots" : "装备槽"}>
         {slots.map((slot) => {
@@ -84,13 +101,29 @@ export function PaperDollPanel({
                 ...[...items].reverse().map((item): VisualSelectOption<string> => ({ value: item.id, label: item.name, icon: <Layers size={13} /> })),
               ]}
               onChange={(val) => {
-                const updated = selectSlotItem(doc, slot.id, val || null);
+                const result = trySelectSlotItem(doc, slot.id, val || null);
+                if (!result.ok) return setError(result.error.message);
+                setError("");
+                const updated = result.value;
                 if (updated !== doc) onChange({ doc: updated, variantId, action: "selectSlotItem" });
               }}
             />
           </label>;
         })}
       </div>}
+      {orderSlot && <fieldset className="pp-fieldset pp-slot-order"
+        onPointerDownCapture={onBeginFrameEdit} onFocusCapture={onBeginFrameEdit}>
+        <legend>{english ? "Draw order by frame" : "逐帧遮挡"}</legend>
+        <VisualSelect size="sm" ariaLabel={english ? "Slot to reorder" : "遮挡槽位"}
+          value={orderSlot.id} options={orderSlots.map(slot => ({ value: slot.id, label: slot.name }))}
+          onChange={setOrderId} disabled={orderSlots.length === 1} />
+        <FrameOrderControls key={orderSlot.id} frames={doc.frames} frameIndex={frameIndex}
+          selectedFrameIds={selectedFrameIds} frameOrder={orderSlot.frameOrder}
+          disabled={orderSlot.locked} english={english} onChange={(indices, order) => {
+            const updated = setSlotFrameOrder(doc, orderSlot.id, indices, order);
+            if (updated !== doc) onChange({ doc: updated, variantId, action: "slotFrameOrder" });
+          }} />
+      </fieldset>}
       {doc.paletteVariants.length > 0 && <label className="pp-field">
         {english ? "Palette variant" : "换色方案"}
         <VisualSelect
@@ -133,7 +166,10 @@ export function PaperDollPanel({
       </fieldset>
       <div className="pp-paper-actions">
         <button type="button" className="pp-button" disabled={!hasItems} onClick={() => {
-          const updated = randomizeOutfit(doc);
+          const result = tryRandomizeOutfit(doc);
+          if (!result.ok) return setError(result.error.message);
+          setError("");
+          const updated = result.value;
           if (updated !== doc) onChange({ doc: updated, variantId, action: "randomizeOutfit" });
         }}>
           <Shuffle aria-hidden="true" />{english ? "Randomize" : "随机组合"}

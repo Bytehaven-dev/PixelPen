@@ -1,0 +1,2 @@
+# The embedded and downloadable guides use the same bytes on all build hosts.
+plugins/agent-skill/**/*.md text eol=lf

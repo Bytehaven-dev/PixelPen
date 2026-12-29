@@ -11,7 +11,7 @@ use std::{
 
 use tauri::ipc::Response;
 
-use crate::project_io::{import_png, project_response, run_file, FileResult};
+use crate::project_io::{import_png, project_response, run_file, AppError, CommandError, FileResult, Kind};
 use crate::schema::{
     Frame, Layer, Project, ProjectManifest, SmartSheetOptions, MAX_FRAMES, MAX_UNIQUE_CEL_PIXELS,
     PROJECT_EXTENSION, PROJECT_FORMAT, PROJECT_VERSION,
@@ -29,7 +29,7 @@ pub(crate) fn read_limited(path: &Path, limit: u64) -> FileResult<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
-        return Err("输入文件大小超出上限。".into());
+        return Err(Kind::Limit.error("输入文件大小超出上限。"));
     }
     Ok(bytes)
 }
@@ -72,6 +72,7 @@ fn make_project(name: String, width: u32, height: u32, layers: Vec<Layer>) -> Pr
             custom_brushes: Vec::new(),
             material_maps: Some(Default::default()),
             audio_track: None,
+            material3d: None,
         },
         BTreeMap::new(),
     )
@@ -103,9 +104,12 @@ fn next_frame(index: usize, duration_ms: u32) -> Frame {
 }
 
 fn append_image(project: &mut Project, pixels: Vec<u8>, duration_ms: u32, link_previous: bool) -> FileResult<()> {
+    if pixels.is_empty() || pixels.len() != project.manifest.cel_byte_len() {
+        return Err(Kind::CorruptInput.error("导入动画的帧尺寸无效。"));
+    }
     let index = project.manifest.frames.len();
     if index >= MAX_FRAMES {
-        return Err("导入动画的帧数超出工程上限。".into());
+        return Err(Kind::Limit.error("导入动画的帧数超出工程上限。"));
     }
     let cel_id = match project
         .manifest
@@ -116,7 +120,7 @@ fn append_image(project: &mut Project, pixels: Vec<u8>, duration_ms: u32, link_p
         Some(id) if link_previous && project.cel_store[id] == pixels => id.clone(),
         _ => {
             if project.cel_store.len() >= MAX_UNIQUE_CEL_PIXELS / (pixels.len() / 4) {
-                return Err("导入动画的总像素数超出工程上限。".into());
+                return Err(Kind::Limit.error("导入动画的总像素数超出工程上限。"));
             }
             let id = format!("import-{index}");
             project.cel_store.insert(id.clone(), pixels);
@@ -138,12 +142,12 @@ fn color_string([r, g, b, a]: [u8; 4]) -> String {
 }
 
 #[tauri::command]
-pub async fn import_aseprite(path: PathBuf) -> Result<Response, String> {
+pub async fn import_aseprite(path: PathBuf) -> Result<Response, CommandError> {
     run_file(move || project_response(&aseprite::import(&path)?)).await
 }
 
 #[tauri::command]
-pub async fn import_gif(path: PathBuf) -> Result<Response, String> {
+pub async fn import_gif(path: PathBuf) -> Result<Response, CommandError> {
     run_file(move || project_response(&gif::import(&path)?)).await
 }
 
@@ -151,7 +155,7 @@ pub async fn import_gif(path: PathBuf) -> Result<Response, String> {
 pub async fn import_smart_sheet(
     path: PathBuf,
     options: SmartSheetOptions,
-) -> Result<Response, String> {
+) -> Result<Response, CommandError> {
     run_file(move || {
         let project = match options {
             SmartSheetOptions::Grid { cell_w, cell_h } => {
@@ -165,19 +169,22 @@ pub async fn import_smart_sheet(
 }
 
 #[tauri::command]
-pub async fn read_binary_file(path: PathBuf) -> Result<Response, String> {
+pub async fn read_binary_file(path: PathBuf) -> Result<Response, CommandError> {
     run_file(move || {
-        if !path.is_file() {
-            return Err("请选择有效的本地附件文件。".into());
+        let info = path.metadata().map_err(|source| {
+            AppError::from(source).context("请选择有效的本地附件文件。".into())
+        })?;
+        if !info.is_file() {
+            return Err(Kind::InvalidInput.error("请选择有效的本地附件文件。"));
         }
         // Keep arbitrary local files outside the attachment command's URI-free surface.
         if ![
-            PROJECT_EXTENSION, "png", "wav", "ogg", "mp3", "flac", "m4a", "aac", "opus", "aiff", "webm",
+            PROJECT_EXTENSION, "png", "gif", "wav", "ogg", "mp3", "flac", "m4a", "aac", "opus", "aiff", "webm",
         ]
         .iter()
         .any(|suffix| extension(&path, suffix))
         {
-            return Err("附件须为 PNG、PixelPen 工程或受支持的音频文件。".into());
+            return Err(Kind::Unsupported.error("附件须为 PNG、GIF、PixelPen 工程或受支持的音频文件。"));
         }
         let limit = if extension(&path, PROJECT_EXTENSION) {
             MAX_IMPORT_BYTES
@@ -194,10 +201,51 @@ pub(crate) fn open_png(path: &Path, max_pixels: u64) -> FileResult<image::RgbaIm
 
     let decoder = ImageReader::with_format(BufReader::new(File::open(path)?), ImageFormat::Png)
         .into_decoder()
-        .map_err(|error| format!("无法解析 PNG：{error}"))?;
+        .map_err(|source| {
+            let message = format!("无法解析 PNG：{source}");
+            AppError::decoding(source).context(message)
+        })?;
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > max_pixels {
-        return Err("PNG 图集的总像素数超出上限。".into());
+        return Err(Kind::Limit.error("PNG 图集的总像素数超出上限。"));
     }
-    Ok(DynamicImage::from_decoder(decoder)?.into_rgba8())
+    Ok(DynamicImage::from_decoder(decoder).map_err(AppError::decoding)?.into_rgba8())
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+    use std::{error::Error, fs};
+
+    #[test]
+    fn imports_keep_decoder_causes_and_distinguish_format_size_and_missing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("broken.gif");
+        assert_eq!(gif::import(&path).unwrap_err().code(), "FILE_MISSING");
+        assert_eq!(aseprite::import(&path).unwrap_err().code(), "UNSUPPORTED_FORMAT");
+        fs::write(&path, b"broken GIF").unwrap();
+        assert_eq!(read_limited(&path, 3).unwrap_err().code(), "LIMIT_EXCEEDED");
+        let gif_error = gif::import(&path).unwrap_err();
+        assert_eq!(gif_error.code(), "INPUT_CORRUPT");
+        assert!(gif_error.source().unwrap().is::<::gif::DecodingError>());
+        assert!(gif_error.to_string().starts_with("无法解析 GIF："));
+        let path = tmp.path().join("broken.png");
+        fs::write(&path, b"broken PNG").unwrap();
+        for png_error in [open_png(&path, 16).unwrap_err(), import_png(&path, None).unwrap_err()] {
+            assert_eq!(png_error.code(), "INPUT_CORRUPT");
+            assert!(png_error.source().unwrap().is::<image::ImageError>());
+        }
+        fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let short = import_png(&path, None).unwrap_err();
+        assert_eq!(short.code(), "INPUT_CORRUPT");
+        assert!(short.source().unwrap().is::<image::ImageError>());
+        assert_eq!(aseprite::decode(b"short", "bad".into()).unwrap_err().code(), "INPUT_CORRUPT");
+        let mut header = vec![0; 128];
+        header[0..4].copy_from_slice(&128u32.to_le_bytes());
+        header[4..6].copy_from_slice(&0xa5e0u16.to_le_bytes());
+        for index in [6, 8, 10] { header[index] = 1; }
+        assert_eq!(aseprite::decode(&header, "bad".into()).unwrap_err().code(), "UNSUPPORTED_FORMAT");
+        header[8..10].copy_from_slice(&1025u16.to_le_bytes());
+        assert_eq!(aseprite::decode(&header, "bad".into()).unwrap_err().code(), "LIMIT_EXCEEDED");
+    }
 }

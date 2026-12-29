@@ -108,13 +108,11 @@
     & > .pp-seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   }
 }
-@container (max-width: 224px) {
-  .inspector .pp-picker-head:lang(en) { flex-wrap: wrap; }
-  .inspector .pp-picker-head:lang(en) .section-toggle { flex-basis: 100%; }
-  .inspector .pp-picker-head:lang(en) .pp-seg { margin-inline-end: auto; }
-}
 @container (max-width: 242px) {
+  .inspector .grid-shape h2 svg { display: none; }
   .inspector .palette-selectors { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .inspector :is(.pp-select-xs, .pp-seg-xs .pp-seg-btn, .pp-slider-output:where(:not(.opacity-field *)), .layer-order > span) { font-size: var(--font-caption); }
+  .inspector .palette-selectors .pp-select { padding-inline: 2px; gap: 1px; }
   .inspector-content .pp-select { padding-inline: 3px; gap: 2px; }
   .inspector-content .pp-outfits { padding-inline: 5px; }
   .inspector-content .pp-outfit-row .pp-button { padding-inline: 5px; }
@@ -129,23 +127,16 @@
 @media (min-height: 700px) {
   .layers-pinned[data-auto-layers] .inspector-card:not(.is-collapsed) { padding-block: 4px 5px; }
   .layers-pinned[data-auto-layers] .inspector-card:not(.is-collapsed) header { margin-bottom: 2px; }
-  .layers-pinned[data-auto-layers] .inspector-colors {
-    --picker-height: 63px; --picker-gap: 3px; gap: var(--space-xs);
-  }
-  .layers-pinned[data-auto-layers] .pp-picker-body { grid-template-rows: var(--picker-height); gap: var(--picker-gap); }
-  /* Lend the empty history row to the picker so the first swatch click never moves the palette. */
-  .layers-pinned[data-auto-layers] .pp-picker-body:not(:has(.pp-recent :is(button, small))) {
-    grid-template-rows: calc(var(--picker-height) + 16px + var(--picker-gap));
-  }
-  .layers-pinned[data-auto-layers] .pp-recent:not(:has(button, small)),
-  .layers-pinned[data-auto-layers] .pp-color-empty { display: none; }
+  .layers-pinned[data-auto-layers] .palette-card { --picker-height: 54px; --picker-gap: 3px; }
 }
 @media (min-height: 700px) and (max-height: 746px) {
   .inspector .inspector-card { padding-block: 4px 6px; }
   .inspector .inspector-card:not(.is-collapsed) header { margin-bottom: 3px; }
-  .layers-pinned[data-auto-layers] .inspector-colors { --picker-height: 55px; --picker-gap: 2px; gap: 3px; }
-  .layers-pinned[data-auto-layers] .inspector-colors .inspector-card:not(.is-collapsed) { padding-block: 3px 4px; }
-  .layers-pinned[data-auto-layers] .palette-selectors { margin-bottom: 3px; }
+  .layers-pinned[data-auto-layers] .inspector-colors .palette-card:not(.is-collapsed) {
+    --picker-height: 38px; --picker-row: 22px; --picker-gap: 2px; padding-block: 2px;
+  }
+  .layers-pinned[data-auto-layers] .palette-card .palette-grid { gap: 2px 3px; padding-block: 0; }
+  .layers-pinned[data-auto-layers] .palette-card .swatch { height: 19px; }
 }
 /* Short windows use one scrolling inspector so no section gets trapped in a tiny viewport. */
 @media (max-height: 699px) {

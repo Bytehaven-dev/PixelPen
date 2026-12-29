@@ -54,6 +54,7 @@ pub fn scale_overlay_rect(
         || rect.height <= 0.0
         || client_width <= 0
         || client_height <= 0
+        || top_guard_px >= client_height
     {
         return None;
     }
@@ -1143,6 +1144,8 @@ mod tests {
         );
 
         assert_eq!(scale_overlay_rect(rect, 0.0, 0, 1000, 1000), None);
+        // The Win32 callback can run while a resize leaves no space below the guard.
+        assert_eq!(scale_overlay_rect(rect, 1.0, 8, 1980, 1), None);
         assert_eq!(
             scale_overlay_rect(
                 SnapOverlayRect {

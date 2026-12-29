@@ -1,9 +1,34 @@
 
 # PixelPen Unity 2D Importer 4.0
 
-适用于 Unity 2022.3 LTS 与 Unity 6。依赖 Unity 自带的 2D Sprite 包。
+适用于 Unity 2022.3 LTS 与 Unity 6。导入插件依赖 Unity 自带的 2D Sprite 包。
 
-## 安装和导入
+## 直接拖入自发光预制体
+
+1. 在 PixelPen 按 `Ctrl+E`，选择 **Unity 2D → PBR 贴图 → 自发光**，确认发光色和每单位像素数。可直接导出到项目的 `Assets` 子目录。
+2. 在其他目录导出时，复制整个文件夹到 `Assets`。保留 `.meta`、图集、`.pixelpen.json`、`.mat`、`.shader` 和 `PixelPenSprite_*.cs` 播放脚本。不要放进 Editor 目录。等待 Unity 编译完成后，把 `{name}_pbr.prefab` 拖入场景。无需安装插件或配置 Animator。首个标签默认自动播放，修改 **Initial Tag** 可以切换起始动画。
+3. 要接入游戏数据，在 Package Manager 中选择 **Add package from disk** 并打开本插件的 `package.json`。新版插件会识别已有导出。进入播放模式或在游戏中实例化时，同一个预制体自动创建 `PixelPenMetadataPlayer`，从随预制体引用的清单读取元数据。以后的实例化也自动生效。原预制体不会写入对包的组件引用。
+
+预制体的 Visual 子对象使用 SpriteRenderer 和已绑定的自发光材质，按实际帧时长、裁切区域和标签顺序播放。透明底上的发光仍可见。可以在材质中调整 **Emission Strength**。预制体默认使用 Unlit，支持内置渲染管线和 URP 2D。若需要向外扩散的光晕，请在项目中启用 HDR 和 Bloom。需要 Light 2D 动态法线光照的项目可以使用下文的切片和受光材质工作流。
+
+首次导出会为引用的资源生成 Unity 所需的 `.meta`。再次导出到同一目录会沿用已有 GUID，保留 Unity 中的导入设置。已有的旧工程需要重新导出以获得预制体。请将自定义组件和修改保存在场景实例、外层对象或 Prefab Variant 上，以免下次导出覆盖生成文件。
+
+## 在预制体上使用逐帧数据
+
+- 预制体根节点保持游戏中的位置，Visual 子对象应用逐帧锚点与镜像。插件和预制体共用一个播放进度。
+- 将已有挂点或带 BoxCollider2D 的对象放在根节点下，按挂点或判定框的 ID 或名称命名。ID 优先，大小写敏感。插件按帧同步位置、角度和判定范围。缺失时隐藏挂点或关闭碰撞。运行时新增这些子对象后可调用 `RefreshBindings()` 重新匹配。
+- 在根节点脚本中通过 `GetComponent<PixelPen.PixelPenMetadataPlayer>()` 取得播放器。订阅 `FrameEvent` 可接收事件名和字符串载荷。`Data`、`CurrentTag` 和 `CurrentFrame` 可用于下文的查询。播放脚本在第一次 Update 发出起始帧事件，可在 Start 订阅。
+
+```csharp
+private void Start()
+{
+    var player = GetComponent<PixelPen.PixelPenMetadataPlayer>();
+    if (player != null)
+        player.FrameEvent += (name, payload) => Debug.Log($"{name} {payload}");
+}
+```
+
+## 使用切片和 Animator
 
 1. 在 Unity 的 Package Manager 中选择 **Add package from disk**，打开此目录的 `package.json`。
 2. 在 PixelPen 创建 `unity-2d` 导出预设，将输出目录指向 Unity 工程里的 `Assets` 子目录，并启用保存时同步。保存工程后，Unity 会读取同目录的 `{name}.png` 和 `{name}.pixelpen.json`。已有图集可在 Unity 中执行一次 Reimport。
@@ -40,6 +65,13 @@ if (data.TryGetSocket("run", frame, "Hand", out Vector2 pixel, out float angle) 
 
 在 `unity-2d` 预设选择 `bySlotItem`，将 `{name}.paperdoll.json` 与所有分件输出保留在同一 `Assets` 子目录。引用该分件的 `{part}_Data.asset`，通过 `data.PaperDoll` 读取底层、槽位、套装和导出文件名。槽位和部件使用 PixelPen ID，套装支持 ID 或名称。
 
+1. 新建空角色对象，添加 **PixelPen → Paper Doll Rig**。选中同一份清单下的全部 `*_Data.asset`，一起拖到 **Parts**。升级插件后，已有分件请先重新导入。使用 LUT 时，将 **PixelPen/Palette Swap** 材质赋给 **Part Material**，通过 **Skin Index** 切换皮肤行。
+2. **Initial Tag** 留空时播放第一个标签，**Initial Outfit** 留空时使用导出的默认装备。运行时调用 `rig.Play("swing")` 播放，`rig.SetFrame("swing", 2)` 停在第三个播放位置，`rig.Playing = true` 继续。需要在 Start 之前操作时，先调用 `rig.Initialize()`。
+3. `rig.ApplyOutfit("knight")` 切换整套，`rig.ApplyOutfit(null)` 恢复默认。`rig.EquipItem("weapon", "sword")` 只换一个槽位，第二个参数传 `null` 可卸下。切换时保持当前帧与进度。请用工程实际的槽位和部件 ID 替换示例值。
+4. 在根节点自动添加的 **Sorting Group** 上调整角色与场景的排序。槽位的 `frameOrder` 使用工程源帧号，未设置的帧恢复原图层顺序。倒放、往返、重复、截帧均按 `sourceFrameIndex` 查表。使用独立 Animator 时，把分件放到同一个 Sorting Group 下，生成的 `.anim` 已包含逐帧排序曲线。两种播放方式任选其一。
+
+自定义播放器可以用 `data.TryGetSourceFrameIndex(tag, position, out var index)` 取得源帧号，再调用 `doll.GetSortingOrder(index)` 取得该分件的组内排序值。
+
 ```csharp
 if (data.PaperDoll is PaperDollManifest doll &&
     doll.TryGetOutfit("knight", out var outfit) &&
@@ -68,5 +100,7 @@ PixelPen 1.7.0 导出的 `.pixelpen.json` 会写入 `materialMapsDeclared: true`
 使用 PixelPen 的 LUT 导出模式。在 SpriteRenderer 上使用 **PixelPen/Palette Swap** 材质，将 `{name}_lut.png` 赋给 `_PaletteLut`，通过 `_SkinIndex` 选择行。第 0 行是原始配色，只有一行的 LUT 可直接使用。导入器会将索引图按线性数据导入，图集和 LUT 都使用 Point、无压缩、无 mipmap。为保持精确索引，将它们排除在二次压缩、重采样和 Unity Sprite Atlas 之外。
 
 `PixelPen/Palette Swap` 材质会读取 SpriteRenderer 上的 `_EmissionMap`，用贴图 Alpha 和 `_EmissionStrength` 控制发光。普通配色图集可关闭 **Use Palette LUT**，直接使用同一材质。该材质在 URP 2D Renderer 中以 unlit 通道绘制。使用 2D Lights 时，普通图集或独立皮肤图集可选 Sprite-Lit-Default 来使用法线与光照蒙版。高光图的 R 与 G 分别保留高光强度和光滑度，可在自定义光照着色器中读取。
+
+合并导出的发光贴图保留独立的 Alpha，透明背景和半透明边缘都可以发光。原有项目请更新插件并重新导出图集。按图层或槽位拆分时，发光仍由对应部件的轮廓限制。
 
 [Unity Sprite Editor Data Provider](https://docs.unity3d.com/Packages/com.unity.2d.sprite@1.0/manual/DataProvider.html)

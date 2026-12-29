@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { Folder, FolderOpen, Image, LocateFixed, RefreshCw, Star, Upload } from "lucide-react";
 import { SearchField } from "../ui";
+import { recordDiagnostic } from "../core/diagnostics";
 import type { WorkspaceAsset, SyncChoice, BatchSyncReport } from "../core/bridge";
 import type { Locale } from "../core/settings";
 import { bookmarkKey, filterAssets, initialFilter, parentDirectory, pathKey, readStars } from "../core/projectAssets";
@@ -38,7 +39,8 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
   const [filter, setFilter] = useState(initialFilter);
   const [limit, setLimit] = useState(PAGE);
   const [stars, setStars] = useState(() => {
-    try { return readStars(localStorage.getItem(bookmarkKey)); } catch { return new Set<string>(); }
+    try { return readStars(localStorage.getItem(bookmarkKey)); }
+    catch (error) { recordDiagnostic("favorites.read", error, null); return new Set<string>(); }
   });
   const [starError, setStarError] = useState(false);
   const [checked, setChecked] = useState(new Set<string>());
@@ -51,8 +53,8 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
     [assets, query, filter, stars, dirty, locale]);
   const eligible = useMemo(() => shown.filter((a) => a.kind === "pxp" && !a.error &&
     a.profiles?.length && !dirty.has(pathKey(a.path))), [shown, dirty]);
-  // A filter can narrow the reviewed set, but it must never opt in an unchecked project.
-  const chosen = useMemo(() => eligible.filter((asset) => checked.has(pathKey(asset.path))), [eligible, checked]);
+  // A scan can return distinct paths with the same case-folded key. Only review the exact checked rows.
+  const chosen = useMemo(() => eligible.filter((asset) => checked.has(asset.path)), [eligible, checked]);
   const excluded = checked.size - chosen.length;
   const allChosen = eligible.length > 0 && chosen.length === eligible.length;
   const busy = activity !== "idle";
@@ -80,7 +82,7 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
     if (next.has(key)) next.delete(key); else next.add(key);
     setStars(next);
     try { localStorage.setItem(bookmarkKey, JSON.stringify([...next])); setStarError(false); }
-    catch { setStarError(true); }
+    catch (error) { recordDiagnostic("favorites.write", error, null); setStarError(true); }
   }
   const open = t("打开项目目录", "Open project folder");
   const refresh = t("刷新项目资产", "Refresh project assets");
@@ -136,11 +138,12 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
             const starLabel = starred ? t("取消收藏", "Unstar") : t("收藏", "Star");
             const folder = parentDirectory(asset.relativePath);
             const importHint = asset.kind === "pxp" ? "" : t("导入为新工程", "Import as a new project");
-            return <li key={asset.path} data-selected={selectable && checked.has(key) || undefined}>
-              <input type="checkbox" disabled={busy || !selectable} checked={selectable && checked.has(key)}
+            const selected = selectable && checked.has(asset.path);
+            return <li key={asset.path} data-selected={selected || undefined}>
+              <input type="checkbox" disabled={busy || !selectable} checked={selected}
                 aria-label={t("选择 ", "Select ") + asset.relativePath} onChange={() => setChecked((old) => {
                   const next = new Set(old);
-                  if (next.has(key)) next.delete(key); else next.add(key);
+                  if (!next.delete(asset.path)) next.add(asset.path);
                   return next;
                 })} />
               <button type="button" className="pp-asset" onClick={() => props.onOpenProject(asset.path)}
@@ -176,7 +179,7 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
             onClick={() => setChecked(old => {
               const next = new Set(old);
               for (const { path } of eligible) {
-                if (allChosen) next.delete(pathKey(path)); else next.add(pathKey(path));
+                if (allChosen) next.delete(path); else next.add(path);
               }
               return next;
             })}>
@@ -190,7 +193,6 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
         <div className="pp-hub-empty-card">
           <span className="pp-hub-empty-icon"><FolderOpen size={18} /></span>
           <strong>{t("尚未选择项目目录", "Choose a project folder")}</strong>
-          <p>{t("浏览精灵、收藏常用资产，按导出预设批量同步到游戏项目。", "Browse sprites, star assets and sync export profiles to a game project.")}</p>
         </div>
       </div>}
     </>}

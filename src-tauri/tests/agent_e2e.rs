@@ -1,13 +1,128 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use base64::Engine;
 use image::{ImageFormat, Rgba, RgbaImage};
 use serde_json::{json, Value};
 
-fn bin() -> String {
-    std::env::var("PIXELPEN_QA_EXE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_pixelpen").to_string())
+#[path = "support/binary.rs"]
+mod binary;
+#[path = "support/mock_desktop.rs"]
+mod mock_desktop;
+use binary::bin;
+use mock_desktop::MockDesktop;
+
+fn run_cli(args: &[&str], stdin: Option<&str>) -> std::process::Output {
+    let mut command = Command::new(bin());
+    command.args(args);
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    if let Some(input) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+struct McpSession {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl McpSession {
+    fn spawn(discovery: Option<&Path>) -> Self {
+        let mut command = Command::new(bin());
+        command
+            .arg("--mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(discovery) = discovery {
+            command.env("PIXELPEN_LIVE_SESSION_FILE", discovery);
+        }
+        let mut child = command.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+        }
+    }
+
+    fn send(&mut self, message: &Value) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        let read = self.stdout.read_line(&mut line).unwrap();
+        assert!(read > 0, "MCP server closed stdout");
+        serde_json::from_str(line.trim()).unwrap()
+    }
+
+    fn rpc(&mut self, message: Value) -> Value {
+        let id = message.get("id").cloned().expect("request id");
+        self.send(&message);
+        loop {
+            let reply = self.read();
+            if reply.get("id") == Some(&id) {
+                return reply;
+            }
+        }
+    }
+
+    fn call(&mut self, id: u64, name: &str, arguments: Value) -> Value {
+        self.rpc(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }))
+    }
+
+    fn close(mut self) {
+        self.stdin.take();
+        let status = self.child.wait().unwrap();
+        assert_eq!(status.code(), Some(0), "MCP child exit status");
+    }
+}
+
+impl Drop for McpSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn write_live_discovery(path: &Path, pid: u32, port: u16, token: &str, started_at_ms: u64) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(
+        path,
+        serde_json::to_vec_pretty(&json!({
+            "pid": pid,
+            "port": port,
+            "token": token,
+            "version": "test-1.0",
+            "startedAtMs": started_at_ms
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -352,6 +467,434 @@ fn cli_full_agent_authoring_preview_deep_inspect_autofix_and_import_workflow() {
 }
 
 #[test]
+fn cli_new_agent_ops_edit_regions_layers_metadata_and_mirrors() {
+    let dir = tempfile::tempdir().unwrap();
+    let pxp = dir.path().join("ops.pxp");
+    let created = run_cli(
+        &[
+            "--cli",
+            "new",
+            pxp.to_str().unwrap(),
+            "--width",
+            "4",
+            "--height",
+            "4",
+            "--frames",
+            "2",
+            "--palette",
+            "#ff0000,#00ff00,#0000ff,#ffffff",
+        ],
+        None,
+    );
+    assert_eq!(created.status.code(), Some(0), "{}", String::from_utf8_lossy(&created.stderr));
+
+    let ops = json!([
+        {"op":"addLayer","id":"top","name":"Top"},
+        {
+            "op":"drawGrid","frame":0,"layer":"layer-1","x":0,"y":0,
+            "rows":["R...","G...","B...","...."],
+            "legend":{".":null,"R":"@0","G":"@1","B":"@2"}
+        },
+        {"op":"rotateCel","frame":0,"layer":"layer-1","quarterTurns":1},
+        {"op":"copyRegion","srcFrame":0,"srcLayer":"layer-1","dstFrame":1,"dstLayer":"layer-1","x":0,"y":0,"w":4,"h":1,"dstX":0,"dstY":0},
+        {"op":"shiftRegion","frame":1,"layer":"layer-1","x":0,"y":0,"w":2,"h":2,"dx":1,"dy":0,"wrap":true},
+        {"op":"flipRegion","frame":1,"layer":"layer-1","x":0,"y":0,"w":4,"h":4,"horizontal":true},
+        {
+            "op":"drawGrid","frame":0,"layer":"top","x":0,"y":3,"rows":["W..."],
+            "legend":{"W":"@3"},"mirrorX":true
+        },
+        {
+            "op":"drawGrid","frame":0,"layer":"top","x":1,"y":0,"rows":["W"],
+            "legend":{"W":"@3"},"mirrorY":true
+        },
+        {"op":"duplicateLayer","layer":"top","id":"copy","name":"Copy"},
+        {"op":"moveLayer","layer":"top","index":0},
+        {"op":"upsertSocket","id":"hand","name":"Hand","keyframes":{"0":{"x":1,"y":2,"angle":0}}},
+        {"op":"removeSocket","id":"hand"},
+        {"op":"upsertExportProfile","profile":{"id":"hero","name":"Hero","target":"godot-spriteframes","outputDir":"out","baseName":"hero"}},
+        {"op":"removeExportProfile","id":"hero"}
+    ]);
+    let applied = run_cli(
+        &["--cli", "apply-ops", pxp.to_str().unwrap(), "--ops", "-"],
+        Some(&json!({ "ops": ops }).to_string()),
+    );
+    assert_eq!(applied.status.code(), Some(0), "{}", String::from_utf8_lossy(&applied.stderr));
+
+    let inspect = |region: Value| -> Value {
+        let out = run_cli(
+            &[
+                "--cli",
+                "inspect",
+                pxp.to_str().unwrap(),
+                "--region",
+                &region.to_string(),
+            ],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        json["region"].clone()
+    };
+    let color_at = |region: &Value, x: usize, y: usize| -> String {
+        let row = region["rows"][y].as_str().unwrap();
+        let symbol = row.chars().nth(x).unwrap().to_string();
+        match region["legend"][&symbol].as_str().unwrap_or("#00000000") {
+            "#00000000" => "transparent".to_string(),
+            color => color.to_string(),
+        }
+    };
+
+    // rotateCel turned the first column into the top row, then region ops
+    // copied that row into frame 1, wrapped part of it, and flipped it.
+    let frame0 = inspect(json!({"frame":0,"layer":"layer-1","x":0,"y":0,"w":4,"h":4}));
+    assert_eq!(color_at(&frame0, 3, 0), "#ff0000");
+    assert_eq!(color_at(&frame0, 2, 0), "#00ff00");
+    assert_eq!(color_at(&frame0, 1, 0), "#0000ff");
+    assert_eq!(color_at(&frame0, 0, 0), "transparent");
+    let frame1 = inspect(json!({"frame":1,"layer":"layer-1","x":0,"y":0,"w":4,"h":4}));
+    assert_eq!(color_at(&frame1, 0, 0), "#ff0000");
+    assert_eq!(color_at(&frame1, 1, 0), "#00ff00");
+    assert_eq!(color_at(&frame1, 2, 0), "transparent");
+    assert_eq!(color_at(&frame1, 3, 0), "#0000ff");
+
+    let mirrored = inspect(json!({"frame":0,"layer":"top","x":0,"y":0,"w":4,"h":4}));
+    for (x, y) in [(1usize, 0usize), (0, 3), (1, 3), (3, 3)] {
+        assert_eq!(color_at(&mirrored, x, y), "#ffffff", "mirror pixel ({x},{y})");
+    }
+    assert_eq!(color_at(&mirrored, 2, 3), "transparent");
+
+    let inspected = run_cli(&["--cli", "inspect", pxp.to_str().unwrap()], None);
+    assert_eq!(inspected.status.code(), Some(0));
+    let info: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    let layers: Vec<&str> = info["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|layer| layer["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(layers, ["top", "layer-1", "copy"]);
+    assert_eq!(info["exportProfiles"], json!([]));
+
+    // Removed socket must no longer resolve.
+    let removed_again = run_cli(
+        &["--cli", "apply-ops", pxp.to_str().unwrap(), "--ops", "-"],
+        Some(&json!({"ops":[{"op":"removeSocket","id":"hand"}]}).to_string()),
+    );
+    assert_eq!(removed_again.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&removed_again.stdout).contains("找不到")
+            || String::from_utf8_lossy(&removed_again.stderr).contains("找不到")
+    );
+}
+
+#[test]
+fn mcp_live_tools_cover_compare_open_status_and_stable_error_codes_via_desktop() {
+    let dir = tempfile::tempdir().unwrap();
+    let discovery = dir.path().join("live-session.json");
+    let token = "secret-token-that-must-not-leak";
+    let png_path = dir.path().join("compare.png");
+    RgbaImage::from_pixel(2, 2, Rgba([12, 34, 56, 255]))
+        .save(&png_path)
+        .unwrap();
+    let compare_png = base64::engine::general_purpose::STANDARD.encode(fs::read(&png_path).unwrap());
+
+    let compare_png_for_handler = compare_png.clone();
+    let desktop = MockDesktop::start(move |method, path, body| match (method, path) {
+        ("GET", "/status") => (
+            200,
+            json!({
+                "ok": true,
+                "pid": 4242,
+                "version": "test-1.0",
+                "session": {
+                    "activeTabId": "tab-1",
+                    "agentTabId": null,
+                    "tabs": [],
+                    "updatedAtMs": 100,
+                    "readOnly": false
+                }
+            }),
+        ),
+        ("POST", "/compare") => {
+            if body["baselinePath"] == "missing.pxp" {
+                (
+                    400,
+                    json!({
+                        "ok": false,
+                        "code": "NO_BASELINE",
+                        "error": "NO_BASELINE: no previous revision is available"
+                    }),
+                )
+            } else {
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "tabId": "tab-1",
+                        "revision": 7,
+                        "width": 2,
+                        "height": 2,
+                        "frames": [0],
+                        "scale": 1,
+                        "view": "color",
+                        "region": null,
+                        "baselinePath": null,
+                        "pngBase64": compare_png_for_handler.clone(),
+                        "report": {
+                            "frame": 0,
+                            "baselineFrame": 0,
+                            "resized": false,
+                            "baselineWidth": 2,
+                            "baselineHeight": 2,
+                            "visualDiff": {
+                                "frame": 0,
+                                "changedPixels": 2,
+                                "changedRatio": 0.5,
+                                "bbox": {"x":0,"y":0,"w":2,"h":1},
+                                "regions": [{"x":0,"y":0,"w":2,"h":1,"changedPixels":2}],
+                                "regionCount": 1,
+                                "colorChanges": [],
+                                "uniqueColorsBefore": 1,
+                                "uniqueColorsAfter": 2
+                            }
+                        }
+                    }),
+                )
+            }
+        }
+        ("POST", "/open") => {
+            let path = body["path"].as_str().unwrap_or_default();
+            if path.contains("missing") {
+                (
+                    404,
+                    json!({"ok": false, "code": "NOT_FOUND", "error": "NOT_FOUND: project file does not exist"}),
+                )
+            } else {
+                (
+                    200,
+                    json!({"ok": true, "tabId": "opened-tab", "path": path, "revision": 0, "created": true}),
+                )
+            }
+        }
+        ("POST", "/apply-ops" | "/apply-ops-checked") => (
+            400,
+            json!({
+                "ok": false,
+                "code": "READ_ONLY",
+                "error": "READ_ONLY: tab-1 is locked for Agent writes"
+            }),
+        ),
+        _ => (404, json!({"ok": false, "code": "NOT_FOUND", "error": "unknown endpoint"})),
+    });
+    write_live_discovery(&discovery, 4242, desktop.port, token, 1_700_000_000_000);
+
+    let mut mcp = McpSession::spawn(Some(&discovery));
+    let init = mcp.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "clientInfo": {"name": "qa", "version": "1.0"}
+        }
+    }));
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("structuredContent"));
+    assert!(instructions.contains("progressToken"));
+    assert!(instructions.contains("notifications/cancelled"));
+
+    let tools = mcp.rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    let definitions = tools["result"]["tools"].as_array().unwrap();
+    for tool in definitions {
+        assert!(tool["title"].is_string(), "missing title for {tool}");
+        assert_eq!(tool["outputSchema"], json!({"type":"object"}));
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
+        for key in ["title", "readOnlyHint", "destructiveHint", "idempotentHint"] {
+            assert!(
+                tool["annotations"].get(key).is_some(),
+                "missing annotation {key} for {tool}"
+            );
+        }
+    }
+    let templates = mcp.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "resources/templates/list"
+    }));
+    let templates = templates["result"]["resourceTemplates"].as_array().unwrap();
+    assert!(templates.iter().any(|item| item["uriTemplate"] == "pixelpen://guide/{topic}"));
+    assert!(templates.iter().any(|item| item["uriTemplate"] == "pixelpen://guide-en/{topic}"));
+    let en_guide = mcp.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "resources/read",
+        "params": {"uri": "pixelpen://guide-en/style"}
+    }));
+    assert_eq!(
+        en_guide["result"]["contents"][0]["text"],
+        include_str!("../../plugins/agent-skill/en/references/style-costume.md")
+    );
+
+    // Real stdio progress notifications precede the final structured result.
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "progress-e2e",
+        "method": "tools/call",
+        "params": {
+            "name": "pixelpen_schema",
+            "arguments": {},
+            "_meta": {"progressToken": "e2e-token"}
+        }
+    }));
+    let mut progress = Vec::new();
+    let schema_reply = loop {
+        let line = mcp.read();
+        if line.get("method") == Some(&json!("notifications/progress")) {
+            progress.push(line);
+        } else if line.get("id") == Some(&json!("progress-e2e")) {
+            break line;
+        }
+    };
+    assert_eq!(progress.len(), 2, "{progress:?}");
+    assert_eq!(progress[0]["params"]["progressToken"], "e2e-token");
+    assert_eq!(progress[0]["params"]["progress"], 0);
+    assert_eq!(progress[0]["params"]["total"], 1);
+    assert_eq!(progress[1]["params"]["progress"], 1);
+    assert_eq!(progress[1]["params"]["total"], 1);
+    assert_eq!(schema_reply["result"]["isError"], false);
+    let schema_summary: Value =
+        serde_json::from_str(schema_reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(schema_summary, schema_reply["result"]["structuredContent"]);
+
+    // Two concurrent calls keep their own ids and payloads apart.
+    mcp.send(&json!({
+        "jsonrpc": "2.0", "id": "concurrent-schema", "method": "tools/call",
+        "params": {"name": "pixelpen_schema", "arguments": {}}
+    }));
+    mcp.send(&json!({
+        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": {"name": "pixelpen_art_guide", "arguments": {"topic": "light", "lang": "en"}}
+    }));
+    let mut concurrent = Vec::new();
+    while concurrent.len() < 2 {
+        concurrent.push(mcp.read());
+    }
+    let schema_concurrent = concurrent
+        .iter()
+        .find(|line| line["id"] == "concurrent-schema")
+        .unwrap();
+    let guide_concurrent = concurrent.iter().find(|line| line["id"] == 12).unwrap();
+    let schema_concurrent_json: Value = serde_json::from_str(
+        schema_concurrent["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(schema_concurrent_json["mcp"]["protocolVersion"], "2025-06-18");
+    let guide_concurrent_json: Value = serde_json::from_str(
+        guide_concurrent["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(guide_concurrent_json["lang"], "en");
+    assert_eq!(guide_concurrent_json["topic"], "light");
+
+    let status = mcp.call(5, "pixelpen_live_status", json!({}));
+    assert_eq!(status["result"]["isError"], false, "{status}");
+    let status_text = status["result"]["content"][0]["text"].as_str().unwrap();
+    let status_json: Value = serde_json::from_str(status_text).unwrap();
+    assert_eq!(status_json, status["result"]["structuredContent"]);
+    assert_eq!(status_json["pid"], 4242);
+    assert!(
+        status_json.get("instances").is_none(),
+        "single-instance status must not expose an instance list"
+    );
+    assert!(!status_text.contains(token), "live status leaked the discovery token");
+
+    let compare = mcp.call(6, "pixelpen_live_compare", json!({"tabId": "tab-1"}));
+    assert_eq!(compare["result"]["isError"], false, "{compare}");
+    assert_eq!(compare["result"]["content"][1]["type"], "image");
+    assert_eq!(compare["result"]["content"][1]["mimeType"], "image/png");
+    assert_eq!(compare["result"]["content"][1]["data"], compare_png);
+    let compare_summary: Value =
+        serde_json::from_str(compare["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(compare_summary, compare["result"]["structuredContent"]);
+    assert!(compare_summary.get("pngBase64").is_none());
+    assert_eq!(compare_summary["report"]["visualDiff"]["changedPixels"], 2);
+    assert_eq!(compare_summary["report"]["visualDiff"]["regionCount"], 1);
+
+    let opened = mcp.call(
+        7,
+        "pixelpen_live_open",
+        json!({"path": "C:/art/new.pxp"}),
+    );
+    assert_eq!(opened["result"]["isError"], false, "{opened}");
+    let opened_summary: Value =
+        serde_json::from_str(opened["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(opened_summary, opened["result"]["structuredContent"]);
+    assert_eq!(opened_summary["tabId"], "opened-tab");
+    assert_eq!(opened_summary["created"], true);
+
+    let apply = mcp.call(
+        8,
+        "pixelpen_live_apply_ops",
+        json!({
+            "tabId": "tab-1",
+            "expectedRevision": 7,
+            "ops": [{"op":"clearRect","x":0,"y":0,"w":1,"h":1}]
+        }),
+    );
+    assert_eq!(apply["result"]["isError"], true, "{apply}");
+    let apply_error: Value =
+        serde_json::from_str(apply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(apply_error, apply["result"]["structuredContent"]);
+    assert_eq!(apply_error["ok"], false);
+    assert_eq!(apply_error["code"], "READ_ONLY");
+    assert!(apply_error["error"].as_str().unwrap().starts_with("READ_ONLY:"));
+
+    let no_baseline = mcp.call(
+        9,
+        "pixelpen_live_compare",
+        json!({"tabId": "tab-1", "baselinePath": "missing.pxp"}),
+    );
+    assert_eq!(no_baseline["result"]["isError"], true);
+    let no_baseline_error: Value =
+        serde_json::from_str(no_baseline["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(no_baseline_error["code"], "NO_BASELINE");
+    assert_eq!(no_baseline_error, no_baseline["result"]["structuredContent"]);
+
+    let missing = mcp.call(
+        10,
+        "pixelpen_live_open",
+        json!({"path": "C:/art/missing.pxp"}),
+    );
+    assert_eq!(missing["result"]["isError"], true);
+    let missing_error: Value =
+        serde_json::from_str(missing["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(missing_error["code"], "NOT_FOUND");
+    assert_eq!(missing_error, missing["result"]["structuredContent"]);
+    mcp.close();
+
+    let requests = desktop.requests();
+    assert!(requests.iter().any(|request| request.method == "GET" && request.path == "/status"));
+    let compare_request = requests
+        .iter()
+        .find(|request| request.path == "/compare" && request.body["tabId"] == "tab-1" && request.body.get("baselinePath").is_none())
+        .unwrap();
+    assert_eq!(compare_request.body["tabId"], "tab-1");
+    let open_request = requests
+        .iter()
+        .find(|request| request.path == "/open" && request.body["path"] == "C:/art/new.pxp")
+        .unwrap();
+    assert_eq!(open_request.body["path"], "C:/art/new.pxp");
+    let apply_request = requests
+        .iter()
+        .find(|request| request.path == "/apply-ops-checked")
+        .expect("expectedRevision upgrades /apply-ops to /apply-ops-checked");
+    assert_eq!(apply_request.body["expectedRevision"], 7);
+    assert_eq!(apply_request.body["ops"][0]["op"], "clearRect");
+    assert!(!format!("{requests:?}").contains(token));
+}
+
+#[test]
 fn mcp_stdio_real_child_process_protocol_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let pxp = dir.path().join("gem.pxp");
@@ -483,8 +1026,16 @@ fn mcp_stdio_real_child_process_protocol_round_trip() {
     let grid = json!({"op":"drawGrid","x":2,"y":3,"rows":["aa","a."],"legend":{"a":"#22ccaa"}});
     let preview = simulate(json!([grid, grid, {"op":"addFrame"}]));
     assert_eq!(preview["report"]["dryRun"], true);
-    assert_eq!(preview["report"]["visualDiff"][0],
-        json!({"frame":0,"changedPixels":3,"bbox":{"x":2,"y":3,"w":2,"h":2}}));
+    let diff0 = &preview["report"]["visualDiff"][0];
+    assert_eq!(diff0["frame"], 0);
+    assert_eq!(diff0["changedPixels"], 3);
+    assert_eq!(diff0["changedRatio"], 0.0208);
+    assert_eq!(diff0["bbox"], json!({"x":2,"y":3,"w":2,"h":2}));
+    assert_eq!(diff0["regions"], json!([{"x":2,"y":3,"w":2,"h":2,"changedPixels":3}]));
+    assert_eq!(diff0["regionCount"], 1);
+    assert_eq!(diff0["colorChanges"], json!([{"from":"#00000000","to":"#22ccaa","pixels":3}]));
+    assert_eq!(diff0["uniqueColorsBefore"], 0);
+    assert_eq!(diff0["uniqueColorsAfter"], 1);
     assert_eq!(preview["report"]["visualDiff"][1]["reason"], "newFrame");
     let locked = simulate(json!([{"op":"updateLayer","layer":"layer-1","locked":true},grid]));
     assert_eq!(locked["ok"], false);

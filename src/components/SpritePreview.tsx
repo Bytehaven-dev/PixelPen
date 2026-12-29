@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Move, Pause, Play } from "lucide-react";
+import { ChevronLeft, ChevronRight, Pause, Play } from "lucide-react";
 import { Artwork } from "../Artwork";
-import { blendPixels, compositeFrame } from "../core/compositor";
-import { buildPaletteSwap, findPaletteVariant } from "../core/palette/swap";
+import { spritePlacementPreview } from "../core/spriteLibrary";
 import { renderSprite } from "../core/sprites";
 import type { Placement, Sequence, Sprite } from "../core/sprites";
 import type { PixelDocument } from "../core/types";
@@ -39,16 +38,11 @@ export function SpritePreview({ sprite, doc, position, move, sequence, variant, 
   }, [playing, count, step, duration]);
   useEffect(() => { onFrame?.(index); }, [onFrame, index]);
 
-  const canvas = useMemo(() => dest?.frames[target]
-    ? compositeFrame(dest, target, { forExport: true, variantId: variant }) : null, [dest, target, variant]);
+  const preview = useMemo(() => dest ? spritePlacementPreview(dest, target, variant) : null, [dest, target, variant]);
   const image = useMemo(() => {
     const pixels = renderSprite(sprite, index, width, height, dest ? position : undefined);
-    const skin = dest && findPaletteVariant(dest, variant);
-    if (!pixels || !skin) return pixels;
-    const layer = new Uint8ClampedArray(pixels.length);
-    blendPixels(layer, pixels, 100, "normal", buildPaletteSwap(dest.palette, skin));
-    return layer;
-  }, [dest, sprite, width, height, index, position, variant]);
+    return preview ? preview.render(pixels) : pixels;
+  }, [dest, sprite, width, height, index, position, preview]);
 
   function stepTo(next: number) {
     play(false);
@@ -58,6 +52,7 @@ export function SpritePreview({ sprite, doc, position, move, sequence, variant, 
   return <div className="sl-player">
     <div className="sl-stage">
       <div className={"sl-canvas checker checker-slate" + (dest ? " movable" : "")}
+        title={dest ? t("拖动定位", "Drag to move") : undefined}
         style={{ aspectRatio: width + " / " + height, width: "min(100cqw, calc(100cqh * " + width / height + "))" }}
         onPointerDown={e => {
           if (!dest || !position || !move || e.button !== 0) return;
@@ -71,14 +66,13 @@ export function SpritePreview({ sprite, doc, position, move, sequence, variant, 
             y: start.y + Math.round((e.clientY - y) * height / rect.height) });
         }}
         onLostPointerCapture={() => { drag.current = null; }}>
-        {canvas && <Artwork width={width} height={height} pixels={canvas} />}
+        {preview?.canvas && <Artwork width={width} height={height} pixels={preview.canvas} />}
         <Artwork width={width} height={height} pixels={image} />
         {dest && position && <i style={{ left: position.x / width * 100 + "%", top: position.y / height * 100 + "%",
           width: sprite.w / width * 100 + "%", height: sprite.h / height * 100 + "%" }} />}
       </div>
       {doc && <button className="sl-isolate" aria-pressed={solo} onClick={() => setSolo(!solo)}>
         {solo ? t("返回画布", "On canvas") : t("仅看素材", "Isolate")}</button>}
-      {dest && <span className="sl-drag"><Move size={12} />{t("拖动定位", "Drag to move")}</span>}
     </div>
     <div className="sl-controls">
       <button className="pp-icon" title={t("上一帧", "Previous frame")} disabled={count < 2} onClick={() => stepTo(step - 1)}><ChevronLeft /></button>

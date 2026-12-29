@@ -1,4 +1,6 @@
 import type { CelId, PixelDocument, Pixels, ProjectManifest, Rect } from "./types";
+import type { Result } from "./errors";
+import { projectError } from "./projectErrors";
 
 export const MAX_HISTORY_STEPS = 200;
 export const MAX_HISTORY_PIXEL_BYTES = 96 * 1024 * 1024;
@@ -36,12 +38,14 @@ export function createHistorySnapshotSlots(): HistorySnapshotSlots {
 export function setHistorySnapshot(
   slots: HistorySnapshotSlots, slot: HistorySnapshotSlot, snapshot: HistorySnapshot | null,
 ): HistorySnapshotSlots {
-  if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_HISTORY_SNAPSHOTS) throw new RangeError("历史快照槽位无效。");
+  if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_HISTORY_SNAPSHOTS) {
+    throw projectError("INVALID_INPUT", "历史快照槽位无效。", "Invalid history snapshot slot.");
+  }
   if (snapshot) {
     const { width, height, pixels } = snapshot;
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1
-      || pixels.length !== width * height * 4) {
-      throw new RangeError("历史快照像素尺寸无效。");
+      || pixels?.length !== width * height * 4) {
+      throw projectError("INTERNAL", "历史快照像素尺寸无效。", "Invalid history snapshot dimensions.");
     }
   }
   const next: [HistorySnapshot | null, HistorySnapshot | null, HistorySnapshot | null] = [...slots];
@@ -53,7 +57,7 @@ function checkRect(rect: Rect, width: number, height: number) {
   const { x, y, w, h } = rect;
   if (![x, y, w, h].every(Number.isInteger) || x < 0 || y < 0 || w <= 0 || h <= 0
     || x + w > width || y + h > height) {
-    throw new RangeError("像素改动区域超出画布。");
+    throw projectError("INTERNAL", "历史记录中的像素改动区域超出画布。", "A pixel edit in the history extends beyond the canvas.");
   }
 }
 
@@ -74,7 +78,7 @@ export function captureCelPatch(
   const { width, height } = doc;
   checkRect(rect, width, height);
   if (before.length !== width * height * 4 || after.length !== before.length) {
-    throw new RangeError("像素缓冲区尺寸与画布不一致。");
+    throw projectError("INTERNAL", "像素改动尺寸与画布不一致。", "Pixel edit dimensions do not match the canvas.");
   }
   const previous = readRect(before, width, rect);
   const next = readRect(after, width, rect);
@@ -145,8 +149,11 @@ export function applyCommand(
   const source = doc.celStore.get(celId);
   const patch = command[side];
   const rowBytes = rect.w * 4;
-  if (!source || source.length !== width * height * 4 || patch.length !== rowBytes * rect.h) {
-    throw new RangeError("像素改动与 Cel 缓冲区不匹配。");
+  if (!source || source.length !== width * height * 4) {
+    throw projectError("CORRUPT_PROJECT", "历史记录所需的像素数据缺失或尺寸不符。", "Pixel data needed for this history step is missing or incorrectly sized.");
+  }
+  if (patch?.length !== rowBytes * rect.h) {
+    throw projectError("INTERNAL", "历史记录的像素尺寸与改动区域不符。", "History pixels do not match the edited region.");
   }
 
   const pixels = source.slice();
@@ -346,14 +353,21 @@ export class HistoryStack {
   }
 
   /** 0 is the state before the oldest retained entry. 1 applies that entry, and so on. */
-  jumpToHistory(doc: PixelDocument, targetIndex: number): HistoryResult {
+  tryJumpToHistory(doc: PixelDocument, targetIndex: number): Result<HistoryResult> {
     const history = this.commitTransaction();
     if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex > history.undoDepth + history.redoDepth) {
-      throw new RangeError("历史记录位置无效。");
+      return { ok: false, error: projectError("INVALID_INPUT", "历史记录位置无效，请重新选择。", "Invalid history position. Choose a different step.") };
     }
     let result = { doc, history };
     while (result.history.undoDepth > targetIndex) result = result.history.undo(result.doc);
     while (result.history.undoDepth < targetIndex) result = result.history.redo(result.doc);
-    return result;
+    return { ok: true, value: result };
+  }
+
+  /** Kept for clients that assert an invalid target. The history panel uses tryJumpToHistory. */
+  jumpToHistory(doc: PixelDocument, targetIndex: number): HistoryResult {
+    const result = this.tryJumpToHistory(doc, targetIndex);
+    if (!result.ok) throw result.error;
+    return result.value;
   }
 }

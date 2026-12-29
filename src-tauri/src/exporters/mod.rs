@@ -9,6 +9,7 @@ pub mod tilemap;
 pub mod unity;
 pub mod unreal;
 
+use crate::project_io::{FileResult, Kind};
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -34,12 +35,25 @@ pub enum AsepriteFormat {
     Array,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MaterialBranch {
+    /// Merged multi-skin jobs have no layer root. Older split packets omit variantId.
+    pub root_layer_id: Option<String>,
+    pub item_id: Option<String>,
+    pub variant_id: Option<String>,
+    pub cels: crate::schema::MaterialCels,
+}
+
 /// One-shot settings outside the frozen on-disk ExportProfile schema.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ExportOptions {
     pub palette_mode: PaletteMode,
     pub variant_id: Option<String>,
+    /// A temporary emission plane extracted from this variant already carries its alpha.
+    pub emission_variant: Option<String>,
+    pub material_branches: Vec<MaterialBranch>,
     pub aseprite_format: AsepriteFormat,
     pub frame: Option<usize>,
     /// Single animation selected for this export only, independent of saved profiles.
@@ -161,7 +175,7 @@ pub fn expand_engine_repeats(
     clips: &mut [Clip],
     allow_single_cycle: bool,
     unity_frames: Option<&[crate::schema::Frame]>,
-) -> Result<(), String> {
+) -> FileResult<()> {
     // Bound the total expanded slots per sheet. Each produces a Godot text
     // resource entry or Unity keyframes, not just a small integer in JSON.
     const MAX_REPEAT_SLOTS: usize = 131_072;
@@ -189,15 +203,15 @@ pub fn expand_engine_repeats(
                 continue;
             }
             if slots > remaining {
-                return Err(format!(
+                return Err(Kind::Limit.error(format!(
                     "「{0}」播放 {1} 次将超过每张图集 {2} 帧的有限循环展开上限。请减少次数、按标签拆分，或允许超限动画只播一轮。 / Playing “{0}” {1} times exceeds the {2} repeated-frame slots per atlas. Reduce repeats, split by tag or allow one cycle for oversized clips (--allow-single-cycle).",
                     clip.name, count, MAX_REPEAT_SLOTS
-                ));
+                )));
             }
-            return Err(format!(
+            return Err(Kind::Limit.error(format!(
                 "「{0}」播放 {1} 次后，Unity 的时间精度不足以区分相邻关键帧。请减少次数，或允许超限动画只播一轮。 / Playing “{0}” {1} times gives adjacent Unity keys the same timestamp. Reduce repeats or allow one cycle (--allow-single-cycle).",
                 clip.name, count
-            ));
+            )));
         }
         remaining -= slots;
         clip.frame_indices = clip.frame_indices.repeat(count);
@@ -321,7 +335,7 @@ impl SheetExport<'_> {
         }
     }
 
-    pub fn slice9(&self) -> Result<Option<Slice9>, String> {
+    pub fn slice9(&self) -> FileResult<Option<Slice9>> {
         self.manifest
             .metadata
             .slice9
@@ -329,7 +343,7 @@ impl SheetExport<'_> {
                 if slice.l.saturating_add(slice.r) >= self.manifest.width
                     || slice.t.saturating_add(slice.b) >= self.manifest.height
                 {
-                    return Err("九宫格中心至少需要 1×1 像素。 / The 9-slice center must be at least 1×1 pixel.".into());
+                    return Err(Kind::InvalidInput.error("九宫格中心至少需要 1×1 像素。 / The 9-slice center must be at least 1×1 pixel."));
                 }
                 Ok(Slice9 {
                     l: slice.l * self.scale,
@@ -419,8 +433,9 @@ pub fn slice_borders(slice: Option<Slice9>) -> Option<Value> {
     slice.map(|s| json!({"left": s.l, "bottom": s.b, "right": s.r, "top": s.t}))
 }
 
-pub fn json_bytes(value: &Value) -> Result<Vec<u8>, String> {
-    let mut bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+pub fn json_bytes(value: &Value) -> FileResult<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(value)
+        .map_err(|source| Kind::Internal.caused_by(source.to_string(), source))?;
     bytes.push(b'\n');
     Ok(bytes)
 }

@@ -1,0 +1,74 @@
+.drawing-layout.has-material { grid-template-columns: minmax(0,1fr) clamp(346px, 43%, 620px); }
+.mat3d-pane {
+  display: flex; flex-direction: column;
+  background: var(--panel); min-height: 0; min-width: 0; overflow: hidden;
+  border-left: 1px solid var(--border-subtle); container-type: inline-size;
+}
+.mat3d-pane.expanded { position: absolute; inset: 0; z-index: 4; }
+.mat3d-pane header > button { min-height: 26px; padding: 3px 6px; white-space: nowrap; }
+.mat3d-pane > .mat3d-row { flex: none; padding: 6px 9px; }
+.mat3d-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.mat3d-spacer { flex: 1; }
+.mat3d-row strong { font-weight: var(--weight-heading); }
+.mat3d-row button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; flex: 0 0 auto; }
+.mat3d-row .mat3d-canvas { display: none; }
+.mat3d-pane header { border-bottom: 1px solid var(--border-subtle); }
+.mat3d-pane .mat3d-values { flex-wrap: wrap; padding-bottom: 0; }
+.mat3d-values > :not(.mat3d-sheet) { flex: 1 1 auto; min-width: 62px; max-width: 175px; }
+.mat3d-values button.mat3d-sheet {
+  display: block; position: relative; padding: 0; width: 45px; max-height: 54px;
+  border: 1px solid var(--border-strong); border-radius: 2px; overflow: hidden;
+}
+.mat3d-sheet canvas { display:block; width:100% !important; height:100% !important; image-rendering: pixelated; position:absolute; inset:0; }
+.mat3d-sheet i { position:absolute; outline: 2px solid var(--accent); outline-offset:-2px; pointer-events:none; }
+.mat3d-model { flex: 1; min-width: 0; min-height: 0; position:relative; overflow:auto; padding: 6px 8px 7px; }
+.mat3d-loading { display: grid; place-items: center; height: 100%; color: var(--muted); }
+@container (max-width: 260px) {
+  .inspector-pane:lang(en) > .pp-seg:has(+ :is(.mat3d-inspector, [data-inspector-section="pbr"])) {
+    grid-template-columns: 5fr 7fr;
+  }
+}
+.mat3d-inspector {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-md);
+  container-type: inline-size; font-size: var(--font-control);
+}
+.mat3d-inspector > header { margin-bottom: 0; }
+.mat3d-channel-strip { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--space-xs); }
+.mat3d-channel-strip button {
+  grid-column: span 6; min-height: var(--control-sm); padding: 0 2px;
+  background-color: var(--button-bg); border-color: var(--border-subtle); font-weight: var(--weight-control);
+}
+.mat3d-channel-strip button:nth-child(-n+3) { grid-column: span 4; }
+.mat3d-channel-strip button[aria-pressed="true"] { background-color: var(--accent-fill); color: var(--accent-fg); }
+.mat3d-channel-strip button[aria-pressed="true"]:not(:disabled):hover { background-color: var(--accent-hover); color: var(--accent-fg); }
+@container (min-width: 204px) {
+  .mat3d-channel-strip:not(:lang(en)) button:nth-child(n+4) { grid-column: span 3; }
+}
+@container (min-width: 288px) {
+  .mat3d-channel-strip button:nth-child(n+4) { grid-column: span 3; }
+}
+.mat3d-source { display: grid; gap: var(--space-sm); padding-top: var(--space-md); border-top: 1px solid var(--border-subtle); }
+.mat3d-source-heading { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: var(--space-xs); }
+.mat3d-source-heading span { color: var(--muted); }
+.mat3d-source .pp-seg-btn { padding-inline: 2px; }
+.mat3d-source output { color: var(--accent-text); }
+.mat3d-source .pp-panel-btn { font-size: var(--font-control); min-height: var(--control-sm); }
+@container canvas-stage (max-height: 460px) {
+  .mat3d-pane .mat3d-values { padding-top:4px; }
+  .mat3d-values button.mat3d-sheet { width:28px; max-height:28px; }
+  .mat3d-pane .pp-model-stage { min-height:120px; }
+}
+@container canvas-stage (max-width: 620px) {
+  .drawing-layout.has-material { grid-template-columns: minmax(0,1fr); }
+  .mat3d-pane { position:absolute; inset:0; z-index:4; overflow:auto; }
+  .mat3d-pane .mat3d-max { display:none; }
+  .mat3d-pane .mat3d-canvas { display:inline-flex; background-color: var(--hover-fill); }
+}
+.mat3d-export { width: min(510px, calc(100vw - 24px)); }
+.mat3d-export .mat3d-row input { flex: 1; min-width: 0; }
+.mat3d-previews { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px; text-align: center; }
+.mat3d-previews .checker { display:grid; place-items:center; aspect-ratio:1; overflow:hidden; border-radius:var(--radius-sm); margin-bottom:5px; }
+.mat3d-previews canvas { width:100%; height:100%; image-rendering:pixelated; object-fit:contain; }
+.mat3d-review { max-height:140px; overflow:auto; overflow-wrap:anywhere; }
+.mat3d-review > div { margin-top: 3px; color: var(--muted); }
+.board-vectors .mat3d-marker { fill: none; stroke: var(--accent); stroke-width: 2; filter: drop-shadow(0 0 1px var(--text)); }

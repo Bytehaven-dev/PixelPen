@@ -1,32 +1,75 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Request;
-use tempfile::{NamedTempFile, TempPath};
 
-use crate::atlas::{self, AtlasBuilder, FrameRenderer, MaterialImages, PaletteLut, Size};
-use crate::exporters::{
-    aseprite, godot, media, paperdoll, tiled, tilemap::MapExport, unity, unreal,
-};
-use crate::exporters::{clips, ExportOptions, PaletteMode, SheetExport};
-use crate::project_io::{copy_request_body, decode_project_packet, disk_version, open_project, run_file, FileResult};
+use crate::atlas::RenderCache;
+use crate::exporters::ExportOptions;
+use crate::project_io::{copy_request_body, decode_project_packet, disk_version, open_project, run_file,
+    AppError, CommandError, FileResult, Kind, error::checked_lock};
 use crate::schema::{
-    BatchSyncEntry, BatchSyncReport, BatchSyncStatus, ExportProfile, ExportTarget, LayerKind,
-    LayerSplit, Project, ProjectManifest, WorkspaceAssetKind, WorkspaceProfile,
-    WorkspaceSyncStatus,
+    BatchSyncEntry, BatchSyncReport, BatchSyncStatus, ExportProfile, Project,
+    WorkspaceAssetKind, WorkspaceProfile, WorkspaceSyncStatus,
 };
 
 pub(crate) mod output_guard;
-use output_guard::{PublishedVersion, SourceFile};
+mod batch;
+mod render;
+mod verify;
+
+use batch::{ExportMode, Review};
+pub(crate) use batch::{macro_output_version, plan_pair, publish_macro_batches, publish_pair, ExportBatch, MacroBatch, PlannedOutput};
+pub(crate) use render::{expected_files, max_atlas_memory};
+use render::prepare_batch;
+use output_guard::{case_sensitive, folded_name, output_identity, SourceFile};
 
 static EXPORT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Reuse the sprite exporter's revision checks and rollback for a material's
+/// interdependent maps and descriptor. Do not accept a partial approval list.
+pub(crate) fn material_package(
+    directory: &Path,
+    files: Vec<(String, Vec<u8>)>,
+    approved: Option<Vec<PlannedOutput>>,
+) -> FileResult<Vec<PlannedOutput>> {
+    material_package_checked(directory, files, approved, &[])
+}
+
+pub(crate) fn material_package_checked(
+    directory: &Path,
+    files: Vec<(String, Vec<u8>)>,
+    approved: Option<Vec<PlannedOutput>>,
+    retained: &[(PathBuf, String)],
+) -> FileResult<Vec<PlannedOutput>> {
+    let _guard = export_guard()?;
+    let directory = std::path::absolute(directory)?;
+    let mut preview = ExportBatch::plan(directory.clone(), ExportMode::Preview, (0, 0))?;
+    for (name, _) in &files {
+        preview.stage(name, None, |_| Ok(()))?;
+    }
+    let Some(approved) = approved else {
+        return Ok(preview.outputs);
+    };
+    if approved != preview.outputs || approved.is_empty() {
+        return Err(Kind::Conflict.error("输出已变化，请重新核对。 / Outputs changed. Review the files again."));
+    }
+    let mut batch = ExportBatch::plan(directory, ExportMode::Reviewed(Review::Confirmed(approved)), (0, 0))?;
+    for (name, bytes) in &files {
+        batch.bytes(name, bytes)?;
+    }
+    batch.publish_checked(&mut Vec::new(), retained)?;
+    Ok(preview.outputs)
+}
+
+fn export_guard() -> FileResult<std::sync::MutexGuard<'static, ()>> {
+    checked_lock(EXPORT_LOCK.lock(), "export.publish", "导出锁异常。")
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +80,8 @@ pub struct ExportResult {
     pub elapsed_ms: u64,
     pub files: Vec<String>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
 }
 
 pub fn run_profile<P: AsRef<[u8]>>(
@@ -45,10 +90,7 @@ pub fn run_profile<P: AsRef<[u8]>>(
     project_path: Option<&Path>,
     options: &ExportOptions,
 ) -> ExportResult {
-    let _guard = EXPORT_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    execute_profile(project, profile, project_path, options, ExportMode::Sync)
+    execute_profile(project, profile, project_path, options, ExportMode::Sync, None)
 }
 
 pub fn run_profiles<'p, P: AsRef<[u8]>>(
@@ -93,26 +135,22 @@ fn run_checked_profiles<'p, P: AsRef<[u8]>>(
     retry: Option<usize>,
     source: Option<&SourceFile>,
 ) -> Vec<ExportResult> {
-    let _guard = EXPORT_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let profiles: Vec<_> = profiles.into_iter().collect();
+    // Presets in one sync often composite the same frames; render each only once.
+    let cache = RenderCache::default();
     let mut claims = OutputClaims::default();
     for profile in &profiles {
-        // The compact file list covers normal sync without rendering a second time.
-        // Use the real one-off planner for partial sequences, variants and LUTs.
-        let paths = if options.frame.is_none() && options.palette_mode == PaletteMode::Diffuse {
-            expected_files(project, profile, project_path)
-        } else {
-            prepare_batch(project, profile, project_path, options, ExportMode::Preview)
-                .map(|batch| batch.outputs.into_iter().map(|file| file.path).collect())
-        };
+        if crate::project_io::operation::stopped() { break; }
+        // Reserve names before validating importers or staging any content.
+        // A failed profile still owns its atlas, also on a single-profile retry.
+        let paths = render::output_paths(project, profile, project_path, options);
         claims.register(project_path, profile, paths);
     }
     profiles
         .into_iter()
         .enumerate()
         .filter(|(id, _)| retry.is_none_or(|index| *id == index))
+        .take_while(|_| !crate::project_io::operation::stopped())
         .map(|(id, profile)| {
             if let Some(error) = claims.errors.remove(&id) {
                 return ExportResult {
@@ -121,24 +159,25 @@ fn run_checked_profiles<'p, P: AsRef<[u8]>>(
                     success: false,
                     elapsed_ms: 0,
                     files: vec![],
-                    error: Some(error),
+                    code: Some(error.code()),
+                    error: Some(error.to_string()),
                 };
             }
             let mode = source.cloned().map_or(ExportMode::Sync, ExportMode::Guarded);
-            execute_profile(project, profile, project_path, options, mode)
+            execute_profile(project, profile, project_path, options, mode, Some(&cache))
         })
         .collect()
 }
 
 /// Compare names under the real parent, even if the leaf or a subdirectory
 /// doesn't exist yet. A symlinked directory and its target share one namespace.
-pub(crate) fn directory_key(path: &Path) -> Result<PathBuf, String> {
-    let absolute = std::path::absolute(path).map_err(|err| err.to_string())?;
+pub(crate) fn directory_key(path: &Path) -> FileResult<PathBuf> {
+    let absolute = std::path::absolute(path)?;
     validate_output_directory(&absolute)?;
     for parent in absolute.ancestors() {
         match fs::canonicalize(parent) {
             Ok(mut key) => {
-                for component in absolute.strip_prefix(parent).unwrap().components() {
+                for component in absolute.strip_prefix(parent)?.components() {
                     if component == std::path::Component::ParentDir {
                         key.pop();
                     } else {
@@ -148,10 +187,10 @@ pub(crate) fn directory_key(path: &Path) -> Result<PathBuf, String> {
                 return Ok(key);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(format!("{}: {err}", parent.display())),
+            Err(err) => return Err(AppError::from(err).at_path(parent)),
         }
     }
-    Err(format!("无法解析输出目录：{}", path.display()))
+    Err(Kind::InvalidInput.error(format!("无法解析输出目录：{}", path.display())))
 }
 
 /// One owner per selected profile, not per source file. A failed profile never
@@ -160,24 +199,24 @@ pub(crate) fn directory_key(path: &Path) -> Result<PathBuf, String> {
 #[derive(Default)]
 pub(crate) struct OutputClaims {
     owners: HashMap<PathBuf, usize>,
+    identities: HashMap<String, usize>,
     labels: Vec<String>,
-    pub(crate) errors: HashMap<usize, String>,
+    pub(crate) errors: HashMap<usize, AppError>,
 }
 
-fn output_key(directory: &Path, name: &std::ffi::OsStr) -> PathBuf {
+fn output_key(directory: &Path, name: &std::ffi::OsStr, sensitive: bool) -> PathBuf {
     let key = directory.join(name);
-    #[cfg(any(windows, target_os = "macos"))]
-    let key = PathBuf::from(key.to_string_lossy().to_lowercase());
-    key
+    if sensitive { key } else { PathBuf::from(folded_name(&key.to_string_lossy())) }
 }
 
 /// Resolve the output directory once for every file emitted by a profile.
 /// Folder macros and regular sync must agree on aliases and case sensitivity.
-pub(crate) fn keyed_outputs(paths: Vec<PathBuf>) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let dir = paths.first().and_then(|path| path.parent()).ok_or("预设没有输出文件。")?;
+pub(crate) fn keyed_outputs(paths: Vec<PathBuf>) -> FileResult<Vec<(PathBuf, PathBuf)>> {
+    let dir = paths.first().and_then(|path| path.parent()).ok_or_else(|| Kind::InvalidInput.error("预设没有输出文件。"))?;
     let dir = directory_key(dir)?;
+    let sensitive = case_sensitive(&dir);
     paths.into_iter().map(|path| {
-        let key = output_key(&dir, path.file_name().ok_or("预设缺少输出文件名。")?);
+        let key = output_key(&dir, path.file_name().ok_or_else(|| Kind::InvalidInput.error("预设缺少输出文件名。"))?, sensitive);
         Ok((path, key))
     }).collect()
 }
@@ -187,7 +226,7 @@ impl OutputClaims {
         &mut self,
         source: Option<&Path>,
         profile: &ExportProfile,
-        paths: Result<Vec<PathBuf>, String>,
+        paths: FileResult<Vec<PathBuf>>,
     ) -> usize {
         self.register_keyed(source, profile, paths.and_then(keyed_outputs))
     }
@@ -196,7 +235,7 @@ impl OutputClaims {
         &mut self,
         source: Option<&Path>,
         profile: &ExportProfile,
-        paths: Result<Vec<(PathBuf, PathBuf)>, String>,
+        paths: FileResult<Vec<(PathBuf, PathBuf)>>,
     ) -> usize {
         let id = self.labels.len();
         self.labels.push(format!("{} · {} ({})",
@@ -209,1207 +248,82 @@ impl OutputClaims {
             }
         };
         for (path, key) in paths {
-            if let Some(&other) = self.owners.get(&key) {
+            let same_file = output_identity(&path).and_then(|identity| self.identities.insert(identity, id));
+            if let Some(other) = self.owners.insert(key, id).or(same_file) {
                 let detail = format!("输出路径冲突 / Output conflict: {} · {} ↔ {}",
                     path.display(), self.labels[other], self.labels[id]);
-                self.errors.entry(other).or_insert_with(|| detail.clone());
-                self.errors.entry(id).or_insert(detail);
-            } else {
-                self.owners.insert(key, id);
+                self.errors.entry(other).or_insert_with(|| Kind::Conflict.error(&detail));
+                self.errors.entry(id).or_insert_with(|| Kind::Conflict.error(detail));
             }
         }
         id
     }
 }
 
-fn execute_profile<P: AsRef<[u8]>>(
-    project: &Project<P>,
-    profile: &ExportProfile,
+fn execute_profile<'a, P: AsRef<[u8]>>(
+    project: &'a Project<P>,
+    profile: &'a ExportProfile,
     project_path: Option<&Path>,
-    options: &ExportOptions,
+    options: &'a ExportOptions,
     mode: ExportMode,
+    cache: Option<&'a RenderCache>,
 ) -> ExportResult {
     let start = Instant::now();
     let mut files = Vec::new();
-    let outcome = prepare_batch(project, profile, project_path, options, mode)
-        .and_then(|batch| batch.publish(&mut files));
+    // Rendering, encoding and staging temp files in the destination directory
+    // are independent per call. Only publication must be serialized so another
+    // export cannot interleave files or backups between plan and rename.
+    let outcome = prepare_batch(project, profile, project_path, options, mode, cache).and_then(|batch| {
+        let _guard = export_guard()?;
+        batch.publish(&mut files)
+    });
     ExportResult {
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),
         success: outcome.is_ok(),
         elapsed_ms: start.elapsed().as_millis() as u64,
         files,
-        error: outcome.err(),
+        code: outcome.as_ref().err().map(AppError::code),
+        error: outcome.err().map(String::from),
     }
 }
 
-enum ExportMode {
-    Preview,
-    Reviewed(Vec<PlannedOutput>),
-    Guarded(SourceFile),
-    // Macro steps stage real files in order, but publish only after all steps
-    // succeed. Pin the resolved parent as well as every destination version.
-    Staged(PathBuf),
-    Sync,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum OutputConflict {
-    Duplicate,
-    NotFile,
-    Symlink,
-    ReadOnly,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PlannedOutput {
-    path: PathBuf,
-    // A batch can span projects under different aliases of the same directory.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    key: Option<PathBuf>,
-    size: Option<[u32; 2]>,
-    first_frame: usize,
-    last_frame: usize,
-    // None is a new file. Keep timestamp precision across the JS round trip.
-    version: Option<String>,
-    conflict: Option<OutputConflict>,
-}
-
-fn inspect_output(path: &Path, sync: bool) -> Result<(Option<String>, Option<OutputConflict>), String> {
-    let metadata = if sync { fs::metadata(path) } else { fs::symlink_metadata(path) };
-    let info = match metadata {
-        Ok(info) => info,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((None, None)),
-        Err(error) => return Err(format!("Could not inspect {}: {error}", path.display())),
-    };
-    // Keep existing automatic and workspace sync semantics. Only the export
-    // dialog needs per-file revisions and an explicit overwrite decision.
-    if sync {
-        if !info.is_file() {
-            return Err(format!("{} is already a directory.", path.display()));
-        }
-        return Ok((None, None));
-    }
-    let conflict = if info.is_symlink() {
-        Some(OutputConflict::Symlink)
-    } else if !info.is_file() {
-        Some(OutputConflict::NotFile)
-    } else if info.permissions().readonly() {
-        Some(OutputConflict::ReadOnly)
-    } else {
-        None
-    };
-    let modified = info.modified().map_err(|error| error.to_string())?;
-    let stamp = modified
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    Ok((Some(format!("{stamp}-{}", info.len())), conflict))
-}
-
-pub(crate) fn macro_output_version(path: &Path) -> Result<Option<String>, String> {
-    match inspect_output(path, false)? {
-        (version, None) => Ok(version),
-        (_, Some(reason)) => Err(format!("输出冲突 / Output conflict ({reason:?}): {}", path.display())),
-    }
-}
-
-pub(crate) struct ExportBatch {
-    directory: PathBuf,
-    review_directory: Option<PathBuf>,
-    names: HashMap<String, usize>,
-    mode: ExportMode,
-    range: (usize, usize),
-    outputs: Vec<PlannedOutput>,
-    pending: Vec<TempPath>,
-}
-
-impl ExportBatch {
-    fn new(directory: PathBuf, mode: ExportMode, range: (usize, usize)) -> Self {
-        Self { directory, review_directory: None, mode, range, names: HashMap::new(), outputs: Vec::new(), pending: Vec::new() }
-    }
-
-    pub(crate) fn stage(
-        &mut self,
-        name: &str,
-        size: Option<[u32; 2]>,
-        write: impl FnOnce(&mut File) -> Result<(), String>,
-    ) -> Result<(), String> {
-        validate_component(name)?;
-        let path = self.directory.join(name);
-        if let ExportMode::Guarded(source) = &self.mode {
-            source.check_output(&path)?;
-        }
-        let (version, mut conflict) = inspect_output(&path, matches!(self.mode, ExportMode::Sync | ExportMode::Guarded(_)))?;
-        if let Some(previous) = self.names.insert(name.to_lowercase(), self.outputs.len()) {
-            self.outputs[previous].conflict = Some(OutputConflict::Duplicate);
-            conflict = Some(OutputConflict::Duplicate);
-        }
-        let output = PlannedOutput {
-            path,
-            key: self.review_directory.as_deref().map(|dir| output_key(dir, name.as_ref())),
-            size,
-            first_frame: self.range.0,
-            last_frame: self.range.1,
-            version,
-            conflict,
-        };
-        if matches!(self.mode, ExportMode::Preview) {
-            self.outputs.push(output);
-            return Ok(());
-        }
-        let path = &output.path;
-        if conflict == Some(OutputConflict::Duplicate) {
-            return Err(format!("The export would write {name} more than once."));
-        }
-        if let Some(conflict) = output.conflict {
-            return Err(format!("Output conflict ({conflict:?}): {}", path.display()));
-        }
-        if let ExportMode::Reviewed(approved) = &self.mode {
-            if approved.get(self.outputs.len()) != Some(&output) {
-                return Err(format!("输出已变化，请重新预览：{}", path.display()));
-            }
-        }
-        if self.pending.is_empty() {
-            fs::create_dir_all(&self.directory)
-                .map_err(|error| format!("Could not create {}: {error}", self.directory.display()))?;
-        }
-        let mut temp = NamedTempFile::new_in(&self.directory)
-            .map_err(|error| format!("Could not stage {}: {error}", path.display()))?;
-        write(temp.as_file_mut()).map_err(|error| format!("{}: {error}", path.display()))?;
-        temp.as_file()
-            .sync_all()
-            .map_err(|error| format!("Could not flush {}: {error}", path.display()))?;
-        self.outputs.push(output);
-        self.pending.push(temp.into_temp_path());
-        Ok(())
-    }
-
-    pub(crate) fn png(&mut self, name: &str, png: &RgbaImage) -> Result<(), String> {
-        self.stage(name, Some([png.width(), png.height()]), |file| {
-            media::write_png(file, png)
-        })
-    }
-
-    pub(crate) fn bytes(&mut self, name: &str, value: &[u8]) -> Result<(), String> {
-        self.stage(name, None, |file| {
-            file.write_all(value).map_err(|error| error.to_string())
-        })
-    }
-
-    fn previous_version(&self, path: &Path) -> Result<Option<TempPath>, String> {
-        let mut source = match File::open(path) {
-            Ok(source) => source,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(format!(
-                    "Could not open {} for backup: {error}",
-                    path.display()
-                ))
-            }
-        };
-        let backup = (|| -> io::Result<_> {
-            let mut backup = NamedTempFile::new_in(&self.directory)?;
-            io::copy(&mut source, backup.as_file_mut())?;
-            backup.as_file().sync_all()?;
-            Ok(backup.into_temp_path())
-        })()
-        .map_err(|error| format!("Could not back up {}: {error}", path.display()))?;
-        Ok(Some(backup))
-    }
-
-    fn publish(self, files: &mut Vec<String>) -> Result<(), String> {
-        if matches!(self.mode, ExportMode::Preview) {
-            return Err("Cannot publish a preview.".into());
-        }
-        let reviewed = matches!(self.mode, ExportMode::Reviewed(_) | ExportMode::Staged(_));
-        let parent = match &self.mode {
-            ExportMode::Staged(parent) => Some(parent),
-            _ => self.review_directory.as_ref(),
-        };
-        if let Some(parent) = parent {
-            if directory_key(&self.directory)? != *parent {
-                return Err("输出目录已变化，请重新预览。 / Output folder changed. Review again.".into());
-            }
-        }
-        if let ExportMode::Reviewed(approved) = &self.mode {
-            if approved != &self.outputs {
-                return Err("输出清单已变化，请重新预览。".into());
-            }
-        }
-        // Prepare both versions before touching any destination paths. The
-        // staged list puts image dependencies before their descriptors.
-        let backups: Vec<_> = self
-            .outputs
-            .iter()
-            .map(|output| {
-                if reviewed && output.version.is_none() {
-                    Ok(None)
-                } else {
-                    self.previous_version(&output.path)
-                }
-            })
-            .collect::<Result<_, _>>()?;
-        // The final file has no later publish that could trigger a rollback.
-        let versions = self.pending.iter().take(self.pending.len().saturating_sub(1))
-            .map(|temp| PublishedVersion::read(temp)
-                .map_err(|err| format!("无法核对临时文件 / Could not verify staged output: {err}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut published = Vec::new();
-        for ((output, temporary), backup) in self.outputs.into_iter().zip(self.pending).zip(backups) {
-            let path = output.path;
-            // A file may have appeared or changed during rendering or backup.
-            let result = if let ExportMode::Guarded(source) = &self.mode {
-                source.check_output(&path)
-                    .and_then(|_| temporary.persist(&path).map_err(|e| e.error.to_string()))
-            } else if reviewed && output.version.is_none() {
-                temporary.persist_noclobber(&path).map_err(|e| e.error.to_string())
-            } else if reviewed && (backup.is_none()
-                || !matches!(inspect_output(&path, false), Ok((version, None)) if version == output.version))
-            {
-                Err("输出已变化，请重新预览。".into())
-            } else {
-                temporary.persist(&path).map_err(|e| e.error.to_string())
-            };
-            if let Err(error) = result {
-                let mut message = format!("Could not publish {}: {error}", path.display());
-                rollback(published, versions, files, &mut message);
-                return Err(message);
-            }
-            published.push((path, backup));
-        }
-        files.extend(
-            published
-                .into_iter()
-                .map(|(path, _)| path.display().to_string()),
-        );
-        Ok(())
-    }
-}
-
-/// A macro may intentionally sync the same profile before and after a transform.
-/// Keep the encoded data on disk; only our own earlier publication can advance
-/// an approved destination's version between steps.
-pub(crate) struct MacroBatch {
-    pub(crate) profile_index: usize,
-    batch: ExportBatch,
-    result: ExportResult,
-}
-
-impl MacroBatch {
-    pub(crate) fn stage(project: &Project, profile: &ExportProfile, profile_index: usize, source: Option<&Path>) -> Result<Self, String> {
-        let start = Instant::now();
-        let (directory, _) = profile_location(&project.manifest, profile, source)?;
-        let mode = ExportMode::Staged(directory_key(&directory)?);
-        let batch = prepare_batch(project, profile, source, &ExportOptions::default(), mode)?;
-        let result = ExportResult {
-            profile_id: profile.id.clone(), profile_name: profile.name.clone(),
-            success: false, elapsed_ms: start.elapsed().as_millis() as u64,
-            files: Vec::new(), error: None,
-        };
-        Ok(Self { profile_index, batch, result })
-    }
-
-    pub(crate) fn destinations(&self) -> Result<Vec<(PathBuf, PathBuf, Option<String>)>, String> {
-        let paths = keyed_outputs(self.batch.outputs.iter().map(|out| out.path.clone()).collect())?;
-        paths.into_iter().zip(&self.batch.outputs).map(|((path, key), out)| {
-            if macro_output_version(&path)? != out.version {
-                return Err(format!("输出已变化 / Output changed: {}", path.display()));
-            }
-            Ok((path, key, out.version.clone()))
-        }).collect()
-    }
-
-    fn publish(mut self, versions: &mut HashMap<PathBuf, String>, modified: Option<SystemTime>) -> ExportResult {
-        let start = Instant::now();
-        let published = (|| -> FileResult<()> {
-            let mut next = Vec::new();
-            for (output, temp) in self.batch.outputs.iter_mut().zip(&self.batch.pending) {
-                if let Some(version) = versions.get(&output.path) {
-                    output.version = Some(version.clone());
-                }
-                // A terminal sync belongs to the newly committed PXP. Renaming
-                // a temporary file alone would retain its older timestamp.
-                if let Some(time) = modified {
-                    File::options().write(true).open(temp)?.set_modified(time)?;
-                }
-                next.push((output.path.clone(), disk_version(temp)?));
-            }
-            self.batch.publish(&mut self.result.files)?;
-            versions.extend(next);
-            Ok(())
-        })();
-        self.result.elapsed_ms += start.elapsed().as_millis() as u64;
-        self.result.success = published.is_ok();
-        self.result.error = published.err().map(|e| e.to_string());
-        self.result
-    }
-}
-
-pub(crate) fn publish_macro_batches(batches: Vec<(MacroBatch, bool)>, saved: Option<SystemTime>) -> Vec<ExportResult> {
-    let _guard = EXPORT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut versions = HashMap::new();
-    batches.into_iter().map(|(batch, terminal)| {
-        batch.publish(&mut versions, if terminal { saved } else { None })
-    }).collect()
-}
-
-/// BMFont uses the same no-clobber, version check and rollback as the export
-/// dialog. Use metadata alone for preview so it never has to build an atlas.
-pub(crate) fn plan_pair(
-    directory: &Path,
-    names: [&str; 2],
-    overwrite: bool,
-) -> Result<Vec<PlannedOutput>, String> {
-    let directory = std::path::absolute(directory).map_err(|err| err.to_string())?;
-    validate_output_directory(&directory)?;
-    let mut batch = ExportBatch::new(directory, ExportMode::Preview, (0, 0));
-    for name in names {
-        batch.stage(name, None, |_| Ok(()))?;
-    }
-    for output in &batch.outputs {
-        if let Some(conflict) = output.conflict {
-            return Err(format!("Output conflict ({conflict:?}): {}", output.path.display()));
-        }
-        if !overwrite && output.version.is_some() {
-            return Err(format!("目标已存在，需要明确允许覆盖 (--overwrite / overwrite=true)：{}", output.path.display()));
-        }
-    }
-    Ok(batch.outputs)
-}
-
-pub(crate) fn publish_pair(
-    directory: &Path,
-    image: (&str, &RgbaImage),
-    descriptor: (&str, &[u8]),
-    approved: Vec<PlannedOutput>,
-) -> Result<(), String> {
-    let _guard = EXPORT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let directory = std::path::absolute(directory).map_err(|err| err.to_string())?;
-    if plan_pair(&directory, [image.0, descriptor.0], true)? != approved {
-        return Err("输出已变化，请重新核对。".into());
-    }
-    let mut batch = ExportBatch::new(directory, ExportMode::Reviewed(approved), (0, 0));
-    batch.stage(image.0, None, |file| media::write_png(file, image.1))?;
-    batch.bytes(descriptor.0, descriptor.1)?;
-    batch.publish(&mut Vec::new())
-}
-
-fn rollback(
-    published: Vec<(PathBuf, Option<TempPath>)>,
-    versions: Vec<PublishedVersion>,
-    files: &mut Vec<String>,
-    message: &mut String,
-) {
-    for ((path, backup), version) in published.into_iter().zip(versions).rev() {
-        if let Err(error) = version.rollback(&path, backup) {
-            let path = path.display().to_string();
-            message.push_str(&format!("\n无法恢复 / Could not restore {path}: {error}"));
-            files.push(path);
-        }
-    }
-}
-
-struct Selection<'a> {
-    layer: Option<&'a str>,
-    slot: Option<&'a str>,
-    suffix: Option<String>,
-    tag: Option<usize>,
-    first: usize,
-    last: usize,
-}
-
-fn prepare_batch<P: AsRef<[u8]>>(
-    project: &Project<P>,
-    profile: &ExportProfile,
-    project_path: Option<&Path>,
-    options: &ExportOptions,
-    mode: ExportMode,
-) -> Result<ExportBatch, String> {
-    atlas::validate_options(&profile.packing_options)?;
-    let manifest = &project.manifest;
-    manifest.validated_buffers()?;
-    let selected_tag = if let Some(id) = &options.tag_id {
-        if !animated_media(profile.target) || options.frame.is_some()
-            || profile.packing_options.layer_split != LayerSplit::Merged
-        {
-            return Err("请选择合并图层的动画格式，并只指定一项帧范围。 / Select a single range for a merged animation.".into());
-        }
-        Some(manifest.tags.iter().position(|tag| &tag.id == id)
-            .ok_or("动画 Tag 已不存在，请重新选择。 / The animation tag no longer exists.")?)
-    } else {
-        None
-    };
-    let range = if let Some(index) = selected_tag {
-        let tag = &manifest.tags[index];
-        (tag.from, tag.to)
-    } else {
-        options.frame.map(|frame| (frame, frame)).unwrap_or((0, manifest.frames.len() - 1))
-    };
-    if range.1 >= manifest.frames.len() {
-        return Err(format!("Frame {} does not exist.", range.1));
-    }
-    let (output_dir, base) = profile_location(manifest, profile, project_path)?;
-
-    let tag_labels = tag_labels(manifest);
-    let split = profile.packing_options.layer_split;
-    let parts = if split == LayerSplit::BySlotItem {
-        paperdoll::parts(manifest)?
-    } else {
-        Vec::new()
-    };
-    let selections = if let Some(tag) = selected_tag {
-        vec![Selection {
-            layer: None,
-            slot: None,
-            suffix: None,
-            tag: Some(tag),
-            first: range.0,
-            last: range.1,
-        }]
-    } else {
-        profile_selections(manifest, profile, range, &tag_labels, &parts)
-    };
-    if selections.is_empty() {
-        return Err("There are no visible top-level layers to export.".into());
-    }
-    let variants = variants(manifest, options)?;
-    let target = profile.target;
-    if options.palette_mode == PaletteMode::Lut && animated_media(target) {
-        return Err(
-            "Animated media does not support palette-index frames and a separate shader LUT."
-                .into(),
-        );
-    }
-    if native_map(target)
-        && (split == LayerSplit::BySlotItem
-            || options.palette_mode != PaletteMode::Diffuse
-            || options.variant_id.is_some())
-    {
-        return Err("原生地图导出使用原色瓦片和常规图层拆分。".into());
-    }
-
-    if !matches!(mode, ExportMode::Sync) {
-        validate_output_directory(&output_dir)?;
-    }
-    let mut batch = ExportBatch::new(output_dir, mode, range);
-    if matches!(batch.mode, ExportMode::Preview | ExportMode::Reviewed(_)) {
-        batch.review_directory = Some(directory_key(&batch.directory)?);
-    }
-    let mut part_exports = Vec::new();
-    for (variant, variant_label) in variants {
-        let variant_base = append_suffix(&base, variant_label.as_deref());
-        for selection in &selections {
-            let export_base = append_suffix(&variant_base, selection.suffix.as_deref());
-            let start = batch.outputs.len();
-            let use_frame = selected_frame(manifest, selection, options);
-            batch.range = if native_map(target)
-                || matches!(target, ExportTarget::GodotTileset | ExportTarget::TiledTsx)
-            {
-                (use_frame, use_frame)
-            } else {
-                (selection.first, selection.last)
-            };
-            if native_map(target) {
-                MapExport::new(project, profile, &export_base, use_frame, selection.layer)?
-                    .stage(&mut batch, project, profile)?;
-                continue;
-            }
-            let renderer = match (selection.slot, selection.layer) {
-                (Some(slot), Some(item)) => FrameRenderer::slot_item(project, slot, item, variant),
-                _ => FrameRenderer::new(project, selection.layer, variant),
-            };
-            let lut = (options.palette_mode == PaletteMode::Lut)
-                .then(|| PaletteLut::new(manifest))
-                .transpose()?;
-            match profile.target {
-                ExportTarget::GodotTileset | ExportTarget::TiledTsx => {
-                    stage_tiles(
-                        &mut batch,
-                        &export_base,
-                        profile,
-                        manifest,
-                        &renderer,
-                        use_frame,
-                        lut.as_ref(),
-                    )?;
-                }
-                ExportTarget::PngSequence => {
-                    let prefix = if selection.tag.is_some() {
-                        &variant_base
-                    } else {
-                        &export_base
-                    };
-                    stage_sequence(
-                        &mut batch,
-                        prefix,
-                        manifest,
-                        profile,
-                        selection,
-                        &tag_labels,
-                        &renderer,
-                        lut.as_ref(),
-                    )?;
-                }
-                ExportTarget::Gif | ExportTarget::Apng | ExportTarget::Webp => stage_animation(
-                    &mut batch,
-                    &export_base,
-                    manifest,
-                    profile,
-                    selection,
-                    &renderer,
-                )?,
-                ExportTarget::PngSheet if options.frame.is_some() => {
-                    let (mut diffuse, materials) = renderer.frame(selection.first)?;
-                    if let Some(lut) = lut.as_ref() {
-                        lut.encode(&mut diffuse)?;
-                    }
-                    stage_media_frame(
-                        &mut batch,
-                        &format!("{export_base}.png"),
-                        (diffuse, materials),
-                        profile.packing_options.scale,
-                    )?;
-                    if let Some(lut) = lut.as_ref() {
-                        batch.png(&format!("{export_base}_lut.png"), lut.image())?;
-                    }
-                }
-                _ => {
-                    let mut builder = AtlasBuilder::new(&profile.packing_options)?;
-                    for index in selection.first..=selection.last {
-                        let (mut image, mut materials) = renderer.frame(index)?;
-                        if let Some(lut) = lut.as_ref() {
-                            lut.encode(&mut image)?;
-                        }
-                        if target == ExportTarget::UnrealPaper2d {
-                            if let Some(normal) = &mut materials.normal {
-                                normal
-                                    .pixels_mut()
-                                    .filter(|pixel| pixel[3] != 0)
-                                    .for_each(|pixel| pixel[1] = 255 - pixel[1]);
-                            }
-                        }
-                        builder.push_materials(index, image, materials)?;
-                    }
-                    let atlas = builder.finish()?;
-                    let mut clips = clips(manifest, selection.first, selection.last, selection.tag);
-                    if matches!(target, ExportTarget::GodotSpriteframes | ExportTarget::Unity2d) {
-                        crate::exporters::expand_engine_repeats(
-                            &mut clips,
-                            profile.engine_options.allow_single_cycle == Some(true),
-                            (target == ExportTarget::Unity2d)
-                                .then_some(&manifest.frames[selection.first..=selection.last]),
-                        )?;
-                    }
-                    let export = SheetExport {
-                        manifest,
-                        atlas: &atlas,
-                        base: &export_base,
-                        clips: &clips,
-                        layer_root: selection.layer,
-                        has_lut: lut.is_some(),
-                        scale: profile.packing_options.scale,
-                        aseprite_format: options.aseprite_format,
-                    };
-                    stage_atlas(&mut batch, profile, &export, lut.as_ref())?;
-                }
-            }
-            if split == LayerSplit::BySlotItem {
-                if let Some(id) = selection.layer {
-                    let files = batch.outputs[start..]
-                        .iter()
-                        .filter_map(|output| {
-                            output.path.file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                        })
-                        .collect();
-                    part_exports.push(paperdoll::PartExport {
-                        layer_id: id,
-                        variant_id: variant,
-                        files,
-                    });
-                }
-            }
-        }
-    }
-    if split == LayerSplit::BySlotItem {
-        batch.range = range;
-        batch.bytes(
-            &format!("{base}.paperdoll.json"),
-            &paperdoll::serialize(manifest, &parts, &part_exports, target, range)?,
-        )?;
-    }
-    Ok(batch)
-}
-
-fn selected_frame(
-    manifest: &ProjectManifest,
-    selection: &Selection<'_>,
-    options: &ExportOptions,
-) -> usize {
-    let frame = options.frame.unwrap_or(manifest.active_frame);
-    if (selection.first..=selection.last).contains(&frame) {
-        frame
-    } else {
-        selection.first
-    }
-}
-
-fn native_map(target: ExportTarget) -> bool {
-    matches!(
-        target,
-        ExportTarget::TiledTmx | ExportTarget::GodotTilemap | ExportTarget::LdtkJson
-    )
-}
-
-fn animated_media(target: ExportTarget) -> bool {
-    matches!(
-        target,
-        ExportTarget::Gif | ExportTarget::Apng | ExportTarget::Webp
-    )
-}
-
-fn tag_labels(manifest: &ProjectManifest) -> Vec<String> {
-    unique_labels(
-        manifest.tags.iter().map(|tag| tag.name.as_str()),
-        &["default"],
-    )
-}
-
-fn sequence_tags<'a>(
-    manifest: &ProjectManifest,
-    frame: usize,
-    tag: Option<usize>,
-    labels: &'a [String],
-) -> Vec<&'a str> {
-    let mut names: Vec<_> = manifest
-        .tags
-        .iter()
-        .enumerate()
-        .filter(|&(index, candidate)| {
-            (candidate.from..=candidate.to).contains(&frame) && tag.is_none_or(|tag| tag == index)
-        })
-        .map(|(index, _)| labels[index].as_str())
-        .collect();
-    if names.is_empty() {
-        names.push("default");
-    }
-    names
-}
-
-fn stage_atlas(
-    batch: &mut ExportBatch,
-    profile: &ExportProfile,
-    export: &SheetExport<'_>,
-    lut: Option<&PaletteLut>,
-) -> Result<(), String> {
-    batch.png(&export.image(), &export.atlas.sheet)?;
-    if let (Some(name), Some(image)) = (export.normal_image(), &export.atlas.normal_sheet) {
-        batch.png(&name, image)?;
-    }
-    if let (Some(name), Some(image)) = (export.emission_image(), &export.atlas.emission_sheet) {
-        batch.png(&name, image)?;
-    }
-    if let (Some(name), Some(image)) = (export.specular_image(), &export.atlas.specular_sheet) {
-        batch.png(&name, image)?;
-    }
-    if let (Some(name), Some(lut)) = (export.lut_image(), lut) {
-        batch.png(&name, lut.image())?;
-    }
-
-    let base = export.base;
-    match profile.target {
-        ExportTarget::GodotSpriteframes => {
-            let resource =
-                godot::sprite_frames(export, profile.engine_options.res_prefix.as_deref());
-            batch.bytes(
-                &format!("{base}.meta.json"),
-                &godot::sprite_metadata(export)?,
-            )?;
-            batch.bytes(&format!("{base}.tres"), &resource)?;
-        }
-        ExportTarget::Unity2d => batch.bytes(
-            &format!("{base}.pixelpen.json"),
-            &unity::serialize(export, profile.engine_options.ppu)?,
-        )?,
-        ExportTarget::UnrealPaper2d => {
-            batch.bytes(&format!("{base}.ue_anim.json"), &unreal::animation(export)?)?;
-            batch.bytes(&format!("{base}.paper2dsprites"), &unreal::sprites(export)?)?;
-        }
-        ExportTarget::AsepriteJson => {
-            batch.bytes(
-                &format!("{base}.json"),
-                &aseprite::serialize(export, export.aseprite_format)?,
-            )?;
-        }
-        ExportTarget::PngSheet => {}
-        _ => unreachable!("other targets are dispatched before packing an animation atlas"),
-    }
-    Ok(())
-}
-
-fn stage_tiles<P: AsRef<[u8]>>(
-    batch: &mut ExportBatch,
-    base: &str,
-    profile: &ExportProfile,
-    manifest: &ProjectManifest,
-    renderer: &FrameRenderer<'_, P>,
-    frame: usize,
-    lut: Option<&PaletteLut>,
-) -> Result<(), String> {
-    let tile_config = &manifest.tile_config;
-    let cell = Size {
-        w: tile_config.grid_w,
-        h: tile_config.grid_h,
-    };
-    if cell.w == 0 || cell.h == 0 || manifest.width % cell.w != 0 || manifest.height % cell.h != 0 {
-        return Err("The canvas must be exactly divisible by the tile grid size.".into());
-    }
-    let topology = tiled::TileTopology::new(
-        tile_config.auto_tile_mode,
-        manifest.width / cell.w,
-        manifest.height / cell.h,
-    )?;
-    let (mut diffuse, materials) = renderer.frame(frame)?;
-    let has_lut = lut.is_some();
-    if let Some(lut) = lut {
-        lut.encode(&mut diffuse)?;
-        batch.png(&format!("{base}_lut.png"), lut.image())?;
-    }
-    let tiles = atlas::pack_tile_materials(
-        &diffuse,
-        materials.named(),
-        cell,
-        topology.count,
-        &profile.packing_options,
-    )?;
-    batch.png(&format!("{base}.png"), &tiles.sheet)?;
-    for (suffix, map) in tiles.named_materials() {
-        if let Some(image) = map {
-            batch.png(&format!("{base}_{suffix}.png"), image)?;
-        }
-    }
-    match profile.target {
-        ExportTarget::GodotTileset => {
-            let data = godot::tileset(
-                base,
-                &tiles,
-                &topology,
-                profile.engine_options.res_prefix.as_deref(),
-                has_lut,
-            );
-            batch.bytes(&format!("{base}_tileset.tres"), &data)
-        }
-        ExportTarget::TiledTsx => batch.bytes(
-            &format!("{base}.tsx"),
-            &tiled::serialize(base, &tiles, &topology, has_lut)?,
-        ),
-        _ => unreachable!(),
-    }
-}
-
-fn stage_media_frame(
-    batch: &mut ExportBatch,
-    name: &str,
-    (diffuse, materials): (RgbaImage, MaterialImages),
-    scale: u32,
-) -> Result<(), String> {
-    batch.png(name, &media::scale(diffuse, scale)?)?;
-    let stem = name.strip_suffix(".png").unwrap_or(name);
-    for (suffix, map) in materials.named() {
-        if let Some(image) = map {
-            batch.png(
-                &format!("{stem}_{suffix}.png"),
-                &media::scale(image.clone(), scale)?,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn stage_sequence<P: AsRef<[u8]>>(
-    batch: &mut ExportBatch,
-    base: &str,
-    manifest: &ProjectManifest,
-    profile: &ExportProfile,
-    selection: &Selection<'_>,
-    tag_labels: &[String],
-    renderer: &FrameRenderer<'_, P>,
-    lut: Option<&PaletteLut>,
-) -> Result<(), String> {
-    for index in selection.first..=selection.last {
-        batch.range = (index, index);
-        let (mut diffuse, materials) = renderer.frame(index)?;
-        if let Some(lut) = lut {
-            lut.encode(&mut diffuse)?;
-        }
-        let diffuse = media::scale(diffuse, profile.packing_options.scale)?;
-        let mut maps = Vec::new();
-        for (suffix, image) in materials.named() {
-            if let Some(image) = image {
-                maps.push((
-                    suffix,
-                    media::scale(image.clone(), profile.packing_options.scale)?,
-                ));
-            }
-        }
-        for tag in sequence_tags(manifest, index, selection.tag, tag_labels) {
-            let name = media::sequence_name(base, tag, index + 1);
-            batch.png(&name, &diffuse)?;
-            for (suffix, image) in &maps {
-                batch.png(
-                    &format!("{}_{suffix}.png", name.strip_suffix(".png").unwrap()),
-                    image,
-                )?;
-            }
-        }
-    }
-    batch.range = (selection.first, selection.last);
-    if let Some(lut) = lut {
-        let base = if let Some(tag) = selection.tag {
-            append_suffix(base, Some(&tag_labels[tag]))
-        } else {
-            base.into()
-        };
-        batch.png(&format!("{base}_lut.png"), lut.image())?;
-    }
-    Ok(())
-}
-
-fn stage_animation<P: AsRef<[u8]>>(
-    batch: &mut ExportBatch,
-    base: &str,
-    manifest: &ProjectManifest,
-    profile: &ExportProfile,
-    selection: &Selection<'_>,
-    renderer: &FrameRenderer<'_, P>,
-) -> Result<(), String> {
-    let (order, plays) = if let Some(tag) = selection.tag {
-        let mut clip = clips(manifest, selection.first, selection.last, Some(tag)).remove(0);
-        // An explicit one-play count overrides a saved loop flag. A one-shot
-        // ping-pong ends on its first pose, just as in the editor preview.
-        if clip.plays == 1
-            && clip.direction == crate::schema::AnimationDirection::Pingpong
-            && clip.frame_indices.last() != Some(&clip.from)
-        {
-            clip.frame_indices.push(clip.from);
-        }
-        (
-            clip.frame_indices
-                .into_iter()
-                .map(|index| index + selection.first)
-                .collect::<Vec<_>>(),
-            clip.plays,
-        )
-    } else {
-        ((selection.first..=selection.last).collect(), manifest.metadata.animation_plays.unwrap_or(0))
-    };
-    let plays = media::PlayCount(plays);
-    // Preview skips the writer. Check the effective count before staging either format.
-    if profile.target == ExportTarget::Gif {
-        plays.gif()?;
-    } else if profile.target == ExportTarget::Webp {
-        plays.webp()?;
-    }
-    let durations: Vec<_> = order
-        .iter()
-        .map(|&index| manifest.frames[index].duration_ms)
-        .collect();
-    let frames = order
-        .into_iter()
-        .map(|index| media::scale(renderer.diffuse(index)?, profile.packing_options.scale));
-    let extension = match profile.target {
-        ExportTarget::Gif => "gif",
-        ExportTarget::Apng => "apng",
-        _ => "webp",
-    };
-    let size = media::frame_size(manifest.width, manifest.height, profile.packing_options.scale)?;
-    batch.stage(&format!("{base}.{extension}"), Some([size.w, size.h]), |file| {
-        match profile.target {
-            ExportTarget::Gif => media::write_gif(file, &durations, frames, plays),
-            ExportTarget::Apng => media::write_apng(file, &durations, frames, plays),
-            _ => media::write_webp(file, &durations, frames, plays),
-        }
-    })
-}
-
-fn selections<'a>(
-    manifest: &'a ProjectManifest,
-    split: LayerSplit,
-    (first, last): (usize, usize),
-    tag_labels: &[String],
-    parts: &[paperdoll::Part<'a>],
-) -> Vec<Selection<'a>> {
-    match split {
-        LayerSplit::ByTopLevelLayer => {
-            let layers: Vec<_> = manifest
-                .layers
-                .iter()
-                .filter(|layer| {
-                    layer.parent_id.is_none()
-                        && layer.visible
-                        && layer.kind != LayerKind::Reference
-                        && layer.clipping_mask != Some(true)
-                })
-                .collect();
-            let labels = unique_labels(layers.iter().map(|layer| layer.name.as_str()), &[]);
-            layers
-                .into_iter()
-                .zip(labels)
-                .map(|(layer, label)| Selection {
-                    layer: Some(&layer.id),
-                    slot: None,
-                    suffix: Some(label),
-                    tag: None,
-                    first,
-                    last,
-                })
-                .collect()
-        }
-        LayerSplit::ByTag => {
-            let selections: Vec<_> = manifest
-                .tags
-                .iter()
-                .enumerate()
-                .filter_map(|(i, tag)| {
-                    let start = first.max(tag.from);
-                    let end = last.min(tag.to);
-                    (start <= end).then(|| Selection {
-                        layer: None,
-                        slot: None,
-                        suffix: Some(tag_labels[i].clone()),
-                        tag: Some(i),
-                        first: start,
-                        last: end,
-                    })
-                })
-                .collect();
-            if selections.is_empty() {
-                vec![Selection {
-                    layer: None,
-                    slot: None,
-                    suffix: None,
-                    tag: None,
-                    first,
-                    last,
-                }]
-            } else {
-                selections
-            }
-        }
-        LayerSplit::Merged => vec![Selection {
-            layer: None,
-            slot: None,
-            suffix: None,
-            tag: None,
-            first,
-            last,
-        }],
-        LayerSplit::BySlotItem => parts
-            .iter()
-            .map(|part| Selection {
-                layer: Some(&part.layer.id),
-                slot: part.slot.map(|slot| slot.id.as_str()),
-                suffix: Some(part.label.clone()),
-                tag: None,
-                first,
-                last,
-            })
-            .collect(),
-    }
-}
-
-fn profile_selections<'a>(
-    manifest: &'a ProjectManifest,
-    profile: &ExportProfile,
-    range: (usize, usize),
-    tag_labels: &[String],
-    parts: &[paperdoll::Part<'a>],
-) -> Vec<Selection<'a>> {
-    let mut selected = selections(
-        manifest,
-        profile.packing_options.layer_split,
-        range,
-        tag_labels,
-        parts,
-    );
-    if native_map(profile.target) {
-        selected.retain(|selection| {
-            manifest.layers.iter().any(|layer| {
-                layer.kind == LayerKind::Tilemap
-                    && selection
-                        .layer
-                        .is_none_or(|root| crate::exporters::under_layer(manifest, layer, root))
-            })
-        });
-    }
-    selected
-}
-
-fn variants<'a>(
-    manifest: &'a ProjectManifest,
-    options: &'a ExportOptions,
-) -> Result<Vec<(Option<&'a str>, Option<String>)>, String> {
-    if let Some(id) = &options.variant_id {
-        if options.palette_mode != PaletteMode::Diffuse {
-            return Err(
-                "Select a variant with diffuse mode, or choose variants or LUT mode.".into(),
-            );
-        }
-        if !manifest
-            .palette_variants
-            .iter()
-            .any(|variant| &variant.id == id)
-        {
-            return Err(format!("Palette variant {id:?} does not exist."));
-        }
-        return Ok(vec![(Some(id), None)]);
-    }
-    let mut exports = vec![(None, None)];
-    if options.palette_mode == PaletteMode::Variants {
-        let labels = unique_labels(
-            manifest
-                .palette_variants
-                .iter()
-                .map(|variant| variant.name.as_str()),
-            &[],
-        );
-        exports.extend(
-            manifest
-                .palette_variants
-                .iter()
-                .zip(labels)
-                .map(|(variant, label)| (Some(variant.id.as_str()), Some(label))),
-        );
-    }
-    Ok(exports)
-}
-
-fn profile_location(
-    manifest: &ProjectManifest,
-    profile: &ExportProfile,
-    path: Option<&Path>,
-) -> Result<(PathBuf, String), String> {
-    let directory = resolve_directory(&profile.output_dir, path)?;
-    let base = if profile.base_name.is_empty() {
-        let name = path
-            .and_then(Path::file_stem)
-            .and_then(|name| name.to_str())
-            .unwrap_or(&manifest.name);
-        safe_component(name, "pixelpen")
-    } else {
-        profile.base_name.clone()
-    };
-    validate_component(&base)?;
-    Ok((directory, base))
-}
-
-pub(crate) fn expected_files<P: AsRef<[u8]>>(
-    project: &Project<P>,
-    profile: &ExportProfile,
-    path: Option<&Path>,
-) -> Result<Vec<PathBuf>, String> {
-    let manifest = &project.manifest;
-    let (directory, base) = profile_location(manifest, profile, path)?;
-    let labels = tag_labels(manifest);
-    let split = profile.packing_options.layer_split;
-    let parts = if split == LayerSplit::BySlotItem {
-        paperdoll::parts(manifest)?
-    } else {
-        Vec::new()
-    };
-    let selections = profile_selections(
-        manifest,
-        profile,
-        (0, manifest.frames.len() - 1),
-        &labels,
-        &parts,
-    );
-    if selections.is_empty() {
-        return Err("导出预设没有可用图层。".into());
-    }
-    let maps = manifest.effective_material_maps();
-    let map_suffixes = [
-        ("n", maps.normal_enabled),
-        ("e", maps.emission_enabled),
-        ("s", maps.specular_enabled),
-    ];
-    let mut names = Vec::new();
-    for selection in selections {
-        let stem = append_suffix(&base, selection.suffix.as_deref());
-        let mut sheet = |stem: &str| {
-            names.push(format!("{stem}.png"));
-            for (suffix, enabled) in map_suffixes {
-                if enabled {
-                    names.push(format!("{stem}_{suffix}.png"));
-                }
-            }
-        };
-        match profile.target {
-            ExportTarget::Gif => names.push(format!("{stem}.gif")),
-            ExportTarget::Apng => names.push(format!("{stem}.apng")),
-            ExportTarget::Webp => names.push(format!("{stem}.webp")),
-            ExportTarget::PngSequence => {
-                let stem = if selection.tag.is_some() {
-                    &base
-                } else {
-                    &stem
-                };
-                for index in selection.first..=selection.last {
-                    for tag in sequence_tags(manifest, index, selection.tag, &labels) {
-                        let name = media::sequence_name(stem, tag, index + 1);
-                        sheet(name.strip_suffix(".png").unwrap());
-                    }
-                }
-            }
-            target if native_map(target) => {
-                let frame = selected_frame(manifest, &selection, &ExportOptions::default());
-                let map = MapExport::new(project, profile, &stem, frame, selection.layer)?;
-                names.extend(map.files().map(str::to_owned));
-            }
-            target => {
-                sheet(&stem);
-                let descriptors: &[&str] = match target {
-                    ExportTarget::GodotSpriteframes => &[".tres", ".meta.json"],
-                    ExportTarget::GodotTileset => &["_tileset.tres"],
-                    ExportTarget::Unity2d => &[".pixelpen.json"],
-                    ExportTarget::UnrealPaper2d => &[".ue_anim.json", ".paper2dsprites"],
-                    ExportTarget::AsepriteJson => &[".json"],
-                    ExportTarget::TiledTsx => &[".tsx"],
-                    _ => &[],
-                };
-                names.extend(descriptors.iter().map(|suffix| format!("{stem}{suffix}")));
-            }
-        }
-    }
-    if split == LayerSplit::BySlotItem {
-        names.push(format!("{base}.paperdoll.json"));
-    }
-    names
-        .into_iter()
-        .map(|name| {
-            validate_component(&name)?;
-            Ok(directory.join(name))
-        })
-        .collect()
-}
-
-pub(crate) fn files_fresh(files: &[PathBuf], source_time: SystemTime) -> bool {
+fn timestamps_fresh(files: &[PathBuf], source_time: SystemTime) -> bool {
     !files.is_empty()
         && files.iter().all(|path| {
             fs::metadata(path).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.modified().is_ok_and(|time| time >= source_time)
+                // Unity owns existing .meta files. A re-export must retain their
+                // GUIDs and import overrides, including the original timestamp.
+                metadata.is_file() && (path.extension().is_some_and(|ext| ext == "meta")
+                    || metadata.modified().is_ok_and(|time| time >= source_time))
             })
         })
 }
 
-/// Cache the source-dependent output plan. Recheck output timestamps on every scan.
+pub(crate) fn files_fresh(files: &[PathBuf], source_time: SystemTime) -> bool {
+    timestamps_fresh(files, source_time) && render::engine_outputs_fresh(files)
+}
+
+fn profile_fresh<P: AsRef<[u8]>>(
+    project: &Project<P>, profile: &ExportProfile, path: &Path, files: &[PathBuf],
+    modified: SystemTime, cache: &RenderCache,
+) -> bool {
+    files_fresh(files, modified)
+        && verify::Expected::render(project, profile, path, files, cache)
+            .is_some_and(|expected| expected.matches(files))
+}
+
+pub(crate) type ProfileOutputs = Vec<(WorkspaceProfile, Vec<PathBuf>, Option<verify::Expected>)>;
+
+/// Cache the source-dependent output plan and compact expected content.
+/// Recheck timestamps, importers and actual output bytes on every scan.
 pub(crate) fn workspace_profile_outputs<P: AsRef<[u8]>>(
     project: &Project<P>,
     path: &Path,
-) -> Vec<(WorkspaceProfile, Vec<PathBuf>)> {
+    modified: SystemTime,
+) -> ProfileOutputs {
+    let cache = RenderCache::default();
     project
         .manifest
         .export_profiles
@@ -1426,6 +340,7 @@ pub(crate) fn workspace_profile_outputs<P: AsRef<[u8]>>(
                     .map(|dir| dir.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| profile.output_dir.clone()),
                 file_count: files.len(),
+                output_keys: Vec::new(), // Filled on every scan, including thumbnail cache hits.
                 // The drawer can check descriptors and companion maps cheaply.
                 // Large sequences stay bounded here and are checked in full on submit.
                 output_files: files.iter().take(32)
@@ -1437,7 +352,12 @@ pub(crate) fn workspace_profile_outputs<P: AsRef<[u8]>>(
                     .and_then(|file| file.file_name())
                     .map(|name| name.to_string_lossy().into_owned()),
             };
-            (summary, files)
+            let expected = if timestamps_fresh(&files, modified) {
+                verify::Expected::render(project, profile, path, &files, &cache)
+            } else {
+                None
+            };
+            (summary, files, expected)
         })
         .collect()
 }
@@ -1452,9 +372,10 @@ pub fn workspace_sync_status<P: AsRef<[u8]>>(
         return WorkspaceSyncStatus::Unconfigured;
     }
     let mut claims = OutputClaims::default();
+    let cache = RenderCache::default();
     for profile in profiles {
         let files = expected_files(project, profile, Some(path));
-        if !files.as_ref().is_ok_and(|paths| files_fresh(paths, modified_at)) {
+        if !files.as_ref().is_ok_and(|paths| profile_fresh(project, profile, path, paths, modified_at, &cache)) {
             return WorkspaceSyncStatus::Stale;
         }
         claims.register(Some(path), profile, files);
@@ -1465,119 +386,11 @@ pub fn workspace_sync_status<P: AsRef<[u8]>>(
     WorkspaceSyncStatus::Synced
 }
 
-pub(crate) fn max_atlas_memory<P: AsRef<[u8]>>(project: &Project<P>) -> Result<u64, String> {
-    use crate::schema::{EngineOptions, PackingLayout, PackingOptions};
-
-    let default = ExportProfile {
-        id: "lint".into(),
-        name: "默认图集".into(),
-        target: ExportTarget::PngSheet,
-        output_dir: ".".into(),
-        base_name: String::new(),
-        packing_options: PackingOptions {
-            layout: PackingLayout::Packed,
-            pot: false,
-            square: None,
-            columns: None,
-            trim: true,
-            padding: 1,
-            extrude: 0,
-            dedup: true,
-            layer_split: LayerSplit::Merged,
-            scale: 1,
-        },
-        engine_options: EngineOptions::default(),
-        auto_sync_on_save: false,
-    };
-    let manifest = &project.manifest;
-    let profiles: Vec<_> = manifest
-        .export_profiles
-        .iter()
-        .filter(|profile| {
-            !animated_media(profile.target) && profile.target != ExportTarget::PngSequence
-        })
-        .collect();
-    let profiles = if profiles.is_empty() {
-        vec![&default]
-    } else {
-        profiles
-    };
-    let labels = tag_labels(manifest);
-    let mut max = 0;
-    for profile in profiles {
-        let parts = if profile.packing_options.layer_split == LayerSplit::BySlotItem {
-            paperdoll::parts(manifest)?
-        } else {
-            Vec::new()
-        };
-        for selection in profile_selections(
-            manifest,
-            profile,
-            (0, manifest.frames.len() - 1),
-            &labels,
-            &parts,
-        ) {
-            if native_map(profile.target) {
-                let frame = selected_frame(manifest, &selection, &ExportOptions::default());
-                let map = MapExport::new(project, profile, "lint", frame, selection.layer)?;
-                max = max.max(map.texture_memory(&profile.packing_options)?);
-                continue;
-            }
-            let renderer = match (selection.slot, selection.layer) {
-                (Some(slot), Some(item)) => FrameRenderer::slot_item(project, slot, item, None),
-                _ => FrameRenderer::new(project, selection.layer, None),
-            };
-            if matches!(
-                profile.target,
-                ExportTarget::TiledTsx | ExportTarget::GodotTileset
-            ) {
-                let frame = selected_frame(manifest, &selection, &ExportOptions::default());
-                let (image, materials) = renderer.frame(frame)?;
-                let grid = &manifest.tile_config;
-                if grid.grid_w == 0 || grid.grid_h == 0 {
-                    return Err("瓦片网格尺寸无效。".into());
-                }
-                let topology = tiled::TileTopology::new(
-                    grid.auto_tile_mode,
-                    manifest.width / grid.grid_w,
-                    manifest.height / grid.grid_h,
-                )?;
-                let sheet = atlas::pack_tile_materials(
-                    &image,
-                    materials.named(),
-                    Size {
-                        w: grid.grid_w,
-                        h: grid.grid_h,
-                    },
-                    topology.count,
-                    &profile.packing_options,
-                )?;
-                let channels = 1 + sheet
-                    .named_materials()
-                    .iter()
-                    .filter(|(_, image)| image.is_some())
-                    .count() as u64;
-                max = max.max(
-                    u64::from(sheet.sheet.width()) * u64::from(sheet.sheet.height()) * 4 * channels,
-                );
-                continue;
-            }
-            let mut builder = AtlasBuilder::new(&profile.packing_options)?;
-            for index in selection.first..=selection.last {
-                let (diffuse, materials) = renderer.frame(index)?;
-                builder.push_materials(index, diffuse, materials)?;
-            }
-            max = max.max(builder.memory_bytes()?);
-        }
-    }
-    Ok(max)
-}
-
 pub fn sync_workspace(
     root_dir: &Path,
     changed_only: bool,
     all_profiles: bool,
-) -> Result<BatchSyncReport, String> {
+) -> FileResult<BatchSyncReport> {
     sync_workspace_jobs(root_dir, changed_only, all_profiles, None)
 }
 
@@ -1593,11 +406,11 @@ pub struct SyncChoice {
     check_only_ids: HashSet<String>,
 }
 
-fn unique_profile_ids(profiles: &[ExportProfile]) -> Result<HashSet<&str>, String> {
+fn unique_profile_ids(profiles: &[ExportProfile]) -> FileResult<HashSet<&str>> {
     let mut ids = HashSet::new();
     for profile in profiles {
         if profile.id.trim().is_empty() || !ids.insert(profile.id.as_str()) {
-            return Err("预设 ID 为空或重复，请修正后重试。 / Missing or duplicate profile IDs.".into());
+            return Err(Kind::InvalidInput.error("预设 ID 为空或重复，请修正后重试。 / Missing or duplicate profile IDs."));
         }
     }
     Ok(ids)
@@ -1608,7 +421,7 @@ fn sync_workspace_jobs(
     changed_only: bool,
     all_profiles: bool,
     choices: Option<Vec<SyncChoice>>,
-) -> Result<BatchSyncReport, String> {
+) -> FileResult<BatchSyncReport> {
     use BatchSyncStatus::{Failed, Skipped, Synced};
     // Only a directory scan can supply input paths. An empty explicit list must never mean "all".
     let mut selection = choices.map(|list| {
@@ -1627,6 +440,7 @@ fn sync_workspace_jobs(
     let mut claims = OutputClaims::default();
     let mut missing_guard = false;
     for asset in crate::workspace_scan::asset_paths(root_dir)? {
+        crate::project_io::checkpoint()?;
         if asset.kind != WorkspaceAssetKind::Pxp {
             continue;
         }
@@ -1645,6 +459,7 @@ fn sync_workspace_jobs(
             files: Vec::new(),
             failed_profile_ids: Vec::new(),
             error: None,
+            code: None,
         };
         let protects_outputs = choice.as_ref().is_some_and(|item| !item.check_only_ids.is_empty());
         // A long-running job can outlive the original directory listing.
@@ -1662,6 +477,7 @@ fn sync_workspace_jobs(
                 .unwrap_or(true)
         }) {
             entry.status = Failed;
+            entry.code = Some("FILE_CHANGED".into());
             entry.error =
                 Some("Project changed after scan. Refresh and review before syncing.".into());
             missing_guard |= protects_outputs;
@@ -1672,7 +488,7 @@ fn sync_workspace_jobs(
         // document until the folder-wide preflight completes is unbounded.
         let observed = disk_version(&path).and_then(|version| {
             if fs::metadata(&path)?.modified()? != asset.modified {
-                return Err("Project changed after scan. Refresh and review before syncing.".into());
+                return Err(Kind::FileChanged.error("Project changed after scan. Refresh and review before syncing."));
             }
             let project = open_project(&path)?;
             if let Some(item) = &choice {
@@ -1680,11 +496,11 @@ fn sync_workspace_jobs(
                 if !item.profile_ids.is_disjoint(&item.check_only_ids)
                     || item.profile_ids.iter().chain(&item.check_only_ids).any(|id| !ids.contains(id.as_str()))
                 {
-                    return Err("预设选择已变化，请重新预览。 / Profile selection changed. Review again.".into());
+                    return Err(Kind::Conflict.error("预设选择已变化，请重新预览。 / Profile selection changed. Review again."));
                 }
             }
             if disk_version(&path)? != version {
-                return Err("工程在读取时已变化，请刷新。".into());
+                return Err(Kind::FileChanged.error("工程在读取时已变化，请刷新。"));
             }
             Ok((project, version))
         });
@@ -1693,12 +509,14 @@ fn sync_workspace_jobs(
             Err(error) => {
                 missing_guard |= protects_outputs;
                 entry.status = Failed;
+                entry.code = Some(error.code().into());
                 entry.error = Some(error.to_string());
                 entries.push(entry);
                 continue;
             }
         };
         let mut jobs = Vec::new();
+        let cache = RenderCache::default();
         for (index, profile) in project.manifest.export_profiles.iter().enumerate() {
             let check_only = match &choice {
                 Some(item) if item.profile_ids.contains(&profile.id) => false,
@@ -1709,7 +527,7 @@ fn sync_workspace_jobs(
             };
             let paths = expected_files(&project, profile, Some(&path));
             let skip = check_only || (changed_only && paths.as_ref()
-                .is_ok_and(|files| files_fresh(files, asset.modified)));
+                .is_ok_and(|files| profile_fresh(&project, profile, &path, files, asset.modified, &cache)));
             let keyed = paths.and_then(keyed_outputs);
             missing_guard |= check_only && keyed.is_err();
             let owner = claims.register_keyed(Some(&path), profile, keyed);
@@ -1723,47 +541,57 @@ fn sync_workspace_jobs(
 
     missing_guard |= selection.as_ref().is_some_and(|items| items.values().any(|item| !item.check_only_ids.is_empty()));
     for (row, path, version, jobs) in pending {
+        crate::project_io::checkpoint()?;
         let entry = &mut entries[row];
         let mut errors = Vec::new();
         let mut ready = Vec::new();
         for job in jobs {
             if let Some(error) = claims.errors.remove(&job.owner) {
                 entry.failed_profile_ids.push(job.id);
-                if !errors.contains(&error) { errors.push(error); }
+                entry.code.get_or_insert_with(|| error.code().into());
+                let message = error.to_string();
+                if !errors.contains(&message) { errors.push(message); }
             } else if !job.skip {
                 ready.push(job);
             }
         }
         if missing_guard && !ready.is_empty() {
             entry.failed_profile_ids.extend(ready.drain(..).map(|job| job.id));
+            entry.code.get_or_insert_with(|| "CONFLICT".into());
             errors.push("无法核对其他工程的输出，请重新预览。 / Cannot verify protected outputs. Review again.".into());
         }
         if !ready.is_empty() {
-            let _guard = EXPORT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let current = open_project(&path).and_then(|project| {
                 if disk_version(&path)? != version {
-                    return Err("Project changed after preflight. Refresh and review before syncing.".into());
+                    return Err(Kind::FileChanged.error("Project changed after preflight. Refresh and review before syncing."));
                 }
                 Ok(project)
             });
             match current {
-                Ok(project) => for job in ready {
-                    let Some(profile) = project.manifest.export_profiles.get(job.index).filter(|p| p.id == job.id) else {
-                        entry.failed_profile_ids.push(job.id);
-                        errors.push("工程预设已变化，请刷新。".into());
-                        continue;
-                    };
-                    let result = execute_profile(&project, profile, Some(&path),
-                        &ExportOptions::default(), ExportMode::Sync);
-                    entry.status = Synced;
-                    entry.files.extend(result.files);
-                    if let Some(error) = result.error {
-                        entry.failed_profile_ids.push(job.id);
-                        errors.push(format!("{} · {error}", result.profile_name));
+                Ok(project) => {
+                    let cache = RenderCache::default();
+                    for job in ready {
+                        crate::project_io::checkpoint()?;
+                        let Some(profile) = project.manifest.export_profiles.get(job.index).filter(|p| p.id == job.id) else {
+                            entry.failed_profile_ids.push(job.id);
+                            entry.code.get_or_insert_with(|| "CONFLICT".into());
+                            errors.push("工程预设已变化，请刷新。".into());
+                            continue;
+                        };
+                        let result = execute_profile(&project, profile, Some(&path),
+                            &ExportOptions::default(), ExportMode::Sync, Some(&cache));
+                        entry.status = Synced;
+                        entry.files.extend(result.files);
+                        if let Some(error) = result.error {
+                            entry.code.get_or_insert_with(|| result.code.unwrap_or("INVALID_INPUT").into());
+                            entry.failed_profile_ids.push(job.id);
+                            errors.push(format!("{} · {error}", result.profile_name));
+                        }
                     }
-                },
+                }
                 Err(err) => {
                     entry.failed_profile_ids.extend(ready.into_iter().map(|job| job.id));
+                    entry.code.get_or_insert_with(|| err.code().into());
                     errors.push(err.to_string());
                 }
             }
@@ -1780,6 +608,7 @@ fn sync_workspace_jobs(
                 status: Failed,
                 files: Vec::new(),
                 failed_profile_ids: Vec::new(),
+                code: Some("FILE_MISSING".into()),
                 error: Some(
                     "Project missing from this folder. Refresh and review before syncing.".into(),
                 ),
@@ -1794,7 +623,7 @@ pub async fn batch_sync_workspace(
     root_dir: PathBuf,
     changed_only: bool,
     choices: Option<Vec<SyncChoice>>,
-) -> Result<BatchSyncReport, String> {
+) -> Result<BatchSyncReport, CommandError> {
     run_file(move || {
         Ok(sync_workspace_jobs(
             &root_dir,
@@ -1809,23 +638,24 @@ pub async fn batch_sync_workspace(
 /// Walk to the nearest existing ancestor without creating directories.
 /// Don't allow a dangling link, or a missing component followed by '..' that
 /// can resolve to an existing target only *after* create_dir_all on Unix.
-pub(crate) fn validate_output_directory(directory: &Path) -> Result<(), String> {
+pub(crate) fn validate_output_directory(directory: &Path) -> FileResult<()> {
     for parent in directory.ancestors() {
         match fs::metadata(parent) {
             Ok(info) if info.is_dir() => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound
                 && !parent.ends_with("..")
                 && matches!(fs::symlink_metadata(parent), Err(e) if e.kind() == io::ErrorKind::NotFound) => {}
-            _ => return Err(format!("无法访问输出目录：{}", parent.display())),
+            Err(source) => return Err(AppError::from(source).context(format!("无法访问输出目录：{}", parent.display()))),
+            Ok(_) => return Err(Kind::Conflict.error(format!("无法访问输出目录：{}", parent.display()))),
         }
     }
-    Err(format!("无法解析输出目录：{}", directory.display()))
+    Err(Kind::InvalidInput.error(format!("无法解析输出目录：{}", directory.display())))
 }
 
-fn resolve_directory(value: &str, project_path: Option<&Path>) -> Result<PathBuf, String> {
+fn resolve_directory(value: &str, project_path: Option<&Path>) -> FileResult<PathBuf> {
     let directory = Path::new(value);
     if value.trim().is_empty() {
-        return Err("An output directory is required.".into());
+        return Err(Kind::InvalidInput.error("An output directory is required."));
     }
     if directory.is_absolute() {
         return Ok(directory.into());
@@ -1836,17 +666,17 @@ fn resolve_directory(value: &str, project_path: Option<&Path>) -> Result<PathBuf
             Some(std::path::Component::Prefix(_))
         )
     {
-        return Err(
-            "Use an absolute output directory or a path relative to the saved project.".into(),
-        );
+        return Err(Kind::InvalidInput.error(
+            "Use an absolute output directory or a path relative to the saved project.",
+        ));
     }
     let project_path = project_path
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("A relative output directory requires a saved project path.")?;
+        .ok_or_else(|| Kind::InvalidInput.error("A relative output directory requires a saved project path."))?;
     let parent = project_path
         .parent()
-        .ok_or("The project path has no parent directory.")?;
-    std::path::absolute(parent.join(directory)).map_err(|error| error.to_string())
+        .ok_or_else(|| Kind::InvalidInput.error("The project path has no parent directory."))?;
+    std::path::absolute(parent.join(directory)).map_err(Into::into)
 }
 
 fn append_suffix(base: &str, suffix: Option<&str>) -> String {
@@ -1858,12 +688,12 @@ pub(crate) fn unique_labels<'a>(
     reserved: &[&str],
 ) -> Vec<String> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut used: HashSet<String> = reserved.iter().map(|label| label.to_lowercase()).collect();
+    let mut used: HashSet<String> = reserved.iter().map(|label| folded_name(label)).collect();
     names
         .into_iter()
         .map(|name| {
             let label = safe_component(name, "unnamed");
-            let key = label.to_lowercase();
+            let key = folded_name(&label);
             let counter = counts.entry(key).or_default();
             loop {
                 *counter += 1;
@@ -1872,7 +702,7 @@ pub(crate) fn unique_labels<'a>(
                 } else {
                     format!("{label}_{counter}")
                 };
-                if used.insert(candidate.to_lowercase()) {
+                if used.insert(folded_name(&candidate)) {
                     break candidate;
                 }
             }
@@ -1888,7 +718,7 @@ fn invalid_filename_char(c: char) -> bool {
         )
 }
 
-fn safe_component(value: &str, fallback: &str) -> String {
+pub(crate) fn safe_component(value: &str, fallback: &str) -> String {
     let name: String = value
         .chars()
         .map(|c| if invalid_filename_char(c) { '_' } else { c })
@@ -1903,14 +733,14 @@ fn safe_component(value: &str, fallback: &str) -> String {
     }
 }
 
-pub(crate) fn validate_component(name: &str) -> Result<(), String> {
+pub(crate) fn validate_component(name: &str) -> FileResult<()> {
     if name.is_empty()
         || name.ends_with([' ', '.'])
         || name.encode_utf16().count() > 255
         || name.chars().any(invalid_filename_char)
         || windows_reserved(name)
     {
-        return Err(format!("Invalid output filename or base name: {name:?}."));
+        return Err(Kind::InvalidInput.error(format!("Invalid output filename or base name: {name:?}.")));
     }
     Ok(())
 }
@@ -1936,14 +766,14 @@ fn windows_reserved(name: &str) -> bool {
         })
 }
 
-fn command_options(request: &Request<'_>) -> Result<ExportOptions, String> {
+fn command_options(request: &Request<'_>) -> FileResult<ExportOptions> {
     let Some(header) = request.headers().get("x-pixelpen-export-options") else {
         return Ok(ExportOptions::default());
     };
     let bytes = STANDARD
         .decode(header.as_bytes())
-        .map_err(|error| format!("Invalid export options: {error}"))?;
-    serde_json::from_slice(&bytes).map_err(|error| format!("Invalid export options: {error}"))
+        .map_err(|error| Kind::InvalidArgs.caused_by(format!("Invalid export options: {error}"), error))?;
+    serde_json::from_slice(&bytes).map_err(|error| Kind::InvalidArgs.caused_by(format!("Invalid export options: {error}"), error))
 }
 
 /// The export dialog sends the same profile, path and one-off options in both
@@ -1954,53 +784,119 @@ struct DialogExport {
     path: Option<PathBuf>,
     options: ExportOptions,
     approved: Option<Vec<PlannedOutput>>,
+    // Save-manager batches and their retries carry a machine-generated list.
+    #[serde(default)]
+    sync: bool,
 }
 
 fn dialog_packet(bytes: &[u8]) -> FileResult<(Project<&[u8]>, DialogExport)> {
-    let (project, payload) = decode_project_packet(bytes)?;
+    // Split and multi-skin exports can add private planes to a regular PXP1 snapshot.
+    // Decode the inner project strictly. The extra planes never enter the saved manifest.
+    let (packet, planes) = if let Some(body) = bytes.strip_prefix(b"PXM1") {
+        let (size, body) = body.split_at_checked(4).ok_or_else(|| Kind::CorruptInput.error("Incomplete material export header."))?;
+        let size = u32::from_le_bytes(size.try_into()?) as usize;
+        let (packet, planes) = body.split_at_checked(size).ok_or_else(|| Kind::CorruptInput.error("Incomplete material export packet."))?;
+        (packet, Some(planes))
+    } else {
+        (bytes, None)
+    };
+    let (mut project, payload) = decode_project_packet(packet)?;
     if project.manifest.export_profiles.len() != 1 {
-        return Err("A single-profile export packet must contain exactly one profile.".into());
+        return Err(Kind::InvalidInput.error("A single-profile export packet must contain exactly one profile."));
     }
-    let request = serde_json::from_str(&payload.ok_or("Missing export options.")?)?;
+    let request: DialogExport = serde_json::from_str(&payload.ok_or_else(|| Kind::InvalidInput.error("Missing export options."))?)?;
+    let branches = &request.options.material_branches;
+    if planes.is_some() == branches.is_empty() {
+        return Err(Kind::InvalidInput.error("Invalid temporary material branch header."));
+    }
+    if let Some(planes) = planes {
+        let mut seen = HashSet::new();
+        let mut ids = std::collections::BTreeSet::<&String>::new();
+        for branch in branches {
+            if !seen.insert((&branch.root_layer_id, &branch.item_id, &branch.variant_id)) {
+                return Err(Kind::InvalidInput.error("Duplicate temporary material branch."));
+            }
+            let cels = &branch.cels;
+            ids.extend(cels.normal.values().chain(cels.emission.values()).chain(cels.specular.values()));
+        }
+        let size = project.manifest.cel_byte_len();
+        if size == 0 || ids.len().checked_mul(size) != Some(planes.len())
+            || project.manifest.validated_buffers().map_err(|msg| Kind::CorruptProject.error(msg))?.byte_len().saturating_add(planes.len())
+                > crate::schema::MAX_UNIQUE_CEL_PIXELS * 4
+        {
+            return Err(Kind::InvalidInput.error("Invalid temporary material pixel count."));
+        }
+        for (id, pixels) in ids.into_iter().zip(planes.chunks_exact(size)) {
+            if id.is_empty() || !id.is_ascii() || project.cel_store.contains_key(id) {
+                return Err(Kind::InvalidInput.error("Invalid temporary material cel ID."));
+            }
+            project.cel_store.insert(id.to_owned(), pixels);
+        }
+    }
     Ok((project, request))
 }
 
-fn preview_packet(bytes: &[u8]) -> FileResult<Vec<PlannedOutput>> {
+#[derive(Serialize)]
+pub(crate) struct ReservedOutput {
+    path: PathBuf,
+    key: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ExportPreview {
+    Files(Vec<PlannedOutput>),
+    // Never turn the names from a failed preview into a writable approval.
+    Blocked { error: String, code: &'static str, reserved: Vec<ReservedOutput> },
+}
+
+fn preview_request(bytes: &[u8]) -> FileResult<ExportPreview> {
     let (project, request) = dialog_packet(bytes)?;
-    let batch = prepare_batch(
-        &project,
-        &project.manifest.export_profiles[0],
-        request.path.as_deref(),
-        &request.options,
-        ExportMode::Preview,
-    )?;
-    Ok(batch.outputs)
+    let profile = &project.manifest.export_profiles[0];
+    let path = request.path.as_deref();
+    let mode = if request.sync { ExportMode::Reviewed(Review::SyncPreview) } else { ExportMode::Preview };
+    match prepare_batch(&project, profile, path, &request.options, mode, None) {
+        Ok(batch) => Ok(ExportPreview::Files(batch.outputs)),
+        Err(error) if request.sync => {
+            // A failed importer or ownership check must not free this profile's
+            // destinations for another project. Sync always uses preset options.
+            let reserved = expected_files(&project, profile, path).and_then(keyed_outputs)
+                .unwrap_or_default().into_iter().map(|(path, key)| ReservedOutput {
+                    identity: output_identity(&path), path, key,
+                }).collect();
+            Ok(ExportPreview::Blocked { code: error.code(), error: error.to_string(), reserved })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn publish_packet(bytes: &[u8]) -> FileResult<ExportResult> {
     let (project, request) = dialog_packet(bytes)?;
-    let approved = request.approved.ok_or("请先预览输出。")?;
+    let approved = request.approved.ok_or_else(|| Kind::InvalidInput.error("请先预览输出。"))?;
     if approved.is_empty() || approved.iter().any(|file| file.conflict.is_some()) {
-        return Err("请先解决输出文件冲突。".into());
+        return Err(Kind::Conflict.error("请先解决输出文件冲突。"));
     }
-    let _guard = EXPORT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let review = if request.sync { Review::SyncPublish(approved) } else { Review::Confirmed(approved) };
     Ok(execute_profile(
         &project,
         &project.manifest.export_profiles[0],
         request.path.as_deref(),
         &request.options,
-        ExportMode::Reviewed(approved),
+        ExportMode::Reviewed(review),
+        None,
     ))
 }
 
 #[tauri::command]
-pub(crate) async fn preview_export_profile(request: Request<'_>) -> Result<Vec<PlannedOutput>, String> {
+pub(crate) async fn preview_export_profile(request: Request<'_>) -> Result<ExportPreview, CommandError> {
     let bytes = copy_request_body(request)?;
-    run_file(move || preview_packet(&bytes)).await
+    run_file(move || preview_request(&bytes)).await
 }
 
 #[tauri::command]
-pub(crate) async fn publish_export_profile(request: Request<'_>) -> Result<ExportResult, String> {
+pub(crate) async fn publish_export_profile(request: Request<'_>) -> Result<ExportResult, CommandError> {
     let bytes = copy_request_body(request)?;
     run_file(move || publish_packet(&bytes)).await
 }
@@ -2008,13 +904,13 @@ pub(crate) async fn publish_export_profile(request: Request<'_>) -> Result<Expor
 /// project = PXP1 pixel packet, profile = its sole exportProfiles entry,
 /// project_path = packet destination. The profile is not written to the project.
 #[tauri::command]
-pub async fn run_export_profile(request: Request<'_>) -> Result<ExportResult, String> {
+pub async fn run_export_profile(request: Request<'_>) -> Result<ExportResult, CommandError> {
     let options = command_options(&request)?;
     let bytes = copy_request_body(request)?;
     run_file(move || {
         let (project, destination) = decode_project_packet(&bytes)?;
         let [profile] = project.manifest.export_profiles.as_slice() else {
-            return Err("A single-profile export packet must contain exactly one profile.".into());
+            return Err(Kind::InvalidInput.error("A single-profile export packet must contain exactly one profile."));
         };
         Ok(run_profile(
             &project,
@@ -2027,7 +923,7 @@ pub async fn run_export_profile(request: Request<'_>) -> Result<ExportResult, St
 }
 
 #[tauri::command]
-pub async fn sync_all_profiles(request: Request<'_>) -> Result<Vec<ExportResult>, String> {
+pub async fn sync_all_profiles(request: Request<'_>) -> Result<Vec<ExportResult>, CommandError> {
     let options = command_options(&request)?;
     let manual = request
         .headers()
@@ -2039,16 +935,16 @@ pub async fn sync_all_profiles(request: Request<'_>) -> Result<Vec<ExportResult>
         .map(|value| {
             value
                 .to_str()
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .ok_or("Invalid retry index.")
+                .map_err(|source| Kind::InvalidArgs.caused_by("Invalid retry index.", source))?
+                .parse::<usize>()
+                .map_err(|source| Kind::InvalidArgs.caused_by("Invalid retry index.", source))
         })
         .transpose()?;
     let bytes = copy_request_body(request)?;
     run_file(move || {
         let (project, destination) = decode_project_packet(&bytes)?;
         if retry.is_some_and(|index| !manual || index >= project.manifest.export_profiles.len()) {
-            return Err("Invalid retry target.".into());
+            return Err(Kind::InvalidInput.error("Invalid retry target."));
         }
         if retry.is_some() {
             unique_profile_ids(&project.manifest.export_profiles)?;
@@ -2072,9 +968,13 @@ pub async fn sync_all_profiles(request: Request<'_>) -> Result<Vec<ExportResult>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exporters::PaletteMode;
+    use super::{batch::OutputConflict, render::native_map};
+    use std::fs::File;
+    use std::io::Write;
     use crate::exporters::test_support::project;
     use crate::project_io::{atomic_write, encode_project_packet};
-    use crate::schema::{EngineOptions, PackingLayout, PackingOptions, PaletteVariant};
+    use crate::schema::{EngineOptions, ExportTarget, LayerKind, LayerSplit, PackingLayout, PackingOptions, PaletteVariant};
     use serde_json::json;
 
     fn profile(output: &str, target: ExportTarget) -> ExportProfile {
@@ -2109,6 +1009,329 @@ mod tests {
     ) -> Vec<u8> {
         let request = json!({ "path": path, "options": options, "approved": approved });
         encode_project_packet(doc, Some(&request.to_string())).unwrap()
+    }
+
+    fn preview_packet(bytes: &[u8]) -> FileResult<Vec<PlannedOutput>> {
+        match preview_request(bytes)? {
+            ExportPreview::Files(files) => Ok(files),
+            ExportPreview::Blocked { error, .. } => Err(error.into()),
+        }
+    }
+
+    fn sync_packet(doc: &Project, path: &Path, files: Option<&[PlannedOutput]>) -> Vec<u8> {
+        let request = json!({ "path": path, "options": {}, "approved": files, "sync": true });
+        encode_project_packet(doc, Some(&request.to_string())).unwrap()
+    }
+
+    #[test]
+    fn export_codes_survive_planning_staging_and_batch_reports() {
+        use crate::exporters::media;
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path();
+        let path = folder.join("input.pxp");
+        let mut doc = project();
+        let gif = profile("out", ExportTarget::Gif);
+        let options = ExportOptions { palette_mode: PaletteMode::Lut, ..Default::default() };
+        let unsupported = run_profile(&doc, &gif, Some(&path), &options);
+        assert_eq!(unsupported.code, Some("UNSUPPORTED_FORMAT"));
+        assert!(unsupported.error.unwrap().contains("does not support"));
+        assert_eq!(media::frame_size(1024, 1024, 8).unwrap_err().code(), "LIMIT_EXCEEDED");
+        assert_eq!(media::gif_delays(&[1]).unwrap_err().code(), "INVALID_INPUT");
+        let mut stage = ExportBatch::new(folder.to_owned(), ExportMode::Sync, (0, 0));
+        let error = stage.stage("failed.png", None, |_| Err(io::Error::other("disk full").into())).unwrap_err();
+        assert_eq!(error.code(), "IO");
+        assert!(error.downcast_ref::<io::Error>().is_some());
+        assert!(error.to_string().contains("failed.png: disk full"));
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+        let mut duplicate = profile("out", ExportTarget::Gif);
+        duplicate.id = "other".into();
+        doc.manifest.export_profiles = vec![gif, duplicate];
+        let report = run_profiles(&doc, &doc.manifest.export_profiles, Some(&path), &Default::default());
+        assert_eq!(report.len(), 2);
+        for row in report {
+            let row = serde_json::to_value(row).unwrap();
+            assert_eq!(row["code"], "CONFLICT");
+            assert_eq!(row["success"], false);
+            assert!(row["error"].as_str().unwrap().contains("Output conflict"));
+        }
+        assert!(!folder.join("out").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fix171r2_09_native_names_match_windows_before_and_after_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("case-probe"), b"test").unwrap();
+        let sensitive = !root.join("CASE-PROBE").exists();
+        assert_eq!(case_sensitive(root), sensitive);
+        let source = root.join("source.pxp");
+        let mut doc = project();
+        let make = |stem: &str| {
+            let mut p = profile("out", ExportTarget::PngSheet);
+            p.id = stem.into();
+            p.base_name = stem.into();
+            p
+        };
+        let names = ["Kilo", "Kilo", "A", "a", "É", "é", "Other"];
+        doc.manifest.export_profiles = names.iter().map(|s| make(s)).collect();
+        if !sensitive {
+            doc.manifest.export_profiles[3].output_dir = "OUT/./".into();
+        }
+        let run = || run_profiles(&doc, &doc.manifest.export_profiles, Some(&source), &ExportOptions::default());
+        let paths = || names.iter().map(|n| root.join("out").join(format!("{n}.png"))).collect();
+        let planned = keyed_outputs(paths()).unwrap();
+        assert_ne!(planned[0].1, planned[1].1);
+        assert_eq!(planned[2].1 != planned[3].1, sensitive);
+        assert_eq!(planned[4].1 != planned[5].1, sensitive);
+        for _ in 0..2 {
+            let results = run();
+            assert_eq!(results.iter().map(|r| r.success).collect::<Vec<_>>(),
+                [true, true, sensitive, sensitive, sensitive, sensitive, true], "{results:?}");
+            assert_eq!(keyed_outputs(paths()).unwrap(), planned);
+            let first = output_identity(&planned[0].0).unwrap();
+            let second = output_identity(&planned[1].0).unwrap();
+            assert_ne!(first, second);
+            assert_eq!((!sensitive).then_some(first), output_identity(&root.join("OUT/KILO.PNG")));
+            assert_eq!(planned[2].0.exists(), sensitive);
+            assert_eq!(planned[4].0.exists(), sensitive);
+        }
+        let names = unique_labels(["Kilo", "Kilo", "kilo"], &[]);
+        assert_eq!(names, ["Kilo", "Kilo", "kilo_2"]);
+        for (name, other) in [("Kilo", "Kilo"), ("I", "ı"), ("S", "ſ"), ("Σ", "ς"), ("ß", "ẞ"),
+                               ("é", "É"), ("Σ", "σ"), ("Å", "Å"), ("µ", "μ")] {
+            let a = root.join(format!("{name}.txt"));
+            let b = root.join(format!("{other}.txt"));
+            fs::write(&a, b"test").unwrap();
+            assert_eq!(!sensitive && folded_name(name) == folded_name(other), b.exists(), "{name} / {other}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fix171r2_09_native_batch_checks_case_and_hardlinks_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pair = |a: &str, b: &str| material_package(root,
+            vec![(a.into(), vec![1]), (b.into(), vec![2])], None).unwrap();
+        let preview = pair("Kilo.png", "Kilo.png");
+        assert!(preview.iter().all(|p| p.conflict.is_none()));
+        material_package(root, vec![("Kilo.png".into(), vec![1]), ("Kilo.png".into(), vec![2])], Some(preview)).unwrap();
+        assert_eq!(fs::read(root.join("Kilo.png")).unwrap(), [1]);
+        assert_eq!(fs::read(root.join("Kilo.png")).unwrap(), [2]);
+        let conflict = (!case_sensitive(root)).then_some(OutputConflict::Duplicate);
+        assert!(pair("Kilo.png", "kilo.PNG").iter().all(|p| p.conflict == conflict));
+        fs::hard_link(root.join("Kilo.png"), root.join("alias.png")).unwrap();
+        let aliases = pair("Kilo.png", "alias.png");
+        assert!(aliases.iter().all(|p| p.conflict == Some(OutputConflict::Duplicate)));
+        assert!(aliases[0].identity.is_some());
+        assert_eq!(aliases[0].identity, aliases[1].identity);
+        let mut doc = project();
+        let mut a = profile(".", ExportTarget::PngSheet);
+        a.base_name = "Kilo".into();
+        let mut b = a.clone();
+        b.base_name = "alias".into();
+        b.id = "alias".into();
+        doc.manifest.export_profiles = vec![a, b];
+        let source = root.join("source.pxp");
+        let results = run_profiles(&doc, &doc.manifest.export_profiles, Some(&source), &ExportOptions::default());
+        assert!(results.iter().all(|p| !p.success && p.files.is_empty()));
+        assert_eq!(fs::read(root.join("Kilo.png")).unwrap(), [1]);
+        assert_eq!(fs::read(root.join("alias.png")).unwrap(), [1]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fix171r2_09_native_approval_pins_existing_file_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("source.pxp");
+        let file = root.join("hero.png");
+        let mut doc = project();
+        doc.manifest.export_profiles = vec![profile(".", ExportTarget::PngSheet)];
+        fs::write(&file, b"original").unwrap();
+        let version = fs::metadata(&file).unwrap().modified().unwrap();
+        let preview = preview_packet(&sync_packet(&doc, &source, None)).unwrap();
+        let replacement = root.join("other.png");
+        fs::write(&replacement, b"replaced").unwrap();
+        File::options().write(true).open(&replacement).unwrap().set_modified(version).unwrap();
+        fs::rename(&replacement, &file).unwrap();
+        let next = preview_packet(&sync_packet(&doc, &source, None)).unwrap();
+        assert_eq!(next[0].version, preview[0].version);
+        assert_eq!(next[0].key, preview[0].key);
+        assert_ne!(next[0].identity, preview[0].identity);
+        assert!(!publish_packet(&sync_packet(&doc, &source, Some(&preview))).unwrap().success);
+        assert_eq!(fs::read(&file).unwrap(), b"replaced");
+    }
+
+    #[test]
+    fn fix171r2_09_sync_never_approves_foreign_assets_even_with_a_dialog_list() {
+        for (target, name) in [
+            (ExportTarget::GodotSpriteframes, "hero_pbr.tscn"),
+            (ExportTarget::Unity2d, "hero_pbr.prefab"),
+            (ExportTarget::Unity2d, "hero_pbr.shader"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("source.pxp");
+            let dir = root.path().join("sprites");
+            let foreign = dir.join(name);
+            let mut doc = project();
+            let mut maps = doc.manifest.effective_material_maps().into_owned();
+            maps.emission_enabled = true;
+            doc.manifest.set_material_maps(maps);
+            doc.manifest.export_profiles = vec![profile("sprites", target)];
+            fs::create_dir(&dir).unwrap();
+            fs::write(&foreign, "user asset").unwrap();
+            let protected = preview_request(&sync_packet(&doc, &path, None)).unwrap();
+            let ExportPreview::Blocked { error, reserved, .. } = protected else { panic!("approved {name}") };
+            assert!(error.contains(name), "{error}");
+            assert!(reserved.iter().any(|f| f.path == foreign));
+            let dialog = preview_packet(&packet(&doc, &path, json!({}), None)).unwrap();
+            for _ in 0..2 {
+                let failed = publish_packet(&sync_packet(&doc, &path, Some(&dialog))).unwrap();
+                assert!(!failed.success && failed.files.is_empty());
+                assert_eq!(fs::read_to_string(&foreign).unwrap(), "user asset");
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            }
+            let explicit = publish_packet(&packet(&doc, &path, json!({}), Some(&dialog))).unwrap();
+            assert!(explicit.success, "{:?}", explicit.error);
+            assert_ne!(fs::read_to_string(&foreign).unwrap(), "user asset");
+            let next = preview_packet(&sync_packet(&doc, &path, None)).unwrap();
+            let refreshed = publish_packet(&sync_packet(&doc, &path, Some(&next))).unwrap();
+            assert!(refreshed.success, "{:?}", refreshed.error);
+        }
+    }
+
+    #[test]
+    fn fix171r2_09_importer_failure_reserves_native_companions_without_approving_them() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.pxp");
+        let dir = root.path().join("sprites");
+        let mut doc = project();
+        let mut maps = doc.manifest.effective_material_maps().into_owned();
+        maps.emission_enabled = true;
+        doc.manifest.set_material_maps(maps);
+        doc.manifest.export_profiles = vec![profile("sprites", ExportTarget::Unity2d)];
+        let preview = sync_packet(&doc, &path, None);
+        let initial = preview_packet(&preview).unwrap();
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        let meta = dir.join("hero.png.meta");
+        for contents in [
+            "guid: fdc4a43dbae84743b9d8ec1bbae5d682\nTextureImporter:\n  sRGBTexture: 0\n",
+            "guid: 00000000000000000000000000000000\n",
+        ] {
+            fs::write(&meta, contents).unwrap();
+            assert!(preview_packet(&packet(&doc, &path, json!({}), None)).is_err());
+            let blocked = preview_request(&preview).unwrap();
+            let serialized = serde_json::to_value(&blocked).unwrap();
+            assert!(serialized["error"].is_string() && serialized["reserved"].is_array());
+            let ExportPreview::Blocked { reserved, .. } = blocked else { panic!("invalid importer") };
+            for name in ["hero.png", "hero_e.png", "hero.pixelpen.json", "hero_pbr.prefab"] {
+                let claim = reserved.iter().find(|p| p.path == dir.join(name)).unwrap();
+                assert!(initial.iter().any(|p| p.key.as_ref() == Some(&claim.key)));
+            }
+            assert!(!publish_packet(&sync_packet(&doc, &path, Some(&initial))).unwrap().success);
+            assert_eq!(fs::read_to_string(&meta).unwrap(), contents);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn fix171r2_09_batch_pins_the_reviewed_versions_and_file_set() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.pxp");
+        let dir = root.path().join("sprites");
+        let mut doc = project();
+        doc.manifest.export_profiles = vec![profile("sprites", ExportTarget::GodotSpriteframes)];
+        let request = sync_packet(&doc, &path, None);
+        let fresh = preview_packet(&request).unwrap();
+        assert!(fresh.iter().all(|file| file.key.is_some()));
+        assert!(publish_packet(&sync_packet(&doc, &path, Some(&fresh))).unwrap().success);
+        let saved = preview_packet(&request).unwrap();
+        let image = fs::read(dir.join("hero.png")).unwrap();
+        let descriptor = dir.join("hero.tres");
+        fs::write(&descriptor, "changed independently").unwrap();
+        let failed = publish_packet(&sync_packet(&doc, &path, Some(&saved))).unwrap();
+        assert!(!failed.success && failed.files.is_empty());
+        assert_eq!(fs::read_to_string(descriptor).unwrap(), "changed independently");
+        assert_eq!(fs::read(dir.join("hero.png")).unwrap(), image);
+        let missing = preview_packet(&request).unwrap();
+        assert!(!publish_packet(&sync_packet(&doc, &path, Some(&missing[..1]))).unwrap().success);
+    }
+
+    #[test]
+    fn unity_prefab_reuses_existing_guids_and_respects_review_and_unity_import_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.pxp");
+        let mut doc = project();
+        let preset = profile("sprites", ExportTarget::Unity2d);
+        let mut maps = doc.manifest.effective_material_maps().into_owned();
+        maps.emission_enabled = true;
+        doc.manifest.set_material_maps(maps);
+        doc.manifest.export_profiles = vec![preset.clone()];
+        let expected = expected_files(&doc, &preset, Some(&path)).unwrap();
+        let dir = root.path().join("sprites");
+        let prefab = dir.join("hero_pbr.prefab");
+        let meta = dir.join("hero.png.meta");
+        let preview = || preview_packet(&packet(&doc, &path, json!({}), None)).unwrap();
+        let publish = |review: &[PlannedOutput]| {
+            publish_packet(&packet(&doc, &path, json!({}), Some(review))).unwrap().success
+        };
+        let initial = preview();
+        assert!(initial.iter().any(|f| f.path == prefab));
+        assert!(initial.iter().any(|f| f.path == meta));
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        let guid = "fdc4a43dbae84743b9d8ec1bbae5d682";
+        let contents = format!("fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  userData: keep\n");
+        fs::write(&meta, &contents).unwrap();
+        assert!(!publish(&initial));
+        assert!(!prefab.exists());
+        assert!(publish(&preview()));
+        assert!(expected.iter().all(|p| p.is_file()));
+        let original = fs::read_to_string(&prefab).unwrap();
+        assert!(original.contains(guid));
+        assert!(original.contains("SpriteRenderer:"));
+        assert!(!original.contains("PixelPen.Importer"));
+        let fresh = preview();
+        assert!(fresh.iter().all(|f| f.path.extension().unwrap() != "meta"));
+        assert!(publish(&fresh));
+        assert_eq!(fs::read_to_string(&meta).unwrap(), contents);
+        assert_eq!(fs::read_to_string(&prefab).unwrap(), original);
+        fs::remove_file(&meta).unwrap();
+        assert!(!files_fresh(&expected, SystemTime::UNIX_EPOCH));
+    }
+
+    #[test]
+    fn godot_emission_scene_participates_in_preview_sync_and_overwrite_guards() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.pxp");
+        let mut doc = project();
+        let mut maps = doc.manifest.effective_material_maps().into_owned();
+        maps.emission_enabled = true;
+        doc.manifest.set_material_maps(maps);
+        let preset = profile("sprites", ExportTarget::GodotSpriteframes);
+        doc.manifest.export_profiles = vec![preset.clone()];
+        let scene = root.path().join("sprites/hero_pbr.tscn");
+        let expected = expected_files(&doc, &preset, Some(&path)).unwrap();
+        assert!(expected.contains(&scene));
+        let preview = preview_packet(&packet(&doc, &path, json!({}), None)).unwrap();
+        assert!(preview.iter().any(|file| file.path == scene && file.size.is_none()));
+        assert!(!scene.exists());
+        let request = packet(&doc, &path, json!({}), Some(&preview));
+        fs::create_dir_all(scene.parent().unwrap()).unwrap();
+        fs::write(&scene, "changed after review").unwrap();
+        assert!(!publish_packet(&request).unwrap().success);
+        assert_eq!(fs::read_to_string(&scene).unwrap(), "changed after review");
+        assert!(!scene.with_file_name("hero.png").exists());
+        let preview = preview_packet(&packet(&doc, &path, json!({}), None)).unwrap();
+        let request = packet(&doc, &path, json!({}), Some(&preview));
+        assert!(publish_packet(&request).unwrap().success);
+        assert!(fs::read_to_string(&scene).unwrap().starts_with("[gd_scene"));
+        assert!(expected.iter().all(|file| file.is_file()));
+        fs::remove_file(&scene).unwrap();
+        assert!(!files_fresh(&expected, SystemTime::UNIX_EPOCH));
     }
 
     #[test]
@@ -2259,10 +1482,71 @@ mod tests {
     }
 
     #[test]
+    fn fix171r2_07_skin_material_packets_review_and_publish_the_matching_planes() {
+        let spec = serde_json::from_value(json!({
+            "width": 1, "height": 1, "frames": 1, "layers": ["Body"]
+        })).unwrap();
+        let mut doc = crate::agent_ops::create_project(spec).unwrap();
+        let frame = &doc.manifest.frames[0];
+        let id = frame.id.clone();
+        doc.cel_store.get_mut(&frame.cels["layer-1"]).unwrap().copy_from_slice(&[255, 0, 0, 64]);
+        doc.manifest.palette = vec!["#FF000040".into()];
+        doc.manifest.palette_variants = vec![PaletteVariant {
+            id: "boost".into(), name: "Boost".into(), colors: vec!["#FF0000".into()],
+        }];
+        doc.manifest.set_material_maps(crate::schema::MaterialMapsData {
+            emission_enabled: true, specular_enabled: true, ..Default::default()
+        });
+        for split in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("test.pxp");
+            let mut preset = profile("out", ExportTarget::PngSheet);
+            preset.packing_options.layer_split = if split { LayerSplit::ByTopLevelLayer } else { LayerSplit::Merged };
+            doc.manifest.export_profiles = vec![preset];
+            let mut base = json!({"cels":{"emission":{(id.clone()):"a"},"specular":{(id.clone()):"b"}}});
+            let mut skin = json!({"variantId":"boost","cels":{"emission":{(id.clone()):"c"},"specular":{(id.clone()):"d"}}});
+            if split {
+                base["rootLayerId"] = json!("layer-1");
+                skin["rootLayerId"] = json!("layer-1");
+            }
+            let wrap = |options, approved, planes: &[u8]| {
+                let inner = packet(&doc, &path, options, approved);
+                let mut data = b"PXM1".to_vec();
+                data.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+                data.extend(inner);
+                data.extend_from_slice(planes);
+                data
+            };
+            let planes = [255,0,0,64, 0,0,0,64, 255,0,0,255, 0,0,0,255];
+            let full = json!({"frame":0, "paletteMode":"variants", "materialBranches":[skin,base]});
+            let files = preview_packet(&wrap(full.clone(), None, &planes)).unwrap();
+            assert_eq!(files.len(), 6);
+            assert!(!root.path().join("out").exists());
+            let result = publish_packet(&wrap(full, Some(&files), &planes)).unwrap();
+            assert!(result.success, "{result:?}");
+            for (suffix, alpha) in [("",64),("_Boost",255)] {
+                let part = if split { "_Body" } else { "" };
+                for (kind, red) in [("e",255),("s",0)] {
+                    let file = root.path().join(format!("out/hero{suffix}{part}_{kind}.png"));
+                    assert_eq!(image::open(file).unwrap().to_rgba8().get_pixel(0,0).0, [red,0,0,alpha]);
+                }
+            }
+            let duplicate = json!({"frame":0,"materialBranches":[base,base]});
+            assert!(dialog_packet(&wrap(duplicate, None, &planes[..8])).is_err());
+            if split {
+                let legacy = json!({"frame":0,"variantId":"boost","materialBranches":[base]});
+                assert_eq!(preview_packet(&wrap(legacy, None, &planes[8..])).unwrap().len(), 3);
+            }
+        }
+    }
+
+    #[test]
     fn current_frame_sequence_includes_materials_and_a_separate_unscaled_lut() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("source.pxp");
         let mut doc = project();
+        // Exercise the untagged "default" filename independently of the sample's animation tags.
+        doc.manifest.tags.clear();
         for buffer in doc.cel_store.values_mut() {
             buffer.fill(0);
         }
@@ -2284,7 +1568,9 @@ mod tests {
             assert_eq!((file.first_frame, file.last_frame), (3, 3));
             assert!(file.path.file_name().unwrap().to_string_lossy().contains("default_04"));
         }
-        assert_eq!(files[4].size, Some([doc.manifest.palette.len() as u32, 1]));
+        // The LUT has one row for the base palette and one per skin, regardless of export scale.
+        let palette_rows = 1 + doc.manifest.palette_variants.len() as u32;
+        assert_eq!(files[4].size, Some([doc.manifest.palette.len() as u32, palette_rows]));
         assert!(files[4].path.ends_with("hero_lut.png"));
         let result = publish_packet(&packet(&doc, &path, options, Some(&files))).unwrap();
         assert!(result.success, "{result:?}");
@@ -2323,8 +1609,9 @@ mod tests {
         let doc = project();
         let preset = profile(root.path().to_str().unwrap(), ExportTarget::GodotSpriteframes);
         let options = ExportOptions::default();
-        let review = prepare_batch(&doc, &preset, None, &options, ExportMode::Preview).unwrap();
-        let batch = prepare_batch(&doc, &preset, None, &options, ExportMode::Reviewed(review.outputs)).unwrap();
+        let review = prepare_batch(&doc, &preset, None, &options, ExportMode::Preview, None).unwrap();
+        let batch = prepare_batch(&doc, &preset, None, &options,
+            ExportMode::Reviewed(Review::Confirmed(review.outputs)), None).unwrap();
         let descriptor = root.path().join("hero.tres");
         fs::write(&descriptor, b"created elsewhere").unwrap();
         let mut files = vec![];
@@ -2576,6 +1863,365 @@ mod tests {
     }
 
     #[test]
+    fn fix171r2_08_lut_detection_ignores_aseprite_layers_with_engine_suffixes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("source.pxp");
+        let mut doc = project();
+        let mut preset = profile("assets", ExportTarget::AsepriteJson);
+        preset.packing_options.layer_split = LayerSplit::ByTopLevelLayer;
+        doc.manifest.layers[0].name = "coat".into();
+        for suffix in ["meta", "pixelpen", "ue_anim"] {
+            doc.manifest.layers[1].name = format!("coat.{suffix}");
+            let result = run_profile(&doc, &preset, Some(&path), &ExportOptions::default());
+            assert!(result.success, "{result:?}");
+            let expected = expected_files(&doc, &preset, Some(&path)).unwrap();
+            assert!(expected.contains(&temp.path().join(format!("assets/hero_coat.{suffix}.json"))));
+            assert!(files_fresh(&expected, SystemTime::UNIX_EPOCH), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn fix171r2_08_unity_guid_changes_refresh_bindings_across_warm_scans() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = root.join("source.pxp");
+        let dir = root.join("assets");
+        let mut doc = project();
+        let mut maps = doc.manifest.effective_material_maps().into_owned();
+        maps.normal_enabled = true;
+        maps.emission_enabled = true;
+        doc.manifest.set_material_maps(maps);
+        let mut preset = profile("assets", ExportTarget::Unity2d);
+        preset.engine_options.unity_urp_lit = Some(true);
+        doc.manifest.export_profiles = vec![preset];
+        crate::project_io::write_project(&path, &doc).unwrap();
+        let sync = || sync_workspace(root, true, true).unwrap().entries.remove(0);
+        let scan = || crate::workspace_scan::scan(root).unwrap().into_iter()
+            .find(|entry| entry.kind == WorkspaceAssetKind::Pxp).unwrap().sync_status;
+        assert_eq!(sync().status, BatchSyncStatus::Synced);
+        let script = fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path())
+            .find(|p| p.extension().unwrap() == "cs").unwrap();
+        for file in [
+            "hero.png", "hero_n.png", "hero_e.png", "hero.pixelpen.json", "hero_pbr.mat",
+            "hero_pbr.shader", script.file_name().unwrap().to_str().unwrap(),
+        ] {
+            assert_eq!(scan(), WorkspaceSyncStatus::Synced);
+            let meta = dir.join(format!("{file}.meta"));
+            let original = fs::read_to_string(&meta).unwrap();
+            let old = crate::exporters::unity::prefab::existing_guid(&meta).unwrap().unwrap();
+            let new = uuid::Uuid::new_v4().simple().to_string();
+            let edited = original.replace(&old, &new);
+            fs::write(&meta, &edited).unwrap();
+            let modified = fs::metadata(&meta).unwrap().modified().unwrap();
+            assert_eq!(scan(), WorkspaceSyncStatus::Stale, "{file}");
+            let result = sync();
+            assert_eq!(result.status, BatchSyncStatus::Synced, "{file} {result:?}");
+            assert_eq!(fs::read_to_string(&meta).unwrap(), edited);
+            assert_eq!(fs::metadata(&meta).unwrap().modified().unwrap(), modified);
+            let links = fs::read_to_string(dir.join("hero_pbr.mat")).unwrap()
+                + &fs::read_to_string(dir.join("hero_pbr.prefab")).unwrap();
+            assert!(links.contains(&new) && !links.contains(&old), "{file}");
+            assert_eq!(sync().status, BatchSyncStatus::Skipped);
+        }
+        let atlas = dir.join("hero.png.meta");
+        fs::write(&atlas, fs::read_to_string(&atlas).unwrap() + "  userData: preserve\n").unwrap();
+        assert_eq!(scan(), WorkspaceSyncStatus::Synced);
+        assert_eq!(sync().status, BatchSyncStatus::Skipped);
+    }
+
+    #[test]
+    fn fix171r2_08_changed_only_restores_all_three_diffuse_presets_even_without_lut() {
+        for (target, suffix) in [
+            (ExportTarget::GodotSpriteframes, "meta.json"),
+            (ExportTarget::Unity2d, "pixelpen.json"),
+            (ExportTarget::UnrealPaper2d, "ue_anim.json"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("source.pxp");
+            let dir = temp.path().join("assets");
+            let mut doc = project();
+            for buffer in doc.cel_store.values_mut() { buffer.fill(0); }
+            let preset = profile("assets", target);
+            doc.manifest.export_profiles = vec![preset.clone()];
+            crate::project_io::write_project(&path, &doc).unwrap();
+            let options = ExportOptions { palette_mode: PaletteMode::Lut, ..Default::default() };
+            let sync = || sync_workspace(temp.path(), true, true).unwrap().entries.remove(0);
+            let scan = || crate::workspace_scan::scan(temp.path()).unwrap().into_iter()
+                .find(|entry| entry.kind == WorkspaceAssetKind::Pxp).unwrap().sync_status;
+            for remove in [false, true] {
+                assert!(run_profile(&doc, &preset, Some(&path), &options).success);
+                if remove { fs::remove_file(dir.join("hero_lut.png")).unwrap(); }
+                assert_eq!(scan(), WorkspaceSyncStatus::Stale, "{target:?} {remove}");
+                if target == ExportTarget::Unity2d && remove {
+                    let meta = dir.join("hero.png.meta");
+                    let linear = "guid: 1234567890abcdef1234567890abcdef\nTextureImporter:\n  sRGBTexture: 0\n";
+                    fs::write(&meta, linear).unwrap();
+                    let before = fs::read(dir.join("hero.png")).unwrap();
+                    let failed = sync();
+                    assert!(failed.error.unwrap().contains("Enable sRGB"));
+                    assert_eq!(fs::read_to_string(&meta).unwrap(), linear);
+                    assert_eq!(fs::read(dir.join("hero.png")).unwrap(), before);
+                    fs::write(&meta, linear.replace("sRGBTexture: 0", "sRGBTexture: 1")).unwrap();
+                }
+                assert_eq!(sync().status, BatchSyncStatus::Synced);
+                let descriptor = fs::read(dir.join(format!("hero.{suffix}"))).unwrap();
+                assert!(serde_json::from_slice::<serde_json::Value>(&descriptor).unwrap()["lutImage"].is_null());
+                assert_eq!(scan(), WorkspaceSyncStatus::Synced);
+                assert_eq!(sync().status, BatchSyncStatus::Skipped);
+            }
+        }
+    }
+
+    #[test]
+    fn fix171r2_08_unity_companion_importers_are_checked_through_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.pxp");
+        let dir = root.path().join("assets");
+        let mut doc = project();
+        let mut maps = doc.manifest.effective_material_maps().into_owned();
+        maps.emission_enabled = true;
+        maps.normal_enabled = true;
+        maps.specular_enabled = true;
+        doc.manifest.set_material_maps(maps);
+        let mut preset = profile("assets", ExportTarget::Unity2d);
+        preset.engine_options.unity_urp_lit = Some(true);
+        let options = ExportOptions::default();
+        assert!(run_profile(&doc, &preset, Some(&path), &options).success);
+        let expected = expected_files(&doc, &preset, Some(&path)).unwrap();
+        for (file, field, bad_field) in [
+            ("hero_n.png.meta", "textureType: 1", "textureType: 0"),
+            ("hero_n.png.meta", "sRGBTexture: 0", "sRGBTexture: 1"),
+            ("hero_e.png.meta", "sRGBTexture: 1", "sRGBTexture: 0"),
+            ("hero_e.png.meta", "textureType: 0", "textureType: 1"),
+            ("hero_s.png.meta", "sRGBTexture: 0", "sRGBTexture: 1"),
+        ] {
+            let meta = dir.join(file);
+            let original = fs::read_to_string(&meta).ok();
+            let before = fs::read(dir.join("hero.png")).unwrap();
+            let batch = prepare_batch(&doc, &preset, Some(&path), &options, ExportMode::Sync, None).unwrap();
+            let contents = original.as_deref().unwrap_or("guid: 1234567890abcdef1234567890abcdef\nTextureImporter:\n  sRGBTexture: 0\n");
+            let edit = contents.replace(field, bad_field);
+            fs::write(&meta, &edit).unwrap();
+            assert!(!files_fresh(&expected, SystemTime::UNIX_EPOCH));
+            let mut published = vec![];
+            assert!(batch.publish(&mut published).unwrap_err().to_string().contains(file));
+            assert!(published.is_empty());
+            let failed = run_profile(&doc, &preset, Some(&path), &options);
+            assert!(failed.files.is_empty() && failed.error.unwrap().contains(file));
+            assert_eq!(fs::read(dir.join("hero.png")).unwrap(), before);
+            assert_eq!(fs::read_to_string(&meta).unwrap(), edit);
+            fs::write(&meta, contents).unwrap();
+            assert!(files_fresh(&expected, SystemTime::UNIX_EPOCH));
+        }
+    }
+
+    #[test]
+    fn fix171r2_08_bad_importer_reserves_atlas_for_sync_retry_workspace_and_macro() {
+        use crate::schema::{MacroDef, MacroStep};
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a.pxp");
+        let b = temp.path().join("b.pxp");
+        let dir = temp.path().join("assets");
+        let mut doc = project();
+        let mut maps = doc.manifest.effective_material_maps().into_owned();
+        maps.emission_enabled = true;
+        doc.manifest.set_material_maps(maps);
+        let unity = profile("assets", ExportTarget::Unity2d);
+        let mut png = profile("assets", ExportTarget::PngSheet);
+        png.id = "png".into();
+        let mut safe = png.clone();
+        safe.id = "safe".into();
+        safe.base_name = "safe".into();
+        let options = ExportOptions::default();
+        doc.manifest.export_profiles = vec![unity.clone()];
+        crate::project_io::write_project(&a, &doc).unwrap();
+        doc.manifest.export_profiles = vec![png.clone()];
+        crate::project_io::write_project(&b, &doc).unwrap();
+        assert!(run_profile(&doc, &unity, Some(&a), &options).success);
+        let expected = expected_files(&doc, &unity, Some(&a)).unwrap();
+        assert!(files_fresh(&expected, SystemTime::UNIX_EPOCH));
+        let meta = dir.join("hero.png.meta");
+        let atlas = dir.join("hero.png");
+        let original = fs::read_to_string(&meta).unwrap();
+        let action = MacroDef { name: "batch".into(), steps: vec![MacroStep::SyncAllProfiles] };
+        for (contents, reason) in [
+            (original.replace("sRGBTexture: 1", "sRGBTexture: 0"), "Enable sRGB"),
+            ("guid: 00000000000000000000000000000000\n".to_owned(), "Invalid Unity GUID"),
+        ] {
+            fs::write(&meta, &contents).unwrap();
+            fs::write(&atlas, b"index atlas").unwrap();
+            assert_eq!(expected_files(&doc, &unity, Some(&a)).unwrap(), expected);
+            assert!(!files_fresh(&expected, SystemTime::UNIX_EPOCH));
+            let alone = run_profile(&doc, &unity, Some(&a), &options);
+            assert!(alone.error.as_deref().unwrap().contains(reason), "{alone:?}");
+            let result = run_profiles(&doc, [&unity, &png, &safe], Some(&a), &options);
+            assert!(result[..2].iter().all(|r| r.files.is_empty() && r.error.as_deref().unwrap().contains("Output conflict")));
+            assert!(result[2].success && dir.join("safe.png").is_file());
+            for options in [ExportOptions::default(), ExportOptions { frame: Some(1), ..Default::default() }] {
+                let retry = run_profile_selection(&doc, [&unity, &png], Some(&a), &options, Some(1));
+                assert_eq!(retry.len(), 1);
+                assert!(retry[0].error.as_deref().unwrap().contains("hero.png"));
+            }
+            let report = sync_workspace(temp.path(), true, true).unwrap();
+            assert_eq!(report.entries.len(), 2);
+            assert!(report.entries.iter().all(|entry| entry.files.is_empty()
+                && entry.error.as_deref().unwrap().contains("Output conflict")));
+            let entries = crate::macro_runner::execute_path(temp.path(), &action).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert!(entries.iter().all(|(_, entry)| entry.as_ref().unwrap_err().to_string().contains("Output conflict")));
+            assert_eq!(fs::read(&atlas).unwrap(), b"index atlas");
+            assert_eq!(fs::read_to_string(&meta).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn fix171r2_08_oversized_companion_does_not_release_a_valid_atlas_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("source.pxp");
+        let doc = project();
+        let mut unity = profile("assets", ExportTarget::Unity2d);
+        let mut png = profile("assets", ExportTarget::PngSheet);
+        unity.base_name = "x".repeat(246);
+        png.base_name = unity.base_name.clone();
+        png.id = "png".into();
+        let result = run_profiles(&doc, [&unity, &png], Some(&path), &ExportOptions::default());
+        assert!(result.iter().all(|r| r.files.is_empty() && r.error.as_deref().unwrap().contains("Output conflict")));
+        assert!(!temp.path().join("assets").exists());
+    }
+
+    #[test]
+    fn fix171r2_08_claims_match_selected_frame_layer_tag_and_palette_outputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("source.pxp");
+        let mut doc = project();
+        for buffer in doc.cel_store.values_mut() { buffer.fill(0); }
+        let mut maps = doc.manifest.effective_material_maps().into_owned();
+        maps.emission_enabled = true;
+        doc.manifest.set_material_maps(maps);
+        doc.manifest.palette_variants.push(PaletteVariant {
+            id: "red".into(), name: "red".into(), colors: doc.manifest.palette.clone(),
+        });
+        for target in [ExportTarget::Unity2d, ExportTarget::PngSequence, ExportTarget::GodotSpriteframes] {
+            for (palette_mode, split) in [
+                (PaletteMode::Lut, LayerSplit::ByTag),
+                (PaletteMode::Variants, LayerSplit::ByTopLevelLayer),
+            ] {
+                let mut preset = profile("assets", target);
+                preset.packing_options.layer_split = split;
+                let options = ExportOptions { frame: Some(0), palette_mode, ..Default::default() };
+                let claims = render::output_paths(&doc, &preset, Some(&path), &options).unwrap();
+                let preview = prepare_batch(&doc, &preset, Some(&path), &options, ExportMode::Preview, None).unwrap();
+                assert_eq!(claims.len(), preview.outputs.len());
+                assert!(preview.outputs.iter().all(|out| claims.contains(&out.path)), "{target:?}");
+            }
+        }
+        assert!(!temp.path().join("assets").exists());
+    }
+
+    #[test]
+    fn fix171r2_08_orphan_material_needs_an_explicitly_requested_and_confirmed_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("source.pxp");
+        let dir = temp.path().join("assets");
+        fs::create_dir(&dir).unwrap();
+        let mat = dir.join("hero_pbr.mat");
+        let meta = dir.join("hero_pbr.mat.meta");
+        // Even a byte-for-byte match with a generated material cannot establish
+        // ownership if the only asset present uses an unrelated public shader.
+        let user = include_str!("exporters/unity/Emission.mat")
+            .replace("__NAME__", "\"hero_pbr\"")
+            .replace("__SHADER__", "e0013b33dbcda234aa55a28091249b0b")
+            .replace("__ATLAS__", "55555555555555555555555555555555")
+            .replace("__NORMAL_SLOT__", "").replace("__INDEXED__", "0")
+            .replace("__LUT__", "{fileID: 0}").replace("__EMISSION__", "{fileID: 0}");
+        let guid = "guid: 1234567890abcdef1234567890abcdef\n";
+        fs::write(&mat, &user).unwrap();
+        fs::write(&meta, guid).unwrap();
+        let mut doc = project();
+        let preset = profile("assets", ExportTarget::Unity2d);
+        doc.manifest.export_profiles = vec![preset.clone()];
+        assert!(preview_packet(&packet(&doc, &path, json!({}), None)).is_err());
+        let mut maps = doc.manifest.effective_material_maps().into_owned();
+        maps.emission_enabled = true;
+        doc.manifest.set_material_maps(maps);
+        let failed = run_profile(&doc, &preset, Some(&path), &ExportOptions::default());
+        assert!(failed.files.is_empty() && failed.error.unwrap().contains("Unknown engine asset"));
+        assert_eq!(fs::read_to_string(&mat).unwrap(), user);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let preview = preview_packet(&packet(&doc, &path, json!({}), None)).unwrap();
+        assert!(preview.iter().any(|file| file.path == mat && file.version.is_some()));
+        let confirmed = publish_packet(&packet(&doc, &path, json!({}), Some(&preview))).unwrap();
+        assert!(confirmed.success, "{confirmed:?}");
+        assert_ne!(fs::read_to_string(&mat).unwrap(), user);
+        assert_eq!(fs::read_to_string(&meta).unwrap(), guid);
+    }
+
+    #[test]
+    fn fix171r2_08_legacy_companions_upgrade_but_internal_edits_survive_sync() {
+        for (target, descriptor, asset, old, new) in [
+            (ExportTarget::Unity2d, "hero.pixelpen.json", "hero_pbr.mat", "_EmissionStrength: 1", "_EmissionStrength: 2.5"),
+            (ExportTarget::Unity2d, "hero.pixelpen.json", "hero_pbr.prefab", "m_SortingOrder: 0", "m_SortingOrder: 37"),
+            (ExportTarget::GodotSpriteframes, "hero.meta.json", "hero_pbr.tscn", "texture_filter = 1", "z_index = 37\ntexture_filter = 1"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("source.pxp");
+            let dir = temp.path().join("assets");
+            let mut doc = project();
+            let mut preset = profile("assets", target);
+            // Keep the PXP older than every output, so changed-only CLI sync
+            // must detect the asset edit independently of the source timestamp.
+            doc.manifest.export_profiles = vec![preset.clone()];
+            crate::project_io::write_project(&path, &doc).unwrap();
+            if target == ExportTarget::Unity2d {
+                preset.engine_options.unity_urp_lit = Some(true);
+            } else {
+                preset.engine_options.res_prefix = Some("res://角色/".into());
+            }
+            let mut maps = doc.manifest.effective_material_maps().into_owned();
+            maps.emission_enabled = true;
+            maps.normal_enabled = true;
+            doc.manifest.set_material_maps(maps.clone());
+            let export = |doc: &Project, preset: &ExportProfile| run_profile(doc, preset, Some(&path), &ExportOptions::default());
+            assert!(export(&doc, &preset).success);
+            let descriptor = dir.join(descriptor);
+            let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&descriptor).unwrap()).unwrap();
+            assert!(legacy.as_object_mut().unwrap().remove("pixelpenGenerated").is_some());
+            fs::write(&descriptor, legacy.to_string()).unwrap();
+            let legacy_outputs = expected_files(&doc, &preset, Some(&path)).unwrap();
+            maps.emission_enabled = false;
+            maps.normal_enabled = false;
+            doc.manifest.set_material_maps(maps);
+            preset.engine_options.unity_urp_lit = None;
+            let expected = expected_files(&doc, &preset, Some(&path)).unwrap();
+            for (mode, expected) in [("legacy", legacy_outputs), ("fingerprinted", expected)] {
+                assert!(files_fresh(&expected, SystemTime::UNIX_EPOCH), "{asset} {mode}");
+                let original = fs::read_to_string(dir.join(asset)).unwrap();
+                let edited = original.replace(old, new);
+                assert_ne!(original, edited);
+                fs::write(dir.join(asset), &edited).unwrap();
+                assert!(!files_fresh(&expected, SystemTime::UNIX_EPOCH), "{asset} {mode}");
+                let before = fs::read(&descriptor).unwrap();
+                let failed = export(&doc, &preset);
+                assert!(failed.files.is_empty() && failed.error.as_deref().unwrap().contains(asset), "{mode} {failed:?}");
+                let mut stdout = Vec::new();
+                let code = crate::cli::run([
+                    "--cli".into(), "batch-export".into(), temp.path().as_os_str().to_owned(), "--changed-only".into(),
+                ], &mut stdout, &mut Vec::new());
+                assert_eq!(code, 1, "{asset} {mode}");
+                assert!(String::from_utf8(stdout).unwrap().contains("Unknown engine asset"));
+                assert_eq!(fs::read_to_string(dir.join(asset)).unwrap(), edited);
+                assert_eq!(fs::read(&descriptor).unwrap(), before);
+                fs::write(dir.join(asset), &original).unwrap();
+                let upgraded = export(&doc, &preset);
+                assert!(upgraded.success, "{asset} {mode} {upgraded:?}");
+                let record: serde_json::Value = serde_json::from_slice(&fs::read(&descriptor).unwrap()).unwrap();
+                assert!(record["pixelpenGenerated"][asset].is_string());
+                assert!(record["emissionImage"].is_null());
+            }
+        }
+    }
+
+    #[test]
     fn file_protection_folder_macro_rejects_cross_project_claims_before_writing() {
         use crate::macro_runner::{folder_plan, FolderSource};
         use crate::schema::{MacroDef, MacroStep};
@@ -2793,7 +2439,7 @@ mod tests {
             ExportTarget::GodotSpriteframes,
         );
         preset.packing_options.layer_split = LayerSplit::BySlotItem;
-        let preview = prepare_batch(&project, &preset, None, &ExportOptions::default(), ExportMode::Preview)
+        let preview = prepare_batch(&project, &preset, None, &ExportOptions::default(), ExportMode::Preview, None)
             .unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         let result = run_profile(&project, &preset, None, &ExportOptions::default());

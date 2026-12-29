@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixelpen-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend lint, build and tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Check version sync
+        run: npm run version:check
+
+      - name: Check error handling in TypeScript and Rust
+        run: npm run errors:check
+
+      - name: Check generated error codes and documentation
+        run: npm run errors:codes
+
+      - name: Lint TypeScript
+        run: npm run lint
+
+      - name: Build frontend
+        run: npm run build
+
+      # Only versioned suites. Strict rejections fail the test and retain the
+      # originating stack in the job log, including work after a test finishes.
+      - name: Run frontend tests with strict promise rejections
+        env:
+          NODE_OPTIONS: --unhandled-rejections=strict --trace-uncaught
+        run: npm run test:ci
+
+  rust:
+    name: Rust lint and tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # Deny-by-default correctness lints fail the build; style warnings stay visible.
+      - name: Lint Rust
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked

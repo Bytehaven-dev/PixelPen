@@ -76,9 +76,9 @@ export function paintDither(
   edit: PixelEditor, width: number, height: number, points: Iterable<Point>, options: DitherOptions,
 ) {
   const matrix = createDitherPattern(options.pattern);
-  visitBrushPixels(width, height, points, options, (index, x, y) => {
+  visitBrushPixels(width, height, points, options, (index, x, y, orient) => {
     const on = matrix[mod(y, matrix.length)][mod(x, matrix[0].length)];
     const color = on ? options.foreground : options.mode === "dual" ? options.background : undefined;
-    if (color) edit.write(index, color, options.alphaLock);
+    if (color) edit.write(index, orient ? orient(color) : color, options.alphaLock);
   });
 }

@@ -2,6 +2,8 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
 import { Crosshair, FlipHorizontal, FlipVertical, Grid2X2, Layers, RotateCw, Shield } from "lucide-react";
 import { SegmentedControl, VisualSelect } from "./ui/Controls";
+import { TerrainReuseButton } from "./TerrainReuse";
+import { TileThumbnail, tileCollisions } from "./TileThumbnail";
 import type { VisualSelectOption } from "./ui/Controls";
 import { isLayerEffectivelyLocked, isLayerEffectivelyVisible } from "../core/layers/tree";
 import { selectTileset, supportsTerrain, tileStampPage } from "../core/tiles/palette";
@@ -10,10 +12,12 @@ import { getAutoTileLayout } from "../core/tiles/autotile";
 import { packTileCell, transformTileStamp, unpackTileCell } from "../core/tiles/tilemap";
 import type { TileStamp } from "../core/tiles/tilemap";
 import {
-  addTile, addTilemapLayer, addTilesetAsset, createTilesetAsset, deleteTiles, duplicateTile, updateTileMetadata,
+  tryAddTile, tryAddTilemapLayer, tryAddTilesetAsset, tryCreateTilesetAsset, tryDeleteTiles, tryDuplicateTile, tryUpdateTileMetadata,
 } from "../core/tiles/tilesetOps";
-import type { JsonValue, PixelDocument, Pixels, TileCollision, TileEntry, Tileset } from "../core/types";
-import { parseProjectJson } from "../core/projectJson";
+import type { JsonValue, PixelDocument, TileCollision, TileEntry, Tileset } from "../core/types";
+import type { ValidationResult } from "../core/validation";
+import { recordDiagnostic } from "../core/diagnostics";
+import { tryParseProjectJson } from "../core/projectJson";
 import { label as uiLabel } from "../ui";
 
 export type { TilemapEditMode, TilemapPaletteView } from "../core/tiles/palette";
@@ -24,7 +28,7 @@ export type TilemapPaletteProps = {
   view: TilemapPaletteView;
   onSelectLayer: (id: string) => void;
   onViewChange: (view: TilemapPaletteView) => void;
-  onDocumentChange: (doc: PixelDocument, label: string) => void;
+  onDocumentChange: (doc: PixelDocument, label: string) => boolean | void;
 };
 
 const rows: CSSProperties = { display: "grid", gap: 6, minWidth: 0 };
@@ -35,33 +39,6 @@ const control: CSSProperties = {
 const modes: ReadonlyArray<[TilemapEditMode, string, string]> = [
   ["stamp", "贴图刷", "Stamp"], ["pixel", "原地改像素", "Edit pixels"], ["terrain", "地形刷", "Terrain"],
 ];
-const collisions: ReadonlyArray<[TileCollision, string, string]> = [
-  ["none", "无", "None"], ["full", "整格", "Full"], ["slopeL", "左斜坡", "Slope L"], ["slopeR", "右斜坡", "Slope R"], ["customRect", "自定义矩形", "Custom rect"],
-];
-
-function TileThumbnail({ pixels, tileW, tileH }: { pixels?: Pixels; tileW: number; tileH: number }) {
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const scale = 32 / Math.max(tileW, tileH);
-  const width = Math.max(1, Math.round(tileW * scale));
-  const height = Math.max(1, Math.round(tileH * scale));
-  useLayoutEffect(() => {
-    const ctx = canvas.current?.getContext("2d");
-    if (!ctx) return;
-    const thumbnail = ctx.createImageData(width, height);
-    if (pixels) {
-      for (let y = 0, to = 0; y < height; y++) {
-        const fromY = Math.floor((y + 0.5) * tileH / height) * tileW;
-        for (let x = 0; x < width; x++, to += 4) {
-          const source = (fromY + Math.floor((x + 0.5) * tileW / width)) * 4;
-          thumbnail.data.set(pixels.subarray(source, source + 4), to);
-        }
-      }
-    }
-    ctx.putImageData(thumbnail, 0, 0);
-  }, [pixels, width, height, tileW, tileH]);
-  return <canvas ref={canvas} width={width} height={height} aria-hidden="true"
-    style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", imageRendering: "pixelated" }} />;
-}
 
 type Drag = { pointerId: number; first: number; last: number };
 
@@ -87,19 +64,22 @@ function selectStamp(tiles: TileEntry[], first: number, last: number, columns: n
 }
 
 function TileProperties({ tileset, tile, change }: {
-  tileset: Tileset; tile: TileEntry; change: (edit: Parameters<typeof updateTileMetadata>[3]) => void;
+  tileset: Tileset; tile: TileEntry; change: (edit: Parameters<typeof tryUpdateTileMetadata>[3]) => boolean;
 }) {
   const [key, setKey] = useState("");
   const [value, setValue] = useState("");
+  const [valueError, setValueError] = useState("");
   const layout = tileset.autoTileMode === "none" ? null : getAutoTileLayout(tileset.autoTileMode);
   const rect = tile.collisionRect ?? { x: 0, y: 0, w: tileset.tileW, h: tileset.tileH };
   function addProp() {
     if (!key.trim()) return;
-    let data: JsonValue = value;
-    try {
-      data = parseProjectJson<JsonValue>(value);
-    } catch { /* A plain string is also valid. */ }
-    change({ props: { ...tile.props, [key.trim()]: data } });
+    const parsed = tryParseProjectJson<JsonValue>(value);
+    // This field accepts plain text, but a valid JSON number must never be silently converted to text.
+    if (!parsed.ok && !(parsed.error.cause instanceof SyntaxError)) {
+      setValueError(parsed.error.message);
+      return;
+    }
+    if (!change({ props: { ...tile.props, [key.trim()]: parsed.ok ? parsed.value : value } })) return;
     setKey("");
     setValue("");
   }
@@ -109,7 +89,7 @@ function TileProperties({ tileset, tile, change }: {
         size="sm"
         ariaLabel={uiLabel("碰撞", "Collision")}
         value={tile.collision}
-        options={collisions.map(([type, zh, en]): VisualSelectOption<TileCollision> => ({
+        options={tileCollisions.map(([type, zh, en]): VisualSelectOption<TileCollision> => ({
           value: type,
           label: uiLabel(zh, en),
           icon: <Shield size={13} />,
@@ -159,7 +139,9 @@ function TileProperties({ tileset, tile, change }: {
           </div>;
         })}
         <input style={control} value={key} aria-label={uiLabel("属性名", "Property name")} placeholder={uiLabel("属性名", "Property name")} onChange={(event) => setKey(event.target.value)} />
-        <input style={control} value={value} aria-label={uiLabel("属性值", "Property value")} placeholder={uiLabel("文字或 JSON", "Text or JSON")} onChange={(event) => setValue(event.target.value)} />
+        <input style={control} value={value} aria-invalid={valueError ? true : undefined} aria-label={uiLabel("属性值", "Property value")}
+          placeholder={uiLabel("文字或 JSON", "Text or JSON")} onChange={(event) => { setValue(event.target.value); setValueError(""); }} />
+        {valueError && <span role="alert" className="field-error">{valueError}</span>}
         <button type="button" className="pp-panel-btn" disabled={!key.trim()} onClick={addProp}>{uiLabel("保存属性", "Save property")}</button>
       </div>
     </details>
@@ -207,14 +189,22 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
   const terrain = tileset && supportsTerrain(tileset);
   const offPage = selected.size !== visibleTiles.filter(tile => selected.has(tile.index)).length;
 
-  function commit(label: string, change: () => PixelDocument, select?: (next: PixelDocument) => void) {
+  function commit(label: string, change: () => ValidationResult<PixelDocument>, select?: (next: PixelDocument) => void) {
     try {
-      const next = change();
-      if (next !== doc) onDocumentChange(next, label);
-      select?.(next);
+      const result = change();
+      if (!result.ok) {
+        if (result.error.severity === "error") recordDiagnostic("tiles.edit", result.error);
+        setError(result.error.message);
+        return false;
+      }
       setError("");
+      if (result.value !== doc && onDocumentChange(result.value, label) === false) return false;
+      select?.(result.value);
+      return true;
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      recordDiagnostic("tiles.edit", cause);
+      setError(uiLabel("无法编辑瓦片集，请检查工程后重试。", "Could not edit this tileset. Check the project and retry."));
+      return false;
     }
   }
 
@@ -279,9 +269,9 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
             disabled={!tileset}
             options={
               tileset && doc.tilesets
-                ? doc.tilesets.map((set): VisualSelectOption<string> => ({
+                ? doc.tilesets.map((set, i, sets): VisualSelectOption<string> => ({
                     value: set.id,
-                    label: `${set.name} · ${set.tileW}×${set.tileH}`,
+                    label: `${sets.length > 1 ? "#" + (i + 1) + " " : ""}${set.name} · ${set.tileW}×${set.tileH}`,
                     icon: <Grid2X2 size={13} />,
                   }))
                 : [{ value: "", label: uiLabel("无瓦片集", "No tileset"), icon: <Grid2X2 size={13} /> }]
@@ -293,14 +283,18 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
           />
         </div>
         <button type="button" className="pp-panel-btn" onClick={() => commit(uiLabel("新建瓦片集", "New tileset"),
-          () => addTilesetAsset(doc, createTilesetAsset(uiLabel("瓦片集 ", "Tileset ") + ((doc.tilesets?.length ?? 0) + 1),
-            doc.tileConfig.gridW, doc.tileConfig.gridH), new Map()),
+          () => {
+            const created = tryCreateTilesetAsset(uiLabel("瓦片集 ", "Tileset ") + ((doc.tilesets?.length ?? 0) + 1),
+              doc.tileConfig.gridW, doc.tileConfig.gridH);
+            return created.ok ? tryAddTilesetAsset(doc, created.value, new Map()) : created;
+          },
           (next) => {
             const set = next.tilesets?.at(-1);
             if (set) onViewChange(selectTileset(view, set));
           })}>{uiLabel("新建瓦片集", "New tileset")}</button>
       </div>
       {tileset && <>
+        {tiles.length > 0 && <TerrainReuseButton key={tileset.id} doc={doc} target={tileset} onDocumentChange={onDocumentChange} />}
         <div style={{ ...row, flexWrap: "nowrap" }}>
           {maps.length > 0 && <div style={{ flex: 1, minWidth: 0, display: "grid" }}>
             {!target && maps.length === 1 && !maps[0].disabled
@@ -313,7 +307,7 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
                 placeholder={uiLabel("选择地图图层", "Select map layer")} onChange={onSelectLayer} />}
           </div>}
           <button type="button" className="pp-panel-btn" onClick={() => commit(uiLabel("新建瓦片地图图层", "New tilemap layer"),
-            () => addTilemapLayer(doc, tileset.id))}>{uiLabel("新建地图图层", "New map layer")}</button>
+            () => tryAddTilemapLayer(doc, tileset.id))}>{uiLabel("新建地图图层", "New map layer")}</button>
         </div>
         {tiles.length > 0 && <div ref={grid} role="group" aria-label={uiLabel("瓦片缩略图。拖动可框选", "Tile thumbnails. Drag to select a multi-tile stamp")}
           onPointerDown={start} onPointerMove={move} onPointerUp={(event) => end(event, true)}
@@ -334,12 +328,12 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
           <button type="button" className="pp-panel-btn" disabled={page === pageCount - 1} onClick={() => setManualPage(page + 1)}>{uiLabel("下一页", "Next")}</button>
         </div>}
         <div style={row}>
-          <button type="button" className="pp-panel-btn" onClick={() => commit(uiLabel("新增瓦片", "Add tile"), () => addTile(doc, tileset.id), selectAddedTile)}>{uiLabel("新增瓦片", "Add tile")}</button>
+          <button type="button" className="pp-panel-btn" onClick={() => commit(uiLabel("新增瓦片", "Add tile"), () => tryAddTile(doc, tileset.id), selectAddedTile)}>{uiLabel("新增瓦片", "Add tile")}</button>
           <button type="button" className="pp-panel-btn" disabled={!single || offPage} onClick={() => {
-            if (single) commit(uiLabel("复制瓦片", "Duplicate tile"), () => duplicateTile(doc, tileset.id, single.index), selectAddedTile);
+            if (single) commit(uiLabel("复制瓦片", "Duplicate tile"), () => tryDuplicateTile(doc, tileset.id, single.index), selectAddedTile);
           }}>{uiLabel("复制", "Duplicate")}</button>
           <button type="button" className="pp-panel-btn" disabled={selected.size === 0 || offPage} data-tip={uiLabel("同时清除引用这些瓦片的地图格", "Also clears map cells referencing these tiles")}
-            onClick={() => commit(uiLabel("删除瓦片", "Delete tiles"), () => deleteTiles(doc, tileset.id, selected))}>{uiLabel("删除", "Delete")}</button>
+            onClick={() => commit(uiLabel("删除瓦片", "Delete tiles"), () => tryDeleteTiles(doc, tileset.id, selected))}>{uiLabel("删除", "Delete")}</button>
         </div>
         <div style={row}>
           <SegmentedControl
@@ -368,7 +362,7 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
           </button>
         </div>}
         {single && !offPage && <TileProperties key={tileset.id + "-" + single.index} tileset={tileset} tile={single}
-          change={(edit) => commit(uiLabel("编辑瓦片属性", "Edit tile metadata"), () => updateTileMetadata(doc, tileset.id, single.index, edit))} />}
+          change={(edit) => commit(uiLabel("编辑瓦片属性", "Edit tile metadata"), () => tryUpdateTileMetadata(doc, tileset.id, single.index, edit))} />}
       </>}
       {error && <div role="alert">{error}</div>}
     </div>

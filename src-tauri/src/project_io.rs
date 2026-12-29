@@ -15,36 +15,44 @@ use zip::{result::ZipError, write::SimpleFileOptions, CompressionMethod, ZipArch
 
 use crate::schema::{
     validate_size, BufferLayout, CelLocation, Frame, Layer, MacroDef, Project, ProjectManifest,
-    MAX_FRAMES, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, PROJECT_FORMAT, PROJECT_VERSION,
+    EXTENDED_ARCHIVE_VERSION, MAX_FRAMES, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, PROJECT_FORMAT,
+    PROJECT_VERSION,
 };
 
-pub type FileResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+#[path = "mcp/operation.rs"]
+pub(crate) mod operation;
 
-#[derive(Debug)]
-struct ProjectReadError<E> {
-    message: String,
-    source: E,
+#[path = "project_io/error.rs"]
+pub(crate) mod error;
+pub(crate) use error::{AppError, CommandError, Kind};
+
+pub type FileResult<T> = Result<T, AppError>;
+
+pub(crate) fn checkpoint() -> FileResult<()> {
+    operation::checkpoint().map_err(|message| Kind::Cancelled.error(message))
 }
 
-impl<E> ProjectReadError<E> {
-    fn new(message: impl Into<String>, source: E) -> Self {
-        Self {
-            message: message.into(),
-            source,
-        }
-    }
+pub(crate) fn claim_publication() -> FileResult<operation::Publication> {
+    operation::claim().map_err(|message| {
+        // A nested publication is an invariant violation. The cancellation
+        // checkpoint is deliberately disabled while a publication owns commit.
+        let kind = if operation::stopped() { Kind::Cancelled } else { Kind::Internal };
+        kind.error(message)
+    })
 }
 
-impl<E> fmt::Display for ProjectReadError<E> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
+fn archive_error(message: impl Into<String>, source: ZipError) -> AppError {
+    AppError::from(source).context(message.into())
 }
 
-impl<E: Error + 'static> Error for ProjectReadError<E> {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
-    }
+fn read_entry_error(message: impl Into<String>, source: std::io::Error) -> AppError {
+    let kind = match source.kind() {
+        _ if operation::stopped() => Kind::Cancelled,
+        std::io::ErrorKind::PermissionDenied => Kind::PermissionDenied,
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => Kind::CorruptProject,
+        _ => Kind::Io,
+    };
+    kind.caused_by(message, source)
 }
 
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
@@ -61,25 +69,26 @@ fn read_cel(
     name: &str,
     size: usize,
 ) -> FileResult<Vec<u8>> {
+    checkpoint()?;
     let entry = reader.by_name(name).map_err(|source| {
         let message = match source {
             ZipError::FileNotFound => format!("工程缺少所引用的 Cel 像素文件 {name}。"),
             _ => format!("无法读取工程的 Cel 像素文件 {name}。"),
         };
-        ProjectReadError::new(message, source)
+        archive_error(message, source)
     })?;
     if entry.size() != size as u64 {
-        return Err(format!("工程像素数据尺寸不符：{name}").into());
+        return Err(Kind::CorruptProject.error(format!("工程像素数据尺寸不符：{name}")));
     }
     let mut pixels = Vec::with_capacity(size);
-    entry
+    operation::Checked(entry)
         .take(size as u64 + 1)
         .read_to_end(&mut pixels)
         .map_err(|source| {
-            ProjectReadError::new(format!("无法读取工程的 Cel 像素文件 {name}。"), source)
+            read_entry_error(format!("无法读取工程的 Cel 像素文件 {name}。"), source)
         })?;
     if pixels.len() != size {
-        return Err(format!("工程像素数据不完整：{name}").into());
+        return Err(Kind::CorruptProject.error(format!("工程像素数据不完整：{name}")));
     }
     Ok(pixels)
 }
@@ -109,12 +118,63 @@ fn decode_tilemap(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+// Lint can inspect the rejected snapshot without reopening the file or constructing a Project.
+#[derive(Debug)]
+pub(crate) struct ManifestValidationError {
+    message: &'static str,
+    pub(crate) frame_count: usize,
+    pub(crate) sockets: Vec<crate::schema::Socket>,
+}
+
+impl fmt::Display for ManifestValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl Error for ManifestValidationError {}
+
+// Keep the already size-limited, version-checked bytes only on a failed typed
+// decode. Lint can locate bad map keys without a second open or a partial Project.
+pub(crate) struct RejectedManifest {
+    pub(crate) bytes: Vec<u8>,
+    error: AppError,
+}
+
+impl fmt::Debug for RejectedManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.error, f)
+    }
+}
+
+impl fmt::Display for RejectedManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl Error for RejectedManifest {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.error.source()
+    }
+}
+
 fn read_linked_project(
     archive: &mut ZipArchive<impl Read + Seek>,
     manifest: ProjectManifest,
 ) -> FileResult<Project> {
     let manifest = manifest.with_material_maps();
-    let layout = manifest.validated_buffers()?;
+    let layout = match manifest.validated_buffers() {
+        Ok(layout) => layout,
+        Err(message) => {
+            return Err(ManifestValidationError {
+                message,
+                frame_count: manifest.frames.len(),
+                sockets: manifest.metadata.sockets,
+            }
+            .into());
+        }
+    };
     let mut cel_store = BTreeMap::new();
     for (&id, &(size, location)) in &layout.cels {
         let pixels = read_cel(archive, &cel_path(id, location), size.bytes())?;
@@ -126,7 +186,7 @@ fn read_linked_project(
         let cells = decode_tilemap(&read_cel(archive, &path, map.size.bytes())?);
         layout
             .validate_tilemap(id, &cells)
-            .map_err(|error| format!("{error} · {path}"))?;
+            .map_err(|error| Kind::CorruptProject.error(format!("{error} · {path}")))?;
         tilemap_store.insert(id.into(), cells);
     }
     let mut tile_pixel_store = BTreeMap::new();
@@ -154,19 +214,26 @@ fn parse_manifest<T: DeserializeOwned>(bytes: &[u8]) -> FileResult<T> {
             source.line(),
             source.column()
         );
-        ProjectReadError::new(message, source).into()
+        Kind::CorruptProject.caused_by(message, source)
     })
 }
 
 pub fn read_project(reader: impl Read + Seek) -> FileResult<Project> {
+    read_project_archive(reader).map(|(project, _)| project)
+}
+
+// The normalized editor manifest and the version actually read from this
+// archive have different lifetimes. Keep the latter out of editable state.
+fn read_project_archive(reader: impl Read + Seek) -> FileResult<(Project, u32)> {
     #[derive(Deserialize)]
     struct VersionHeader {
         format: String,
         version: u32,
     }
 
+    checkpoint()?;
     let mut archive = ZipArchive::new(reader).map_err(|source| {
-        ProjectReadError::new(
+        archive_error(
             "无法解析工程压缩包。请选择完整、有效的 .pxp 文件。",
             source,
         )
@@ -177,31 +244,34 @@ pub fn read_project(reader: impl Read + Seek) -> FileResult<Project> {
                 ZipError::FileNotFound => "工程压缩包缺少描述文件 project.json。",
                 _ => "无法读取工程描述文件 project.json。",
             };
-            ProjectReadError::new(message, source)
+            archive_error(message, source)
         })?;
         if entry.size() > MAX_MANIFEST_BYTES as u64 {
-            return Err("工程描述文件过大。".into());
+            return Err(Kind::Limit.error("工程描述文件过大。"));
         }
         let mut data = Vec::with_capacity(entry.size() as usize);
-        entry
+        operation::Checked(entry)
             .take(MAX_MANIFEST_BYTES as u64 + 1)
             .read_to_end(&mut data)
             .map_err(|source| {
-                ProjectReadError::new("无法读取工程描述文件 project.json。", source)
+                read_entry_error("无法读取工程描述文件 project.json。", source)
             })?;
         if data.len() > MAX_MANIFEST_BYTES {
-            return Err("工程描述文件过大。".into());
+            return Err(Kind::Limit.error("工程描述文件过大。"));
         }
         data
     };
     let header: VersionHeader = parse_manifest(&manifest_bytes)?;
     if header.format != PROJECT_FORMAT {
-        return Err("无法识别此工程格式，请选择有效的 .pxp 文件。".into());
+        return Err(Kind::Unsupported.error("无法识别此工程格式，请选择有效的 .pxp 文件。"));
     }
-    if header.version != PROJECT_VERSION {
-        return Err("无法识别此 .pxp 工程版本。".into());
+    if !matches!(header.version, PROJECT_VERSION | EXTENDED_ARCHIVE_VERSION) {
+        return Err(Kind::Unsupported.error("无法识别此 .pxp 工程版本。"));
     }
-    let mut manifest: ProjectManifest = parse_manifest(&manifest_bytes)?;
+    let mut manifest: ProjectManifest = parse_manifest(&manifest_bytes)
+        .map_err(|error| RejectedManifest { bytes: manifest_bytes, error })?;
+    // Both archive versions decode into the same validated editor/IPC manifest.
+    manifest.version = PROJECT_VERSION;
     // Earlier setTags versions accepted duplicate IDs. Keep every clip and
     // give ambiguous IDs a stable replacement without stealing a later ID.
     let mut reserved: std::collections::HashSet<_> = manifest.tags.iter().map(|t| t.id.clone()).collect();
@@ -219,7 +289,7 @@ pub fn read_project(reader: impl Read + Seek) -> FileResult<Project> {
             }
         }
     }
-    read_linked_project(&mut archive, manifest)
+    Ok((read_linked_project(&mut archive, manifest)?, header.version))
 }
 
 pub(crate) fn has_extension(path: &Path, extension: &str) -> bool {
@@ -229,26 +299,34 @@ pub(crate) fn has_extension(path: &Path, extension: &str) -> bool {
 }
 
 pub fn open_project(path: &Path) -> FileResult<Project> {
+    open_project_with_archive_version(path).map(|(project, _)| project)
+}
+
+pub(crate) fn open_project_with_archive_version(path: &Path) -> FileResult<(Project, Option<u32>)> {
+    checkpoint()?;
     if has_extension(path, PROJECT_EXTENSION) {
-        read_project(BufReader::new(File::open(path)?))
+        let (project, version) = read_project_archive(BufReader::new(File::open(path)?))?;
+        Ok((project, Some(version)))
     } else if has_extension(path, "png") {
-        import_png(path, None)
+        Ok((import_png(path, None)?, None))
     } else {
-        Err("请选择 .pxp 工程或 .png 图像。".into())
+        Err(Kind::Unsupported.error("请选择 .pxp 工程或 .png 图像。"))
     }
 }
 
 pub fn import_png(path: &Path, cell_size: Option<(u32, u32)>) -> FileResult<Project> {
     if !has_extension(path, "png") {
-        return Err("请选择 .png 图像。".into());
+        return Err(Kind::Unsupported.error("请选择 .png 图像。"));
     }
     let decoder = ImageReader::with_format(BufReader::new(File::open(path)?), ImageFormat::Png)
-        .into_decoder()?;
+        .into_decoder().map_err(AppError::decoding)?;
     let (sheet_w, sheet_h) = decoder.dimensions();
     let (width, height) = cell_size.unwrap_or((sheet_w, sheet_h));
-    validate_size(width, height, 1, 1)?;
+    validate_size(width, height, 1, 1).map_err(|msg| {
+        if width == 0 || height == 0 { Kind::InvalidInput.error(msg) } else { Kind::Limit.error(msg) }
+    })?;
     if sheet_w % width != 0 || sheet_h % height != 0 {
-        return Err("PNG 图集的宽高须能被单元格尺寸整除。".into());
+        return Err(Kind::InvalidInput.error("PNG 图集的宽高须能被单元格尺寸整除。"));
     }
     let columns = sheet_w / width;
     let frame_count = u64::from(columns) * u64::from(sheet_h / height);
@@ -256,9 +334,9 @@ pub fn import_png(path: &Path, cell_size: Option<(u32, u32)>) -> FileResult<Proj
         || frame_count > MAX_FRAMES as u64
         || u64::from(sheet_w) * u64::from(sheet_h) > MAX_UNIQUE_CEL_PIXELS as u64
     {
-        return Err("PNG 图集的帧数或总像素数超出上限。".into());
+        return Err(Kind::Limit.error("PNG 图集的帧数或总像素数超出上限。"));
     }
-    let image = DynamicImage::from_decoder(decoder)?.into_rgba8();
+    let image = DynamicImage::from_decoder(decoder).map_err(AppError::decoding)?.into_rgba8();
     let name = path
         .file_stem()
         .and_then(|part| part.to_str())
@@ -316,8 +394,9 @@ pub fn import_png(path: &Path, cell_size: Option<(u32, u32)>) -> FileResult<Proj
         custom_brushes: Vec::new(),
         material_maps: Some(Default::default()),
         audio_track: None,
+        material3d: None,
     };
-    manifest.validated_buffers()?;
+    manifest.validated_buffers().map_err(|msg| Kind::CorruptProject.error(msg))?;
     Ok(Project::from_cels(manifest, cel_store))
 }
 
@@ -325,7 +404,10 @@ pub fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut File) -> FileResult<()>,
 ) -> FileResult<()> {
-    atomic_write_checked(path, None, write)
+    // Even a generic byte write to a PXP must use the project's publication
+    // guard. Other formats have their own overwrite policies.
+    let expected = has_extension(path, PROJECT_EXTENSION).then(|| disk_version(path)).transpose()?;
+    atomic_write_checked(path, expected.as_deref(), write)
 }
 
 const FILE_CHANGED: &str = "PIXELPEN_FILE_CHANGED";
@@ -353,7 +435,7 @@ fn metadata_version(path: &Path) -> FileResult<String> {
 // A file copied back from a backup can have the exact same time and length.
 // Only the opaque, in-session PXP stamp needs content identity. Read the
 // compressed archive in bounded blocks, never decode a second pixel store.
-fn project_fingerprint(file: &mut File) -> FileResult<u64> {
+pub(crate) fn project_fingerprint(file: &mut File) -> FileResult<u64> {
     use std::hash::{DefaultHasher, Hasher};
     use std::io::{Read, Seek};
 
@@ -363,11 +445,45 @@ fn project_fingerprint(file: &mut File) -> FileResult<u64> {
     let mut remaining = file.metadata()?.len();
     while remaining != 0 {
         let n = remaining.min(buf.len() as u64) as usize;
+        checkpoint()?;
         file.read_exact(&mut buf[..n])?;
         hash.write(&buf[..n]);
         remaining -= n as u64;
     }
     Ok(hash.finish())
+}
+
+/// Hashes every byte accepted by the inner writer, so the staged archive's
+/// fingerprint is known without reading the temporary file back. `DefaultHasher`
+/// streams input, so the result matches `project_fingerprint` for any chunking.
+struct HashingWriter<W> {
+    inner: W,
+    hash: std::hash::DefaultHasher,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, hash: std::hash::DefaultHasher::new() }
+    }
+
+    fn finish(mut self) -> std::io::Result<(W, u64)> {
+        use std::hash::Hasher;
+        self.inner.flush()?;
+        Ok((self.inner, self.hash.finish()))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::hash::Hasher;
+        let written = self.inner.write(buf)?;
+        self.hash.write(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 // Keep the in-session PXP version no longer than FILE_MISSING (21 bytes).
@@ -403,7 +519,7 @@ pub(crate) fn disk_version(path: &Path) -> FileResult<String> {
 fn open_versioned_file(path: &Path) -> FileResult<File> {
     match File::open(path) {
         Ok(file) => Ok(file),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(FILE_CHANGED.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Kind::FileChanged.caused_by(FILE_CHANGED, e)),
         Err(e) => Err(e.into()),
     }
 }
@@ -413,7 +529,7 @@ fn read_project_version(path: &Path, stamp: &str, file: &mut File) -> FileResult
     // before propagating an I/O error from an otherwise unchanged file.
     let content = project_fingerprint(file);
     if metadata_version(path)? != stamp {
-        return Err(FILE_CHANGED.into());
+        return Err(Kind::FileChanged.error(FILE_CHANGED));
     }
     Ok(project_version(stamp, Some(content?)))
 }
@@ -421,10 +537,74 @@ fn read_project_version(path: &Path, stamp: &str, file: &mut File) -> FileResult
 fn check_version(path: &Path, expected: Option<&str>) -> FileResult<()> {
     if let Some(expected) = expected {
         if disk_version(path)? != expected {
-            return Err(FILE_CHANGED.into());
+            return Err(Kind::FileChanged.error(FILE_CHANGED));
         }
     }
     Ok(())
+}
+
+// MoveFileEx cannot replace a destination held open even with FILE_SHARE_DELETE.
+// Use an exclusive, delete-on-close sibling in the resolved directory so even
+// writers with independent app data locations agree on the same lock. Never
+// open or remove a pre-existing sibling. A crash closes the handle too.
+#[cfg(windows)]
+fn lock_publication(path: &Path) -> FileResult<File> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_DELETE_ON_CLOSE,
+    };
+    let path = std::fs::canonicalize(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound { Kind::FileChanged.caused_by(FILE_CHANGED, error) }
+        else { error.into() }
+    })?;
+    let mut hash = DefaultHasher::new();
+    path.file_name().ok_or_else(|| Kind::FileChanged.error(FILE_CHANGED))?.to_string_lossy().to_lowercase().hash(&mut hash);
+    let guard = path.with_file_name(format!(".pixelpen-{:016x}.lock", hash.finish()));
+    match File::options().write(true).create_new(true).share_mode(0)
+        .attributes(FILE_ATTRIBUTE_HIDDEN).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&guard)
+    {
+        Ok(file) => Ok(file),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || guard.exists() => Err(Kind::FileChanged.caused_by(FILE_CHANGED, e)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(windows))]
+fn lock_publication(path: &Path) -> FileResult<File> {
+    let file = open_versioned_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Kind::FileChanged.error(FILE_CHANGED)),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+// Use the same absolute name for both sides of a Save As / Open race.
+// For a new file the existing parent still resolves directory links and "..".
+fn project_path(path: &Path) -> FileResult<PathBuf> {
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let absolute = std::path::absolute(path)?;
+            let parent = absolute.parent().ok_or_else(|| Kind::InvalidInput.error("缺少工程目录。"))?;
+            std::fs::canonicalize(parent)?.join(absolute.file_name().ok_or_else(|| Kind::InvalidInput.error("缺少文件名。"))?)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(windows)]
+    if let Some(name) = canonical.to_str() {
+        // Native dialogs and recent files use regular drive and UNC names.
+        if let Some(share) = name.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{share}")));
+        }
+        if let Some(drive) = name.strip_prefix(r"\\?\") {
+            if Path::new(drive).is_absolute() {
+                return Ok(PathBuf::from(drive));
+            }
+        }
+    }
+    Ok(canonical)
 }
 
 fn atomic_write_checked(
@@ -432,12 +612,21 @@ fn atomic_write_checked(
     expected: Option<&str>,
     write: impl FnOnce(&mut File) -> FileResult<()>,
 ) -> FileResult<()> {
+    write_target(path, expected, false, write)
+}
+
+fn write_target(
+    path: &Path,
+    expected: Option<&str>,
+    stage: bool,
+    write: impl FnOnce(&mut File) -> FileResult<()>,
+) -> FileResult<()> {
     // Fail fast on a missing/replaced target. Pay for one full comparison
     // immediately before publication, including when only the bytes changed.
     let initial = if let Some(version) = expected {
         let stamp = metadata_version(path)?;
         if !version.starts_with(&project_version(&stamp, None)) {
-            return Err(FILE_CHANGED.into());
+            return Err(Kind::FileChanged.error(FILE_CHANGED));
         }
         Some((stamp, version))
     } else {
@@ -447,40 +636,80 @@ fn atomic_write_checked(
         .parent()
         .filter(|part| !part.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    checkpoint()?;
     let mut temp = NamedTempFile::new_in(folder)?;
     write(temp.as_file_mut())?;
+    checkpoint()?;
     temp.as_file().sync_all()?;
-    // Reject a target that appeared or changed during encoding without
-    // reading a potentially very large unrelated replacement.
-    if let Some((stamp, version)) = initial {
-        if metadata_version(path)? != stamp {
-            return Err(FILE_CHANGED.into());
+    let Some((stamp, version)) = initial else {
+        // The style pipeline's unversioned archive is a temporary file.
+        // The pair's actual no-clobber publish owns its single commit.
+        checkpoint()?;
+        let publication = (!stage).then(claim_publication).transpose()?;
+        temp.persist(path)?;
+        if let Some(publication) = publication {
+            publication.committed("file", [path]);
         }
-        if version != FILE_MISSING {
+        return Ok(());
+    };
+    if version == FILE_MISSING {
+        if metadata_version(path)? != FILE_MISSING {
+            return Err(Kind::FileChanged.error(FILE_CHANGED));
+        }
+        let publication = claim_publication()?;
+        if let Err(error) = temp.persist_noclobber(path) {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(Kind::FileChanged.caused_by(FILE_CHANGED, error.error));
+            }
+            return Err(error.error.into());
+        }
+        publication.committed("project", [path]);
+        return Ok(());
+    }
+
+    let _publishing = lock_publication(path)?;
+    #[cfg(windows)]
+    let mut delays_ms = [2, 5, 12, 25, 50].into_iter();
+    loop {
+        // Recheck the original version on every attempt, under the same lock.
+        if metadata_version(path)? != stamp {
+            return Err(Kind::FileChanged.error(FILE_CHANGED));
+        }
+        {
             // A rename can leave the fingerprint reader on the old file for
             // the entire scan. Compare that handle to the current path.
             let mut file = open_versioned_file(path)?;
             let before = publication_stamp(&file)?;
+            #[cfg(not(windows))]
+            if publication_stamp(&_publishing)? != before {
+                return Err(Kind::FileChanged.error(FILE_CHANGED));
+            }
             let actual = read_project_version(path, &stamp, &mut file)?;
             if actual != version || publication_stamp(&open_versioned_file(path)?)? != before {
-                return Err(FILE_CHANGED.into());
+                return Err(Kind::FileChanged.error(FILE_CHANGED));
             }
         }
-    }
-    if expected == Some(FILE_MISSING) {
-        if let Err(error) = temp.persist_noclobber(path) {
-            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
-                return Err(FILE_CHANGED.into());
+        let publication = claim_publication()?;
+        match temp.persist(path) {
+            Ok(_) => {
+                publication.committed("project", [path]);
+                return Ok(());
             }
-            return Err(error.error.into());
+            // A concurrent reader can temporarily prevent MoveFileEx. Do not
+            // convert genuine permission failures to version conflicts.
+            #[cfg(windows)]
+            Err(error) if matches!(error.error.raw_os_error(), Some(5 | 32)) => {
+                let Some(ms) = delays_ms.next() else { return Err(error.into()); };
+                drop(publication);
+                temp = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(error) => return Err(error.into()),
         }
-    } else {
-        temp.persist(path)?;
     }
-    Ok(())
 }
 
-fn publication_stamp(file: &File) -> FileResult<impl PartialEq + use<>> {
+pub(crate) fn publication_stamp(file: &File) -> FileResult<impl PartialEq + use<>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -524,12 +753,12 @@ fn validate_pixels<P: AsRef<[u8]>>(
     {
         Ok(())
     } else {
-        Err(format!("工程像素数据缺失或尺寸不符：{id}").into())
+        Err(Kind::CorruptProject.error(format!("工程像素数据缺失或尺寸不符：{id}")))
     }
 }
 
 pub(crate) fn validate_project_buffers<P: AsRef<[u8]>>(project: &Project<P>) -> FileResult<BufferLayout<'_>> {
-    let layout = project.manifest.validated_buffers()?;
+    let layout = project.manifest.validated_buffers().map_err(|msg| Kind::CorruptProject.error(msg))?;
     for (&id, &(size, _)) in &layout.cels {
         validate_pixels(&project.cel_store, id, size.bytes())?;
     }
@@ -537,10 +766,10 @@ pub(crate) fn validate_project_buffers<P: AsRef<[u8]>>(project: &Project<P>) -> 
         let cells = project
             .tilemap_store
             .get(id)
-            .ok_or_else(|| format!("工程缺少瓦片地图缓冲：{id}"))?;
+            .ok_or_else(|| Kind::CorruptProject.error(format!("工程缺少瓦片地图缓冲：{id}")))?;
         layout
             .validate_tilemap(id, cells)
-            .map_err(|error| format!("{error} · {id}"))?;
+            .map_err(|error| Kind::CorruptProject.error(format!("{error} · {id}")))?;
     }
     for (&id, &size) in &layout.tile_pixels {
         validate_pixels(&project.tile_pixel_store, id, size.bytes())?;
@@ -558,7 +787,7 @@ pub(crate) struct ProjectTarget<'a> {
 impl<'a> ProjectTarget<'a> {
     pub(crate) fn capture(path: &'a Path) -> FileResult<Self> {
         if !has_extension(path, PROJECT_EXTENSION) {
-            return Err("工程文件扩展名须为 .pxp。".into());
+            return Err(Kind::Unsupported.error("工程文件扩展名须为 .pxp。"));
         }
         Ok(Self { path, version: disk_version(path)? })
     }
@@ -566,7 +795,7 @@ impl<'a> ProjectTarget<'a> {
     pub(crate) fn open(path: &'a Path) -> FileResult<(Project, Self)> {
         let target = Self::capture(path)?;
         if target.version == FILE_MISSING {
-            return Err(FILE_MISSING.into());
+            return Err(Kind::FileMissing.error(FILE_MISSING));
         }
         let project = open_project(path)?;
         target.verify()?;
@@ -577,10 +806,64 @@ impl<'a> ProjectTarget<'a> {
         check_version(self.path, Some(&self.version))
     }
 
+    /// CLI --out and MCP outputPath have the same attachment semantics as Save As.
+    /// Resolve relative references even when the referenced asset is currently offline.
+    pub(crate) fn write_from(&self, source: &Path, project: &mut Project) -> FileResult<()> {
+        if source != self.path {
+            let from = project_path(source)?;
+            let to = project_path(self.path)?;
+            if let (Some(from), Some(to)) = (from.parent(), to.parent()) && from != to {
+                for item in &mut project.manifest.metadata.socket_attachments {
+                    rebase_asset(&mut item.source_path, from, to)?;
+                }
+                if let Some(track) = &mut project.manifest.audio_track {
+                    rebase_asset(&mut track.path, from, to)?;
+                }
+                for layer in &mut project.manifest.layers {
+                    let Some(image) = &mut layer.ref_image else { continue };
+                    if image.path.is_empty() || image.path.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+                        continue;
+                    }
+                    rebase_asset(&mut image.path, from, to)?;
+                }
+            }
+        }
+        self.write(project)
+    }
+
     pub(crate) fn write<P: AsRef<[u8]>>(&self, project: &Project<P>) -> FileResult<()> {
         write_checked_archive(self.path, project, Some(&self.version), None)
-            .map_err(|err| format!("{}: {err}", self.path.display()).into())
+            .map_err(|err| err.at_path(self.path))
     }
+}
+
+fn rebase_asset(reference: &mut String, from: &Path, to: &Path) -> FileResult<()> {
+    let portable = reference.replace('\\', "/");
+    // Leave absolute paths (including non-native drive and UNC roots) intact.
+    if portable.starts_with('/') || portable.as_bytes().get(1) == Some(&b':') {
+        return Ok(());
+    }
+    let mut asset = from.to_path_buf();
+    for part in portable.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => { asset.pop(); }
+            name => asset.push(name),
+        }
+    }
+    let shared = asset.components().zip(to.components()).take_while(|(a, b)| a == b).count();
+    let path = if shared == 0 {
+        asset // Separate drives or UNC shares.
+    } else {
+        let mut relative = PathBuf::new();
+        for _ in to.components().skip(shared) {
+            relative.push("..");
+        }
+        relative.extend(asset.components().skip(shared));
+        if relative.as_os_str().is_empty() { asset } else { relative }
+    };
+    *reference = path.to_str().ok_or_else(|| Kind::InvalidInput.error("无法表示工程资源路径。"))?.replace('\\', "/");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -592,7 +875,16 @@ pub(crate) fn write_project_archive<P: AsRef<[u8]>>(
     path: &Path,
     project: &Project<P>,
 ) -> FileResult<()> {
-    write_checked_archive(path, project, None, None)
+    write_archive_with_fingerprint(path, project).map(|_| ())
+}
+
+pub(crate) fn write_archive_with_fingerprint<P: AsRef<[u8]>>(
+    path: &Path,
+    project: &Project<P>,
+) -> FileResult<u64> {
+    let mut digest = 0;
+    write_checked_archive(path, project, None, Some(&mut digest))?;
+    Ok(digest)
 }
 
 fn write_checked_archive<P: AsRef<[u8]>>(
@@ -602,19 +894,29 @@ fn write_checked_archive<P: AsRef<[u8]>>(
     saved_content: Option<&mut u64>,
 ) -> FileResult<()> {
     let layout = validate_project_buffers(project)?;
-    let manifest = serde_json::to_vec(&project.manifest.clone().with_material_maps())?;
+    let mut header = project.manifest.clone().with_material_maps();
+    header.version = header.archive_version();
+    let manifest = serde_json::to_vec(&header)?;
     if manifest.len() > MAX_MANIFEST_BYTES {
-        return Err("工程描述文件过大。".into());
+        return Err(Kind::Limit.error("工程描述文件过大。"));
     }
-    atomic_write_checked(path, expected, |output| {
+    write_target(path, expected, expected.is_none(), |output| {
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        // Batch small ZIP header writes without changing the seekable PXP format.
-        let mut archive = ZipWriter::new(BufWriter::new(output));
+        // Write sequentially (data descriptors instead of patching local headers)
+        // so the writer can fingerprint the exact staged bytes on the way out.
+        let mut archive = ZipWriter::new_stream(HashingWriter::new(BufWriter::new(output)));
         archive.start_file("project.json", options)?;
-        archive.write_all(&manifest)?;
+        let encode = |archive: &mut dyn Write, bytes: &[u8]| -> FileResult<()> {
+            for block in bytes.chunks(128 * 1024) {
+                checkpoint()?;
+                archive.write_all(block)?;
+            }
+            Ok(())
+        };
+        encode(&mut archive, &manifest)?;
         for (&id, &(_, location)) in &layout.cels {
             archive.start_file(cel_path(id, location), options)?;
-            archive.write_all(project.cel_store[id].as_ref())?;
+            encode(&mut archive, project.cel_store[id].as_ref())?;
         }
         for &id in layout.tilemaps.keys() {
             archive.start_file(tilemap_path(id), options)?;
@@ -622,18 +924,17 @@ fn write_checked_archive<P: AsRef<[u8]>>(
                 .iter()
                 .flat_map(|cell| cell.to_le_bytes())
                 .collect();
-            archive.write_all(&bytes)?;
+            encode(&mut archive, &bytes)?;
         }
         for &id in layout.tile_pixels.keys() {
             archive.start_file(tile_pixels_path(id), options)?;
-            archive.write_all(project.tile_pixel_store[id].as_ref())?;
+            encode(&mut archive, project.tile_pixel_store[id].as_ref())?;
         }
-        let mut output = archive.finish()?;
-        output.flush()?;
-        if let Some(content) = saved_content {
+        let (_, content) = archive.finish()?.into_inner().finish()?;
+        if let Some(saved) = saved_content {
             // Fingerprint our staged bytes. Reading the destination after the
             // rename could silently adopt the next writer's file as our own.
-            *content = project_fingerprint(output.get_mut())?;
+            *saved = content;
         }
         Ok(())
     })
@@ -661,7 +962,7 @@ pub fn encode_project_packet<P: AsRef<[u8]>>(
     encode_versioned_packet(project, destination, None)
 }
 
-fn encode_versioned_packet<P: AsRef<[u8]>>(
+pub(crate) fn encode_versioned_packet<P: AsRef<[u8]>>(
     project: &Project<P>,
     destination: Option<&str>,
     disk_version: Option<String>,
@@ -674,7 +975,7 @@ fn encode_versioned_packet<P: AsRef<[u8]>>(
         disk_version,
     })?;
     if header.len() > MAX_MANIFEST_BYTES {
-        return Err("IPC 工程描述过大。".into());
+        return Err(Kind::Limit.error("IPC 工程描述过大。"));
     }
     let pixel_start = (PACKET_PREFIX + header.len()).next_multiple_of(4);
     let mut packet = Vec::with_capacity(pixel_start + layout.byte_len());
@@ -703,7 +1004,7 @@ pub fn decode_project_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, Option<
 
 pub fn decode_macro_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, MacroDef, Option<String>)> {
     let (project, header) = decode_packet(data)?;
-    let macro_def = header.macro_def.ok_or("缺少动作宏定义。")?;
+    let macro_def = header.macro_def.ok_or_else(|| Kind::InvalidInput.error("缺少动作宏定义。"))?;
     Ok((project, macro_def, header.destination))
 }
 
@@ -715,16 +1016,16 @@ struct PacketOptions {
 
 fn decode_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, PacketOptions)> {
     if data.len() < PACKET_PREFIX || !data.starts_with(PACKET_MAGIC) {
-        return Err("IPC 工程数据标识无效。".into());
+        return Err(Kind::CorruptProject.error("IPC 工程数据标识无效。"));
     }
     let header_len = u32::from_le_bytes(data[4..8].try_into()?) as usize;
     if header_len > MAX_MANIFEST_BYTES {
-        return Err("IPC 工程描述过大。".into());
+        return Err(Kind::Limit.error("IPC 工程描述过大。"));
     }
     let header_end = PACKET_PREFIX + header_len;
     let pixel_start = header_end.next_multiple_of(4);
     if pixel_start > data.len() || data[header_end..pixel_start].iter().any(|&byte| byte != 0) {
-        return Err("IPC 工程数据头无效。".into());
+        return Err(Kind::CorruptProject.error("IPC 工程数据头无效。"));
     }
     let PacketHeader {
         manifest,
@@ -733,10 +1034,10 @@ fn decode_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, PacketOptions)> {
         disk_version,
     }: PacketHeader<ProjectManifest, String> = parse_manifest(&data[PACKET_PREFIX..header_end])?;
     let manifest = manifest.with_material_maps();
-    let layout = manifest.validated_buffers()?;
+    let layout = manifest.validated_buffers().map_err(|msg| Kind::CorruptProject.error(msg))?;
     let mut payload = &data[pixel_start..];
     if payload.len() != layout.byte_len() {
-        return Err("IPC 像素数据长度与工程不符。".into());
+        return Err(Kind::CorruptProject.error("IPC 像素数据长度与工程不符。"));
     }
     let mut cel_store = BTreeMap::new();
     for (&id, &(size, _)) in &layout.cels {
@@ -751,7 +1052,7 @@ fn decode_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, PacketOptions)> {
         let cells = decode_tilemap(bytes);
         layout
             .validate_tilemap(id, &cells)
-            .map_err(|error| format!("{error} · {id}"))?;
+            .map_err(|error| Kind::CorruptProject.error(format!("{error} · {id}")))?;
         tilemap_store.insert(id.into(), cells);
     }
     let mut tile_pixel_store = BTreeMap::new();
@@ -779,6 +1080,20 @@ const MAX_PACKET_BYTES: usize = PACKET_PREFIX + MAX_MANIFEST_BYTES + MAX_UNIQUE_
 
 // Stream and recovery requests may compress the same PXP1 snapshot. Never
 // allocate based on a client-declared length or relax the decoded size limit.
+/// Decompress a gzip-wrapped IPC snapshot without assuming the inner layout.
+/// Used by multi-document requests such as live comparison.
+pub(crate) fn unpack_snapshot_stream(bytes: Vec<u8>) -> FileResult<Vec<u8>> {
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(bytes);
+    }
+    let mut packet = Vec::new();
+    flate2::read::GzDecoder::new(bytes.as_slice())
+        .take(MAX_PACKET_BYTES as u64 * 2 + 64)
+        .read_to_end(&mut packet)
+        .map_err(|source| Kind::CorruptProject.caused_by(source.to_string(), source))?;
+    Ok(packet)
+}
+
 pub(crate) fn unpack_agent_snapshot(bytes: Vec<u8>) -> FileResult<Vec<u8>> {
     if !bytes.starts_with(&[0x1f, 0x8b]) {
         return Ok(bytes);
@@ -786,60 +1101,63 @@ pub(crate) fn unpack_agent_snapshot(bytes: Vec<u8>) -> FileResult<Vec<u8>> {
     let mut packet = Vec::new();
     flate2::read::GzDecoder::new(bytes.as_slice())
         .take(MAX_PACKET_BYTES as u64 + 1)
-        .read_to_end(&mut packet)?;
+        .read_to_end(&mut packet)
+        .map_err(|source| Kind::CorruptProject.caused_by(source.to_string(), source))?;
     if packet.len() > MAX_PACKET_BYTES || !packet.starts_with(PACKET_MAGIC) {
-        return Err("Agent 工程快照无效或过大。".into());
+        let kind = if packet.len() > MAX_PACKET_BYTES { Kind::Limit } else { Kind::CorruptProject };
+        return Err(kind.error("Agent 工程快照无效或过大。"));
     }
     Ok(packet)
 }
 
-pub(crate) fn copy_request_body(request: Request<'_>) -> Result<Vec<u8>, String> {
+pub(crate) fn copy_request_body(request: Request<'_>) -> Result<Vec<u8>, CommandError> {
     let InvokeBody::Raw(bytes) = request.body() else {
-        return Err("工程 IPC 请求须使用二进制数据。".into());
+        return Err(Kind::InvalidArgs.error("工程 IPC 请求须使用二进制数据。").into());
     };
     if bytes.len() > MAX_PACKET_BYTES {
-        return Err("IPC 工程数据过大。".into());
+        return Err(Kind::Limit.error("IPC 工程数据过大。").into());
     }
     Ok(bytes.clone())
 }
 
-pub(crate) async fn run_file<T: Send + 'static>(
+// Binary command payloads are decoded by the desktop and the CLI. The
+// standalone archive/packet fixture does not need the base64 dependency.
+impl From<base64::DecodeError> for AppError {
+    fn from(source: base64::DecodeError) -> Self {
+        Kind::InvalidArgs.caused_by(source.to_string(), source)
+    }
+}
+
+fn file_worker<T>(work: impl FnOnce() -> FileResult<T>) -> FileResult<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(result) => result,
+        Err(_) => Err(error::internal("file.worker.panic", "文件处理遇到内部错误。")),
+    }
+}
+
+fn joined_file<T>(result: tauri::Result<FileResult<T>>) -> Result<T, CommandError> {
+    match result {
+        Ok(result) => result.map_err(Into::into),
+        Err(_) => Err(error::internal("file.worker.join", "文件处理任务未能完成。").into()),
+    }
+}
+
+// Older commands still return strings. Convert only at that final boundary.
+pub(crate) async fn run_file<T: Send + 'static, E: From<CommandError>>(
     work: impl FnOnce() -> FileResult<T> + Send + 'static,
-) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(move || work().map_err(|error| error.to_string()))
-        .await
-        .map_err(|error| error.to_string())?
+) -> Result<T, E> {
+    let task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tauri::async_runtime::spawn_blocking(move || file_worker(work))
+    }));
+    let result = match task {
+        Ok(task) => joined_file(task.await),
+        Err(_) => Err(error::internal("file.worker.dispatch", "无法启动文件处理任务。").into()),
+    };
+    result.map_err(Into::into)
 }
 
 pub(crate) fn project_response<P: AsRef<[u8]>>(project: &Project<P>) -> FileResult<Response> {
     Ok(Response::new(encode_project_packet(project, None)?))
-}
-
-// Use the same absolute name for both sides of a Save As / Open race.
-// For a new file the existing parent still resolves directory links and "..".
-fn project_path(path: &Path) -> FileResult<PathBuf> {
-    let canonical = match std::fs::canonicalize(path) {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let absolute = std::path::absolute(path)?;
-            let parent = absolute.parent().ok_or("缺少工程目录。")?;
-            std::fs::canonicalize(parent)?.join(absolute.file_name().ok_or("缺少文件名。")?)
-        }
-        Err(error) => return Err(error.into()),
-    };
-    #[cfg(windows)]
-    if let Some(name) = canonical.to_str() {
-        // Native dialogs and recent files use regular drive and UNC names.
-        if let Some(share) = name.strip_prefix(r"\\?\UNC\") {
-            return Ok(PathBuf::from(format!(r"\\{share}")));
-        }
-        if let Some(drive) = name.strip_prefix(r"\\?\") {
-            if Path::new(drive).is_absolute() {
-                return Ok(PathBuf::from(drive));
-            }
-        }
-    }
-    Ok(canonical)
 }
 
 #[derive(Serialize)]
@@ -850,7 +1168,7 @@ pub(crate) struct SaveTarget {
 }
 
 #[tauri::command]
-pub(crate) async fn inspect_project_target(path: PathBuf) -> Result<SaveTarget, String> {
+pub(crate) async fn inspect_project_target(path: PathBuf) -> Result<SaveTarget, CommandError> {
     run_file(move || {
         let path = project_path(&path)?;
         let disk_version = ProjectTarget::capture(&path)?.version;
@@ -867,13 +1185,13 @@ pub(crate) fn launch_path() -> Option<PathBuf> {
 }
 
 #[tauri::command]
-pub(crate) async fn example_project(sample: Option<String>) -> Result<Response, String> {
+pub(crate) async fn example_project(sample: Option<String>) -> Result<Response, CommandError> {
     run_file(move || {
         let bytes: &[u8] = match sample.as_deref().unwrap_or("fox") {
             "fox" => include_bytes!("../assets/fox.pxp"),
             "harbor" => include_bytes!("../assets/harbor.pxp"),
             "potion" => include_bytes!("../assets/potion.pxp"),
-            _ => return Err("Unknown sample".into()),
+            _ => return Err(Kind::InvalidInput.error("Unknown sample")),
         };
         let project = read_project(std::io::Cursor::new(bytes))?;
         project_response(&project)
@@ -892,9 +1210,9 @@ fn open_file_packet(path: &Path) -> FileResult<Vec<u8>> {
 
 fn save_file_packet(bytes: &[u8]) -> FileResult<String> {
     let (project, header) = decode_packet(bytes)?;
-    let path = Path::new(header.destination.as_deref().ok_or("缺少保存路径。")?);
+    let path = Path::new(header.destination.as_deref().ok_or_else(|| Kind::InvalidInput.error("缺少保存路径。"))?);
     if !has_extension(path, PROJECT_EXTENSION) {
-        return Err("工程文件扩展名须为 .pxp。".into());
+        return Err(Kind::Unsupported.error("工程文件扩展名须为 .pxp。"));
     }
     // Never turn a missing stamp into permission to overwrite an existing file.
     let expected = header.disk_version.as_deref().unwrap_or(FILE_MISSING);
@@ -902,18 +1220,18 @@ fn save_file_packet(bytes: &[u8]) -> FileResult<String> {
     write_checked_archive(path, &project, Some(expected), Some(&mut content))?;
     let stamp = metadata_version(path)?;
     if stamp == FILE_MISSING {
-        return Err(FILE_CHANGED.into());
+        return Err(Kind::FileChanged.error(FILE_CHANGED));
     }
     Ok(project_version(&stamp, Some(content)))
 }
 
 #[tauri::command]
-pub(crate) async fn open_project_file(path: PathBuf) -> Result<Response, String> {
+pub(crate) async fn open_project_file(path: PathBuf) -> Result<Response, CommandError> {
     run_file(move || Ok(Response::new(open_file_packet(&path)?))).await
 }
 
 #[tauri::command]
-pub(crate) async fn save_project_file(request: Request<'_>) -> Result<String, String> {
+pub(crate) async fn save_project_file(request: Request<'_>) -> Result<String, CommandError> {
     let bytes = copy_request_body(request)?;
     run_file(move || save_file_packet(&bytes)).await
 }
@@ -923,9 +1241,13 @@ pub(crate) async fn import_sprite_sheet(
     path: PathBuf,
     cell_w: u32,
     cell_h: u32,
-) -> Result<Response, String> {
+) -> Result<Response, CommandError> {
     run_file(move || project_response(&import_png(&path, Some((cell_w, cell_h)))?)).await
 }
+
+#[cfg(test)]
+#[path = "project_io/error_tests.rs"]
+mod error_tests;
 
 #[cfg(test)]
 mod tests {
@@ -941,6 +1263,77 @@ mod tests {
     };
 
     const FOX: &[u8] = include_bytes!("../assets/fox.pxp");
+
+    #[test]
+    fn publication_lock_rejects_a_second_writer_through_an_alias_without_blocking_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.pxp");
+        std::fs::write(&path, FOX).unwrap();
+        let alias = dir.path().join(".").join("target.pxp");
+        let (mut project, target) = ProjectTarget::open(&alias).unwrap();
+        let publishing = lock_publication(&path).unwrap();
+        assert_eq!(open_project(&path).unwrap(), project);
+        project.manifest.frames[0].duration_ms = 179;
+        assert!(target.write(&project).unwrap_err().to_string().contains(FILE_CHANGED));
+        assert_eq!(std::fs::read(&path).unwrap(), FOX);
+        drop(publishing);
+        target.write(&project).unwrap();
+        assert_eq!(open_project(&path).unwrap(), project);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn transient_reader_retries_but_persistent_denial_preserves_project_and_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader.pxp");
+        std::fs::write(&path, FOX).unwrap();
+        let original = disk_version(&path).unwrap();
+        let reader = File::options().read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&path).unwrap();
+        let publish = || atomic_write_checked(&path, Some(&original), |out| {
+            out.write_all(b"next")?;
+            Ok(())
+        });
+        let denied = publish().unwrap_err();
+        let failure = denied.downcast_ref::<tempfile::PersistError>().unwrap();
+        assert!(matches!(failure.error.raw_os_error(), Some(5 | 32)));
+        let pending = failure.file.path().to_owned();
+        assert_eq!(std::fs::read(&pending).unwrap(), b"next");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2); // No lock left behind.
+        drop(denied); // PersistError owns the failed temporary file.
+        assert!(!pending.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), FOX);
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(reader);
+        });
+        publish().unwrap();
+        closing.join().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"next");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn save_as_keeps_offline_asset_locations() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("源");
+        let to = root.path().join("导出").join("子目录");
+        for (reference, expected) in [
+            ("wrist.pxp", "../../源/wrist.pxp"),
+            (r"..\音轨\节奏.wav", "../../音轨/节奏.wav"),
+            ("./missing/../hat.pxp", "../../源/hat.pxp"),
+            ("D:/Assets/hat.pxp", "D:/Assets/hat.pxp"),
+            ("//server/share/hat.pxp", "//server/share/hat.pxp"),
+        ] {
+            let mut asset = reference.to_owned();
+            rebase_asset(&mut asset, &from, &to).unwrap();
+            assert_eq!(asset, expected);
+        }
+    }
 
     #[test]
     fn project_packet_guards_changed_and_deleted_files() {

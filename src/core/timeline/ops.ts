@@ -1,11 +1,13 @@
 
 import { getMaterialMaps, MATERIAL_CHANNELS, MAX_FRAMES, MAX_UNIQUE_CEL_PIXELS, withMaterialMaps } from "../types";
-import type { AnimationTag, CelId, Frame, FrameId, Layer, LayerId, MetadataBox, PixelDocument, Pixels, Rect, SocketKeyframe, TilemapStore } from "../types";
+import type { AnimationTag, CelId, Frame, FrameId, FrameOrder, Layer, LayerId, MetadataBox, PixelDocument, Pixels, Rect, SocketKeyframe, TilemapStore } from "../types";
+import { withFrameOrder } from "../layers/frameOrder";
 import { BoundsAccumulator } from "../drawing/geometry";
 import { checkPixels, translateRaster, visibleBounds } from "../drawing/pixels";
 import { isLayerEffectivelyLocked, isLayerEffectivelyVisible, isLayerProtected } from "../layers/tree";
 import { getEffectivePivot, getPivotInPixels } from "../metadata/index";
 import { projectPixelCount } from "../projectBudget";
+import { materialRasterChannel } from "../selection/rasterTargets";
 import { MAX_DEFAULT_FPS, normalizeDurationMs } from "./playback";
 
 type IndexRange = [from: number, to: number];
@@ -173,13 +175,26 @@ function replaceFrameOrder(
     return keyframes === socket.keyframes ? socket : { ...socket, keyframes };
   });
   const framePivots = metadata.framePivots && remapFrameKeys(metadata.framePivots, origins);
+  function remapOrders<T extends { frameOrder?: FrameOrder }>(items: T[]): T[] {
+    let result = items;
+    for (const [index, item] of items.entries()) {
+      if (!item.frameOrder) continue;
+      const next = withFrameOrder(item, remapFrameKeys(item.frameOrder, origins));
+      if (next === item) continue;
+      if (result === items) result = items.slice();
+      result[index] = next;
+    }
+    return result;
+  }
+  const socketAttachments = metadata.socketAttachments && remapOrders(metadata.socketAttachments);
 
   const sameItems = <T,>(left: readonly T[], right: readonly T[]) =>
     left.length === right.length && left.every((item, index) => right[index] === item);
   return commitFrames(doc, {
-    ...doc, ...materials, frames, activeFrame, tags: sameItems(doc.tags, tags) ? doc.tags : tags,
+    ...doc, ...materials, layers: remapOrders(doc.layers), frames, activeFrame, tags: sameItems(doc.tags, tags) ? doc.tags : tags,
     metadata: sameItems(metadata.boxes, boxes) && sameItems(metadata.sockets, sockets) && framePivots === metadata.framePivots
-      ? metadata : { ...metadata, boxes, sockets, ...(framePivots && { framePivots }) },
+      && socketAttachments === metadata.socketAttachments
+      ? metadata : { ...metadata, boxes, sockets, ...(framePivots && { framePivots }), ...(socketAttachments && { socketAttachments }) },
   }, additions, tilemaps);
 }
 
@@ -237,19 +252,14 @@ export function duplicateFrame(doc: PixelDocument, frameIndex = doc.activeFrame)
   return replaceFrameOrder(doc, frames, origins, frameIndex + 1, materials, additions, tilemaps);
 }
 
+/** A protected layer blocks deleting only the frames where it owns a cel. */
+export function createFrameLockCheck({ layers, frames }: Pick<PixelDocument, "layers" | "frames">) {
+  const protectedLayers = layers.filter((_, i) => isLayerProtected(layers, i));
+  return (index: number) => !!frames[index] && protectedLayers.some(layer => getCelId(frames[index], layer.id) !== null);
+}
+
 export function deleteFrame(doc: PixelDocument, frameIndex = doc.activeFrame): PixelDocument {
-  if (!validFrame(doc, frameIndex) || doc.frames.length < 2) return doc;
-  const origins = doc.frames.map((_, index) => index).filter((index) => index !== frameIndex);
-  const frames = origins.map((index) => doc.frames[index]);
-  const id = doc.frames[frameIndex].id;
-  const materials = editMaterialCels(doc, (cels) => {
-    if (!Object.hasOwn(cels, id)) return cels;
-    const next = { ...cels };
-    delete next[id];
-    return next;
-  });
-  const active = origins.indexOf(doc.activeFrame);
-  return replaceFrameOrder(doc, frames, origins, active < 0 ? Math.min(frameIndex, frames.length - 1) : active, materials);
+  return deleteFrames(doc, [frameIndex]);
 }
 
 /** order[newIndex] is the old frame index. */
@@ -317,6 +327,8 @@ export function scaleFrameDurations(doc: PixelDocument, indices: readonly number
 export function deleteFrames(doc: PixelDocument, indices: readonly number[]): PixelDocument {
   const remove = new Set(indices.filter((index) => validFrame(doc, index)));
   if (!remove.size || doc.frames.length - remove.size < 1) return doc;
+  const frameHasLock = createFrameLockCheck(doc);
+  for (const index of remove) if (frameHasLock(index)) return doc;
   const origins = doc.frames.map((_, index) => index).filter((index) => !remove.has(index));
   const frames = origins.map((index) => doc.frames[index]);
   const removedIds = new Set([...remove].map((index) => doc.frames[index].id));
@@ -472,7 +484,7 @@ export function writeRasterCels(doc: PixelDocument, writes: readonly RasterCelWr
   for (const { layerId, frameIndex, pixels } of writes) {
     const index = indices.get(layerId);
     if (index === undefined || doc.layers[index].kind !== "raster" || !validFrame(doc, frameIndex)
-      || isLayerEffectivelyLocked(doc.layers, index)) return doc;
+      || isLayerProtected(doc.layers, index)) return doc;
     const original = getCelId(doc.frames[frameIndex], layerId);
     if (original ? doc.celStore.get(original) === pixels : pixels === null) continue;
     const celId = pixels === null ? null : allocate();
@@ -597,18 +609,36 @@ export function cutPixelsUnchanged(doc: PixelDocument, clipboard: CelClipboard):
   return true;
 }
 
-export function pasteCels(doc: PixelDocument, clipboard: CelClipboard, target: CelAddress): PixelDocument {
-  const edits = placeCels(doc, clipboard, target);
-  if (!edits) return doc;
+/** Each source cel can stay linked across frames within one destination channel.
+ * Moving within a channel also keeps links to frames outside the selection. */
+function transferCels(doc: PixelDocument, clipboard: CelClipboard, destination: CelEdit[], source?: CelAddress[]) {
+  const edits: CelEdit[] = source?.map(cell => ({ ...cell, celId: null })) ?? [];
   const allocate = idAllocator(doc.celStore.keys(), "cel_timeline");
-  const copied = new Map<CelId, CelId>();
+  const copied = new Map<string, Map<CelId, CelId>>();
   const additions = new Map<CelId, Pixels>();
-  for (const [original, pixels] of clipboard.pixels) {
-    const id = allocate();
-    copied.set(original, id);
-    additions.set(id, pixels);
+  for (const [index, edit] of destination.entries()) {
+    const channel = materialRasterChannel(doc, edit.layerId);
+    const original = edit.celId;
+    if (!original || (source && materialRasterChannel(doc, source[index].layerId) === channel)) {
+      edits.push(edit);
+      continue;
+    }
+    const links = copied.get(channel) ?? new Map<CelId, CelId>();
+    let id = links.get(original);
+    if (!id) {
+      id = allocate();
+      links.set(original, id);
+      copied.set(channel, links);
+      additions.set(id, clipboard.pixels.get(original)!);
+    }
+    edits.push({ ...edit, celId: id });
   }
-  return applyCelEdits(doc, edits.map((edit) => ({ ...edit, celId: edit.celId && copied.get(edit.celId)! })), additions);
+  return applyCelEdits(doc, edits, additions);
+}
+
+export function pasteCels(doc: PixelDocument, clipboard: CelClipboard, target: CelAddress): PixelDocument {
+  const destination = placeCels(doc, clipboard, target);
+  return destination ? transferCels(doc, clipboard, destination) : doc;
 }
 
 export function moveCels(doc: PixelDocument, cells: readonly CelAddress[], target: CelAddress): PixelDocument {
@@ -616,10 +646,7 @@ export function moveCels(doc: PixelDocument, cells: readonly CelAddress[], targe
   if (source.length !== rasterSelection(doc, cells, "read").length) return doc;
   const clipboard = copyCels(doc, source);
   const destination = clipboard && placeCels(doc, clipboard, target);
-  if (!destination) return doc;
-  return applyCelEdits(doc, [
-    ...source.map((cell) => ({ ...cell, celId: null })), ...destination,
-  ]);
+  return destination ? transferCels(doc, clipboard, destination, source) : doc;
 }
 
 export type TweenEasing = "linear" | "easeInOut";

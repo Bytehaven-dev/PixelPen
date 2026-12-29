@@ -171,7 +171,7 @@ export function UpdateDialog({
     <div className="pp-update-layout">
       <div className="pp-update-main">
         <div className="pp-update-meta">
-          <span>{t("update.currentVersion")} · <strong>v{currentVersion}</strong></span>
+          <span>{t("update.currentVersion")} <strong>v{currentVersion}</strong></span>
           {installInfo && <span className="pp-update-badge">{installKindLabel(installInfo.installKind, english)}</span>}
         </div>
 
@@ -181,10 +181,7 @@ export function UpdateDialog({
           {state.kind === "upToDate" && <p className="pp-update-status" role="status">{t("update.upToDate")}</p>}
 
           {state.kind === "available" && <>
-            <div className="pp-update-version-row">
-              <strong>{t("update.available")} · v{state.currentVersion} → v{state.version}</strong>
-              {formatDate(state.date, english) && <span className="pp-muted">{formatDate(state.date, english)}</span>}
-            </div>
+            <strong className="pp-update-version-row">{t("update.available")} · v{state.version}</strong>
             {installInfo && !installInfo.canSelfUpdate && <p className="pp-update-callout">
               {installInfo.installKind === "portable" ? t("update.portableNotice") : t("update.devNotice")}
             </p>}
@@ -212,7 +209,7 @@ export function UpdateDialog({
 
         {changelogItems.length > 0 && <div className="pp-update-versions">
           <div className="pp-update-section-label">{t("update.versions")}</div>
-          <div className="pp-update-version-list" aria-label={t("update.versions")}>
+          <div className="pp-update-version-list" role="group" aria-label={t("update.versions")}>
             {changelogItems.map((item) => {
               const active = item.key === selectedItem?.key;
               return <button key={item.key} type="button"
@@ -230,20 +227,13 @@ export function UpdateDialog({
 
       <section className="pp-update-changelog" aria-label={t("update.changelog")}>
         <div className="pp-update-changelog-head">
-          <div className="pp-update-changelog-title">
-            {selectedItem ? <>
-              <strong className="mono">v{selectedItem.version}</strong>
-              {selectedItem.title && <span className="pp-muted">· {selectedItem.title}</span>}
-              <span className="pp-muted">{t("update.changelog")}</span>
-            </> : <strong>{t("update.changelog")}</strong>}
-          </div>
-          {selectedItem?.badge === "new" && <span className="pp-update-badge is-new">{t("update.newBadge")}</span>}
-          {selectedItem?.badge === "current" && <span className="pp-update-badge is-current">{t("update.currentBadge")}</span>}
-          {selectedItem?.date && formatDate(selectedItem.date, english) && (
-            <span className="pp-muted pp-update-changelog-date">{formatDate(selectedItem.date, english)}</span>
-          )}
+          <strong>{t("update.changelog")}</strong>
+          {selectedItem && <span className="mono">v{selectedItem.version}</span>}
+          {selectedItem?.title && <span>· {selectedItem.title}</span>}
+          {selectedItem?.date && <span className="pp-update-changelog-date">{formatDate(selectedItem.date, english)}</span>}
         </div>
         <ChangelogNotes
+          key={selectedItem?.key}
           body={selectedItem?.body}
           emptyLabel={selectedItem?.isRemote ? t("update.noNotes") : t("update.noLocalNotes")}
         />

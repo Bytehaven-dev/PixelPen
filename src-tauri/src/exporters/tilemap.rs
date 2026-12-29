@@ -1,3 +1,4 @@
+use crate::project_io::{FileResult, Kind};
 use std::{
     collections::{BTreeSet, HashMap},
     fmt::Write,
@@ -98,7 +99,7 @@ impl MapSet<'_> {
         (raw, w.min(self.source.w.saturating_sub(x)), h.min(self.source.h.saturating_sub(y)))
     }
 
-    pub fn slot(&self, raw: u32, offset: usize) -> Result<(u32, u32), String> {
+    pub fn slot(&self, raw: u32, offset: usize) -> FileResult<(u32, u32)> {
         if !self.variants.is_empty() {
             if let Some(&slot) = self.variants.get(&self.placement(raw, offset)) {
                 return Ok((slot, 0));
@@ -109,7 +110,7 @@ impl MapSet<'_> {
             *self
                 .slots
                 .get(&index)
-                .ok_or_else(|| format!("瓦片集缺少索引 {index}。"))?,
+                .ok_or_else(|| Kind::CorruptProject.error(format!("瓦片集缺少索引 {index}。")))?,
             raw,
         ))
     }
@@ -118,17 +119,17 @@ impl MapSet<'_> {
         &self,
         project: &Project<P>,
         tile: MapTile<'_>,
-    ) -> Result<RgbaImage, String> {
+    ) -> FileResult<RgbaImage> {
         let (w, h) = (self.set.tile_w, self.set.tile_h);
         let rgba = project
             .tile_pixel_store
             .get(&tile.entry.cel_id)
             .map(AsRef::as_ref)
             .filter(|rgba| rgba.len() == (w * h) as usize * 4)
-            .ok_or("瓦片像素缓冲缺失或尺寸无效。")?;
+            .ok_or_else(|| Kind::CorruptProject.error("瓦片像素缓冲缺失或尺寸无效。"))?;
         if tile.baked == 0 {
             return RgbaImage::from_raw(w, h, rgba.to_vec())
-                .ok_or_else(|| "瓦片像素尺寸无效。".into());
+                .ok_or_else(|| Kind::CorruptProject.error("瓦片像素尺寸无效。"));
         }
         Ok(RgbaImage::from_fn(w, h, |x, y| {
             if x < tile.clip.w && y < tile.clip.h {
@@ -186,9 +187,9 @@ impl<'a> MapExport<'a> {
         base: &'a str,
         index: usize,
         root: Option<&str>,
-    ) -> Result<Self, String> {
+    ) -> FileResult<Self> {
         let manifest = &project.manifest;
-        let frame = manifest.frames.get(index).ok_or("地图导出帧不存在。")?;
+        let frame = manifest.frames.get(index).ok_or_else(|| Kind::InvalidInput.error("地图导出帧不存在。"))?;
         let layers = ordered_layers(&manifest.layers);
         let mut sets: Vec<MapSet<'_>> = Vec::new();
         let mut map = Vec::new();
@@ -203,7 +204,7 @@ impl<'a> MapExport<'a> {
                         .tileset_id
                         .as_deref()
                         .and_then(|id| manifest.tilesets.iter().find(|set| set.id == id))
-                        .ok_or("瓦片图层没有可用瓦片集。")?;
+                        .ok_or_else(|| Kind::CorruptProject.error("瓦片图层没有可用瓦片集。"))?;
                     let cells = map_cells(project, frame, layer, tileset)?;
                     let set = if let Some(existing) =
                         sets.iter().position(|entry| entry.set.id == tileset.id)
@@ -267,7 +268,7 @@ impl<'a> MapExport<'a> {
             });
         }
         if sets.is_empty() {
-            return Err("当前导出范围没有瓦片地图图层。".into());
+            return Err(Kind::InvalidInput.error("当前导出范围没有瓦片地图图层。"));
         }
         // Raster effects are baked by stage_rasters. A shared tile image cannot
         // encode per-layer or group effects without changing map semantics.
@@ -287,10 +288,10 @@ impl<'a> MapExport<'a> {
                         }
                 });
                 if affected {
-                    return Err(format!(
+                    return Err(Kind::Unsupported.error(format!(
                         "可编辑地图无法保留「{0}」的实时特效。请关闭特效，或勾选「忽略瓦片层和组的实时特效」。 / Editable maps cannot preserve live effects on “{0}”. Disable the effects or opt in to omitting tile and group effects (--omit-map-effects).",
                         node.name
-                    ));
+                    )));
                 }
             }
         }
@@ -303,10 +304,10 @@ impl<'a> MapExport<'a> {
                 let isolated_group = node.kind == LayerKind::Group && node.opacity < 100 && visible > 1;
                 if visible != 0 && (isolated_group || node.blend_mode != crate::schema::BlendMode::Normal
                     || node.clipping_mask == Some(true)) {
-                    return Err(format!(
+                    return Err(Kind::Unsupported.error(format!(
                         "地图无法精确还原「{0}」的组透明度、混合或剪贴。请调整图层或勾选「允许近似合成」。 / Map export cannot reproduce group opacity, blending or clipping for “{0}”. Adjust layers or enable Allow approximate compositing (--allow-map-approximation).",
                         node.name
-                    ));
+                    )));
                 }
             }
         }
@@ -334,7 +335,7 @@ impl<'a> MapExport<'a> {
             }
             for (raw, w, h) in variants {
                 let index = raw & TILE_INDEX_MASK;
-                let slot = set.slots.get(&index).ok_or_else(|| format!("瓦片集缺少索引 {index}。"))?;
+                let slot = set.slots.get(&index).ok_or_else(|| Kind::CorruptProject.error(format!("瓦片集缺少索引 {index}。")))?;
                 let entry = set.tiles[*slot as usize].entry;
                 set.variants.insert((raw, w, h), set.tiles.len() as u32);
                 set.tiles.push(MapTile { entry, baked: raw, clip: Size { w, h } });
@@ -344,7 +345,7 @@ impl<'a> MapExport<'a> {
             ExportTarget::TiledTmx => format!("{base}.tmx"),
             ExportTarget::GodotTilemap => format!("{base}_map.tscn"),
             ExportTarget::LdtkJson => format!("{base}.ldtk"),
-            _ => return Err("无效的瓦片地图导出目标。".into()),
+            _ => return Err(Kind::Unsupported.error("无效的瓦片地图导出目标。")),
         };
         Ok(Self {
             sets,
@@ -375,7 +376,7 @@ impl<'a> MapExport<'a> {
     pub(crate) fn texture_memory(
         &self,
         options: &crate::schema::PackingOptions,
-    ) -> Result<u64, String> {
+    ) -> FileResult<u64> {
         let mut max = 0;
         for set in &self.sets {
             let mut options = options.clone();
@@ -390,7 +391,7 @@ impl<'a> MapExport<'a> {
                 let grid = gcd(size.w, size.h);
                 count = count
                     .checked_mul((size.w / grid) * (size.h / grid))
-                    .ok_or("LDtk 瓦片数量超出上限。")?;
+                    .ok_or_else(|| Kind::Limit.error("LDtk 瓦片数量超出上限。"))?;
                 size = Size { w: grid, h: grid };
             }
             max = max.max(crate::atlas::indexed_tiles_bytes(size, count, &options)?);
@@ -412,10 +413,10 @@ impl<'a> MapExport<'a> {
 
     pub(super) fn stage_rasters<P: AsRef<[u8]>>(
         &self, batch: &mut ExportBatch, project: &Project<P>,
-    ) -> Result<(), String> {
+    ) -> FileResult<()> {
         for layer in &self.layers {
             let MapContent::Raster { id, ref file } = layer.content else { continue };
-            let rgba = project.cel_store.get(id).ok_or("地图的栅格图层缺少像素。")?.as_ref();
+            let rgba = project.cel_store.get(id).ok_or_else(|| Kind::CorruptProject.error("地图的栅格图层缺少像素。"))?.as_ref();
             let size = if self.target == ExportTarget::LdtkJson {
                 ldtk::RasterGrid::new(self)?.size()
             } else {
@@ -423,7 +424,7 @@ impl<'a> MapExport<'a> {
             };
             batch.stage(file, Some([size.w, size.h]), |output| {
                 let mut image = RgbaImage::from_raw(self.source.w, self.source.h, rgba.to_vec())
-                    .ok_or("地图的栅格图层像素尺寸无效。")?;
+                    .ok_or_else(|| Kind::CorruptProject.error("地图的栅格图层像素尺寸无效。"))?;
                 if !layer.layer.live_fx.is_empty() {
                     image = crate::live_fx::apply_layer_live_fx(&image, &layer.layer.live_fx);
                 }
@@ -444,7 +445,7 @@ impl<'a> MapExport<'a> {
         batch: &mut ExportBatch,
         project: &Project<P>,
         profile: &ExportProfile,
-    ) -> Result<(), String> {
+    ) -> FileResult<()> {
         if self.target == ExportTarget::LdtkJson {
             return ldtk::stage(self, batch, project, profile);
         }
@@ -488,7 +489,7 @@ impl<'a> MapExport<'a> {
         batch.bytes(&self.primary, &map)
     }
 
-    fn tiled_map(&self) -> Result<Vec<u8>, String> {
+    fn tiled_map(&self) -> FileResult<Vec<u8>> {
         let (grid_w, grid_h) = self.sets.iter().fold((0, 0), |(w, h), set| {
             (gcd(w, set.set.tile_w), gcd(h, set.set.tile_h))
         });
@@ -528,7 +529,7 @@ impl<'a> MapExport<'a> {
                     let offset = (th - grid_h) * self.scale;
                     writeln!(output, "  <layer id=\"{id}\" name=\"{name}\" width=\"{width}\" height=\"{height}\" visible=\"{visible}\" opacity=\"{opacity}\" offsety=\"{offset}\">\n    <data encoding=\"csv\">").unwrap();
                     let columns = self.source.w.div_ceil(tw);
-                    let encode = |raw, offset| -> Result<u32, String> {
+                    let encode = |raw, offset| -> FileResult<u32> {
                         if raw & TILE_INDEX_MASK == 0 {
                             return Ok(0);
                         }
@@ -572,7 +573,7 @@ impl<'a> MapExport<'a> {
         Ok(output.into_bytes())
     }
 
-    fn godot_scene(&self, atlas_columns: &[u32], prefix: Option<&str>) -> Result<Vec<u8>, String> {
+    fn godot_scene(&self, atlas_columns: &[u32], prefix: Option<&str>) -> FileResult<Vec<u8>> {
         let mut scene = String::from("[gd_scene format=3]\n\n");
         for (i, set) in self.sets.iter().enumerate() {
             writeln!(
@@ -645,18 +646,18 @@ fn map_cells<'a, P>(
     frame: &Frame,
     layer: &Layer,
     set: &Tileset,
-) -> Result<&'a [u32], String> {
+) -> FileResult<&'a [u32]> {
     let Some(id) = frame.cels.get(&layer.id) else {
         return Ok(&[]);
     };
     let cells = project
         .tilemap_store
         .get(id)
-        .ok_or("瓦片图层缺少索引缓冲。")?;
+        .ok_or_else(|| Kind::CorruptProject.error("瓦片图层缺少索引缓冲。"))?;
     let layout =
         project.manifest.width.div_ceil(set.tile_w) * project.manifest.height.div_ceil(set.tile_h);
     if cells.len() != layout as usize {
-        return Err("瓦片地图索引缓冲尺寸与画布不符。".into());
+        return Err(Kind::CorruptProject.error("瓦片地图索引缓冲尺寸与画布不符。"));
     }
     Ok(cells)
 }
@@ -729,7 +730,7 @@ fn godot_cells(
     cells: &[u32],
     set: &MapSet<'_>,
     atlas_cols: u32,
-) -> Result<Vec<u8>, String> {
+) -> FileResult<Vec<u8>> {
     let mut bytes = Vec::new();
     for (i, &cell) in cells
         .iter()

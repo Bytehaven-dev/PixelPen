@@ -11,12 +11,17 @@ export function unpackRgba(color: PackedRGBA32): Color {
   return [color >>> 24, (color >>> 16) & 255, (color >>> 8) & 255, color & 255];
 }
 
-export function parseColor(text: string): PackedRGBA32 {
+export function tryParseColor(text: string): PackedRGBA32 | undefined {
+  if (typeof text !== "string") return;
   const hex = text.trim().replace(/^#/, "");
-  if (!/^(?:[\da-f]{6}|[\da-f]{8})$/i.test(hex)) {
-    throw new RangeError(`无效的 RGBA 色值 ${JSON.stringify(text)}。`);
-  }
+  if (!/^(?:[\da-f]{6}|[\da-f]{8})$/i.test(hex)) return;
   return Number.parseInt(hex.length === 6 ? hex + "FF" : hex, 16);
+}
+
+export function parseColor(text: string): PackedRGBA32 {
+  const value = tryParseColor(text);
+  if (value === undefined) throw new RangeError("无效的 RGBA 色值。");
+  return value;
 }
 
 export function formatColor(color: PackedRGBA32): string {

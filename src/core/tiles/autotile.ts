@@ -1,5 +1,6 @@
 import { MAX_EDITABLE_MAP_SIDE, MAX_SIDE, PROJECT_FORMAT, PROJECT_VERSION, defaultMetadata, defaultTileConfig } from "../types";
 import type { AutoTileMode, PixelDocument, Pixels, Point } from "../types";
+import { asserting, invalid, valid, type ValidationResult } from "../validation";
 
 export type AutoTileKind = Exclude<AutoTileMode, "none">;
 
@@ -155,11 +156,13 @@ const sectors = [
   [5, 4, 3],
 ] as const;
 
-function checkGuideSize(layout: AutoTileLayout, w: number, h: number, limit: number) {
-  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 ||
-      w * layout.columns > limit || h * layout.rows > limit) {
-    throw new RangeError("Auto-Tile cell sizes must fit the project canvas limits.");
+function guideSizeIssue(layout: AutoTileLayout, w: number, h: number, limit: number) {
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1) {
+    return invalid("INVALID_INPUT", "tile.dimensions", "tileSize");
   }
+  const maxW = Math.floor(limit / layout.columns), maxH = Math.floor(limit / layout.rows);
+  if (w > maxW) return invalid("LIMIT_EXCEEDED", "tile.side", "tileWidth", { limit: maxW });
+  if (h > maxH) return invalid("LIMIT_EXCEEDED", "tile.side", "tileHeight", { limit: maxH });
 }
 
 // The guide changes color only at a cell edge, a sector boundary or its inner corner.
@@ -197,18 +200,24 @@ function visitGuide(layout: AutoTileLayout, tileWidth: number, tileHeight: numbe
 }
 
 /** The editor draws at most four paths even on 4096² maps. No canvas-sized RGBA overlay. */
-export function autoTileGuidePaths(layout: AutoTileLayout, tileWidth: number, tileHeight: number) {
-  checkGuideSize(layout, tileWidth, tileHeight, MAX_EDITABLE_MAP_SIDE);
+export function tryAutoTileGuidePaths(layout: AutoTileLayout, tileWidth: number, tileHeight: number) {
+  const issue = guideSizeIssue(layout, tileWidth, tileHeight, MAX_EDITABLE_MAP_SIDE);
+  if (issue) return issue;
   const paths = new Map<readonly number[], string>();
   visitGuide(layout, tileWidth, tileHeight, (x, y, w, h, color) => {
     paths.set(color, (paths.get(color) ?? "") + `M${x} ${y}h${w}v${h}h-${w}Z`);
   });
-  return [...paths].map(([[r, g, b, a], d]) => ({ d, fill: `rgba(${r},${g},${b},${a / 255})` }));
+  return valid([...paths].map(([[r, g, b, a], d]) => ({ d, fill: `rgba(${r},${g},${b},${a / 255})` })));
 }
 
 /** Green areas show connections and amber marks a missing inner corner. */
-export function createAutoTileGuide(layout: AutoTileLayout, tileWidth: number, tileHeight: number): AutoTileGuide {
-  checkGuideSize(layout, tileWidth, tileHeight, MAX_EDITABLE_MAP_SIDE);
+export function tryCreateAutoTileGuide(layout: AutoTileLayout, tileWidth: number, tileHeight: number): ValidationResult<AutoTileGuide> {
+  const issue = guideSizeIssue(layout, tileWidth, tileHeight, MAX_EDITABLE_MAP_SIDE);
+  if (issue) return issue;
+  return valid(renderGuide(layout, tileWidth, tileHeight));
+}
+
+function renderGuide(layout: AutoTileLayout, tileWidth: number, tileHeight: number): AutoTileGuide {
   const width = layout.columns * tileWidth;
   const height = layout.rows * tileHeight;
   const pixels = new Uint8ClampedArray(width * height * 4);
@@ -220,10 +229,11 @@ export function createAutoTileGuide(layout: AutoTileLayout, tileWidth: number, t
   return { width, height, pixels };
 }
 
-export function createAutoTileTemplate(mode: AutoTileKind, tileSize: number): AutoTileTemplate {
+export function tryCreateAutoTileTemplate(mode: AutoTileKind, tileSize: number): ValidationResult<AutoTileTemplate> {
   const layout = getAutoTileLayout(mode);
-  checkGuideSize(layout, tileSize, tileSize, MAX_SIDE);
-  const guide = createAutoTileGuide(layout, tileSize, tileSize);
+  const issue = guideSizeIssue(layout, tileSize, tileSize, MAX_SIDE);
+  if (issue) return issue;
+  const guide = renderGuide(layout, tileSize, tileSize);
   const name = mode === "blob16" ? "16 格瓦片集" : "47 格瓦片集";
   const doc: PixelDocument = {
     format: PROJECT_FORMAT, version: PROJECT_VERSION, name,
@@ -238,5 +248,9 @@ export function createAutoTileTemplate(mode: AutoTileKind, tileSize: number): Au
     tileConfig: { ...defaultTileConfig(), gridW: tileSize, gridH: tileSize, showGrid: true, autoTileMode: mode },
     normalMap: { enabled: false, cels: {} }, exportProfiles: [], celStore: new Map(),
   };
-  return { doc, guide };
+  return valid({ doc, guide });
 }
+
+export const autoTileGuidePaths = asserting(tryAutoTileGuidePaths);
+export const createAutoTileGuide = asserting(tryCreateAutoTileGuide);
+export const createAutoTileTemplate = asserting(tryCreateAutoTileTemplate);

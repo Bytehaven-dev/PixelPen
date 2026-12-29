@@ -46,6 +46,7 @@ export function ShortcutEditor({ initialTab = "general", settings, commands, bin
   const shortcutSearch = useRef<HTMLInputElement>(null);
   const [recording, setRecording] = useState<ShortcutId | null>(null);
   const [pending, setPending] = useState<ShortcutChange | null>(null);
+  const pendingBindings = pending && mergeShortcuts(pending.next);
   const [shortcutQuery, setShortcutQuery] = useState("");
   const [intervalError, setIntervalError] = useState(false);
   const focusAfterChange = useRef<ShortcutId | null>(null);
@@ -132,7 +133,7 @@ export function ShortcutEditor({ initialTab = "general", settings, commands, bin
     <div className="pp-preferences-tabs">
       <SegmentedControl fullWidth size="md" ariaLabel={title} value={tab}
         options={[
-          { value: "general", label: english ? "General & interface" : "常规与界面", icon: <SlidersHorizontal size={13} /> },
+          { value: "general", label: english ? "General" : "常规", icon: <SlidersHorizontal size={13} /> },
           { value: "keys", label: english ? "Shortcuts" : "快捷键", icon: <Keyboard size={13} /> },
         ]}
         onChange={selectTab} />
@@ -175,7 +176,7 @@ export function ShortcutEditor({ initialTab = "general", settings, commands, bin
             onChange={(locale) => onSettingsChange({ ...settings, locale })} />
         </div>
         <div className="pp-field">
-          <span>{english ? "Checkerboard background" : "画布透明棋盘样式"}</span>
+          <span>{english ? "Checkerboard background" : "棋盘背景"}</span>
           <div className="pp-checker-grid" role="group" aria-label={english ? "Checkerboard background" : "棋盘背景"}>
             {checkerOptions.map((item) => (
               <button key={item.value} type="button" className="pp-checker-card" aria-pressed={settings.themeChecker === item.value}
@@ -187,8 +188,8 @@ export function ShortcutEditor({ initialTab = "general", settings, commands, bin
           </div>
         </div>
         <div className="pp-field">
-          <span>{english ? "Tool control bar position" : "画布操作条位置"}</span>
-          <div className="pp-dock-grid" role="group" aria-label={english ? "Tool control bar position" : "画布操作条位置"}>
+          <span>{english ? "Control bar position" : "画布操作条位置"}</span>
+          <div className="pp-dock-grid" role="group" aria-label={english ? "Control bar position" : "画布操作条位置"}>
             {dockOptions.map((item) => (
               <button
                 key={item.value}
@@ -207,20 +208,20 @@ export function ShortcutEditor({ initialTab = "general", settings, commands, bin
           </div>
         </div>
         <div className="pp-field">
-          <span>{english ? "Canvas right-click action" : "画布右键快捷行为"}</span>
+          <span>{english ? "Canvas right-click" : "画布右键操作"}</span>
           <SegmentedControl
             fullWidth
             size="md"
-            ariaLabel={english ? "Canvas right-click action" : "画布右键快捷行为"}
+            ariaLabel={english ? "Canvas right-click" : "画布右键操作"}
             value={rightClickAction}
             options={rightClickOptions}
             onChange={(value) => onSettingsChange({ ...settings, rightClickAction: value })}
           />
         </div>
         <ToggleSwitch checked={settings.fastStartup}
-          label={english ? "Quick start · skip the launch animation" : "快速启动 · 跳过启动动画"}
+          label={english ? "Skip the launch animation" : "跳过启动动画"}
           onChange={(fastStartup) => onSettingsChange({ ...settings, fastStartup })} />
-        <div className="pp-recovery-setting" style={{ marginBlock: 0 }}>
+        <div className="pp-recovery-setting">
           <label className="pp-field">{english ? "Recovery interval" : "自动恢复间隔"}
             <ScrubNumber ariaLabel={english ? "Recovery interval" : "自动恢复间隔"} unit={english ? "s" : "秒"}
               value={settings.recoveryIntervalSec} min={0} max={MAX_U32}
@@ -229,11 +230,11 @@ export function ShortcutEditor({ initialTab = "general", settings, commands, bin
           </label>
           <span id={id + "-interval"} role={intervalError ? "alert" : undefined}>
             {intervalError ? (english ? "Enter whole seconds (0–4294967295). Previous value kept." : "请输入 0 至 4294967295 的整数秒，已保留原值。")
-              : (english ? "0 disables scheduled snapshots" : "设为 0 关闭定时恢复快照")}
+              : (english ? "0 disables scheduled snapshots" : "设为 0 关闭定时快照")}
           </span>
         </div>
         <fieldset className="pp-fieldset">
-          <legend>{english ? "Default canvas" : "默认新建画布"}</legend>
+          <legend>{english ? "Default canvas" : "默认画布"}</legend>
           <div className="pp-canvas-settings">
             <IntegerSetting label={english ? "Width" : "宽度"} unit="px" value={canvas.width} min={1} max={MAX_SIDE}
               onChange={(value) => updateCanvas("width", value)} />
@@ -248,7 +249,7 @@ export function ShortcutEditor({ initialTab = "general", settings, commands, bin
           <div className="pp-update-settings">
             <ToggleSwitch
               checked={settings.autoCheckUpdates}
-              label={english ? "Check for updates automatically on startup" : "启动时自动检查更新"}
+              label={english ? "Check for updates on startup" : "启动时自动检查更新"}
               onChange={(autoCheckUpdates) => onSettingsChange({ ...settings, autoCheckUpdates })}
             />
             {onCheckUpdates && <button type="button" className="pp-button" onClick={onCheckUpdates}>
@@ -305,13 +306,21 @@ export function ShortcutEditor({ initialTab = "general", settings, commands, bin
       <button type="button" className="pp-button" onClick={onRetrySave}>{english ? "Retry" : "重试"}</button>
     </div>}
     </Dialog>
-    {pending && <Dialog title={english ? "Reassign shortcut?" : "替换快捷键？"} icon={Keyboard} close={() => setPending(null)}>
+    {pending && pendingBindings && <Dialog title={english ? "Reassign shortcut?" : "替换快捷键？"} icon={Keyboard} close={() => setPending(null)}>
       <div className="confirm-message" role="alert">
-        {pending.conflicts.map(({ key, owner }) => <p key={key}>
-          {english
-            ? `Move ${displayChord(key)} from “${nameOf(owner)}” to “${nameOf(pending.id)}”?`
-            : `将 ${displayChord(key)} 从「${nameOf(owner)}」改为「${nameOf(pending.id)}」？`}
-        </p>)}
+        {pending.conflicts.map(({ key, owner }) => {
+          const name = nameOf(owner);
+          const keys = shortcutLabel(pendingBindings, owner);
+          return <p key={key}>
+            {english
+              ? `Move ${displayChord(key)} from “${name}” to “${nameOf(pending.id)}”?`
+              : `将 ${displayChord(key)} 从「${name}」改为「${nameOf(pending.id)}」？`}
+            <br />
+            {keys
+              ? english ? `After reassignment, use ${keys} for “${name}”.` : `替换后可用 ${keys} 执行「${name}」。`
+              : english ? `“${name}” will have no shortcut.` : `替换后「${name}」将没有快捷键。`}
+          </p>;
+        })}
       </div>
       <div className="dialog-footer">
         <button type="button" className="secondary" data-initial-focus onClick={() => setPending(null)}>{english ? "Cancel" : "取消"}</button>

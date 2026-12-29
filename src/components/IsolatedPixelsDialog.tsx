@@ -34,18 +34,22 @@ export default function IsolatedPixelsDialog({ preview, scope, close, apply }: P
   }, [mode, pixels, hits, width, height]);
 
   return <Dialog title={label("移除八邻孤点", "Remove 8-way isolated pixels")} icon={Sparkles} close={close} className="ac-cleanup">
-    <p>{scope}</p>
-    <SegmentedControl<"mark" | "after"> value={mode} ariaLabel={label("孤点预览", "Cleanup preview")} fullWidth
-      options={[{ value: "mark", label: label(`高亮 ${count} 个孤点`, `Highlight ${count} isolated ${unit}`) },
-        { value: "after", label: label("移除后", "After removal") }]} onChange={setMode} />
-    <div className="ac-stage dark">
-      <canvas ref={canvas} width={width} height={height} style={{ minWidth: width, minHeight: height }} />
-    </div>
-    <p>{label("只移除周围八格都为空的像素。选区外的相邻像素也会保护斜线。", "Only pixels with eight empty neighbors are removed. Diagonals across the selection edge are preserved.")}</p>
-    {links > 1 && <p>{label(`此操作会同时更改 ${links} 个关联单元格。`, `This changes all ${links} linked cels.`)}</p>}
-    <div className="dialog-footer">
-      <button type="button" className="secondary" onClick={close}>{label("取消", "Cancel")}</button>
-      <button type="button" className="primary" onClick={apply}>{label(`移除 ${count} 个像素`, `Remove ${count} ${unit}`)}</button>
+    <div className="dialog-form">
+      <p>{scope}</p>
+      <div>
+        <SegmentedControl<"mark" | "after"> value={mode} ariaLabel={label("孤点预览", "Cleanup preview")} fullWidth
+          options={[{ value: "mark", label: label("高亮孤点", "Highlight isolated pixels") },
+            { value: "after", label: label("移除后", "After removal") }]} onChange={setMode} />
+        <div className="ac-stage dark">
+          <canvas ref={canvas} width={width} height={height} style={{ minWidth: width, minHeight: height }} />
+        </div>
+        <p>{label("只移除周围八格（含选区外）都为空的像素。", "All eight neighbors must be empty, including those outside the selection.")}</p>
+      </div>
+      {links > 1 && <span role="status">{label(`将同步更改 ${links} 个关联单元格。`, `All ${links} linked cels will change.`)}</span>}
+      <div className="dialog-footer">
+        <button type="button" className="secondary" onClick={close}>{label("取消", "Cancel")}</button>
+        <button type="button" className="primary" onClick={apply}>{label(`移除 ${count} 个像素`, `Remove ${count} ${unit}`)}</button>
+      </div>
     </div>
   </Dialog>;
 }

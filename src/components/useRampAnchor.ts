@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 export type RampAnchor = {
   base: string; pinned: boolean; follow: () => void; toggle: () => void; select: (color: string) => void;
@@ -11,10 +11,9 @@ export function useRampAnchor(color: string): RampAnchor {
   const base = !anchor || following ? color : anchor.base;
   const pinned = !!anchor && anchor.selected === undefined;
   useEffect(() => { if (following) setAnchor(undefined); }, [following]);
-  return {
-    base, pinned,
-    follow: () => { if (!pinned) setAnchor(undefined); },
-    toggle: () => setAnchor(pinned ? undefined : { base }),
-    select: (selected) => { if (!pinned) setAnchor({ base, selected }); },
-  };
+  const follow = useCallback(() => { if (!pinned) setAnchor(undefined); }, [pinned]);
+  const toggle = useCallback(() => setAnchor(pinned ? undefined : { base }), [pinned, base]);
+  const select = useCallback((selected: string) => { if (!pinned) setAnchor({ base, selected }); }, [pinned, base]);
+  // Keep the result identical between renders so memoized consumers (the color picker) can skip work.
+  return useMemo(() => ({ base, pinned, follow, toggle, select }), [base, pinned, follow, toggle, select]);
 }

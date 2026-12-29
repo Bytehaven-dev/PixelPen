@@ -10,22 +10,33 @@
   position: absolute; min-width: 1px; min-height: 1px;
   box-shadow: inset 0 0 0 1.5px var(--accent-text), 0 0 0 200px rgb(18 21 30 / 60%);
 }
-.pp-size-warning { color: var(--warning); font-size: 12px; line-height: 1.4; }
+.pp-size-warning { color: var(--warning); font-size: var(--font-control); line-height: 1.4; }
 .pp-size-dialog .pp-template-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .pp-size-dialog .pp-template-card {
   grid-template-columns: minmax(0, 1fr); align-content: start; justify-items: center; text-align: center;
   padding: 9px 5px; gap: 6px;
 }
 .pp-size-dialog .pp-template-icon { background: none; border: 0; width: 32px; height: 32px; }
-.pp-size-dialog .pp-template-copy strong { white-space: normal; font-size: 12px; }
-.pp-size-dialog .pp-template-copy small { white-space: pre-line; font-size: 11px; line-height: 1.45; }
+.pp-size-dialog .pp-template-copy strong { white-space: normal; }
+.pp-size-dialog .pp-template-copy small { white-space: pre-line; line-height: 1.45; }
 .pp-size-dialog .pp-template-card[aria-pressed="true"], .pp-size-dialog .presets button[aria-pressed="true"] {
   background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text);
 }
 .pp-size-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .pp-size-heading button { color: var(--accent-text); background: none; border: 0; padding: 0; font-size: inherit; }
+.pp-size-dialog span.pp-section-caption, .pixelate-dialog span.pp-section-caption { font-size: var(--font-heading); }
+.pixelate-size { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
+.pixelate-size small { grid-column: 1 / -1; }
+.sheet-slice-output { grid-area: output; display: grid; gap: 6px; overflow-wrap: anywhere; text-wrap: balance; }
+.sheet-pick-btn small { flex: none; margin-left: auto; color: var(--muted); }
 .sheet-slice-preview .sheet-remainder { fill: var(--warning); opacity: 0.4; }
+@media (max-height: 560px) {
+  .pp-size-dialog .dialog-form, .pixelate-dialog .dialog-form { gap: 6px; }
+  .pp-size-dialog .pp-template-card { padding-block: 6px; gap: 3px; }
+  .pixelate-dialog .dialog-art, .pixelate-dialog .dialog-art canvas { max-height: 78px; }
+}
 @media (max-width: 475px) {
+  .pixelate-size { grid-template-columns: minmax(0, 1fr); }
   .pp-size-dialog .pp-size-hero { grid-template-columns: minmax(0, 1fr); }
   .pp-size-dialog .pp-template-grid { grid-template-columns: minmax(0, 1fr); }
   .pp-size-dialog .pp-template-card { grid-template-columns: auto 1fr; justify-items: start; padding: 6px; text-align: left; }

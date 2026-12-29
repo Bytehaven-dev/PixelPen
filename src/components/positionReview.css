@@ -5,7 +5,6 @@
   background: var(--well);
   border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
-  font-size: 12px;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -14,7 +13,7 @@
 .position-review .check-field input { flex: none; }
 .pp-timeline-tween-hint { overflow-wrap: anywhere; }
 .dialog-form .position-scope {
-  font-size: 12px;
+  font-size: var(--font-control);
   line-height: 1.45;
   color: var(--muted);
   overflow-wrap: anywhere;

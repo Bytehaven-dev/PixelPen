@@ -6,11 +6,13 @@ import type { Locale } from "../core/settings";
 import type { PixelDocument, Pixels, Point } from "../core/types";
 import type { AgentDrawing } from "../core/agentDrawing";
 import { useAgentFrame } from "./AgentDrawing";
+import { useViewportFocus } from "./useViewportFocus";
 import type { SplitView } from "../core/workspace";
+import { canPreviewLighting, lightingSizeLimit } from "../core/pbr/lightingView";
 import "./panels.css";
 
 type DisplayMode = "normal" | "value" | "pbr";
-type PanDrag = { pointerId: number; start: Point; origin: Point };
+type PanDrag = { pointerId: number; start: Point; origin: Point; current: Point };
 
 export type SplitViewportProps = {
   pixels: Pixels | null;
@@ -21,6 +23,7 @@ export type SplitViewportProps = {
   /** Increment when updating a supplied pixel buffer in place. */
   pixelRevision?: number;
   view: SplitView;
+  space?: boolean;
   onViewChange: (view: SplitView) => void;
   locale?: Locale;
 };
@@ -33,17 +36,19 @@ const PAN_KEYS: Partial<Record<string, Point>> = {
 };
 
 export function SplitViewport({
-  pixels, width, height, pbrPixels, pixelRevision, live, view, onViewChange, locale = "zh-CN",
+  pixels, width, height, pbrPixels, pixelRevision, live, view, space, onViewChange, locale = "zh-CN",
 }: SplitViewportProps) {
   const english = locale === "en-US";
   const area = useRef<HTMLDivElement>(null);
+  const [keyboardFocus, setKeyboardFocus] = useViewportFocus(area, view.enabled);
   const canvas = useRef<HTMLCanvasElement>(null);
   const grayscale = useRef<ImageData | null>(null);
   const panDrag = useRef<PanDrag | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [panning, setPanning] = useState(false);
   const { zoom, pan } = view.viewport;
-  const mode: DisplayMode = view.lightingPreview ? "pbr" : view.valueCheck ? "value" : "normal";
+  const canLight = canPreviewLighting(width, height);
+  const mode: DisplayMode = view.lightingPreview && canLight ? "pbr" : view.valueCheck ? "value" : "normal";
   const validSize = Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0;
   const lit = validSize && pbrPixels?.length === width * height * 4 ? pbrPixels : null;
   const ink = useAgentFrame(live?.job, live?.doc ?? null, live?.frame ?? 0, live?.variant ?? null);
@@ -95,17 +100,20 @@ export function SplitViewport({
   }
 
   function moveToPointer(event: PointerEvent<HTMLDivElement>, drag: PanDrag) {
-    movePan({
+    drag.current = {
       x: drag.origin.x + event.clientX - drag.start.x,
       y: drag.origin.y + event.clientY - drag.start.y,
-    });
+    };
+    movePan(drag.current);
   }
 
   function endPan(event: PointerEvent<HTMLDivElement>) {
     const drag = panDrag.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     panDrag.current = null;
-    if (event.type === "pointerup") moveToPointer(event, drag);
+    if ((event.type === "pointerup" || event.type === "pointermove") &&
+      (event.pointerType !== "mouse" || event.button === 0)) moveToPointer(event, drag);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
     setPanning(false);
   }
 
@@ -149,7 +157,8 @@ export function SplitViewport({
         options={[
           { value: "normal", label: english ? "Normal" : "正常", icon: <Eye size={13} /> },
           { value: "value", label: english ? "Grayscale" : "灰度明度", icon: <Contrast size={13} /> },
-          { value: "pbr", label: english ? "PBR lighting" : "PBR 打光", icon: <Sun size={13} /> },
+          { value: "pbr", label: english ? "PBR lighting" : "PBR 打光", icon: <Sun size={13} />,
+            disabled: !canLight, description: canLight ? undefined : lightingSizeLimit(english) },
         ]}
         onChange={(next) => onViewChange({ ...view, valueCheck: next === "value", lightingPreview: next === "pbr" })}
       />
@@ -161,18 +170,22 @@ export function SplitViewport({
       </button>
     </header>
     <div ref={area} className="pp-split-area" data-panning={panning} role="group" tabIndex={0}
+      data-keyboard-focus={keyboardFocus && !space && !panning || undefined}
       aria-label={english ? "Auxiliary canvas, arrow keys to pan" : "辅助画布，方向键平移"}
       onPointerDown={(event) => {
         if (event.button !== 0 || panDrag.current) return;
         const element = event.currentTarget;
         element.focus({ preventScroll: true });
+        setKeyboardFocus(false);
         element.setPointerCapture(event.pointerId);
-        panDrag.current = { pointerId: event.pointerId, start: { x: event.clientX, y: event.clientY }, origin: pan };
+        panDrag.current = { pointerId: event.pointerId, start: { x: event.clientX, y: event.clientY }, origin: pan, current: pan };
         setPanning(true);
       }}
       onPointerMove={(event) => {
         const drag = panDrag.current;
-        if (drag?.pointerId === event.pointerId) moveToPointer(event, drag);
+        if (drag?.pointerId !== event.pointerId) return;
+        if (event.pointerType === "mouse" && !(event.buttons & 1)) endPan(event);
+        else moveToPointer(event, drag);
       }}
       onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}
       onKeyDown={(event) => {
@@ -182,7 +195,13 @@ export function SplitViewport({
         event.preventDefault();
         event.stopPropagation();
         const step = event.shiftKey ? 64 : 16;
-        movePan({ x: pan.x + direction.x * step, y: pan.y + direction.y * step });
+        const shift = (p: Point) => ({ x: p.x + direction.x * step, y: p.y + direction.y * step });
+        const drag = panDrag.current;
+        if (drag) {
+          drag.origin = shift(drag.origin);
+          drag.current = shift(drag.current);
+        } else setKeyboardFocus(true);
+        movePan(drag?.current ?? shift(pan));
       }}>
       {validSize && <canvas ref={canvas} className="pp-split-canvas checker checker-slate" width={width} height={height}
         aria-label={english ? "Composited frame" : "合成帧"} role="img" style={{

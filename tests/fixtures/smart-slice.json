@@ -1,0 +1,31 @@
+{
+  "fps": 8,
+  "durationMs": 125,
+  "frameLimit": 512,
+  "colors": {
+    ".": [0, 0, 0, 0],
+    "r": [240, 0, 0, 128],
+    "b": [0, 0, 255, 255],
+    "g": [15, 92, 65, 1]
+  },
+  "cases": [
+    {
+      "name": "nested diagonal",
+      "sheet": ["rrrrrrr..", "r.....r..", "r.b...r..", "r..b..r..", "r.....r..", "r.....r..", "rrrrrrr.."],
+      "frames": [
+        ["rrrrrrr", "r.....r", "r.....r", "r.....r", "r.....r", "r.....r", "rrrrrrr"],
+        [".......", ".......", "..b....", "...b...", ".......", ".......", "......."]
+      ]
+    },
+    {
+      "name": "top edge before overlapping rows",
+      "sheet": ["....b", "r...b", "r...b", "....b"],
+      "frames": [["b", "b", "b", "b"], [".", "r", "r", "."]]
+    },
+    {
+      "name": "same top edge sorted by leftmost pixel, not seed",
+      "sheet": ["..r...g", "......g", "......g", "ggggggg"],
+      "frames": [["......g", "......g", "......g", "ggggggg"], [".......", "...r...", ".......", "......."]]
+    }
+  ]
+}

@@ -2,16 +2,18 @@ import { useEffect, useLayoutEffect, useState } from "react";
 import { Artwork } from "../Artwork";
 import { compositeFrame } from "../core/compositor";
 import type { CompositeFrameOptions } from "../core/compositor";
-import { updateLayer } from "../core/layers/edit";
+import { tryUpdateLayer } from "../core/layers/edit";
 import { recolorFramePreview } from "../core/palette/ops";
-import { filteredCels } from "../core/fx/rasterJob";
+import { tryFilteredDocument } from "../core/fx/rasterJob";
 import type { FilterKind, OperationValues } from "../core/fx/rasterJob";
-import { runRasterJob } from "../core/fx/rasterRunner";
-import { batchTransformCels } from "../core/selection/batchTransform";
+import { tryRunRasterJob } from "../core/fx/rasterRunner";
+import { batchTransformCels, tryBatchTransformCels } from "../core/selection/batchTransform";
 import type { BatchCelOperation } from "../core/selection/batchTransform";
 import type { rasterTargets } from "../core/selection/rasterTargets";
 import { writeRasterCels } from "../core/timeline/ops";
 import type { LayerId, LiveLayerFx, PixelDocument, Pixels, SelectionMask } from "../core/types";
+import { AppError, type Result } from "../core/errors";
+import { toUserMessage } from "../core/errorMessages";
 import { label } from "../ui";
 import "./creationPreview.css";
 
@@ -29,9 +31,11 @@ export type PreviewEdit =
   | { type: "filter"; targets: Targets | null; kind: FilterKind; values?: OperationValues; mask: SelectionMask };
 
 // Only the displayed frame needs new buffers. Targets still reflect locks on all references.
-async function draftFrame(doc: PixelDocument, frameIndex: number, edit: PreviewEdit, signal: AbortSignal) {
-  if (edit.type === "color") return recolorFramePreview(doc, edit.index, edit.color, frameIndex);
-  if (edit.type === "effects") return updateLayer(doc, edit.layerId, { liveFx: edit.effects });
+async function draftFrame(doc: PixelDocument, frameIndex: number, edit: Extract<PreviewEdit, { type: "transform" }>): Promise<PixelDocument>;
+async function draftFrame(doc: PixelDocument, frameIndex: number, edit: PreviewEdit, signal: AbortSignal): Promise<Result<PixelDocument>>;
+async function draftFrame(doc: PixelDocument, frameIndex: number, edit: PreviewEdit, signal?: AbortSignal): Promise<PixelDocument | Result<PixelDocument>> {
+  if (edit.type === "color") return { ok: true, value: recolorFramePreview(doc, edit.index, edit.color, frameIndex) };
+  if (edit.type === "effects") return tryUpdateLayer(doc, edit.layerId, { liveFx: edit.effects });
   const frame = doc.frames[frameIndex];
   const visible = new Set(Object.values(frame.cels));
   const ids = edit.targets?.ids.filter(id => visible.has(id)) ?? [];
@@ -39,23 +43,33 @@ async function draftFrame(doc: PixelDocument, frameIndex: number, edit: PreviewE
     const included = new Set(ids);
     const cells = Object.entries(frame.cels).filter(([, id]) => included.has(id))
       .map(([layerId]) => ({ frameId: frame.id, layerId }));
-    return batchTransformCels(doc, { kind: "cells", cells }, edit.operation).doc;
+    // The direct transform preview API predates cancellable editor previews.
+    if (!signal) return batchTransformCels(doc, { kind: "cells", cells }, edit.operation).doc;
+    const transformed = tryBatchTransformCels(doc, { kind: "cells", cells }, edit.operation);
+    return transformed.ok ? { ok: true, value: transformed.value.doc } : transformed;
   }
   const { kind, values, mask } = edit;
   const { width, height, palette } = doc;
   const create = kind === "isoCube" && !edit.targets;
-  if (!create && !ids.length) return doc;
+  if (!create && !ids.length) return { ok: true, value: doc };
   const images = create ? [new Uint8ClampedArray(width * height * 4)] : ids.map(id => doc.celStore.get(id)!);
-  const output = await runRasterJob({ width, height, palette, kind, values, mask }, images, signal);
-  if (create) return writeRasterCels(doc, [{ frameIndex, layerId: doc.layers[doc.activeLayer].id, pixels: output[0] }]);
-  return { ...doc, celStore: filteredCels(doc, kind, ids, output, edit.targets?.alphaLocked) };
+  const output = await tryRunRasterJob({ width, height, palette, kind, values, mask }, images, signal);
+  if (!output.ok) return output;
+  if (signal?.aborted) return { ok: false, error: new AppError("CANCELLED", "Preview cancelled.", { cause: signal.reason }) };
+  if (create) {
+    const preview = writeRasterCels(doc, [{ frameIndex, layerId: doc.layers[doc.activeLayer].id, pixels: output.value[0] }]);
+    if (preview === doc) return { ok: false, error: new AppError("EDIT_REJECTED",
+      label("无法生成预览，请检查图层锁定和工程像素上限。", "Check layer locks and the project pixel limit.")) };
+    return { ok: true, value: preview };
+  }
+  return tryFilteredDocument(doc, kind, edit.targets!, output.value, ids);
 }
 
 export function CreationPreview({ source, edit, frame = source.doc.activeFrame }: {
   source: PreviewSource; edit: PreviewEdit | null; frame?: number;
 }) {
   const { doc, original, options, display } = source;
-  const [result, setResult] = useState<{ edit: PreviewEdit; source: PreviewSource; frame: number; before: Pixels; after: Pixels | null }>();
+  const [result, setResult] = useState<{ edit: PreviewEdit; source: PreviewSource; frame: number; before: Pixels; after: Pixels | null; error?: string }>();
   useLayoutEffect(() => () => display(null), [display]);
   useEffect(() => {
     if (!edit || frame !== doc.activeFrame) display(null);
@@ -68,7 +82,12 @@ export function CreationPreview({ source, edit, frame = source.doc.activeFrame }
         if (frame !== doc.activeFrame) before = compositeFrame(doc, frame, options);
         const draft = await draftFrame(doc, frame, edit, signal);
         if (signal.aborted) return;
-        const after = draft === doc ? before : compositeFrame(draft, frame, options);
+        if (!draft.ok) {
+          display(null);
+          setResult({ edit, source, frame, before, after: null, error: toUserMessage(draft.error) });
+          return;
+        }
+        const after = draft.value === doc ? before : compositeFrame(draft.value, frame, options);
         setResult({ edit, source, frame, before, after });
         if (frame === doc.activeFrame) display(after);
       } catch {
@@ -90,7 +109,7 @@ export function CreationPreview({ source, edit, frame = source.doc.activeFrame }
       <figcaption>{name}</figcaption>
       <div className="checker checker-slate">{pixels
         ? <Artwork label={name} width={doc.width} height={doc.height} pixels={pixels} maxSide={384} />
-        : <small>{pixels === null ? label("无法预览", "Preview unavailable") : label("预览中…", "Rendering…")}</small>}</div>
+        : <small>{pixels === null ? result?.error ?? label("无法预览", "Preview unavailable") : label("预览中…", "Rendering…")}</small>}</div>
     </figure>;
   }
   return <aside className="creation-preview">

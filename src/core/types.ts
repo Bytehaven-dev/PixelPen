@@ -30,6 +30,9 @@ export type BlendMode =
   | "colorDodge" | "colorBurn" | "color" | "luminosity";
 export type LayerKind = "raster" | "group" | "reference" | "tilemap";
 export type GroupMode = "normal" | "slot";
+export type AttachmentZOrder = "front" | "back";
+/** Sparse exact overrides keyed by zero-based host frame. No hold between frames. */
+export type FrameOrder = Record<number, AttachmentZOrder>;
 export type OutlineMode = "solid" | "selOut";
 type LiveFxBase = { id: string; enabled: boolean; color: string };
 export type LiveLayerFx = LiveFxBase & (
@@ -53,6 +56,8 @@ export type Layer = {
   refImage?: ReferenceImage;
   clippingMask?: boolean;
   groupMode?: GroupMode;
+  /** Top-level equipment slots only. Unkeyed frames retain the normal layer stack. */
+  frameOrder?: FrameOrder;
   tilesetId?: string;
   /** Integer height adjustment from -16 to 16. */
   heightBias?: number;
@@ -108,7 +113,9 @@ export type SocketAttachment = {
   offsetX: number;
   offsetY: number;
   angleOffset: number;
-  zOrder: "front" | "back";
+  zOrder: AttachmentZOrder;
+  /** Host animation frames, independent of the preview attachment's playback. */
+  frameOrder?: FrameOrder;
   visible: boolean;
 };
 export type GameMetadata = {
@@ -165,6 +172,8 @@ export const MATERIAL_CHANNELS = ["normal", "emission", "specular"] as const;
 export type MaterialChannel = typeof MATERIAL_CHANNELS[number];
 export type MaterialMapsData = {
   normalEnabled: boolean;
+  /** Source encoding for every 2D normal cel. Absent means +Y (green up). */
+  normalInvertY?: boolean;
   emissionEnabled: boolean;
   specularEnabled: boolean;
   cels: Record<MaterialChannel, Record<FrameId, CelId>>;
@@ -192,6 +201,7 @@ export type PackingOptions = {
 export type EngineOptions = {
   ppu?: number; resPrefix?: string; allowMapApproximation?: boolean;
   omitMapEffects?: boolean; allowSingleCycle?: boolean;
+  godotCanvasSpecular?: boolean; unityUrpLit?: boolean;
 };
 export type ExportProfile = {
   id: string;
@@ -232,6 +242,7 @@ export type ProjectManifest = {
   outfitPresets?: OutfitPreset[];
   customBrushes?: CustomBrush[];
   materialMaps?: MaterialMapsData;
+  material3d?: import("./material3d/types").Material3DSettings;
   audioTrack?: AudioTrackRef;
 };
 
@@ -251,6 +262,7 @@ export type DecodedPixelDocument = PixelDocument & {
 export function materialMapsFromNormalMap(normalMap: NormalMapData, current?: MaterialMapsData): MaterialMapsData {
   return {
     normalEnabled: normalMap.enabled,
+    ...(current?.normalInvertY === true && { normalInvertY: true }),
     emissionEnabled: current?.emissionEnabled ?? false,
     specularEnabled: current?.specularEnabled ?? false,
     cels: { normal: normalMap.cels, emission: current?.cels?.emission ?? {}, specular: current?.cels?.specular ?? {} },

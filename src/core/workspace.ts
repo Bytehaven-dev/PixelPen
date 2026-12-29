@@ -1,6 +1,7 @@
 import { createHistorySnapshotSlots, HistoryStack, setHistorySnapshot } from "./history";
 import type { HistorySnapshot, HistorySnapshotSlot, HistorySnapshotSlots } from "./history";
 import type { DocId, PixelDocument, Point, SelectionMask } from "./types";
+import type { RecoverySnapshot } from "./bridge";
 import { withRebasedAttachments } from "./metadata/assetPaths";
 
 export type Viewport = { zoom: number | null; pan: Point };
@@ -14,6 +15,8 @@ export type DocTab = {
   savedDoc?: PixelDocument;
   manualBaseline?: HistorySnapshot;
   path: string | null;
+  /** Only an owned latest copy may rotate or discard its original recovery history. */
+  recovery?: { sourcePath?: string; archive?: RecoverySnapshot };
   selection: SelectionMask;
   activeFrame: number;
   activeLayer: number;
@@ -30,7 +33,7 @@ export type DocTab = {
   savedPoint: symbol | null;
 };
 export type WorkspaceState = { tabs: readonly DocTab[]; activeTabId: DocId | null };
-export type OpenTabOptions = { id: DocId; doc: PixelDocument; path?: string | null; diskVersion?: string; dirty?: boolean };
+export type OpenTabOptions = { id: DocId; doc: PixelDocument; path?: string | null; diskVersion?: string; dirty?: boolean; recovery?: DocTab["recovery"] };
 export type SavedSnapshot = { doc?: PixelDocument; path?: string | null; revision: number; point?: symbol; diskVersion?: string };
 
 export const createWorkspace = (): WorkspaceState => ({ tabs: [], activeTabId: null });
@@ -69,11 +72,11 @@ function updateTab(state: WorkspaceState, id: DocId, update: (tab: DocTab) => Do
   return { ...state, tabs };
 }
 
-export function openTab(state: WorkspaceState, { id, doc, path = null, diskVersion, dirty = false }: OpenTabOptions): WorkspaceState {
+export function openTab(state: WorkspaceState, { id, doc, path = null, diskVersion, dirty = false, recovery }: OpenTabOptions): WorkspaceState {
   if (state.tabs.some((tab) => tab.id === id)) return switchTab(state, id);
   const history = new HistoryStack();
   const tab: DocTab = {
-    id, doc, path, diskVersion,
+    id, doc, path, diskVersion, recovery,
     history,
     historySnapshots: createHistorySnapshotSlots(),
     savedDoc: path && !dirty ? doc : undefined,
@@ -140,7 +143,8 @@ export function markSaved(state: WorkspaceState, id: DocId, snapshot: SavedSnaps
     const history = path === tab.path ? tab.history
       : tab.history.mapDocumentPatches(patch => withRebasedAttachments(patch, tab.path, path));
     const savedDoc = snapshot.doc ?? (snapshot.revision === tab.revision ? doc : undefined);
-    return { ...tab, doc, history, path, diskVersion, diskConflict: false, savedRevision: snapshot.revision, savedPoint, savedDoc };
+    return { ...tab, doc, history, path, recovery: path ? undefined : tab.recovery,
+      diskVersion, diskConflict: false, savedRevision: snapshot.revision, savedPoint, savedDoc };
   });
 }
 

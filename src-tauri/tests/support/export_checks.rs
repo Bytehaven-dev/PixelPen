@@ -90,8 +90,10 @@ fn size_json(image: &RgbaImage) -> Value {
     json!({"w": image.width(), "h": image.height()})
 }
 
-fn assert_default_animation(anim: &Value, count: usize) {
-    assert_eq!(anim["name"], "default");
+const FOX_ANIMATION: &str = "等风来";
+
+fn assert_fox_animation(anim: &Value, count: usize) {
+    assert_eq!(anim["name"], FOX_ANIMATION);
     assert_eq!(anim["loop"], true);
     assert_eq!(anim["frameIndices"], json!((0..count).collect::<Vec<_>>()));
 }
@@ -109,7 +111,7 @@ pub fn godot(path: &Path, expected: &[RgbaImage]) {
     assert_eq!(metadata["coordinateSpace"], "sourcePixelsTopLeft");
     assert_eq!(metadata["image"], "fox.png");
     assert_eq!(metadata["fps"], 8);
-    assert_default_animation(&metadata["animations"][0], expected.len());
+    assert_fox_animation(&metadata["animations"][0], expected.len());
 
     let mut external = BTreeSet::new();
     let mut internal = BTreeSet::new();
@@ -152,7 +154,8 @@ pub fn godot(path: &Path, expected: &[RgbaImage]) {
     }
 
     let animation = text.split_once("[resource]\n").unwrap().1;
-    assert!(animation.contains("\"loop\": true") && animation.contains("\"name\": &\"default\""));
+    assert!(animation.contains("\"loop\": true"));
+    assert!(animation.contains(&format!("\"name\": &\"{FOX_ANIMATION}\"")));
     let speed: f64 = animation
         .lines()
         .find_map(|line| line.strip_prefix("\"speed\": "))
@@ -200,7 +203,7 @@ pub fn unity(path: &Path, expected: &[RgbaImage]) {
     assert_eq!(manifest["image"], "fox.png");
     assert_eq!(manifest["ppu"].as_f64(), Some(24.0));
     assert_eq!(manifest["size"], size_json(&sheet));
-    assert_default_animation(&manifest["tags"][0], expected.len());
+    assert_fox_animation(&manifest["tags"][0], expected.len());
     let frames = manifest["frames"].as_array().unwrap();
     assert_eq!(frames.len(), expected.len());
 
@@ -228,7 +231,7 @@ pub fn unreal(path: &Path, expected: &[RgbaImage]) {
     assert_eq!(sprites["meta"]["size"], size_json(&sheet));
     assert_eq!(animation["spritesheet"], "fox.paper2dsprites");
     assert_eq!(animation["coordinateSpace"], "sourcePixelsTopLeft");
-    assert_default_animation(&animation["tags"][0], expected.len());
+    assert_fox_animation(&animation["tags"][0], expected.len());
 
     let frames = sprites["frames"].as_object().unwrap();
     let playback = animation["frames"].as_array().unwrap();
@@ -262,7 +265,7 @@ pub fn aseprite(path: &Path, expected: &[RgbaImage]) {
     assert_eq!(meta["app"], "PixelPen");
     assert_eq!(meta["image"], "fox.png");
     assert_eq!(meta["size"], size_json(&sheet));
-    assert_eq!(meta["frameTags"][0]["name"], "default");
+    assert_eq!(meta["frameTags"][0]["name"], FOX_ANIMATION);
     assert_eq!(meta["frameTags"][0]["direction"], "forward");
     assert_eq!(meta["frameTags"][0]["from"], 0);
     assert_eq!(meta["frameTags"][0]["to"], expected.len() - 1);

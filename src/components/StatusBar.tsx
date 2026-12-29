@@ -10,12 +10,15 @@ import type { Locale } from "../core/settings";
 import { basename, tabTitle } from "../native";
 import { label } from "../ui";
 import { t } from "../core/i18n";
+import { DiagnosticExport } from "./DiagnosticExport";
 import "./statusBar.css";
 
 export type ShowCursor = (point: Point | null, sample?: string) => void;
 
-const CursorStatus = forwardRef<ShowCursor, { width: number; pixels: Pixels }>(
-  function CursorStatus({ width, pixels }, ref) {
+type CursorProps = { width: number; pixels: Pixels; pixelLabel?: string };
+
+const CursorStatus = forwardRef<ShowCursor, CursorProps>(
+  function CursorStatus({ width, pixels, pixelLabel }, ref) {
     // The pointer can move every frame. Keep these updates out of App and the live region.
     const [point, setPoint] = useState<(Point & { sample?: string }) | null>(null);
     useImperativeHandle(ref, () => (next, sample) => {
@@ -27,7 +30,7 @@ const CursorStatus = forwardRef<ShowCursor, { width: number; pixels: Pixels }>(
       ? formatColor(packRgba(pixels[offset], pixels[offset + 1], pixels[offset + 2], pixels[offset + 3])) : "");
     return <div className="status-readout mono">
       <span className="coordinates">{point ? "X " + point.x + " Y " + point.y : "X — Y —"}</span>
-      <span className="status-color" aria-label={point?.sample ? label("采样色", "Sample") : label("基础色", "Base color")}>
+      <span className="status-color" aria-label={point?.sample ? label("采样色", "Sample") : pixelLabel ?? label("基础色", "Base color")}>
         <span className="status-chip" hidden={!color}><span style={{ backgroundColor: color }} /></span>
         <span className="status-rgba">{color}</span>
       </span>
@@ -42,7 +45,7 @@ export type StatusAction = {
   blocked?: boolean;
 };
 
-type StatusProps = {
+type StatusProps = CursorProps & {
   active?: DocTab;
   tabs: readonly DocTab[];
   locale: Locale;
@@ -56,10 +59,7 @@ type StatusProps = {
   issues: StatusIssue[];
   busy: boolean;
   cursorRef: Ref<ShowCursor>;
-  width: number;
-  pixels: Pixels;
   switchLanguage: () => void;
-  homeHint: string;
   onReview: () => void;
   onSelect: (id: string) => void;
   onRetrySync: (profileId: string) => void;
@@ -119,21 +119,29 @@ function syncFeedback(issue: StatusIssue) {
   }
 }
 
+// Asynchronous failures can prepend a row while its neighbor's Retry or Remove button has focus.
+function issueKey(issue: StatusIssue) {
+  return JSON.stringify([issue.tabId, issue.source, issue.profileId, issue.open?.relocatedFrom, issue.open?.path,
+    issue.save?.as, issue.save?.path, issue.source === "general" && issue.text]);
+}
+
 function IssueDetails({ props, issue, close }: { props: StatusProps; issue: StatusIssue; close: () => void }) {
   const owner = props.tabs.find(tab => tab.id === issue.tabId);
   const current = owner && owner.id === props.active?.id;
   const profile = owner?.doc.exportProfiles.find(item => item.id === issue.profileId);
   const feedback = syncFeedback(issue);
-  return <section className="status-issue-details">
-    <strong>{[issue.open ? basename(issue.open.path) : owner ? tabTitle(owner) : "PixelPen", issue.profileName, issueName(issue)].filter(Boolean).join(" · ")}</strong>
-    {issue.open && <p className="status-path">{issue.open.path}</p>}
-    {issue.open?.relocatedFrom && <p className="status-path">{label("原位置 · ", "Original · ")}{issue.open.relocatedFrom}</p>}
-    {issue.save?.as && issue.save.path
-      ? <p className="status-path">{label("另存到 · ", "Save as · ")}{issue.save.path}</p>
-      : owner?.path && <p className="status-path">{owner.path}</p>}
-    {feedback && <p>{feedback.action}</p>}
-    {issue.outputDir && <p className="status-path">{issue.outputDir}</p>}
-    {issue.text && <p>{issue.text}</p>}
+  return <section className="status-issue-details" data-severity={issue.severity}>
+    <div className="status-issue-message">
+      <strong>{[issueName(issue), issue.open ? basename(issue.open.path) : owner ? tabTitle(owner) : "PixelPen", issue.profileName].filter(Boolean).join(" · ")}</strong>
+      {feedback && <p>{feedback.action}</p>}
+      {issue.text && <p>{issue.text}</p>}
+      {issue.open && <p className="status-path">{issue.open.path}</p>}
+      {issue.open?.relocatedFrom && <p className="status-path">{label("原位置 · ", "Original · ")}{issue.open.relocatedFrom}</p>}
+      {issue.save?.as && issue.save.path
+        ? <p className="status-path">{label("另存到 · ", "Save as · ")}{issue.save.path}</p>
+        : owner?.path && <p className="status-path">{owner.path}</p>}
+      {issue.outputDir && <p className="status-path">{issue.outputDir}</p>}
+    </div>
     <div className="status-buttons">
       {issue.open && props.openActions(issue.open).map(({ text, action }) =>
         <button key={text} onClick={() => { close(); action(); }}>{text}</button>)}
@@ -164,7 +172,11 @@ export function StatusBar(props: StatusProps) {
   const owner = issue && props.tabs.find(item => item.id === issue.tabId);
   const background = owner && owner.id !== active?.id;
   const ownerName = issue?.open ? basename(issue.open.path) : owner ? tabTitle(owner) : "PixelPen";
-  const issueTitle = issue && [ownerName, issueName(issue), issue.profileName].filter(Boolean).join(" · ");
+  // Count unresolved paths, not attempts. The existing list retains each file's retry and relocate actions.
+  const openCount = issue?.open ? list.filter(item => item.open).length : 0;
+  const multiple = openCount > 1;
+  const summary = multiple ? label(`${openCount} 个文件未能打开`, `${openCount} files could not be opened`) : undefined;
+  const issueTitle = summary ?? (issue && [ownerName, issueName(issue), issue.profileName].filter(Boolean).join(" · "));
   const fileLabel = label(fileLabels[file][0], fileLabels[file][1]);
   const detail = action.detail ?? [action.title, ...(action.hints ?? [])].join(" · ");
   const actionTitle = label("操作说明", "Action details");
@@ -191,6 +203,13 @@ export function StatusBar(props: StatusProps) {
   useLayoutEffect(() => {
     if (panel) closeButton.current?.focus({ preventScroll: true });
   }, [panel]);
+  useLayoutEffect(() => {
+    const focused = document.activeElement;
+    if (panel === "issues" && focused instanceof HTMLElement && bar.current?.contains(focused)
+      && focused.closest(".status-issue-details")) {
+      focused.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [panel, issues]);
   useEffect(() => {
     if (!panel) return;
     if ((panel === "issues" && !issue) || (panel === "action" && !hasAction)) {
@@ -213,24 +232,24 @@ export function StatusBar(props: StatusProps) {
       if (panel && event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); }
       if (event.key === "Enter") event.stopPropagation();
     }}>
-    <div className="status-cell status-save">
+    {active && <div className="status-cell status-save">
       <button type="button" className={"save-status " + file} data-tip={panel ? undefined : fileDetail}
-        disabled={!active} {...(file === "review" ? { onClick: () => { setPanel(null); props.onReview(); } } : trigger("file"))}>
+        {...(file === "review" ? { onClick: () => { setPanel(null); props.onReview(); } } : trigger("file"))}>
         <span className="status-label">{fileLabel}</span>
       </button>
-    </div>
+    </div>}
     <div className={"status-cell status-main status-hint" + (issue ? " field-error" : "")}
       role="status" aria-live={action.kind === "agent" && !issue ? "off" : "polite"}
       data-mode={action.kind} data-issues={issue ? "true" : undefined} data-diff={diff ? "true" : undefined}>
       {issue && <button type="button" className="status-problem" {...trigger("issues")}
         aria-label={issueTitle} data-tip={panel ? undefined : issueTitle}>
-        <span className="status-error-badge">
+        <span className="status-error-badge" data-severity={issue.severity}>
           <AlertCircle size={14} aria-hidden />
-          {(background || !owner) && <span className="status-owner">{ownerName}</span>}
-          <span className="status-error-label">{issueName(issue)}</span>
-          {list.length > 1 && <span>+{list.length - 1}</span>}
+          {!multiple && (background || !owner) && <span className="status-owner">{ownerName}</span>}
+          <span className="status-error-label">{summary ?? issueName(issue)}</span>
+          {list.length > (openCount || 1) && <span>+{list.length - (openCount || 1)}</span>}
         </span>
-        {showReason && <span className="status-context">{showReason}
+        {showReason && <span className="status-context">{multiple ? label("点此逐项重试或重新定位", "Click to retry or locate files") : showReason}
           {issue.profileName && reason && <span className="status-wide">　{reason}</span>}</span>}
       </button>}
       {hasAction ? <button type="button" className="status-action" {...trigger("action")}
@@ -243,7 +262,7 @@ export function StatusBar(props: StatusProps) {
             key={index}>{hint}</span>)}
         </span>
         <Ellipsis size={16} className="status-expand" aria-hidden />
-      </button> : !issue && <span className="status-welcome">{props.homeHint}</span>}
+      </button> : !issue && <span className="status-welcome status-label">{fileLabel}</span>}
       {draft && <button type="button" className="status-agent-draft" aria-haspopup="dialog"
         aria-label={draftTitle} data-tip={panel ? undefined : draftTitle}
         onClick={() => { setPanel(null); draft.open(); }}>
@@ -254,20 +273,27 @@ export function StatusBar(props: StatusProps) {
       </button>}
     </div>
     <div className="status-cell status-meta">
-      {active && <CursorStatus ref={props.cursorRef} width={props.width} pixels={props.pixels} />}
+      {active && <CursorStatus ref={props.cursorRef} width={props.width} pixels={props.pixels} pixelLabel={props.pixelLabel} />}
       <button type="button" className="language-button" aria-label={t("settings.language")} data-tip={t("settings.language")}
         onClick={() => { setPanel(null); props.switchLanguage(); }}>
-        {locale === "zh-CN" ? "中 / EN" : "EN / 中"}
+        {locale === "zh-CN" ? "简体中文 / EN" : "EN / 简体中文"}
       </button>
     </div>
-    {panel && <div id={id} className="status-detail" role="dialog" data-shortcuts-local
-      aria-label={panel === "issues" ? label("错误详情", "Error details") : panel === "file" ? fileLabel : actionTitle}>
-      <button className="status-close" ref={closeButton} aria-label={t("common.close")} onClick={close}><X size={15} /></button>
-      {panel === "issues" ? list.map((item, index) => <IssueDetails key={index} props={props} issue={item} close={close} />)
-        : panel === "file" ? <><strong>{active && tabTitle(active)} · {fileLabel}</strong>
-          {fileDetail && <p>{fileDetail}</p>}
-          {active?.path && active.path !== fileDetail && <p className="status-path">{active.path}</p>}</>
-        : <><strong>{actionTitle}</strong><p>{detail}</p>{wrap && <p>{wrap.detail}</p>}{diff && <p>{diff.detail}</p>}</>}
+    {panel && <div id={id} className="status-detail" role="dialog" data-shortcuts-local aria-labelledby={id + "-title"}>
+      <header>
+        <h2 id={id + "-title"}>{panel === "issues" ? label("错误详情", "Error details") : panel === "file" ? fileLabel : actionTitle}</h2>
+        <button className="status-close" ref={closeButton} aria-label={t("common.close")} onClick={close}><X size={15} /></button>
+      </header>
+      <div className="status-detail-body">
+        {panel === "issues" ? <>
+          {list.map(item => <IssueDetails key={issueKey(item)} props={props} issue={item} close={close} />)}
+          <DiagnosticExport />
+        </>
+          : panel === "file" ? <>{active && !active.path && <strong>{tabTitle(active)}</strong>}
+            {fileDetail && fileDetail !== active?.path && (file !== "dirty" || active?.recovery?.sourcePath) && <p>{fileDetail}</p>}
+            {active?.path && <p className="status-path">{active.path}</p>}</>
+          : <><p>{detail}</p>{wrap && <p>{wrap.detail}</p>}{diff && <p>{diff.detail}</p>}</>}
+      </div>
     </div>}
   </footer>;
 }

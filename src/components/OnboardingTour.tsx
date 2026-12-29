@@ -1,17 +1,64 @@
+import { recordDiagnostic } from "../core/diagnostics";
+import type { Result } from "../core/errors";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, Check, Sparkles, X } from "lucide-react";
-import { computeSpotlightRect, computeTourPopoverPosition, HOME_TOUR_STEPS, ONBOARDING_STEPS } from "../core/onboarding";
+import { ArrowLeft, ArrowRight, Check, FileImage, Sparkles, X } from "lucide-react";
+import { computeSpotlightRect, computeTourPopoverPosition, FIRST_RUN, HOME_TOUR_STEPS, ONBOARDING_STEPS } from "../core/onboarding";
 import type { TourRect, TourStep } from "../core/onboarding";
 import type { Locale } from "../core/settings";
+import { activeBindings, shortcutLabel } from "../shortcuts";
+import fox from "../../docs/samples/fox.png";
+import "./foxPractice.css";
 
 export type OnboardingTourProps = {
   home: boolean;
+  firstRun?: boolean;
   locale: Locale;
   onComplete: () => void;
-  onPractice: (signal: AbortSignal) => Promise<void>;
+  onPractice: (signal: AbortSignal) => Promise<Result<void>>;
 };
+
+type PracticeProps = {
+  practice: "scarf" | "play" | "export";
+  locale: Locale;
+  onComplete: () => void;
+  onExport: () => void;
+};
+
+// The practice strip stays outside the canvas. The real palette and timeline
+// remain interactive, including keyboard navigation and their popovers.
+function FoxPractice({ practice, locale, onComplete, onExport }: PracticeProps) {
+  const en = locale === "en-US";
+  const step = practice === "scarf" ? 1 : practice === "play" ? 2 : 3;
+  const exit = en ? "Exit practice" : "退出跟练";
+  useLayoutEffect(() => {
+    if (practice !== "scarf") return;
+    const colors = document.querySelector(".inspector-colors");
+    if (!colors) return;
+    // The picker above the skin menu can finish loading after the sample.
+    const reveal = () => colors.querySelector<HTMLElement>(".palette-selectors")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    const observer = new ResizeObserver(reveal);
+    observer.observe(colors);
+    reveal();
+    return () => observer.disconnect();
+  }, [practice]);
+  return <section className="pp-fox-practice" data-step={practice} aria-label={en ? "Forest Courier practice" : "林间邮差跟练"}>
+    <div className="pp-practice-guide" role="status" aria-atomic="true">
+      <strong className="pp-tour-badge">{en ? "Practice" : "跟练"} {step} / 3</strong>
+      {practice === "scarf" ? <span>{en ? "Open Default skin in the palette and choose a scarf color." : "点调色板里的「默认皮肤」，选择围巾颜色。"}</span>
+        : practice === "play" ? <span>{en ? "Press Play on the timeline to preview the animation." : "点时间轴的「播放」预览动画。"}</span>
+        : <span>{en ? "Pick a frame and an export folder." : "选好一帧，再选导出目录。"}</span>}
+    </div>
+    {practice === "export" && <button className="primary pp-tour-btn" type="button" onClick={onExport}>
+      <FileImage size={14} aria-hidden />{en ? "Export current frame as PNG" : "导出当前帧 PNG"}
+    </button>}
+    <button type="button" className="icon-button pp-tour-close" aria-label={exit} data-tip={exit} onClick={onComplete}>
+      <X aria-hidden />
+    </button>
+  </section>;
+}
 
 // Reserve a margin and a gap between the card and its target on either side.
 function availableSpace(rect: TourRect) {
@@ -38,7 +85,11 @@ function spotlight(step: TourStep, reveal = false) {
   return home || space.width >= 352 || space.height >= 190 ? rect : null;
 }
 
-export function OnboardingTour({ home, locale, onComplete, onPractice }: OnboardingTourProps) {
+export function OnboardingTour(props: OnboardingTourProps | PracticeProps) {
+  return "practice" in props ? <FoxPractice {...props} /> : <TourDialog {...props} />;
+}
+
+function TourDialog({ home, firstRun, locale, onComplete, onPractice }: OnboardingTourProps) {
   const english = locale === "en-US";
   const [steps, setSteps] = useState<readonly TourStep[]>([]);
   const [selected, setSelected] = useState("");
@@ -50,7 +101,7 @@ export function OnboardingTour({ home, locale, onComplete, onPractice }: Onboard
   const cardRef = useRef<HTMLDivElement>(null);
   const nextRef = useRef<HTMLButtonElement>(null);
   const index = Math.max(0, steps.findIndex(item => item.id === selected));
-  const step = steps[index];
+  const step = firstRun ? FIRST_RUN : steps[index];
   const isLast = index === steps.length - 1;
   const ready = !!step;
 
@@ -72,6 +123,7 @@ export function OnboardingTour({ home, locale, onComplete, onPractice }: Onboard
   }, [ready]);
 
   useLayoutEffect(() => {
+    if (firstRun) return;
     // A Suspense reveal can change the size of a mounted node without adding
     // children. Recheck the actual target when layout is ready, even on a cold start.
     let observed: Element | null = null;
@@ -99,7 +151,7 @@ export function OnboardingTour({ home, locale, onComplete, onPractice }: Onboard
       geometry.disconnect();
       window.removeEventListener("resize", refresh);
     };
-  }, [home]);
+  }, [home, firstRun]);
 
   useLayoutEffect(() => {
     if (!step) return;
@@ -135,6 +187,11 @@ export function OnboardingTour({ home, locale, onComplete, onPractice }: Onboard
     if (to >= 0) setSelected(steps[to].id);
   }
 
+  function dismiss() {
+    attempt.current?.abort();
+    onComplete();
+  }
+
   function keyDown(event: KeyboardEvent<HTMLDialogElement>) {
     event.stopPropagation();
     if (event.key === "Tab") {
@@ -162,20 +219,24 @@ export function OnboardingTour({ home, locale, onComplete, onPractice }: Onboard
     setBusy(true);
     setError(false);
     try {
-      await onPractice(controller.signal);
-    } catch {
-      if (!controller.signal.aborted) {
-        attempt.current = null;
-        setError(true);
-        setBusy(false);
-      }
+      const result = await onPractice(controller.signal);
+      if (result.ok) return;
+    } catch (cause) {
+      if (!controller.signal.aborted) recordDiagnostic("practice.load", cause);
+    }
+    if (!controller.signal.aborted) {
+      attempt.current = null;
+      setError(true);
+      setBusy(false);
     }
   }
 
   if (!step) return null;
+  const bindings = activeBindings();
+  const title = <h3 className="pp-tour-title" id="tour-title" aria-live="polite">{english ? step.titleEn : step.titleZh}</h3>;
   return createPortal(
     <dialog ref={layer} className="pp-tour-layer" aria-modal="true" aria-labelledby="tour-title"
-      onCancel={event => { event.preventDefault(); onComplete(); }} onKeyDown={keyDown}>
+      onCancel={event => { event.preventDefault(); dismiss(); }} onKeyDown={keyDown}>
       {targetRect ? (
         <div className="pp-tour-spotlight" aria-hidden="true"
           style={{ left: targetRect.x, top: targetRect.y, width: targetRect.width, height: targetRect.height,
@@ -183,53 +244,57 @@ export function OnboardingTour({ home, locale, onComplete, onPractice }: Onboard
       ) : <div className="pp-tour-scrim" aria-hidden="true" />}
       <div ref={cardRef} className={"pp-tour-card" + (!step.selector ? " is-hero" : "")} data-step={step.id}>
         <div className="pp-tour-head">
-          <span className="pp-tour-badge"><Sparkles size={12} aria-hidden />{english ? step.badgeEn : step.badgeZh}</span>
-          <span className="pp-tour-counter mono">{index + 1} / {steps.length}</span>
+          {firstRun ? <span className="pp-tour-badge"><Sparkles size={12} aria-hidden />{english ? "Three-step practice" : "三步跟练"}</span>
+            : <>{title}<span className="pp-tour-counter mono">{index + 1} / {steps.length}</span></>}
           <button type="button" className="icon-button pp-tour-close" aria-label={english ? "Skip tour" : "跳过引导"}
-            data-tip={english ? "Skip tour (Esc)" : "跳过引导 (Esc)"} onClick={onComplete}>
+            data-tip={english ? "Skip tour (Esc)" : "跳过引导 (Esc)"} onClick={dismiss}>
             <X aria-hidden />
           </button>
         </div>
         <div className="pp-tour-copy" key={step.id} aria-live="polite">
-          <h3 className="pp-tour-title" id="tour-title">{english ? step.titleEn : step.titleZh}</h3>
+          {firstRun && <><img src={fox} width={64} height={64} alt="" />{title}</>}
           <p className="pp-tour-summary">{english ? step.summaryEn : step.summaryZh}</p>
           {!!step.tips.length && <ul className="pp-tour-tips">
             {step.tips.map((tip, idx) => {
-              const keyText = english ? tip.keyEn : tip.keyZh;
+              const keyText = tip.command ? shortcutLabel(bindings, tip.command) : english ? tip.keyEn : tip.keyZh;
+              if (tip.command === "pan" && !keyText) return null;
               return <li key={idx}>
                 {keyText && <kbd className="mono">{keyText}</kbd>}
                 <span>{english ? tip.en : tip.zh}</span>
               </li>;
             })}
           </ul>}
-          {step.id === "samples" && <>
+          {step.id === "samples" &&
             <button type="button" className="secondary pp-tour-practice" disabled={busy} onClick={() => void practice()}>
-              {busy ? (english ? "Opening…" : "正在打开…") : (english ? "Practice with Forest Courier" : "用「林间邮差」跟练")}
-            </button>
-            {error && <p role="alert">{english ? "Could not open the sample. Try again." : "示例未能打开，请重试。"}</p>}
-          </>}
+              {busy ? (english ? "Opening…" : "正在打开…") : (english ? "Start practice" : "开始跟练")}
+            </button>}
+          {error && (firstRun || step.id === "samples") &&
+            <p role="alert">{english ? "Could not open the sample. Try again." : "示例未能打开，请重试。"}</p>}
         </div>
         <div className="pp-tour-foot">
-          <div className="pp-tour-dots" role="tablist" aria-label={english ? "Tour steps" : "引导步骤"}>
+          {!firstRun && <div className="pp-tour-dots" role="tablist" aria-label={english ? "Tour steps" : "引导步骤"}>
             {steps.map((item, idx) => (
               <button key={item.id} type="button" role="tab" disabled={busy} aria-selected={idx === index}
                 aria-label={english ? item.titleEn : item.titleZh} data-tip={english ? item.titleEn : item.titleZh}
                 className={`pp-tour-dot${idx === index ? " is-active" : ""}${idx < index ? " is-done" : ""}`}
                 onClick={() => go(idx)} />
             ))}
-          </div>
+          </div>}
           <div className="pp-tour-actions">
             {index === 0 ? (
-              <button type="button" className="pp-tour-skip" onClick={onComplete}>{english ? "Skip" : "跳过"}</button>
+              <button type="button" className="pp-tour-skip" onClick={dismiss}>{english ? "Skip" : "跳过"}</button>
             ) : (
               <button type="button" className="secondary pp-tour-btn" disabled={busy} onClick={() => go(index - 1)}>
                 <ArrowLeft size={13} aria-hidden />{english ? "Back" : "上一步"}
               </button>
             )}
-            <button ref={nextRef} type="button" className="primary pp-tour-btn" disabled={busy} onClick={() => go(index + 1)}>
+            {firstRun ? <button ref={nextRef} type="button" className="primary pp-tour-btn pp-tour-practice" disabled={busy} onClick={() => void practice()}>
+              {busy ? (english ? "Opening…" : "正在打开…") : (english ? "Practice with Forest Courier" : "用「林间邮差」跟练")}
+              <ArrowRight size={13} aria-hidden />
+            </button> : <button ref={nextRef} type="button" className="primary pp-tour-btn" disabled={busy} onClick={() => go(index + 1)}>
               {isLast ? <><Check size={13} aria-hidden />{english ? "Done" : "完成"}</>
                 : <>{english ? "Next" : "下一步"}<ArrowRight size={13} aria-hidden /></>}
-            </button>
+            </button>}
           </div>
         </div>
       </div>

@@ -32,6 +32,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
   const [working, setWorking] = useState<"preview" | "run">();
   const running = Boolean(working);
   const [plan, setPlan] = useState<AssetOutput[]>();
+  const newFiles = (plan?.length ?? 0) * (exportPng ? 2 : 1);
   const [report, setReport] = useState<StylePipelineReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const resultRef = useRef<HTMLDivElement>(null);
@@ -71,7 +72,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
       return;
     }
     if (!inputPath.trim() || !outputDir.trim()) {
-      setError(label("请先选择输入素材目录/文件与输出目录。", "Please select both input path and output directory."));
+      setError(label("请选择输入路径和输出目录。", "Choose an input file or folder and an output folder."));
       return;
     }
     setWorking(preview ? "preview" : "run");
@@ -139,7 +140,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
                 <FolderOpen size={13} />{label("目录", "Folder")}
               </button>
               <button type="button" className="pp-panel-btn" onClick={() => void pickPath(false, setInputPath)}>
-                {label("单文件", "File")}
+                {label("文件", "File")}
               </button>
             </div>
           )}
@@ -147,11 +148,10 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
 
         <div className="pp-pipeline-path-row">
           <label className="grow">
-            {exportPng ? label("输出目录（新建 PXP 和 PNG 副本）", "Output folder (new PXP and PNG copies)") : label("输出目录（仅新建 PXP 副本）", "Output folder (new PXP copies only)")}
+            {exportPng ? label("输出目录（新建 PXP 和 PNG）", "Output folder (new PXP and PNG files)") : label("输出目录（仅新建 PXP）", "Output folder (new PXP files only)")}
             <input
               type="text"
               value={outputDir}
-              placeholder={label("选择输出目录…", "Choose output directory…")}
               onChange={(e) => setOutputDir(e.currentTarget.value)}
             />
           </label>
@@ -168,20 +168,20 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
           <div className="pp-pipeline-opt-row">
             <ToggleSwitch
               checked={useTargetSize}
-              label={label("像素化下采样到统一最长边", "Pixelate downsample max side")}
+              label={label("限制最长边", "Limit longest side")}
               onChange={setUseTargetSize}
             />
             {useTargetSize && (
               <SegmentedControl
                 size="xs"
-                ariaLabel={label("目标像素边长", "Target pixel side")}
+                ariaLabel={label("最长边上限", "Maximum side length")}
                 value={String(targetSide)}
                 options={[
-                  { value: "16", label: "16px" },
-                  { value: "32", label: "32px" },
-                  { value: "48", label: "48px" },
-                  { value: "64", label: "64px" },
-                  { value: "128", label: "128px" },
+                  { value: "16", label: "16 px" },
+                  { value: "32", label: "32 px" },
+                  { value: "48", label: "48 px" },
+                  { value: "64", label: "64 px" },
+                  { value: "128", label: "128 px" },
                 ]}
                 onChange={(v) => setTargetSide(Number(v))}
               />
@@ -192,12 +192,12 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
             <ToggleSwitch
               checked={useMasterPalette}
               disabled={!doc?.palette.length}
-              label={label(`锁定当前工程色板（${doc?.palette.length ?? 0} 色）`, `Lock to project palette (${doc?.palette.length ?? 0})`)}
+              label={label(`使用工程色板（${doc?.palette.length ?? 0} 色）`, `Use project palette (${doc?.palette.length ?? 0})`)}
               onChange={setUseMasterPalette}
             />
             <ToggleSwitch
               checked={snapAlpha}
-              label={label("消除半透明虚边（硬边缘）", "Snap semi-transparent edges")}
+              label={label("去除半透明", "Remove translucency")}
               onChange={setSnapAlpha}
             />
           </div>
@@ -205,11 +205,11 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
           <div className="two-fields">
             <ToggleSwitch
               checked={smartSlice}
-              label={label("自动智能切分精灵表", "Smart-slice sprite sheets")}
+              label={label("自动切分精灵表", "Auto-slice sprite sheets")}
               onChange={setSmartSlice}
             />
             <ScrubNumber
-              label={label("清理孤立杂点", "Cleanup islands")}
+              label={label("清理杂点 ≤", "Remove specks ≤")}
               unit="px"
               value={cleanupSize}
               min={0}
@@ -221,7 +221,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
           <div className="pp-pipeline-opt-row">
             <ToggleSwitch
               checked={addOutline}
-              label={label("统一 1px 描边", "Unified 1px outline")}
+              label={label("1 px 描边", "1 px outline")}
               onChange={setAddOutline}
             />
             {addOutline && (
@@ -230,8 +230,8 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
                 ariaLabel={label("描边风格", "Outline style")}
                 value={outlineMode}
                 options={[
-                  { value: "selOut", label: label("自适应变暗", "Sel-Out") },
-                  { value: "solid", label: label("纯色描边", "Solid") },
+                  { value: "selOut", label: label("自适应", "Adaptive") },
+                  { value: "solid", label: label("纯色", "Solid") },
                 ]}
                 onChange={(v) => setOutlineMode(v as OutlineMode)}
               />
@@ -244,12 +244,12 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
           <div className="two-fields">
             <ToggleSwitch
               checked={autoTrim}
-              label={label("自动裁切透明边（留 1px）", "Auto-trim margins (1px)")}
+              label={label("自动裁边（留 1 px）", "Trim (1 px margin)")}
               onChange={setAutoTrim}
             />
             <ToggleSwitch
               checked={exportPng}
-              label={label("同步导出扁平 PNG 预览", "Also export flattened PNG")}
+              label={label("导出 PNG（合并图层）", "Export flattened PNG")}
               onChange={setExportPng}
             />
           </div>
@@ -260,9 +260,10 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
         {plan && (
           <div ref={resultRef} className="pp-pipeline-report">
             <strong className="pp-pipeline-report-head" role="status">
-              {label(`${plan.length} 个素材 · 新建 ${plan.length * (exportPng ? 2 : 1)} 个文件`, `${plan.length} assets · ${plan.length * (exportPng ? 2 : 1)} new files`)}
+              {label(`${plan.length} 个素材 · 新建 ${newFiles} 个文件`,
+                `${plan.length} ${plan.length === 1 ? "asset" : "assets"} · ${newFiles} new ${newFiles === 1 ? "file" : "files"}`)}
             </strong>
-            <div className="pp-pipeline-list mono" style={{ overflowWrap: "anywhere", userSelect: "text", fontSize: 11 }}>
+            <div className="pp-pipeline-list mono">
               {plan.map(({ input, outputPxp, outputPng }) => <div key={input}>
                 <strong>{input.split(/[\\/]/).pop()}</strong>
                 <div>{outputPxp}</div>
@@ -273,16 +274,17 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
         )}
         {report && (
           <div ref={resultRef} className="pp-pipeline-report">
-            <div className="pp-pipeline-report-head mono">
-              {label(`处理完成：${report.succeeded} 成功 · ${report.failed} 失败`, `Done: ${report.succeeded} ok · ${report.failed} failed`)}
-            </div>
+            <strong className="pp-pipeline-report-head" role="status">
+              {label(`${report.succeeded} 成功 · ${report.failed} 失败`, `${report.succeeded} succeeded · ${report.failed} failed`)}
+            </strong>
             <div className="pp-pipeline-list">
               {report.entries.map((entry, idx) => (
                 <div key={idx} className={"pp-pipeline-entry" + (entry.success ? "" : " is-err")}>
                   {entry.success ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
                   <span className="pp-pipeline-entry-name" title={[entry.input, entry.outputPxp, entry.outputPng].filter(Boolean).join("\n")}>{entry.input.split(/[\\/]/).pop()}</span>
-                  <span className="mono pp-pipeline-entry-meta">
-                    {entry.success ? `${entry.width}×${entry.height} · ${entry.frameCount}f` : (entry.error ?? "Error")}
+                  <span className="pp-pipeline-entry-meta">
+                    {entry.success ? `${entry.width} × ${entry.height} · ` + label(`${entry.frameCount} 帧`, `${entry.frameCount} ${entry.frameCount === 1 ? "frame" : "frames"}`)
+                      : (entry.error ?? label("处理失败", "Processing failed"))}
                   </span>
                 </div>
               ))}
@@ -294,7 +296,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
         <div className="dialog-footer">
           <button type="button" className="secondary" disabled={running} onClick={onClose}>{label("关闭", "Close")}</button>
           <button type="button" className="secondary" disabled={running} onClick={() => void handleRun(true)}>
-            {working === "preview" ? label("正在预览…", "Previewing…") : label("预览输出", "Preview output")}</button>
+            {working === "preview" ? label("正在检查…", "Checking…") : label("输出清单", "Output files")}</button>
           <button type="submit" className="primary" disabled={running}>
             <Play size={13} aria-hidden="true" />
             <span>{working === "run" ? label("正在处理…", "Processing…") : label("开始整理", "Process assets")}</span>

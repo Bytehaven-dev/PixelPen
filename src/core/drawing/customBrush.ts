@@ -1,11 +1,13 @@
 import { validSide } from "../canvasSize";
-import { getLocale } from "../i18n";
+import type { Result } from "../errors";
+import { asRangeError, projectError } from "../projectErrors";
+import { normalTransform } from "../normal/encoding";
 import { MAX_SIDE } from "../types";
 import type { BrushTintMode, Color, CustomBrush, Pixels, Point, SelectionMask } from "../types";
 import { rotateRasterQuarter, flipRaster } from "../selection/rotsprite";
 import type { PixelRaster } from "../selection/rotsprite";
 import { createSelectionMask, isSelected } from "../selection/mask";
-import { createPaintProjector } from "./brushes";
+import { createColorProjector, createPaintProjector } from "./brushes";
 import type { PaintOptions } from "./brushes";
 import { BoundsAccumulator, checkPixelPoint, intersectRects, mod } from "./geometry";
 import { checkPixels, PixelEditor, readColor } from "./pixels";
@@ -24,19 +26,48 @@ export type CustomBrushOptions = PaintOptions & RandomOptions & {
   randomFlipX?: boolean;
   randomFlipY?: boolean;
   randomRotate?: boolean;
+  /** Map sampled centers after spacing so the pointer can cross a tile seam. */
+  mapCenter?: (point: Point) => Point;
   onDab?: (dab: StampDab) => void;
 };
 
+function validateStampSize(w: number, h: number): Result<void> {
+  if (validSide(w) && validSide(h)) return { ok: true, value: undefined };
+  return { ok: false, error: projectError("LIMIT_EXCEEDED",
+    `印章尺寸为 ${w} × ${h} 像素，请缩小选区，每边最多 ${MAX_SIDE} 像素。`,
+    `Stamp is ${w} × ${h} px. Select a smaller area, up to ${MAX_SIDE} px per side.`) };
+}
+
+/** Legacy assertion. Interactive operations validate the full stamp before changing the document. */
 export function assertStampSize(w: number, h: number): void {
-  if (!validSide(w) || !validSide(h)) throw new RangeError(getLocale() === "en-US"
-    ? `Stamp is ${w} × ${h} px. Select a smaller area, up to ${MAX_SIDE} px per side.`
-    : `印章尺寸为 ${w} × ${h} 像素，请缩小选区，每边最多 ${MAX_SIDE} 像素。`);
+  const size = validateStampSize(w, h);
+  if (!size.ok) throw asRangeError(size.error);
+}
+
+function validateStampSource(brush: CapturedCustomBrush, tintMode: BrushTintMode): Result<void> {
+  const size = validateStampSize(brush.w, brush.h);
+  if (!size.ok) return size;
+  if (!(brush.pixels instanceof Uint8ClampedArray) || brush.pixels.length !== brush.w * brush.h * 4) {
+    return { ok: false, error: projectError("INVALID_INPUT", "印章像素与尺寸不符，请重新捕获。",
+      "The stamp pixels do not match its dimensions. Capture the stamp again.") };
+  }
+  if (tintMode !== "original" && tintMode !== "fgTint") return { ok: false, error: projectError("INVALID_INPUT",
+    "请为印章选择原色或前景着色。", "Choose original colors or foreground tint for the stamp.") };
+  return { ok: true, value: undefined };
+}
+
+/** Saved stamps use whole pixels. A scripted stroke may also specify a percentage. */
+export function validateStamp(brush: CapturedCustomBrush, spacing: number, tintMode: BrushTintMode): Result<void> {
+  const source = validateStampSource(brush, tintMode);
+  if (!source.ok) return source;
+  const gap = pixelSpacing(spacing);
+  return gap.ok ? source : gap;
 }
 
 /** A null clip uses the full source. Only selected, nontransparent pixels are captured. */
-export function captureCustomBrush(
+export function tryCaptureCustomBrush(
   pixels: Pixels, width: number, height: number, selection: SelectionMask,
-): CapturedCustomBrush | null {
+): Result<CapturedCustomBrush | null> {
   checkPixels(pixels, width, height);
   const canvas = { x: 0, y: 0, w: width, h: height };
   const region = selection ? intersectRects(selection.bounds, canvas) : canvas;
@@ -48,8 +79,9 @@ export function captureCustomBrush(
   }
 
   const box = occupied.rect;
-  if (!box) return null;
-  assertStampSize(box.w, box.h);
+  if (!box) return { ok: true, value: null };
+  const size = validateStampSize(box.w, box.h);
+  if (!size.ok) return size;
   const cropped = new Uint8ClampedArray(box.w * box.h * 4);
   for (let y = 0; y < box.h; y++) {
     for (let x = 0; x < box.w; x++) {
@@ -61,7 +93,15 @@ export function captureCustomBrush(
       }
     }
   }
-  return { pixels: cropped, w: box.w, h: box.h };
+  return { ok: true, value: { pixels: cropped, w: box.w, h: box.h } };
+}
+
+export function captureCustomBrush(
+  pixels: Pixels, width: number, height: number, selection: SelectionMask,
+): CapturedCustomBrush | null {
+  const result = tryCaptureCustomBrush(pixels, width, height, selection);
+  if (!result.ok) throw asRangeError(result.error);
+  return result.value;
 }
 
 type BrushCursor = { previous?: Point; lastDab?: Point; remaining: number };
@@ -99,17 +139,20 @@ export function* sampleCustomBrushStroke(
   }
 }
 
-function resolveSpacing(spacing: CustomBrushSpacing, width: number): number {
-  if (typeof spacing === "number") {
-    if (!Number.isInteger(spacing) || spacing < 1 || spacing > 64) {
-      throw new RangeError("Brush spacing requires 1–64 pixels.");
-    }
-    return spacing;
+function pixelSpacing(spacing: number): Result<number> {
+  if (Number.isInteger(spacing) && spacing >= 1 && spacing <= 64) return { ok: true, value: spacing };
+  return { ok: false, error: projectError("INVALID_INPUT",
+    "印章间距须为 1 到 64 之间的整数。", "Use a whole number from 1 to 64 for stamp spacing.") };
+}
+
+function resolveSpacing(spacing: CustomBrushSpacing, width: number): Result<number> {
+  if (typeof spacing === "number") return pixelSpacing(spacing);
+  if (Number.isFinite(spacing?.percent) && spacing.percent > 0) {
+    const pixels = Math.max(1, width * (spacing.percent / 100));
+    if (Number.isFinite(pixels)) return { ok: true, value: pixels };
   }
-  if (!Number.isFinite(spacing.percent) || spacing.percent <= 0) {
-    throw new RangeError("Brush spacing percent must be positive.");
-  }
-  return Math.max(1, width * (spacing.percent / 100));
+  return { ok: false, error: projectError("INVALID_INPUT", "印章间距百分比须为正数，且换算后的像素间距不能过大。",
+    "Use a positive stamp spacing percentage that yields a finite pixel distance.") };
 }
 
 export function stampCustomBrush(
@@ -119,21 +162,30 @@ export function stampCustomBrush(
   return createCustomBrushStroke(width, height, brush, options)(pixels, points);
 }
 
-// A captured brush is immutable. Flips and quarter turns produce only eight
-// distinct orientations, shared by the preview and successive gestures.
-const variants = new WeakMap<CapturedCustomBrush, Map<number, PixelRaster>>();
+// Retain at most eight orientations per stamp. Switching between RGBA and
+// either normal encoding invalidates the raster cache, never the captured ink.
+const variants = new WeakMap<CapturedCustomBrush, { normalInvertY?: boolean; rasters: Map<number, PixelRaster> }>();
 const coverage = new WeakMap<Pixels, { width: number; spans: Int32Array }>();
 
-function orientation(brush: CapturedCustomBrush, flip: boolean, turns: number): PixelRaster {
+function orientation(brush: CapturedCustomBrush, flip: boolean, turns: number, normalInvertY?: boolean): PixelRaster {
   let cache = variants.get(brush);
-  if (!cache) variants.set(brush, cache = new Map());
+  if (!cache || cache.normalInvertY !== normalInvertY) {
+    cache = { normalInvertY, rasters: new Map() };
+    variants.set(brush, cache);
+  }
   const key = turns + (flip ? 4 : 0);
-  const prior = cache.get(key);
+  const prior = cache.rasters.get(key);
   if (prior) return prior;
   let raster: PixelRaster = { pixels: brush.pixels, width: brush.w, height: brush.h };
-  if (flip) raster = turns ? orientation(brush, true, 0) : flipRaster(raster, "horizontal");
-  if (turns) raster = rotateRasterQuarter(raster, turns);
-  cache.set(key, raster);
+  if (flip) {
+    raster = turns ? orientation(brush, true, 0, normalInvertY) : flipRaster(raster, "horizontal");
+    if (!turns && normalInvertY !== undefined) normalTransform("x", normalInvertY).apply(raster.pixels);
+  }
+  if (turns) {
+    raster = rotateRasterQuarter(raster, turns);
+    if (normalInvertY !== undefined) normalTransform(turns * 90, normalInvertY).apply(raster.pixels);
+  }
+  cache.rasters.set(key, raster);
   return raster;
 }
 
@@ -142,7 +194,8 @@ export function placeStampDab(brush: CapturedCustomBrush, point: Point, options:
   const flipX = !!options.randomFlipX && random() < 0.5;
   const flipY = !!options.randomFlipY && random() < 0.5;
   const turns = options.randomRotate ? Math.floor(random() * 4) : 0;
-  const stamp = orientation(brush, flipX !== flipY, (turns + (flipY ? 2 : 0)) % 4);
+  const stamp = orientation(brush, flipX !== flipY, (turns + (flipY ? 2 : 0)) % 4,
+    options.tintMode === "fgTint" ? undefined : options.normalInvertY);
   return { ...stamp, left: point.x - Math.floor((stamp.width - 1) / 2), top: point.y - Math.floor((stamp.height - 1) / 2) };
 }
 
@@ -218,23 +271,43 @@ export function stampFootprint(width: number, height: number, dab: StampDab, opt
   return createSelectionMask(bounds, mask);
 }
 
-/** A gesture owns a single sampler and random sequence. Pass only new points. */
+export type CustomBrushStroke = (pixels: Pixels, points: Iterable<Point>) => PixelEdit;
+
+/** Existing callers construct a stroke directly. Interactive callers check the result before capture. */
 export function createCustomBrushStroke(
   width: number, height: number, brush: CapturedCustomBrush, options: CustomBrushOptions = {},
-) {
-  checkPixels(brush.pixels, brush.w, brush.h);
-  const spacing = resolveSpacing(options.spacing ?? 1, brush.w);
+): CustomBrushStroke {
+  const result = tryCreateCustomBrushStroke(width, height, brush, options);
+  if (!result.ok) throw asRangeError(result.error);
+  return result.value;
+}
+
+/** A gesture owns a single sampler and random sequence. Pass only new points. */
+export function tryCreateCustomBrushStroke(
+  width: number, height: number, brush: CapturedCustomBrush, options: CustomBrushOptions = {},
+): Result<CustomBrushStroke> {
+  const source = validateStampSource(brush, options.tintMode ?? "original");
+  if (!source.ok) return source;
+  const gap = resolveSpacing(options.spacing ?? 1, brush.w);
+  if (!gap.ok) return gap;
+  const spacing = gap.value;
   const tint = options.tintMode === "fgTint" ? options.foreground : undefined;
-  if (options.tintMode === "fgTint" && !tint) throw new RangeError("A tinted brush needs a foreground color.");
+  if (options.tintMode === "fgTint" && (!Array.isArray(tint) || tint.length !== 4
+    || ![...tint].every(channel => Number.isInteger(channel) && channel >= 0 && channel <= 255))) {
+    return { ok: false, error: projectError("INVALID_INPUT", "请先为着色笔刷选择有效的前景色。",
+      "Choose a valid foreground color for the tinted brush.") };
+  }
+  if (!options.random && options.seed !== undefined && !Number.isSafeInteger(options.seed)) {
+    return { ok: false, error: projectError("INVALID_INPUT", "随机种子须为整数。", "Use an integer as the random seed.") };
+  }
   const random = randomSource(options);
   const cursor: BrushCursor = { remaining: spacing };
   const canCopy = directStamp(options) && !options.selection && !options.alphaLock && !tint;
-  return (pixels: Pixels, points: Iterable<Point>): PixelEdit => {
+  const append: CustomBrushStroke = (pixels, points) => {
     const edit = new PixelEditor(pixels, width, height);
-    const project = createPaintProjector<Color>(width, height, options,
-      (index, _x, _y, color) => edit.write(index, color, options.alphaLock));
+    const project = createColorProjector(edit, width, height, options);
     for (const point of sampleCustomBrushStroke(points, spacing, cursor)) {
-      const stamp = placeStampDab(brush, point, options, random);
+      const stamp = placeStampDab(brush, options.mapCenter?.(point) ?? point, options, random);
       options.onDab?.(stamp);
       visitStampRows(stamp, width, height, options, (row, start, end, solid) => {
         if (canCopy && solid && end - start >= 8) {
@@ -252,4 +325,5 @@ export function createCustomBrushStroke(
     }
     return edit.finish();
   };
+  return { ok: true, value: append };
 }

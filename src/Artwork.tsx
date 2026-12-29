@@ -1,15 +1,13 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { compositeFrame } from "./core/compositor";
-import type { CompositeFrameOptions } from "./core/compositor";
 import { nearestThumbnail, thumbnailSlices } from "./core/frameThumbnail";
 import type { FrameCache } from "./core/frameCache";
-import { getOnionFrames } from "./core/timeline/onion";
-import type { OnionSettings } from "./core/timeline/onion";
+import { frameOrderKey } from "./core/layers/frameOrder";
 import type { PixelDocument, Pixels, Rect } from "./core/types";
 
 const surfaces = new WeakMap<Pixels, HTMLCanvasElement>();
 export { compositeFrameRegion } from "./core/compositor";
+export { onionArt } from "./core/timeline/onion";
 
 export type ArtworkPatch = { previous: Pixels; regions: readonly Rect[] };
 
@@ -124,7 +122,7 @@ function frameKey(doc: PixelDocument, index: number, variantId?: string | null) 
   const cels = doc.frames[index].cels;
   if (!Object.keys(cels).length) return "";
   return JSON.stringify([doc.width, doc.height, sourceId(doc.layers), sourceId(doc.palette), sourceId(doc.paletteVariants),
-    variantId, sourceId(doc.tilesets), sourceId(doc.tilePixelStore), ...doc.layers.map((layer) => {
+    variantId, frameOrderKey(doc.layers, index), sourceId(doc.tilesets), sourceId(doc.tilePixelStore), ...doc.layers.map((layer) => {
       if (!Object.hasOwn(cels, layer.id)) return 0;
       const id = cels[layer.id];
       return layer.kind === "tilemap" ? sourceId(doc.tilemapStore?.get(id)) : sourceId(doc.celStore.get(id));
@@ -239,17 +237,6 @@ export const FrameThumbnail = memo(function FrameThumbnail({ doc, index, variant
     {visible && <Artwork width={w} height={h} pixels={art} />}
   </span>;
 });
-
-export function onionArt(doc: PixelDocument, index: number, settings: OnionSettings, options: CompositeFrameOptions, cache?: FrameCache | null) {
-  return getOnionFrames(doc, index, settings).map((frame) => {
-    const filter = settings.layers !== "visible";
-    if (cache) return { ...frame, pixels: cache.pixels(frame.frameIndex, filter ? frame.layerIds : undefined) };
-    const allowed = new Set(frame.layerIds);
-    const layers = doc.layers.map((layer) => filter && (layer.kind === "raster" || layer.kind === "tilemap") && !allowed.has(layer.id)
-      ? { ...layer, visible: false } : layer);
-    return { ...frame, pixels: compositeFrame({ ...doc, layers }, frame.frameIndex, { ...options, forExport: true }) };
-  });
-}
 
 export async function decodeLocalImage(file: Blob, maxSide?: number, checkSource?: (width: number, height: number) => void) {
   const bitmap = await createImageBitmap(file);

@@ -69,6 +69,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "async-channel"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2613,14 +2619,17 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pixelpen"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "base64 0.23.1",
  "flate2",
  "gif",
  "image",
+ "percent-encoding",
+ "pixelpen-test-support",
  "png",
  "quick-xml 0.42.0",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "tauri",
@@ -2629,6 +2638,24 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "tempfile",
+ "toml",
+ "uuid",
+ "windows-sys 0.101.0",
+ "winreg",
+ "zip",
+]
+
+[[package]]
+name = "pixelpen-test-support"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "flate2",
+ "image",
+ "serde",
+ "serde_json",
+ "tauri",
  "tempfile",
  "windows-sys 0.101.0",
  "zip",
@@ -3039,6 +3066,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "saphyr-parser"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27fbff2b37a9ac0b496eff9046f702203a77d64c5364f7ada7191ed0d02d9b07"
+dependencies = [
+ "arraydeque",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

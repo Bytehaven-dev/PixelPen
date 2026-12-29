@@ -4,7 +4,9 @@ import type { PixelEdit } from "../drawing/pixels";
 import { getEffectivePivot, getPivotInPixels } from "../metadata/index";
 import { isSelected } from "../selection/mask";
 import type { LayerId, PixelDocument, Pixels, Point, SelectionMask } from "../types";
-import { generateMotionCels, rasterCelPixels, translateRaster, visibleBounds } from "./raster";
+import { AppError, type Result } from "../errors";
+import { getLocale } from "../i18n";
+import { tryGenerateMotionCels, rasterCelPixels, translateRaster, visibleBounds } from "./raster";
 import type { FrameRange, MotionOutput } from "./raster";
 
 const UNIT = 4096;
@@ -108,9 +110,17 @@ export type SecondaryMotionOptions = {
   output?: MotionOutput;
 };
 
-export function generateSecondaryMotion(doc: PixelDocument, options: SecondaryMotionOptions): PixelDocument {
+export function tryGenerateSecondaryMotion(doc: PixelDocument, options: SecondaryMotionOptions): Result<PixelDocument> {
   const { width, height } = doc;
   const { layerId, range, effect, sourceFrame, selection, output = { layerName: "二次运动" } } = options;
+  const parameters = effect.kind === "windWave" ? [effect.amplitude, effect.periodFrames, effect.wavelength]
+    : effect.kind === "hitShake" ? [effect.amplitude, effect.length ?? 4, effect.flashFrames ?? 0]
+    : [effect.amount, effect.periodFrames];
+  if (!parameters.every(n => Number.isFinite(n) && Number.isSafeInteger(Math.round(n)))
+    || (sourceFrame !== undefined && (!Number.isSafeInteger(sourceFrame) || !doc.frames[sourceFrame]))) {
+    return { ok: false, error: new AppError("INVALID_INPUT", getLocale() === "en-US"
+      ? "Check the motion parameters and source frame." : "请检查动作参数和源姿态所在帧。") };
+  }
   const seeds = new Map<Pixels, Pixels>();
   function selected(pixels: Pixels) {
     if (!selection) return pixels;
@@ -124,7 +134,7 @@ export function generateSecondaryMotion(doc: PixelDocument, options: SecondaryMo
     seeds.set(pixels, masked);
     return masked;
   }
-  return generateMotionCels(doc, layerId, range, output, (index) => {
+  return tryGenerateMotionCels(doc, layerId, range, output, (index) => {
     const seed = sourceFrame ?? index;
     const original = rasterCelPixels(doc, layerId, seed);
     if (!original) return null;
@@ -138,6 +148,8 @@ export function generateSecondaryMotion(doc: PixelDocument, options: SecondaryMo
         const amount = Math.max(0, Math.min(0.5, effect.amount));
         const scaleY = 1 + amount * sine[phase(step, effect.periodFrames)] / UNIT;
         const pivot = getPivotInPixels(getEffectivePivot(doc.metadata, seed), width, height);
+        if (![pivot.x, pivot.y].every(Number.isFinite)) return { ok: false, error: new AppError("INVALID_INPUT",
+          getLocale() === "en-US" ? "Check the pivot coordinates." : "请检查轴心坐标。") };
         result = squashStretch(pixels, width, height, { pivot, scaleY });
         break;
       }
@@ -154,4 +166,13 @@ export function generateSecondaryMotion(doc: PixelDocument, options: SecondaryMo
     }
     return existing && !changedBounds(existing, result.pixels, width, height) ? null : result;
   });
+}
+
+export function generateSecondaryMotion(doc: PixelDocument, options: SecondaryMotionOptions): PixelDocument {
+  const result = tryGenerateSecondaryMotion(doc, options);
+  if (result.ok) return result.value;
+  if (result.error.code === "EDIT_REJECTED" || (result.error.code === "INVALID_INPUT" &&
+    (!Number.isInteger(options.range.from) || !Number.isInteger(options.range.to) || options.range.from < 0
+      || options.range.to >= doc.frames.length || options.range.from > options.range.to))) return doc;
+  throw new RangeError(result.error.message, { cause: result.error });
 }

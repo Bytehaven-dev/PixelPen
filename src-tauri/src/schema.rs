@@ -7,7 +7,10 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{value::RawValue, Value};
 
 pub const PROJECT_FORMAT: &str = "pixel-pen";
+/// The editor and PXP1 IPC packets use the normalized, in-memory schema.
 pub const PROJECT_VERSION: u32 = 1;
+/// Archives carrying fields that would be silently discarded by 1.7.0.
+pub const EXTENDED_ARCHIVE_VERSION: u32 = 2;
 pub const PROJECT_EXTENSION: &str = "pxp";
 
 pub const MAX_SIDE: u32 = 1024;
@@ -44,6 +47,18 @@ impl<P> Project<P> {
             cel_store,
             tilemap_store: Default::default(),
             tile_pixel_store: Default::default(),
+        }
+    }
+}
+
+impl<P: AsRef<[u8]>> Project<P> {
+    /// Render a temporary layer selection without copying pixel buffers.
+    pub(crate) fn with_manifest(&self, manifest: ProjectManifest) -> Project<&[u8]> {
+        Project {
+            manifest,
+            cel_store: self.cel_store.iter().map(|(id, data)| (id.clone(), data.as_ref())).collect(),
+            tilemap_store: self.tilemap_store.clone(),
+            tile_pixel_store: self.tile_pixel_store.iter().map(|(id, data)| (id.clone(), data.as_ref())).collect(),
         }
     }
 }
@@ -97,8 +112,42 @@ pub struct ProjectManifest {
     pub custom_brushes: Vec<CustomBrush>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub material_maps: Option<MaterialMapsData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material3d: Option<Material3DSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_track: Option<AudioTrackRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Material3DSettings {
+    pub layers: BTreeMap<String, LayerId>,
+    pub normal_source: String,
+    #[serde(deserialize_with = "deserialize_number")]
+    pub strength: f64,
+    pub tile_size: u32,
+    pub atlas: bool,
+}
+
+impl ProjectManifest {
+    /// Match the editor's spriteBaseView for sprite generation and saved
+    /// profiles. Browsing a 3D channel must not change a later disk sync.
+    /// Keep the original manifest (including its selection) for PXP saves.
+    pub(crate) fn sprite_view(&self) -> Option<Self> {
+        let sources = &self.material3d.as_ref()?.layers;
+        let base = sources.get("base")?;
+        let visibility = |layer: &Layer| {
+            if sources.values().any(|id| id == &layer.id) { layer.id == *base } else { layer.visible }
+        };
+        if self.layers.iter().all(|layer| layer.visible == visibility(layer)) {
+            return None;
+        }
+        let mut view = self.clone();
+        for layer in &mut view.layers {
+            layer.visible = visibility(layer);
+        }
+        Some(view)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +276,9 @@ pub struct Layer {
     pub clipping_mask: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_mode: Option<GroupMode>,
+    /// Exact order overrides for a top-level slot, keyed by zero-based source frame.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frame_order: BTreeMap<usize, AttachmentZOrder>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tileset_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -389,6 +441,9 @@ pub struct SocketAttachment {
     #[serde(deserialize_with = "deserialize_number")]
     pub angle_offset: f64,
     pub z_order: AttachmentZOrder,
+    /// Host animation frames. Missing keys use z_order regardless of the attachment clock.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frame_order: BTreeMap<usize, AttachmentZOrder>,
     pub visible: bool,
 }
 
@@ -492,6 +547,9 @@ pub struct MaterialCels {
 #[serde(default, rename_all = "camelCase")]
 pub struct MaterialMapsData {
     pub normal_enabled: bool,
+    /// Source encoding of all 2D normal cels. Older projects default to +Y.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub normal_invert_y: bool,
     pub emission_enabled: bool,
     pub specular_enabled: bool,
     pub cels: MaterialCels,
@@ -665,6 +723,10 @@ pub struct EngineOptions {
     pub omit_map_effects: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_single_cycle: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub godot_canvas_specular: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unity_urp_lit: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -754,6 +816,15 @@ pub struct WorkspaceProfile {
     pub first_file: Option<String>,
     #[serde(default)]
     pub output_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_keys: Vec<WorkspaceOutputKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceOutputKey {
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -799,6 +870,8 @@ pub struct BatchSyncEntry {
     pub failed_profile_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1031,6 +1104,24 @@ impl ProjectManifest {
             .map(String::as_str)
     }
 
+    /// Pick the oldest archive format that can preserve the current project.
+    /// In particular a negative-Y setting matters even before the first stroke.
+    pub(crate) fn archive_version(&self) -> u32 {
+        if self.material3d.is_some()
+            || self.material_maps.as_ref().is_some_and(|maps| maps.normal_invert_y)
+            || self.layers.iter().any(|layer| !layer.frame_order.is_empty())
+            || self.metadata.socket_attachments.iter().any(|item| !item.frame_order.is_empty())
+            || self.export_profiles.iter().any(|profile| {
+                let options = &profile.engine_options;
+                options.godot_canvas_specular == Some(true) || options.unity_urp_lit == Some(true)
+            })
+        {
+            EXTENDED_ARCHIVE_VERSION
+        } else {
+            PROJECT_VERSION
+        }
+    }
+
     pub fn effective_material_maps(&self) -> Cow<'_, MaterialMapsData> {
         match &self.material_maps {
             Some(maps) => Cow::Borrowed(maps),
@@ -1114,6 +1205,15 @@ impl ProjectManifest {
             {
                 return Err("图层的高度偏差或实时特效参数无效。");
             }
+            if !layer.frame_order.is_empty()
+                && (layer.kind != LayerKind::Group
+                    || layer.group_mode != Some(GroupMode::Slot)
+                    || layer.parent_id.is_some()
+                    || layer.clipping_mask == Some(true)
+                    || layer.frame_order.keys().any(|&frame| frame >= self.frames.len()))
+            {
+                return Err("装备槽位或遮挡帧无效。 / Invalid equipment slot or draw-order frame.");
+            }
             if layer.kind == LayerKind::Tilemap {
                 let tileset = layer
                     .tileset_id
@@ -1138,6 +1238,23 @@ impl ProjectManifest {
                 {
                     return Err("参考图层的位置、缩放或不透明度无效。");
                 }
+            }
+        }
+        if let Some(material) = &self.material3d {
+            let channels = ["base", "height", "normal", "roughness", "metallic", "ao", "emission"];
+            if !matches!(material.normal_source.as_str(), "height" | "paint")
+                || !(0.0..=64.0).contains(&material.strength)
+                || material.tile_size > MAX_SIDE
+                || (material.atlas && (material.tile_size == 0
+                    || self.width % material.tile_size != 0 || self.height % material.tile_size != 0))
+                || material.layers.len() != channels.len()
+                || material.layers.values().collect::<BTreeSet<_>>().len() != channels.len()
+                || channels.iter().any(|&key| {
+                    material.layers.get(key).and_then(|id| layers.get(id.as_str()))
+                        .is_none_or(|layer| layer.kind != LayerKind::Raster)
+                })
+            {
+                return Err("3D 材质工程通道或图集尺寸无效。 / Invalid material layers or atlas dimensions.");
             }
         }
         for layer in &self.layers {
@@ -1304,6 +1421,11 @@ impl ProjectManifest {
             return Err("动画标签 ID 不能为空或重复。 / Animation tag IDs must be nonempty and unique.");
         }
         let frame_count = self.frames.len();
+        if metadata.socket_attachments.iter().any(|attachment| {
+            attachment.frame_order.keys().any(|&frame| frame >= frame_count)
+        }) {
+            return Err("挂点附件的遮挡帧无效。 / Invalid attachment draw-order frame.");
+        }
         let valid_span = |from, to| from <= to && to < frame_count;
         if self.tags.iter().any(|tag| !valid_span(tag.from, tag.to))
             || metadata

@@ -1,12 +1,37 @@
+import { blendPixels, compositeFrame } from "./compositor";
 import { nearestThumbnail } from "./frameThumbnail";
+import { layerIdAllocator, newRasterLayer } from "./layers/edit";
+import { isOrderSlot } from "./layers/frameOrder";
+import { buildPaletteSwap, findPaletteVariant } from "./palette/swap";
 import { renderSprite } from "./sprites";
 import type { Sprite } from "./sprites";
-import type { Pixels } from "./types";
+import type { PixelDocument, Pixels } from "./types";
 
 export type SpriteInfo = {
   id: string; name: string; project: string; created: number; count: number; bytes: number;
   width: number; height: number; thumbnail: { width: number; height: number; pixels: Pixels };
 };
+
+/** Reuse the background during drags unless a foreground slot must draw
+ * over the inserted root layer. In that case composite the placement as a draft. */
+export function spritePlacementPreview(doc: PixelDocument, frame: number, variantId?: string | null) {
+  const options = { forExport: true, variantId };
+  if (doc.frames[frame] && doc.layers.some(layer => layer.frameOrder?.[frame] === "front" && isOrderSlot(layer))) {
+    const layerId = layerIdAllocator(doc)();
+    const preview = { ...doc, layers: [...doc.layers, newRasterLayer(layerId, "")] };
+    return { canvas: null, render: (pixels: Pixels | null) =>
+      compositeFrame(preview, frame, { ...options, draft: { layerId, pixels } }) };
+  }
+  const canvas = doc.frames[frame] ? compositeFrame(doc, frame, options) : null;
+  const skin = findPaletteVariant(doc, variantId);
+  const swap = skin && buildPaletteSwap(doc.palette, skin);
+  return { canvas, render(pixels: Pixels | null) {
+    if (!pixels || !swap) return pixels;
+    const layer = new Uint8ClampedArray(pixels.length);
+    blendPixels(layer, pixels, 100, "normal", swap);
+    return layer;
+  } };
+}
 
 export function spriteInfo(sprite: Sprite, name: string, project: string): SpriteInfo {
   const { w, h, frames } = sprite;

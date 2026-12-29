@@ -1,9 +1,11 @@
 import { maxAtlasMemory } from "./atlasMemory";
+import { compositeFrame } from "./compositor";
 import { isLayerEffectivelyLocked } from "./layers/tree";
-import { parseColor, readColor } from "./palette/color";
+import { tryParseColor, readColor } from "./palette/color";
+import { projectRangeError } from "./projectErrors";
 import { getTilemapContext, tileSourceIndex, unpackTileCell } from "./tiles/tilemap";
-import { TILE_INDEX_MASK } from "./types";
-import type { LayerId, PixelDocument, Pixels } from "./types";
+import { getMaterialMaps, MATERIAL_CHANNELS, TILE_INDEX_MASK } from "./types";
+import type { LayerId, PixelDocument, Pixels, Pivot } from "./types";
 
 export type LintRules = {
   maxCanvasSide?: number;
@@ -12,6 +14,10 @@ export type LintRules = {
   requiredTags: string[];
   forbidOutOfBoundsHitbox: boolean;
   requireFreshSync: boolean;
+  maxUniqueColors?: number;
+  maxIsolatedPixels?: number;
+  pivotInBounds?: boolean;
+  socketFrameBounds?: boolean;
 };
 
 export type LintViolation = {
@@ -33,11 +39,18 @@ export type LintViolation = {
   fromFrame?: number;
   toFrame?: number;
   limit?: number;
+  actual?: number;
   width?: number;
   height?: number;
   limitKb?: number;
   actualBytes?: number;
   syncStatus?: string;
+  pivot?: Pivot;
+  socketId?: string;
+  frameKey?: string;
+  frameCount?: number;
+  suggestedOp?: Record<string, unknown>;
+  suggestedAction?: string;
 };
 
 export type FileLintFindings = {
@@ -65,10 +78,19 @@ function checkPalette(doc: PixelDocument, violations: LintViolation[]): boolean 
   const { width, height } = doc;
   const allowed = new Set<number>();
   for (const hex of doc.palette) {
-    try { allowed.add(parseColor(hex)); } catch { /* Invalid swatches cannot match any RGBA. */ }
+    const color = typeof hex === "string" ? tryParseColor(hex) : undefined;
+    if (color !== undefined) allowed.add(color);
   }
   const alphas = new Set([...allowed].map(color => color & 255));
-  const locked = new Set<string>();
+  // Match locked_raster_cels in lint.rs. A disabled material or saved brush
+  // may still use the same pixel buffer as an editable frame.
+  const locked = new Set(doc.customBrushes?.map(brush => brush.celId));
+  if (doc.materialMaps || doc.normalMap) {
+    const maps = getMaterialMaps(doc);
+    for (const channel of MATERIAL_CHANNELS) {
+      for (const id of Object.values(maps.cels[channel])) locked.add(id);
+    }
+  }
   doc.layers.forEach((layer, index) => {
     if (layer.kind !== "raster" || !isLayerEffectivelyLocked(doc.layers, index)) return;
     for (const frame of doc.frames) if (Object.hasOwn(frame.cels, layer.id)) locked.add(frame.cels[layer.id]);
@@ -119,13 +141,15 @@ function checkPalette(doc: PixelDocument, violations: LintViolation[]): boolean 
       };
       if (layer.kind === "raster") {
         const pixels = doc.celStore.get(id);
-        if (!pixels) throw new RangeError("图层 Cel 像素缺失。");
+        if (pixels?.length !== width * height * 4) {
+          throw projectRangeError("CORRUPT_PROJECT", "图层像素数据缺失或尺寸不符。", "Missing or invalid layer pixels.");
+        }
         for (let i = 0; i < pixels.length; i += 4) {
           if (pixels[i + 3] && !check(i / 4 % width, Math.floor(i / 4 / width), readColor(pixels, i))) return false;
         }
       } else if (layer.kind === "tilemap") {
         const grid = getTilemapContext(doc, layer.id, frameIndex);
-        if (!grid) throw new RangeError("瓦片图层的瓦片库无效。");
+        if (!grid) throw projectRangeError("CORRUPT_PROJECT", "瓦片图层的瓦片库无效。", "Invalid tileset on a tilemap layer.");
         const { tileset, cells } = grid;
         const { tileW, tileH } = tileset;
         // No full-canvas allocation for large tile-only maps. Skip clean tiles on every placement.
@@ -134,7 +158,9 @@ function checkPalette(doc: PixelDocument, violations: LintViolation[]): boolean 
           tiles = new Map();
           for (const { index, celId } of tileset.tiles) {
             const pixels = doc.tilePixelStore?.get(celId);
-            if (!pixels) throw new RangeError("工程瓦片像素缺失。");
+            if (pixels?.length !== tileW * tileH * 4) {
+              throw projectRangeError("CORRUPT_PROJECT", "瓦片像素数据缺失或尺寸不符。", "Missing or invalid tile pixels.");
+            }
             let invalid = tileErrors.get(celId);
             if (invalid === undefined) {
               invalid = false;
@@ -164,6 +190,43 @@ function checkPalette(doc: PixelDocument, violations: LintViolation[]): boolean 
     }
   }
   return true;
+}
+
+function pivotInRange(pivot: Pivot, width: number, height: number): boolean {
+  if (pivot.normalized) return pivot.x >= 0 && pivot.x <= 1 && pivot.y >= 0 && pivot.y <= 1;
+  return pivot.x >= 0 && pivot.y >= 0 && pivot.x <= width && pivot.y <= height;
+}
+
+function clampPivot(pivot: Pivot, width: number, height: number): Pivot {
+  const x = Number.isFinite(pivot.x) ? pivot.x : 0;
+  const y = Number.isFinite(pivot.y) ? pivot.y : 0;
+  const maxX = pivot.normalized ? 1 : width;
+  const maxY = pivot.normalized ? 1 : height;
+  return {
+    x: Math.min(maxX, Math.max(0, x)),
+    y: Math.min(maxY, Math.max(0, y)),
+    normalized: pivot.normalized,
+  };
+}
+
+/** Count visible pixels whose eight neighbors are all transparent in a composite frame. */
+function countIsolated(pixels: Pixels, width: number, height: number): number {
+  let isolated = 0;
+  const filled = (x: number, y: number) =>
+    x >= 0 && y >= 0 && x < width && y < height && pixels[(y * width + x) * 4 + 3] !== 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (!filled(x, y)) continue;
+      let neighbor = false;
+      for (let dy = -1; dy <= 1 && !neighbor; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if ((dx !== 0 || dy !== 0) && filled(x + dx, y + dy)) { neighbor = true; break; }
+        }
+      }
+      if (!neighbor) isolated++;
+    }
+  }
+  return isolated;
 }
 
 /**
@@ -227,6 +290,80 @@ export function lintDocument(
           toFrame: box.toFrame,
           frame: box.fromFrame,
         });
+      }
+    }
+  }
+
+  if (rules.pivotInBounds) {
+    const reportPivot = (pivot: Pivot, frame?: number) => {
+      if (pivotInRange(pivot, width, height)) return;
+      const clamped = clampPivot(pivot, width, height);
+      violations.push({
+        rule: "pivotInBounds",
+        message: `锚点 (${pivot.x}, ${pivot.y}) 超出画布范围。`,
+        ...(frame !== undefined && { frame }),
+        pivot,
+        suggestedOp: { op: "setPivot", x: clamped.x, y: clamped.y, normalized: clamped.normalized,
+          ...(frame !== undefined && { frame }) },
+      });
+    };
+    reportPivot(doc.metadata.pivot);
+    for (const [key, pivot] of Object.entries(doc.metadata.framePivots ?? {})) {
+      reportPivot(pivot, Number(key));
+    }
+  }
+
+  if (rules.socketFrameBounds) {
+    for (const socket of doc.metadata.sockets) {
+      for (const key of Object.keys(socket.keyframes)) {
+        const frame = Number(key);
+        const integer = Number.isSafeInteger(frame) && String(frame) === key;
+        if (integer && frame >= 0 && frame < doc.frames.length) continue;
+        // Preserve malformed keys instead of rounding them or assigning NaN to a location.
+        const frameKey = integer && frame >= 0 ? undefined : [...key.slice(0, 512)].slice(0, 256).join("");
+        const label = socket.name || socket.id;
+        violations.push({
+          rule: "socketFrameBounds",
+          message: frameKey === undefined
+            ? `挂点「${label}」的关键帧索引 ${frame} 越界，工程共 ${doc.frames.length} 帧。`
+            : `挂点「${label}」的关键帧索引 ${JSON.stringify(frameKey)} 无效，工程共 ${doc.frames.length} 帧。`,
+          socketId: socket.id,
+          name: socket.name,
+          ...(integer && { frame }),
+          ...(frameKey !== undefined && { frameKey }),
+          frameCount: doc.frames.length,
+        });
+      }
+    }
+  }
+
+  if (rules.maxUniqueColors !== undefined || rules.maxIsolatedPixels !== undefined) {
+    for (const [index, frame] of doc.frames.entries()) {
+      const pixels = compositeFrame(doc, index);
+      if (rules.maxUniqueColors !== undefined) {
+        const colors = new Set<number>();
+        for (let i = 0; i < pixels.length; i += 4) {
+          if (pixels[i + 3]) colors.add(readColor(pixels, i));
+        }
+        if (colors.size > rules.maxUniqueColors) {
+          violations.push({
+            rule: "maxUniqueColors",
+            message: `合成帧可见颜色数 ${colors.size} 超过 ${rules.maxUniqueColors} 色预算。`,
+            frame: index, frameId: frame.id, limit: rules.maxUniqueColors, actual: colors.size,
+            suggestedAction: "reduceColors",
+          });
+        }
+      }
+      if (rules.maxIsolatedPixels !== undefined) {
+        const isolated = countIsolated(pixels, width, height);
+        if (isolated > rules.maxIsolatedPixels) {
+          violations.push({
+            rule: "maxIsolatedPixels",
+            message: `合成帧八邻孤点 ${isolated} 个，超过上限 ${rules.maxIsolatedPixels}。`,
+            frame: index, frameId: frame.id, limit: rules.maxIsolatedPixels, actual: isolated,
+            suggestedAction: "cleanup",
+          });
+        }
       }
     }
   }

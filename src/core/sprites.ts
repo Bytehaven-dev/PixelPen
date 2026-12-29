@@ -1,8 +1,8 @@
 import { compositeFrameViewport } from "./compositor";
 import { BoundsAccumulator, intersectRects } from "./drawing/geometry";
 import { pixelWords } from "./drawing/pixels";
-import { getLocale } from "./i18n";
-import { addLayer, idAllocator } from "./layers/edit";
+import { asserting, assertValid, invalid, valid, type ValidationResult } from "./validation";
+import { tryAddLayer, idAllocator } from "./layers/edit";
 import { isLayerEffectivelyVisible, layerAncestors } from "./layers/tree";
 import { isSelected } from "./selection/mask";
 import { MAX_FRAMES, MAX_LAYERS, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS } from "./types";
@@ -17,10 +17,6 @@ export type Placement = Point & { flipX: boolean; flipY: boolean };
 export type Sequence = { source: number; target: number }[];
 export type Repeat = "once" | "still" | "selected" | "all";
 export const SPRITE_LIMIT = 32 * 1024 * 1024;
-
-function issue(zh: string, en: string) {
-  return new RangeError(getLocale() === "en-US" ? en : zh);
-}
 
 export function frameIndexes(doc: PixelDocument, range: CaptureRange, ids: readonly string[]) {
   if (range === "current") return [doc.activeFrame];
@@ -61,24 +57,25 @@ function crop(pixels: Pixels, region: Rect, mask: SelectionMask) {
   return { ...box, x: region.x + box.x, y: region.y + box.y, pixels: copy };
 }
 
-export async function captureSprite(doc: PixelDocument, indexes: number[], mask: SelectionMask,
-  layers: readonly string[] | null, trim: boolean, variantId?: string | null, signal?: AbortSignal): Promise<Sprite> {
+export async function tryCaptureSprite(doc: PixelDocument, indexes: number[], mask: SelectionMask,
+  layers: readonly string[] | null, trim: boolean, variantId?: string | null, signal?: AbortSignal): Promise<ValidationResult<Sprite>> {
   const canvas = { x: 0, y: 0, w: doc.width, h: doc.height };
   const region = mask ? intersectRects(canvas, mask.bounds) : canvas;
   const source = layers ? isolate(doc, layers) : doc;
   const bounds = new BoundsAccumulator();
   const frames: SpriteFrame[] = [];
   let bytes = 0, lastYield = performance.now();
-  if (!region.w || !region.h) throw issue("选区为空。", "The selection is empty.");
+  if (!region.w || !region.h) return invalid("EDIT_REJECTED", "sprite.empty", "selection");
   for (const index of indexes) {
-    signal?.throwIfAborted();
+    if (signal?.aborted) return invalid("CANCELLED", "sprite.cancelled", "frames", {}, undefined, { cause: signal.reason });
+    if (!doc.frames[index]) return invalid("INVALID_INPUT", "sprite.frames", "frames", { limit: MAX_FRAMES }, frames.length + 1);
     const pixels = compositeFrameViewport(source, index, { forExport: true, variantId }, region);
     const image = crop(pixels, region, mask);
     if (image) {
       bounds.add(image.x, image.y);
       bounds.add(image.x + image.w - 1, image.y + image.h - 1);
       bytes += image.pixels.byteLength;
-      if (bytes > SPRITE_LIMIT) throw issue("素材超过 32 MB，请缩小选区或减少帧数。", "Over 32 MB. Select a smaller area or fewer frames.");
+      if (bytes > SPRITE_LIMIT) return invalid("LIMIT_EXCEEDED", "sprite.bytes", "bytes", { limit: SPRITE_LIMIT }, frames.length + 1);
     }
     frames.push({ image, durationMs: doc.frames[index].durationMs });
     if (performance.now() - lastYield >= 14) {
@@ -87,12 +84,12 @@ export async function captureSprite(doc: PixelDocument, indexes: number[], mask:
     }
   }
   const tight = bounds.rect;
-  if (!tight) throw issue("没有可收藏的像素，请检查选区、图层和帧范围。", "No visible pixels. Check your selection, layers and frame range.");
+  if (!tight) return invalid("EDIT_REJECTED", "sprite.invisible", "frames");
   const box = trim ? tight : region;
   for (const { image } of frames) {
     if (image) { image.x -= box.x; image.y -= box.y; }
   }
-  return { ...box, frames, fps: doc.fps };
+  return valid({ ...box, frames, fps: doc.fps });
 }
 
 export function spriteSequence(doc: PixelDocument, sprite: Sprite, repeat: Repeat, ids: readonly string[], still = 0): Sequence {
@@ -132,22 +129,33 @@ export function renderSprite(sprite: Sprite, index: number, width = sprite.w, he
 }
 
 /** Plan the whole edit before allocating canvas-sized buffers or touching the undo stack. */
-export function checkPlacement(doc: PixelDocument, sprite: Sprite, sequence: Sequence) {
-  if (doc.layers.length >= MAX_LAYERS) throw issue("图层已达上限。", "Layer limit reached.");
-  if (!sequence.length || sequence.some(({ target }) => target >= MAX_FRAMES)) {
-    throw issue("帧范围无效或超过 512 帧。", "Invalid frame range or more than 512 frames.");
+export function tryCheckPlacement(doc: PixelDocument, sprite: Sprite, sequence: Sequence): ValidationResult<void> {
+  if (doc.layers.length >= MAX_LAYERS) return invalid("LIMIT_EXCEEDED", "layer.limit", "layers", { limit: MAX_LAYERS });
+  if (!sequence.length) return invalid("INVALID_INPUT", "sprite.frames", "frames", { limit: MAX_FRAMES });
+  let length = doc.frames.length, count = 0;
+  for (const [i, { source, target }] of sequence.entries()) {
+    if (!Number.isInteger(source) || !sprite.frames[source] || !Number.isInteger(target) || target < 0 || target > length || target >= MAX_FRAMES) {
+      return invalid(target >= MAX_FRAMES ? "LIMIT_EXCEEDED" : "INVALID_INPUT", "sprite.frames", "frames", { limit: MAX_FRAMES }, i + 1);
+    }
+    if (target === length) length++;
+    if (sprite.frames[source].image) count++;
   }
-  const count = sequence.filter(({ source }) => sprite.frames[source].image).length;
-  if (!count) throw issue("所选帧没有像素。", "No pixels in the chosen frames.");
-  if (doc.width > MAX_SIDE || doc.height > MAX_SIDE ||
-    projectPixelCount(doc) + count * doc.width * doc.height > MAX_UNIQUE_CEL_PIXELS) {
-    throw issue("插入后将超出工程像素上限，请减少帧数。", "Project pixel limit exceeded. Use fewer frames.");
+  if (!count) return invalid("EDIT_REJECTED", "sprite.noPixels", "frames");
+  if (doc.width > MAX_SIDE || doc.height > MAX_SIDE) {
+    return invalid("LIMIT_EXCEEDED", "sheet.side", "dimensions", { limit: MAX_SIDE });
   }
+  if (projectPixelCount(doc) + count * doc.width * doc.height > MAX_UNIQUE_CEL_PIXELS) {
+    return invalid("LIMIT_EXCEEDED", "sprite.pixels", "pixels", { limit: MAX_UNIQUE_CEL_PIXELS });
+  }
+  return valid(undefined);
 }
 
-export function insertSprite(doc: PixelDocument, sprite: Sprite, name: string, sequence: Sequence, position: Placement) {
-  checkPlacement(doc, sprite, sequence);
-  const next = addLayer(doc, name);
+export function tryInsertSprite(doc: PixelDocument, sprite: Sprite, name: string, sequence: Sequence, position: Placement): ValidationResult<PixelDocument> {
+  const checked = tryCheckPlacement(doc, sprite, sequence);
+  if (!checked.ok) return checked;
+  const added = tryAddLayer(doc, name);
+  if (!added.ok) return added;
+  const next = added.value;
   const layerId = next.layers[next.activeLayer].id;
   const frames = next.frames.slice(), celStore = new Map(next.celStore);
   const frameId = idAllocator("frm", frames.map(frame => frame.id));
@@ -163,11 +171,21 @@ export function insertSprite(doc: PixelDocument, sprite: Sprite, name: string, s
     celStore.set(id, pixels);
     frames[target] = { ...before, cels: { ...before.cels, [layerId]: id } };
   }
-  if (celStore.size === doc.celStore.size) throw issue("素材完全在画布外，请移动到画布内。", "Move the sprite inside the canvas.");
-  return { ...next, frames, celStore, activeFrame: sequence[0].target };
+  if (celStore.size === doc.celStore.size) return invalid("EDIT_REJECTED", "sprite.outside", "position");
+  return valid({ ...next, frames, celStore, activeFrame: sequence[0].target });
 }
 
-export function spriteProject(blank: PixelDocument, sprite: Sprite, name: string): PixelDocument {
+export function trySpriteProject(blank: PixelDocument, sprite: Sprite, name: string): ValidationResult<PixelDocument> {
   const base = { ...blank, name, width: sprite.w, height: sprite.h, fps: sprite.fps, activeFrame: 0, layers: [], frames: [] };
-  return insertSprite(base, sprite, name, spriteSequence(base, sprite, "once", []), origin);
+  return tryInsertSprite(base, sprite, name, spriteSequence(base, sprite, "once", []), origin);
 }
+
+export async function captureSprite(...args: Parameters<typeof tryCaptureSprite>): Promise<Sprite> {
+  const result = await tryCaptureSprite(...args);
+  if (!result.ok && result.error.code === "CANCELLED") args[6]?.throwIfAborted();
+  return assertValid(result);
+}
+
+export const checkPlacement = asserting(tryCheckPlacement);
+export const insertSprite = asserting(tryInsertSprite);
+export const spriteProject = asserting(trySpriteProject);

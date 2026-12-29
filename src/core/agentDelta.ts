@@ -1,4 +1,5 @@
 import type { PixelDocument } from "./types";
+import { AppError } from "./errors";
 
 async function gzip(buffer: ArrayBuffer) {
   const stream = new Response(buffer).body!.pipeThrough(new CompressionStream("gzip"));
@@ -33,7 +34,20 @@ export async function packAgentSnapshot(packet: ArrayBuffer): Promise<ArrayBuffe
 }
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
-const invalid = () => { throw new Error("Agent 草稿增量无效。"); };
+const invalid = () => { throw new AppError("INVALID_RESPONSE", "Agent 草稿增量无效。"); };
+
+// The native encoder covers the header, padding and pixel spans together.
+const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
+  for (let i = 0; i < 8; i++) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
+  return value;
+});
+
+function validChecksum(bytes: Uint8Array) {
+  let crc = 0xffffffff;
+  const end = bytes.length - 4;
+  for (let i = 0; i < end; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 255];
+  return (crc ^ 0xffffffff) >>> 0 === new DataView(bytes.buffer, bytes.byteOffset).getUint32(end, true);
+}
 
 /** PXD1 is local IPC only. Apply a checked span per changed cel to an immutable
  * base. Full projects, including macro and batch edits, still use PXP1. */
@@ -43,29 +57,43 @@ export function readAgentDelta(doc: PixelDocument, packet: ArrayBuffer) {
   const end = 8 + new DataView(packet).getUint32(4, true);
   let cursor = Math.ceil(end / 4) * 4;
   if (cursor > bytes.length || bytes.subarray(end, cursor).some(x => x !== 0)) return invalid();
-  const { updates, bindings, tip } = JSON.parse(decoder.decode(bytes.subarray(8, end))) as {
+  const { updates, bindings, tip, crc32 } = JSON.parse(decoder.decode(bytes.subarray(8, end))) as {
     updates: [string, number, number][]; bindings: [number, string, string][]; tip: string | null;
+    crc32?: true;
   };
+  if (crc32 !== undefined && (crc32 !== true || cursor > bytes.length - 4 || !validChecksum(bytes))) return invalid();
+  const payloadEnd = bytes.length - (crc32 ? 4 : 0);
   if (!Array.isArray(updates) || !Array.isArray(bindings) || (tip !== null && typeof tip !== "string")) return invalid();
+  if (tip !== null) {
+    const position = JSON.parse(tip);
+    if (typeof position?.cel !== "string" || !Number.isInteger(position.x) || !Number.isInteger(position.y)
+      || position.x < 0 || position.x >= doc.width || position.y < 0 || position.y >= doc.height) return invalid();
+  }
   const size = doc.width * doc.height;
   const celStore = updates.length ? new Map(doc.celStore) : doc.celStore;
   const added = new Set<string>();
-  for (const [id, start, count] of updates) {
+  for (const update of updates) {
+    if (!Array.isArray(update) || update.length !== 3) return invalid();
+    const [id, start, count] = update;
     const previous = doc.celStore.get(id);
     if (!id || typeof id !== "string" || celStore.get(id) !== previous ||
       !Number.isInteger(start) || !Number.isInteger(count) || start < 0 || count <= 0 || start + count > size ||
-      cursor + count * 4 > bytes.length || (previous ? previous.length !== size * 4 : count !== size)) return invalid();
+      cursor + count * 4 > payloadEnd || (previous ? previous.length !== size * 4 : count !== size)) return invalid();
     const pixels = previous && count !== size ? previous.slice() : new Uint8ClampedArray(size * 4);
     pixels.set(bytes.subarray(cursor, cursor + count * 4), start * 4);
     celStore.set(id, pixels);
     if (!previous) added.add(id);
     cursor += count * 4;
   }
-  if (cursor !== bytes.length) return invalid();
+  if (cursor !== payloadEnd) return invalid();
   const frames = bindings.length ? doc.frames.slice() : doc.frames;
-  for (const [index, layer, id] of bindings) {
+  for (const binding of bindings) {
+    if (!Array.isArray(binding) || binding.length !== 3) return invalid();
+    const [index, layer, id] = binding;
     const frame = frames[index];
-    if (!Number.isInteger(index) || !frame || !added.delete(id) ||
+    // A new ID cannot match the base. A second binding at the same address
+    // would orphan the first newly added buffer.
+    if (!Number.isInteger(index) || !frame || frame.cels[layer] !== doc.frames[index].cels[layer] || !added.delete(id) ||
       !doc.layers.some(l => l.id === layer && l.kind === "raster")) return invalid();
     frames[index] = { ...frame, cels: { ...frame.cels, [layer]: id } };
   }

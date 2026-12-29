@@ -1,6 +1,9 @@
+use crate::project_io::{FileResult, Kind};
 use serde_json::json;
 
-use super::{json_bytes, slice_borders, SheetExport};
+pub mod prefab;
+
+use super::{slice_borders, SheetExport};
 use crate::{atlas::Rect, schema::{Frame, Slice9}};
 
 // Match BuildClip in PixelPenAssetPostprocessor.cs, including its end key.
@@ -19,10 +22,15 @@ pub(super) fn distinct_key_times(frames: &[Frame], cycle: &[usize], slots: usize
     true
 }
 
-pub fn serialize(export: &SheetExport<'_>, ppu: Option<f64>) -> Result<Vec<u8>, String> {
+#[cfg(test)]
+pub fn serialize(export: &SheetExport<'_>, ppu: Option<f64>) -> FileResult<Vec<u8>> {
+    super::json_bytes(&descriptor(export, ppu)?)
+}
+
+pub(crate) fn descriptor(export: &SheetExport<'_>, ppu: Option<f64>) -> FileResult<serde_json::Value> {
     let ppu = ppu.unwrap_or(16.0);
     if !ppu.is_finite() || ppu as f32 <= 0.0 || ppu > f64::from(f32::MAX) {
-        return Err("Unity pixels per unit must be a positive finite number representable as a float.".into());
+        return Err(Kind::InvalidInput.error("Unity pixels per unit must be a positive finite number representable as a float."));
     }
 
     let size = export.atlas.size();
@@ -43,7 +51,7 @@ pub fn serialize(export: &SheetExport<'_>, ppu: Option<f64>) -> Result<Vec<u8>, 
         if (!(dx as f32 / ppu as f32).is_finite() || !(dy as f32 / ppu as f32).is_finite())
             && export.clips.iter().any(|clip| (clip.from..=clip.to).contains(&i))
         {
-            return Err("轴心偏移超出 Unity 的数值范围，请增大每单位像素数。 / Increase Unity pixels per unit to keep pivot offsets finite.".into());
+            return Err(Kind::Limit.error("轴心偏移超出 Unity 的数值范围，请增大每单位像素数。 / Increase Unity pixels per unit to keep pivot offsets finite."));
         }
         let pivot_offset = json!({"x": dx, "y": dy});
         let borders = slice9.map(|slice| {
@@ -62,7 +70,7 @@ pub fn serialize(export: &SheetExport<'_>, ppu: Option<f64>) -> Result<Vec<u8>, 
         }));
     }
 
-    json_bytes(&json!({
+    Ok(json!({
         "schemaVersion": "1.0", "image": export.image(),
         "materialMapsDeclared": true, "normalImage": export.normal_image(), "lutImage": export.lut_image(), "size": size, "ppu": ppu,
         "emissionImage": export.emission_image(), "specularImage": export.specular_image(),

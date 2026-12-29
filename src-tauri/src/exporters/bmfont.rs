@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlas::{trim_rect, FrameRenderer, MAX_ATLAS_SIDE};
 use crate::project_io::{
-    copy_request_body, decode_project_packet, run_file, FileResult,
+    copy_request_body, decode_project_packet, run_file, CommandError, FileResult, Kind,
 };
 use crate::schema::Project;
 use crate::sync::{plan_pair, publish_pair, PlannedOutput};
@@ -59,18 +59,14 @@ pub(crate) fn font_names(font_name: &str) -> (String, String, String) {
         .trim()
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') {
                 c
             } else {
                 '_'
             }
         })
         .collect();
-    let base_name = if safe_name.trim().is_empty() {
-        "PixelPenFont".to_string()
-    } else {
-        safe_name.trim().to_string()
-    };
+    let base_name = crate::sync::safe_component(&safe_name, "PixelPenFont");
     let png_name = format!("{base_name}.png");
     let fnt_name = format!("{base_name}.fnt");
 
@@ -78,7 +74,7 @@ pub(crate) fn font_names(font_name: &str) -> (String, String, String) {
 }
 
 #[tauri::command]
-pub(crate) async fn preview_bmfont_output(output_dir: PathBuf, font_name: String) -> Result<Vec<PlannedOutput>, String> {
+pub(crate) async fn preview_bmfont_output(output_dir: PathBuf, font_name: String) -> Result<Vec<PlannedOutput>, CommandError> {
     run_file(move || {
         let (_, png, fnt) = font_names(&font_name);
         Ok(plan_pair(&output_dir, [&png, &fnt], true)?)
@@ -103,22 +99,34 @@ fn export_reviewed<P: AsRef<[u8]>>(
     options: &BmfontExportOptions,
     approved: Vec<PlannedOutput>,
 ) -> FileResult<BmfontExportResult> {
+    if let Some(view) = project.manifest.sprite_view() {
+        return render_font(&project.with_manifest(view), output_dir, options, approved);
+    }
+    render_font(project, output_dir, options, approved)
+}
+
+fn render_font<P: AsRef<[u8]>>(
+    project: &Project<P>,
+    output_dir: &Path,
+    options: &BmfontExportOptions,
+    approved: Vec<PlannedOutput>,
+) -> FileResult<BmfontExportResult> {
     let (base_name, png_name, fnt_name) = font_names(&options.font_name);
     if options.charset.is_empty() {
-        return Err("字符集不能为空。".into());
+        return Err(Kind::InvalidInput.error("字符集不能为空。"));
     }
     let chars: Vec<char> = options.charset.chars().take(project.manifest.frames.len()).collect();
     let count = chars.len();
     if count == 0 {
-        return Err("工程没有可导出的字形帧。".into());
+        return Err(Kind::InvalidInput.error("工程没有可导出的字形帧。"));
     }
     let mut mapped = std::collections::HashMap::new();
     for (index, &ch) in chars.iter().enumerate() {
         if let Some(first) = mapped.insert(ch, index) {
-            return Err(format!(
+            return Err(Kind::InvalidInput.error(format!(
                 "字符重复 / Duplicate glyph U+{:04X} · 帧 / Frames {} & {}",
                 ch as u32, first + 1, index + 1
-            ).into());
+            )));
         }
     }
 
@@ -137,9 +145,9 @@ fn export_reviewed<P: AsRef<[u8]>>(
     if atlas_w > u64::from(MAX_ATLAS_SIDE) || atlas_h > u64::from(MAX_ATLAS_SIDE)
         || (atlas_w * atlas_h + u64::from(w) * u64::from(h)) * 4 > MAX_WORKING_BYTES
     {
-        return Err(format!(
+        return Err(Kind::Limit.error(format!(
             "位图字体图集 {atlas_w}×{atlas_h} 超出上限 {MAX_ATLAS_SIDE}×{MAX_ATLAS_SIDE}，请减少字符数、边距或画布尺寸。 / BMFont atlas exceeds {MAX_ATLAS_SIDE}×{MAX_ATLAS_SIDE}. Use fewer glyphs, less padding or a smaller canvas."
-        ).into());
+        )));
     }
     let (atlas_w, atlas_h) = (atlas_w as u32, atlas_h as u32);
     let (cell_w, cell_h) = (w + pad * 2, h + pad * 2);
@@ -203,7 +211,7 @@ fn export_reviewed<P: AsRef<[u8]>>(
 
 /// Tauri command accepting a `PXP1` project packet whose `destination` carries JSON `{ outputDir, options, approved }`.
 #[tauri::command]
-pub(crate) async fn export_bmfont_packet(request: Request<'_>) -> Result<BmfontExportResult, String> {
+pub(crate) async fn export_bmfont_packet(request: Request<'_>) -> Result<BmfontExportResult, CommandError> {
     let bytes = copy_request_body(request)?;
     run_file(move || {
         #[derive(Deserialize)]
@@ -214,7 +222,7 @@ pub(crate) async fn export_bmfont_packet(request: Request<'_>) -> Result<BmfontE
             approved: Vec<PlannedOutput>,
         }
         let (decoded, meta_opt) = decode_project_packet(&bytes)?;
-        let meta_raw = meta_opt.ok_or("缺少 BMFont 导出配置。")?;
+        let meta_raw = meta_opt.ok_or_else(|| Kind::InvalidInput.error("缺少 BMFont 导出配置。"))?;
         let payload: Payload = serde_json::from_str(&meta_raw)?;
         export_reviewed(&decoded, &payload.output_dir, &payload.options, payload.approved)
     })

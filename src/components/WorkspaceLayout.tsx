@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { label } from "../ui";
+import { recordDiagnostic } from "../core/diagnostics";
 import type { MenuItem } from "../ui";
 import { clampSize, defaultLayout, limits, readWorkspace, selectLayout } from "../core/inspector";
 import type { Layout, LayoutPreset } from "../core/inspector";
@@ -14,39 +15,53 @@ function defaults() { return defaultLayout(window.innerHeight); }
 
 function loadLayout() {
   let stored: unknown;
-  try { stored = JSON.parse(localStorage.getItem(KEY) ?? "{}"); } catch { /* Use defaults. */ }
+  try { stored = JSON.parse(localStorage.getItem(KEY) ?? "{}"); }
+  catch (error) { recordDiagnostic("layout.read", error, null); }
   return readWorkspace(stored, window.innerHeight);
 }
 
-export function useWorkspaceLayout() {
-  const [workspace, set] = useState(loadLayout);
-  const { layout, preset, followInspector } = workspace;
-  function adjust(patch: Partial<Layout>) {
+export function useWorkspaceLayout(practiceId?: string) {
+  const [workspace, setWorkspace] = useState(loadLayout);
+  // Practice uses the same controls, including presets and resize handles. Only
+  // the regular workspace participates in the debounce and pagehide saves.
+  const [draft, setDraft] = useState<{ tabId: string; value: typeof workspace }>();
+  const start = useMemo(() => ({
+    ...workspace, layout: { ...workspace.layout, hidePalette: false, maximize: false, pinned: false },
+  }), [workspace]);
+  const changeDraft = useCallback((change: (old: typeof workspace) => typeof workspace) => {
+    if (!practiceId) return;
+    setDraft(old => ({ tabId: practiceId, value: change(old?.tabId === practiceId ? old.value : start) }));
+  }, [practiceId, start]);
+  const set = practiceId ? changeDraft : setWorkspace;
+  const { layout, preset, followInspector } = practiceId ? (draft?.tabId === practiceId ? draft.value : start) : workspace;
+  // State updaters keep these controls identical across renders so memoized panels can skip them.
+  const adjust = useCallback((patch: Partial<Layout>) => {
     set(old => ({ ...old, layout: { ...old.layout, ...patch } }));
-  }
-  function select(preset: LayoutPreset) {
+  }, [set]);
+  const select = useCallback((preset: LayoutPreset) => {
     const height = window.innerHeight;
     set(old => selectLayout(old, preset, height));
-  }
-  function reset() {
+  }, [set]);
+  const reset = useCallback(() => {
     const layout = defaults();
     set(old => ({ ...selectLayout(old, "standard", window.innerHeight), layout }));
-  }
-  function toggleFollow() { set(old => ({ ...old, followInspector: !old.followInspector })); }
+  }, [set]);
+  const toggleFollow = useCallback(() => { set(old => ({ ...old, followInspector: !old.followInspector })); }, [set]);
   useEffect(() => {
     const save = () => {
       const { layout, ...preferences } = workspace;
-      try { localStorage.setItem(KEY, JSON.stringify({ ...layout, ...preferences })); } catch { /* best effort */ }
+      try { localStorage.setItem(KEY, JSON.stringify({ ...layout, ...preferences })); }
+      catch (error) { recordDiagnostic("layout.write", error, null); }
     };
     const timer = window.setTimeout(save, 100);
     window.addEventListener("pagehide", save);
     return () => { window.clearTimeout(timer); window.removeEventListener("pagehide", save); };
   }, [workspace]);
-  const style = {
+  const style = useMemo(() => ({
     "--inspector-w": layout.width ? `clamp(212px, ${layout.width}px, min(520px, 100vw - var(--rail-w) - 300px))` : undefined,
     "--pp-layer-h": layout.layers ? layout.layers + "px" : undefined,
     "--pp-preview-h": layout.preview ? `min(${layout.preview}px, 35vh)` : undefined,
-  } as CSSProperties;
+  }) as CSSProperties, [layout.width, layout.layers, layout.preview]);
   return { layout, adjust, style, preset, select, reset, toggleFollow, followInspector };
 }
 export type LayoutControls = Pick<ReturnType<typeof useWorkspaceLayout>, "layout" | "adjust">;

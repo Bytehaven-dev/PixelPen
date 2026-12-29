@@ -1,15 +1,18 @@
 import { getMaterialMaps, MATERIAL_CHANNELS } from "../types";
-import { assertPixelCapacity } from "../projectBudget";
+import type { Result } from "../errors";
+import { tryPixelCapacity } from "../projectBudget";
+import { asRangeError } from "../projectErrors";
 import type { Layer, LayerId, PixelDocument, Pixels, Point, Rect } from "../types";
 import { readColor } from "../palette/color";
 import { buildPaletteSwap, findPaletteVariant } from "../palette/swap";
 import type { GuidesState } from "../guides";
 import { canvasGuides } from "../guides";
 import { getTilemapContext, locateTilePixel } from "../tiles/tilemap";
-import { batchTransformCels } from "../selection/batchTransform";
+import { tryBatchTransformCels } from "../selection/batchTransform";
 import { translateRaster, visibleBounds } from "../motion/raster";
 import { idAllocator } from "./edit";
-import { groupLayersByParent, isLayerEffectivelyLocked, isLayerEffectivelyVisible, layerAncestors } from "./tree";
+import { isLayerEffectivelyLocked, isLayerEffectivelyVisible, layerAncestors } from "./tree";
+import { layersForFrame } from "./frameOrder";
 
 export type MoveOptions = { auto: boolean; snap: boolean; scope: "current" | "selected" | "all" };
 export const defaultMove: MoveOptions = { auto: true, snap: false, scope: "current" };
@@ -26,7 +29,7 @@ export function hitLayers(doc: PixelDocument, point: Point, variantId?: string |
   const index = (point.y * doc.width + point.x) * 4;
   const variant = findPaletteVariant(doc, variantId);
   const swap = variant && buildPaletteSwap(doc.palette, variant);
-  const children = groupLayersByParent(doc.layers);
+  const children = layersForFrame(doc.layers, doc.activeFrame);
   const frame = doc.frames[doc.activeFrame];
   const hits: Layer[] = [];
   function alphaAt(pixels: Pixels | undefined, offset: number) {
@@ -69,11 +72,12 @@ export function hitLayers(doc: PixelDocument, point: Point, variantId?: string |
 
 // A cel can be shared by other frames, other layers, or a material map.
 // Split only crossing links and preserve sharing within the moved set.
-export function movePixels(doc: PixelDocument, ids: readonly LayerId[], frames: readonly string[], delta: Point) {
-  if (!delta.x && !delta.y) return doc;
+export function tryMovePixels(doc: PixelDocument, ids: readonly LayerId[], frames: readonly string[], delta: Point,
+  budgetDoc: PixelDocument = doc): Result<PixelDocument> {
+  if (delta.x === 0 && delta.y === 0) return { ok: true, value: doc };
   const moved = new Set(movableLayers(doc, ids));
   const frameIds = new Set(frames);
-  if (!moved.size || !frames.length) return doc;
+  if (!moved.size || !frames.length) return { ok: true, value: doc };
   const materials = getMaterialMaps(doc).cels;
   const retained = new Set(MATERIAL_CHANNELS.flatMap((key) => Object.values(materials[key])));
   for (const brush of doc.customBrushes ?? []) retained.add(brush.celId);
@@ -85,12 +89,14 @@ export function movePixels(doc: PixelDocument, ids: readonly LayerId[], frames: 
       (frameIds.has(frame.id) && moved.has(layer) ? selected : retained).add(cel);
     }
   }
-  if (!selected.size) return doc;
+  if (!selected.size) return { ok: true, value: doc };
   const allocate = idAllocator("cel_move", doc.celStore.keys());
   const split = new Map([...selected].filter((id) => retained.has(id)).map((id) => [id, allocate()]));
   let source = doc;
   if (split.size) {
-    assertPixelCapacity(doc, split.size * doc.width * doc.height);
+    // A drag preview only projects one frame, but its material tracks can still reference other frames.
+    const capacity = tryPixelCapacity(budgetDoc, split.size * doc.width * doc.height);
+    if (!capacity.ok) return capacity;
     const celStore = new Map(doc.celStore);
     for (const [old, id] of split) celStore.set(id, celStore.get(old)!);
     source = { ...doc, celStore, frames: doc.frames.map((frame) => {
@@ -104,9 +110,17 @@ export function movePixels(doc: PixelDocument, ids: readonly LayerId[], frames: 
       return changed ? { ...frame, cels } : frame;
     }) };
   }
-  const result = batchTransformCels(source, { kind: "selection", frameIds: frames, layerIds: [...moved] },
+  const result = tryBatchTransformCels(source, { kind: "selection", frameIds: frames, layerIds: [...moved] },
     { kind: "translate", dx: delta.x, dy: delta.y });
-  return result.changedCelIds.length ? result.doc : doc;
+  if (!result.ok) return result;
+  return { ok: true, value: result.value.changedCelIds.length ? result.value.doc : doc };
+}
+
+/** Compatibility for callers expecting a document. Gestures and commits use tryMovePixels. */
+export function movePixels(doc: PixelDocument, ids: readonly LayerId[], frames: readonly string[], delta: Point): PixelDocument {
+  const result = tryMovePixels(doc, ids, frames, delta);
+  if (!result.ok) throw result.error.code === "INVALID_INPUT" ? asRangeError(result.error) : result.error;
+  return result.value;
 }
 
 export type MoveGeometry = { bounds: Rect; x: number[]; y: number[] };

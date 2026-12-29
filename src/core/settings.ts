@@ -1,6 +1,7 @@
 import { pathKey } from "./projectAssets";
 import { MAX_DEFAULT_FPS } from "./timeline/playback";
 import { MAX_SIDE } from "./types";
+import { AppError, toAppError, type Result } from "./errors";
 
 export type Locale = "zh-CN" | "en-US";
 export type RecentFile = { path: string; openedAtMs: number; pinned?: boolean };
@@ -49,12 +50,21 @@ export function defaultSettings(): Settings {
   };
 }
 
-/** Apply defaults only to missing fields. Bad values must not turn into writable defaults. */
+/** Legacy synchronous validation for callers that expect a Settings object. */
 export function startupSettings(value: unknown): Settings {
+  const result = tryStartupSettings(value);
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
+/** Apply defaults only to missing fields. Bad values must not turn into writable defaults. */
+export function tryStartupSettings(value: unknown): Result<Settings> {
   const record = (item: unknown) => !!item && typeof item === "object" && !Array.isArray(item);
   const unsigned = (item: number) => Number.isInteger(item) && item >= 0 && item <= 0xffff_ffff;
   const prefs = value as Partial<Settings>;
-  if (!record(value) || (prefs.defaultCanvas !== undefined && !record(prefs.defaultCanvas))) throw new Error("Invalid settings");
+  if (!record(value) || (prefs.defaultCanvas !== undefined && !record(prefs.defaultCanvas))) {
+    return { ok: false, error: new AppError("INVALID_INPUT", "Invalid settings") };
+  }
   const defaults = defaultSettings();
   const settings = { ...defaults, ...prefs, defaultCanvas: { ...defaults.defaultCanvas, ...prefs.defaultCanvas } };
   const { width, height, fps } = settings.defaultCanvas;
@@ -69,12 +79,12 @@ export function startupSettings(value: unknown): Settings {
     || !record(settings.customKeymap) || Object.values(settings.customKeymap).some(v => typeof v !== "string")
     || !Array.isArray(settings.recentFiles) || settings.recentFiles.some(file => !file || typeof file.path !== "string"
       || !Number.isSafeInteger(file.openedAtMs) || file.openedAtMs < 0 || (file.pinned !== undefined && typeof file.pinned !== "boolean"))) {
-    throw new Error("Invalid settings");
+    return { ok: false, error: new AppError("INVALID_INPUT", "Invalid settings") };
   }
   // Older releases accepted frame rates beyond the minimum frame duration.
   // Migrate the in-memory copy without writing a settings file on startup.
   settings.defaultCanvas.fps = Math.min(fps, MAX_DEFAULT_FPS);
-  return settings;
+  return { ok: true, value: settings };
 }
 
 /** Resolve user appearance preference ("dark" | "light" | "system") to concrete theme. */
@@ -188,18 +198,42 @@ export function mergeSettings(before: Settings, next: Settings, stored: Settings
   };
 }
 
-/** Keep the local baseline separate from the disk snapshot so later edits don't undo a merge. */
+type SavedSettings = { local: Settings; stored: Settings };
+type WriteSettings = (settings: Settings, expected: Settings) => Promise<Settings | null>;
+
+/** Preserve the original Promise<SavedSettings> contract for external callers. */
 export async function saveSettingsChanges(
-  saved: { local: Settings; stored: Settings }, next: Settings,
-  write: (settings: Settings, expected: Settings) => Promise<Settings | null>,
-  merge = mergeSettings,
+  saved: SavedSettings, next: Settings, write: WriteSettings, merge = mergeSettings,
 ) {
+  const result = await trySaveSettingsChanges(saved, next, write, merge);
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
+/** Keep the local baseline separate from the disk snapshot so later edits don't undo a merge. */
+export async function trySaveSettingsChanges(
+  saved: SavedSettings, next: Settings, write: WriteSettings,
+  merge: (before: Settings, next: Settings, stored: Settings) => Settings | Result<Settings> = mergeSettings,
+): Promise<Result<SavedSettings>> {
   let expected = saved.stored;
   for (let attempt = 0; attempt < 8; attempt++) {
-    const stored = merge(saved.local, next, expected);
-    const conflict = await write(stored, expected);
-    if (!conflict) return { local: next, stored };
+    const merged = merge(saved.local, next, expected);
+    if (!("defaultCanvas" in merged) && !merged.ok) return merged;
+    const stored = "defaultCanvas" in merged ? merged : merged.value;
+    let conflict: Settings | null;
+    try {
+      conflict = await write(stored, expected);
+    } catch (error) {
+      return { ok: false, error: toAppError(error, "IO") };
+    }
+    // Only null acknowledges a write. Keep the raw conflict as the next CAS
+    // token, but never try to merge or overwrite malformed stored preferences.
+    if (conflict === null) return { ok: true, value: { local: next, stored } };
+    const valid = tryStartupSettings(conflict);
+    if (!valid.ok) return valid;
     expected = conflict;
   }
-  throw new Error(next.locale === "en-US" ? "Settings changed in another window. Please retry." : "其他窗口正在修改设置，请重试。");
+  return { ok: false, error: new AppError("CONFLICT",
+    next.locale === "en-US" ? "Settings changed in another window. Please retry." : "其他窗口正在修改设置，请重试。",
+    { retryable: true }) };
 }

@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use base64::Engine;
@@ -11,7 +12,7 @@ use crate::atlas::parse_color;
 use crate::importers::{self, aseprite, gif, smart_slice};
 use crate::live_fx::apply_layer_live_fx;
 use crate::macro_runner;
-use crate::project_io::{import_png, FileResult, PALETTE as DEFAULT_PALETTE};
+use crate::project_io::{import_png, FileResult, Kind, PALETTE as DEFAULT_PALETTE};
 use crate::schema::{
     AnimationDirection, AnimationTag, BlendMode, BoxKind, EngineOptions, ExportProfile,
     ExportTarget, Frame, FrameEvent, GameMetadata, Layer, LayerKind, LayerSplit, LiveLayerFx,
@@ -22,8 +23,12 @@ use crate::schema::{
 
 #[cfg(test)]
 mod tests;
+mod brushes;
+pub(crate) use brushes::{BrushBatch, BrushSpec, MAX_BRUSHES, valid_brush_id, valid_brush_name, validate_brushes};
 mod frames;
 mod resize;
+mod write_scope;
+pub(crate) use write_scope::WriteScope;
 
 pub(crate) const MAX_DEFAULT_FPS: u32 = 1000 / crate::schema::MIN_FRAME_MS;
 
@@ -126,7 +131,7 @@ pub struct RectInput {
 impl RectInput {
     fn to_schema(self) -> FileResult<Rect> {
         if ![self.x, self.y, self.w, self.h].iter().all(|v| v.is_finite()) {
-            return Err("矩形坐标必须为有限数字。".into());
+            return Err(Kind::InvalidArgs.error("矩形坐标必须为有限数字。"));
         }
         Ok(Rect {
             x: self.x,
@@ -149,7 +154,7 @@ pub struct SocketKeyframeInput {
 impl SocketKeyframeInput {
     fn to_schema(self) -> FileResult<SocketKeyframe> {
         if ![self.x, self.y, self.angle].iter().all(|v| v.is_finite()) {
-            return Err("Socket 关键帧坐标必须为有限数字。".into());
+            return Err(Kind::InvalidArgs.error("Socket 关键帧坐标必须为有限数字。"));
         }
         Ok(SocketKeyframe {
             x: self.x,
@@ -172,6 +177,10 @@ pub struct EngineOptionsInput {
     pub omit_map_effects: Option<bool>,
     #[serde(default)]
     pub allow_single_cycle: Option<bool>,
+    #[serde(default)]
+    pub godot_canvas_specular: Option<bool>,
+    #[serde(default)]
+    pub unity_urp_lit: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,10 +219,10 @@ impl ExportProfileInput {
     fn to_schema(&self) -> FileResult<ExportProfile> {
         if let Some(ppu) = self.engine_options.ppu {
             if !ppu.is_finite() || ppu <= 0.0 {
-                return Err("engineOptions.ppu 必须为正有限数。".into());
+                return Err(Kind::InvalidArgs.error("engineOptions.ppu 必须为正有限数。"));
             }
         }
-        crate::atlas::validate_options(&self.packing_options)?;
+        crate::atlas::validate_options(&self.packing_options).map_err(|msg| Kind::InvalidArgs.error(msg))?;
         Ok(ExportProfile {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -227,6 +236,8 @@ impl ExportProfileInput {
                 allow_map_approximation: self.engine_options.allow_map_approximation,
                 omit_map_effects: self.engine_options.omit_map_effects,
                 allow_single_cycle: self.engine_options.allow_single_cycle,
+                godot_canvas_specular: self.engine_options.godot_canvas_specular,
+                unity_urp_lit: self.engine_options.unity_urp_lit,
             },
             auto_sync_on_save: self.auto_sync_on_save,
         })
@@ -336,6 +347,20 @@ pub enum AgentOp {
     RemoveLayer {
         layer: String,
     },
+    MoveLayer {
+        layer: String,
+        index: usize,
+    },
+    DuplicateLayer {
+        layer: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        /// Share the source cels instead of copying pixels.
+        #[serde(default)]
+        linked: bool,
+    },
     AddFrame {
         #[serde(default)]
         index: Option<usize>,
@@ -375,6 +400,10 @@ pub enum AgentOp {
         legend: BTreeMap<String, Option<String>>,
         #[serde(default)]
         clear_dot: bool,
+        #[serde(default)]
+        mirror_x: bool,
+        #[serde(default)]
+        mirror_y: bool,
     },
     SetPixels {
         #[serde(default)]
@@ -382,6 +411,10 @@ pub enum AgentOp {
         #[serde(default)]
         layer: Option<String>,
         pixels: Vec<PixelPoint>,
+        #[serde(default)]
+        mirror_x: bool,
+        #[serde(default)]
+        mirror_y: bool,
     },
     DrawLine {
         #[serde(default)]
@@ -395,6 +428,10 @@ pub enum AgentOp {
         color: String,
         #[serde(default = "default_one")]
         thickness: u32,
+        #[serde(default)]
+        mirror_x: bool,
+        #[serde(default)]
+        mirror_y: bool,
     },
     DrawRect {
         #[serde(default)]
@@ -408,6 +445,10 @@ pub enum AgentOp {
         color: String,
         #[serde(default = "default_true")]
         fill: bool,
+        #[serde(default)]
+        mirror_x: bool,
+        #[serde(default)]
+        mirror_y: bool,
     },
     DrawEllipse {
         #[serde(default)]
@@ -421,6 +462,10 @@ pub enum AgentOp {
         color: String,
         #[serde(default = "default_true")]
         fill: bool,
+        #[serde(default)]
+        mirror_x: bool,
+        #[serde(default)]
+        mirror_y: bool,
     },
     FloodFill {
         #[serde(default)]
@@ -430,6 +475,10 @@ pub enum AgentOp {
         x: i32,
         y: i32,
         color: String,
+        #[serde(default)]
+        mirror_x: bool,
+        #[serde(default)]
+        mirror_y: bool,
     },
     ClearRect {
         #[serde(default)]
@@ -440,6 +489,10 @@ pub enum AgentOp {
         y: i32,
         w: u32,
         h: u32,
+        #[serde(default)]
+        mirror_x: bool,
+        #[serde(default)]
+        mirror_y: bool,
     },
     ShiftCel {
         #[serde(default)]
@@ -470,6 +523,60 @@ pub enum AgentOp {
         dst_layer: Option<String>,
         #[serde(default)]
         linked: bool,
+    },
+    RotateCel {
+        #[serde(default)]
+        frame: Option<usize>,
+        #[serde(default)]
+        layer: Option<String>,
+        /// Clockwise quarter turns: 1 (90°), 2 (180°) or 3 (270°).
+        quarter_turns: u8,
+    },
+    ShiftRegion {
+        #[serde(default)]
+        frame: Option<usize>,
+        #[serde(default)]
+        layer: Option<String>,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        dx: i32,
+        dy: i32,
+        #[serde(default)]
+        wrap: bool,
+    },
+    FlipRegion {
+        #[serde(default)]
+        frame: Option<usize>,
+        #[serde(default)]
+        layer: Option<String>,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        #[serde(default)]
+        horizontal: bool,
+        #[serde(default)]
+        vertical: bool,
+    },
+    CopyRegion {
+        #[serde(default)]
+        src_frame: Option<usize>,
+        #[serde(default)]
+        src_layer: Option<String>,
+        #[serde(default)]
+        dst_frame: Option<usize>,
+        #[serde(default)]
+        dst_layer: Option<String>,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        #[serde(default)]
+        dst_x: Option<i32>,
+        #[serde(default)]
+        dst_y: Option<i32>,
     },
     Outline {
         #[serde(default)]
@@ -504,14 +611,25 @@ pub enum AgentOp {
     Cleanup {
         #[serde(default = "default_one")]
         max_island_size: u32,
+        /// Optional scope: one frame and/or one raster layer instead of all cels.
+        #[serde(default)]
+        frame: Option<usize>,
+        #[serde(default)]
+        layer: Option<String>,
     },
     AutoTrim {
         #[serde(default)]
         margin: u32,
+        /// Optional scope: compute the trim bounds from this raster layer only.
+        #[serde(default)]
+        layer: Option<String>,
     },
     GenerateNormals {
         #[serde(default = "default_bevel")]
         bevel: u32,
+        /// Optional scope: regenerate only this frame's normal map.
+        #[serde(default)]
+        frame: Option<usize>,
     },
     SetPivot {
         x: f64,
@@ -547,8 +665,20 @@ pub enum AgentOp {
         name: String,
         keyframes: BTreeMap<String, SocketKeyframeInput>,
     },
+    RemoveSocket {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+    },
     UpsertExportProfile {
         profile: ExportProfileInput,
+    },
+    RemoveExportProfile {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
     },
 }
 
@@ -557,6 +687,13 @@ impl AgentOp {
         matches!(self, Self::DrawGrid { .. } | Self::SetPixels { .. } | Self::DrawLine { .. }
             | Self::DrawRect { .. } | Self::DrawEllipse { .. } | Self::FloodFill { .. }
             | Self::ClearRect { .. })
+    }
+
+    /// Structural setup that a live stream may carry in its first `begin` step.
+    /// Kept non-destructive and size-preserving so the draft stays drawable.
+    pub(crate) fn is_stream_prepare(&self) -> bool {
+        matches!(self, Self::AddLayer { .. } | Self::UpdateLayer { .. } | Self::AddFrame { .. }
+            | Self::UpdateFrame { .. } | Self::SetTags { .. } | Self::SetPalette { .. })
     }
 }
 
@@ -607,26 +744,30 @@ pub struct ApplyOpsReport {
     pub layer_count: usize,
     pub palette_size: usize,
     pub pixels_modified: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clipped_writes: Option<usize>,
     pub summary: Vec<String>,
 }
 
 /// Creates a clean, validated `.pxp` project ready for AI-assisted authoring or export.
 pub fn create_project(spec: CreateProjectSpec) -> FileResult<Project> {
     if !(1..=MAX_SIDE).contains(&spec.width) || !(1..=MAX_SIDE).contains(&spec.height) {
-        return Err(format!("画布宽高须在 1 到 {MAX_SIDE} 像素之间。").into());
+        let kind = if spec.width == 0 || spec.height == 0 { Kind::InvalidArgs } else { Kind::Limit };
+        return Err(kind.error(format!("画布宽高须在 1 到 {MAX_SIDE} 像素之间。")));
     }
     if !(1..=MAX_DEFAULT_FPS).contains(&spec.fps) {
-        return Err(format!("帧率须在 1 到 {MAX_DEFAULT_FPS} 之间。 / FPS must be between 1 and {MAX_DEFAULT_FPS}.").into());
+        return Err(Kind::InvalidArgs.error(format!("帧率须在 1 到 {MAX_DEFAULT_FPS} 之间。 / FPS must be between 1 and {MAX_DEFAULT_FPS}.")));
     }
     if !(1..=MAX_FRAMES).contains(&spec.frames) {
-        return Err(format!("帧数须在 1 到 {MAX_FRAMES} 之间。").into());
+        let kind = if spec.frames == 0 { Kind::InvalidArgs } else { Kind::Limit };
+        return Err(kind.error(format!("帧数须在 1 到 {MAX_FRAMES} 之间。")));
     }
     let layer_names = spec
         .layers
         .filter(|list| !list.is_empty())
         .unwrap_or_else(|| vec!["图层 1".into()]);
     if layer_names.len() > MAX_LAYERS {
-        return Err(format!("图层数不能超过 {MAX_LAYERS}。").into());
+        return Err(Kind::Limit.error(format!("图层数不能超过 {MAX_LAYERS}。")));
     }
 
     let palette = match spec.palette {
@@ -661,7 +802,7 @@ pub fn create_project(spec: CreateProjectSpec) -> FileResult<Project> {
     let duration_ms = frame_duration_ms(spec.fps);
     let cel_bytes = (spec.width as usize) * (spec.height as usize) * 4;
     if spec.frames * layers.len() > MAX_UNIQUE_CEL_PIXELS / (cel_bytes / 4) {
-        return Err("工程去重后的总像素数超出上限。".into());
+        return Err(Kind::Limit.error("工程去重后的总像素数超出上限。"));
     }
     let mut cel_store = BTreeMap::new();
     let mut frames = Vec::with_capacity(spec.frames);
@@ -717,6 +858,7 @@ pub fn create_project(spec: CreateProjectSpec) -> FileResult<Project> {
             custom_brushes: Vec::new(),
             material_maps: Some(Default::default()),
             audio_track: None,
+            material3d: None,
         },
         cel_store,
     );
@@ -745,7 +887,7 @@ pub fn import_image_project(
         ImageImportMode::Single => import_png(input, None),
         ImageImportMode::Grid => {
             let Some((cw, ch)) = cell_size else {
-                return Err("grid 模式必须提供 cell_w 与 cell_h。".into());
+                return Err(Kind::InvalidArgs.error("grid 模式必须提供 cell_w 与 cell_h。"));
             };
             import_png(input, Some((cw, ch)))
         }
@@ -781,10 +923,32 @@ pub fn plan_ops(project: &Project, ops: &[AgentOp]) -> FileResult<(Project, Appl
 /// The live bridge already owns an isolated IPC snapshot. Only callers retaining
 /// their original (previews, file edits) need to clone it before planning.
 pub fn plan_with_strokes(
-    mut working: Project,
+    working: Project,
     ops: &[AgentOp],
     trace: &mut StrokeTrace,
 ) -> FileResult<(Project, ApplyOpsReport)> {
+    plan_steps(working, ops, trace, apply_one)
+}
+
+/// Only raster operations may run against the immutable stream base. The
+/// editor owns the latest acknowledged step until the new archive is durable.
+pub(crate) fn plan_stream_strokes(
+    working: Project<Arc<[u8]>>,
+    ops: &[AgentOp],
+    trace: &mut StrokeTrace,
+) -> FileResult<(Project<Arc<[u8]>>, ApplyOpsReport)> {
+    plan_steps(working, ops, trace, apply_stroke)
+}
+
+fn plan_steps<P: AsRef<[u8]>>(
+    mut working: Project<P>,
+    ops: &[AgentOp],
+    trace: &mut StrokeTrace,
+    apply_one: impl Fn(&mut Project<P>, &AgentOp, &mut usize, &mut usize, &mut StrokeTrace) -> FileResult<String>,
+) -> FileResult<(Project<P>, ApplyOpsReport)> {
+    if let Some(scope) = &trace.scope {
+        scope.check(&working, ops)?;
+    }
     let mut pixels_modified = 0usize;
     let mut summary = Vec::with_capacity(ops.len());
     let mut serial = working.cel_store.len() + working.manifest.frames.len() + 1;
@@ -793,9 +957,21 @@ pub fn plan_with_strokes(
         // Geometry below is bounded to the canvas per operation. Do not keep
         // working through the rest of a live batch once the request has expired.
         trace.check_deadline()?;
+        let before = pixels_modified;
+        if let Some(brushes) = &mut trace.brushes {
+            brushes.select(index);
+        }
         trace.before_op(op, &working.manifest);
         let note = apply_one(&mut working, op, &mut serial, &mut pixels_modified, trace)
-            .map_err(|err| format!("Op #{index} 执行失败：{err}"))?;
+            .map_err(|err| {
+                let message = crate::agent_errors::with_context(
+                    &err.to_string(), format_args!("Op #{index} 执行失败："),
+                );
+                err.context(message)
+            })?;
+        if let Some(brushes) = &mut trace.brushes {
+            brushes.finish_op(index, pixels_modified != before, &trace.last_cel, trace.last_point)?;
+        }
         summary.push(note);
     }
 
@@ -820,10 +996,71 @@ pub fn plan_with_strokes(
         layer_count: working.manifest.layers.len(),
         palette_size: working.manifest.palette.len(),
         pixels_modified,
+        clipped_writes: trace.scope.as_ref().map(|_| trace.clipped_writes),
         summary,
     };
 
     Ok((working, report))
+}
+
+#[cfg(test)]
+mod error_contract_tests {
+    use super::*;
+    use crate::agent_errors::{ERROR_CODES, coded};
+
+    fn project() -> Project {
+        create_project(serde_json::from_value(json!({"width":2,"height":2})).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn published_schema_exposes_the_complete_registry() {
+        assert_eq!(schema_json()["live"]["errorCodes"], json!(ERROR_CODES));
+    }
+
+    #[test]
+    fn expired_trace_and_inner_step_errors_keep_their_codes() {
+        let ops: Vec<AgentOp> = serde_json::from_value(json!([
+            {"op":"drawGrid","rows":["0"]},
+            {"op":"cleanup","frame":9}
+        ])).unwrap();
+        let mut expired = StrokeTrace::tip_only().until(Instant::now());
+        let error = plan_with_strokes(project(), &ops, &mut expired).unwrap_err().to_string();
+        assert_eq!(coded(&error)["code"], "EXPIRED");
+        assert!(error.starts_with("EXPIRED: Agent operation timed out."));
+
+        // Preflight expires before apply_one, so inject an inner failure too.
+        // The same planner handles streamed raster steps and full snapshots.
+        let mut trace = StrokeTrace::default();
+        let error = plan_steps(project(), &ops, &mut trace, |_, _, _, _, _| {
+            Err("EXPIRED: Agent operation timed out.".into())
+        }).unwrap_err().to_string();
+        assert_eq!(error, "EXPIRED: Op #0 执行失败：Agent operation timed out.");
+        assert_eq!(coded(&error)["code"], "EXPIRED");
+
+        let error = plan_with_strokes(project(), &ops, &mut trace).unwrap_err();
+        assert_eq!(error.code(), "INVALID_ARGS");
+        let error = error.to_string();
+        assert!(error.contains("Op #1 执行失败：cleanup 帧索引越界。"), "{error}");
+        let doc = project();
+        let shared = Project::from_cels(
+            doc.manifest,
+            doc.cel_store.into_iter().map(|(id, data)| (id, Arc::from(data))).collect(),
+        );
+        let error = plan_stream_strokes(shared, &ops[1..], &mut trace).unwrap_err().to_string();
+        assert_eq!(coded(&error)["code"], "INVALID_ARGS");
+        assert!(error.contains("Op #0 执行失败：Only raster strokes"), "{error}");
+    }
+
+    #[test]
+    fn operation_context_preserves_a_typed_source() {
+        let ops: Vec<AgentOp> = serde_json::from_value(json!([
+            {"op":"setPixels","pixels":[{"x":0,"y":0,"color":"@bad"}]}
+        ])).unwrap();
+        let err = plan_ops(&project(), &ops).unwrap_err();
+        assert_eq!(err.code(), "INVALID_INPUT");
+        assert!(err.downcast_ref::<std::num::ParseIntError>().is_some());
+        assert!(err.to_string().contains("Op #0 执行失败：无效的调色板索引颜色"));
+    }
 }
 
 fn apply_one(
@@ -905,7 +1142,7 @@ fn apply_one(
                 .filter(|c| c[3] > 0)
                 .collect();
             if palette_rgb.is_empty() {
-                return Err("工程调色板为空，无法执行量化。".into());
+                return Err(Kind::InvalidInput.error("工程调色板为空，无法执行量化。"));
             }
             let (_, changed) = filter_cels(
                 project,
@@ -957,13 +1194,13 @@ fn apply_one(
             visible,
         } => {
             if project.manifest.layers.len() >= MAX_LAYERS {
-                return Err(format!("图层数已达上限 {MAX_LAYERS}。").into());
+                return Err(Kind::Limit.error(format!("图层数已达上限 {MAX_LAYERS}。")));
             }
             if *opacity > 100 {
-                return Err("图层不透明度须在 0 到 100 之间。".into());
+                return Err(Kind::InvalidArgs.error("图层不透明度须在 0 到 100 之间。"));
             }
             if matches!(kind, LayerKind::Tilemap | LayerKind::Reference) {
-                return Err("addLayer 仅支持 raster 或 group 图层。".into());
+                return Err(Kind::InvalidArgs.error("addLayer 仅支持 raster 或 group 图层。"));
             }
             let layer_id = match id {
                 Some(explicit) => sanitize_id(explicit)?,
@@ -972,7 +1209,7 @@ fn apply_one(
                 }),
             };
             if project.manifest.layers.iter().any(|l| l.id == layer_id) {
-                return Err(format!("图层 ID 已存在：{layer_id}").into());
+                return Err(Kind::Conflict.error(format!("图层 ID 已存在：{layer_id}")));
             }
             if let Some(pid) = parent_id {
                 if !project
@@ -981,7 +1218,7 @@ fn apply_one(
                     .iter()
                     .any(|l| &l.id == pid && l.kind == LayerKind::Group)
                 {
-                    return Err(format!("父分组不存在：{pid}").into());
+                    return Err(Kind::InvalidInput.error(format!("父分组不存在：{pid}")));
                 }
             }
             project.manifest.layers.push(Layer {
@@ -1015,7 +1252,7 @@ fn apply_one(
             }
             if let Some(o) = opacity {
                 if *o > 100 {
-                    return Err("图层不透明度须在 0 到 100 之间。".into());
+                    return Err(Kind::InvalidArgs.error("图层不透明度须在 0 到 100 之间。"));
                 }
                 target.opacity = *o;
             }
@@ -1040,7 +1277,7 @@ fn apply_one(
                 .filter(|l| l.id != layer_id && l.kind == LayerKind::Raster)
                 .count();
             if raster_remaining == 0 && project.manifest.layers[idx].kind == LayerKind::Raster {
-                return Err("工程至少需要保留 1 个光栅图层。".into());
+                return Err(Kind::InvalidInput.error("工程至少需要保留 1 个光栅图层。"));
             }
             project.manifest.layers.remove(idx);
             for l in &mut project.manifest.layers {
@@ -1055,6 +1292,133 @@ fn apply_one(
             project.manifest.active_layer = (active - usize::from(idx < active))
                 .min(project.manifest.layers.len().saturating_sub(1));
             Ok(format!("removeLayer -> {layer_id}"))
+        }
+        AgentOp::MoveLayer { layer, index } => {
+            let from = find_layer_index(project, layer)?;
+            let count = project.manifest.layers.len();
+            if *index >= count {
+                return Err(Kind::InvalidArgs.error(format!(
+                    "index 越界：{index}（共 {count} 个图层，范围 0..={}）。",
+                    count.saturating_sub(1)
+                )));
+            }
+            if project.manifest.layer_locked(&project.manifest.layers[from]) {
+                return Err(Kind::Conflict.error(format!(
+                    "图层 {:?} 或所在组已锁定，无法调整顺序。",
+                    project.manifest.layers[from].name
+                )));
+            }
+            let layer_id = project.manifest.layers[from].id.clone();
+            let active_id = project
+                .manifest
+                .layers
+                .get(project.manifest.active_layer)
+                .map(|l| l.id.clone());
+            if from != *index {
+                let moved = project.manifest.layers.remove(from);
+                project.manifest.layers.insert(*index, moved);
+                if let Some(active_id) = active_id {
+                    if let Some(position) = project.manifest.layers.iter().position(|l| l.id == active_id) {
+                        project.manifest.active_layer = position;
+                    }
+                }
+            }
+            Ok(format!("moveLayer -> {layer_id} @ {index}"))
+        }
+        AgentOp::DuplicateLayer { layer, id, name, linked } => {
+            let source_idx = find_layer_index(project, layer)?;
+            let source = project.manifest.layers[source_idx].clone();
+            if matches!(source.kind, LayerKind::Tilemap | LayerKind::Reference) {
+                return Err(Kind::InvalidArgs.error("duplicateLayer 仅支持光栅图层或图层组。"));
+            }
+            if project.manifest.layer_locked(&source) {
+                return Err(Kind::Conflict.error(format!("图层 {:?} 或所在组已锁定，无法复制。", source.name)));
+            }
+            // The source layer followed by every descendant in flat order.
+            let mut originals = vec![source.clone()];
+            let mut cursor = 0;
+            while cursor < originals.len() {
+                let parent = originals[cursor].id.clone();
+                for candidate in &project.manifest.layers {
+                    if candidate.parent_id.as_deref() == Some(parent.as_str()) {
+                        if matches!(candidate.kind, LayerKind::Tilemap | LayerKind::Reference) {
+                            return Err(Kind::InvalidArgs.error("duplicateLayer 不支持包含瓦片或参考图层的组。"));
+                        }
+                        originals.push(candidate.clone());
+                    }
+                }
+                cursor += 1;
+            }
+            if project.manifest.layers.len() + originals.len() > MAX_LAYERS {
+                return Err(Kind::Limit.error(format!("图层数将超过上限 {MAX_LAYERS}。")));
+            }
+            let root_id = match id {
+                Some(explicit) => sanitize_id(explicit)?,
+                None => unique_id("layer", serial, |cand| {
+                    project.manifest.layers.iter().any(|l| l.id == cand)
+                }),
+            };
+            if project.manifest.layers.iter().any(|l| l.id == root_id) {
+                return Err(Kind::Conflict.error(format!("图层 ID 已存在：{root_id}")));
+            }
+            let new_name = name.clone().unwrap_or_else(|| format!("{} copy", source.name));
+            let mut created: Vec<Layer> = Vec::with_capacity(originals.len());
+            let mut id_map: BTreeMap<String, String> = BTreeMap::new();
+            let mut pending_cels: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut frame_updates: Vec<(usize, String, String)> = Vec::new();
+            for (index, original) in originals.iter().enumerate() {
+                let new_id = if index == 0 {
+                    root_id.clone()
+                } else {
+                    unique_id("layer", serial, |cand| {
+                        project.manifest.layers.iter().any(|l| l.id == cand)
+                            || created.iter().any(|l: &Layer| l.id == cand)
+                    })
+                };
+                let parent_id = match &original.parent_id {
+                    Some(parent) if id_map.contains_key(parent) => id_map.get(parent).cloned(),
+                    other => other.clone(),
+                };
+                id_map.insert(original.id.clone(), new_id.clone());
+                let mut copy = original.clone();
+                copy.id = new_id.clone();
+                copy.parent_id = parent_id;
+                if index == 0 {
+                    copy.name = new_name.clone();
+                }
+                if original.kind == LayerKind::Raster {
+                    for (frame_index, frame) in project.manifest.frames.iter().enumerate() {
+                        let Some(cel_id) = frame.cels.get(&original.id) else { continue };
+                        let target_cel = if *linked {
+                            cel_id.clone()
+                        } else {
+                            let pixels = project
+                                .cel_store
+                                .get(cel_id)
+                                .ok_or_else(|| Kind::CorruptProject.error("源 Cel 像素缺失。"))?
+                                .clone();
+                            let new_cel = unique_cel_id(project, "cel", serial);
+                            pending_cels.push((new_cel.clone(), pixels));
+                            new_cel
+                        };
+                        frame_updates.push((frame_index, new_id.clone(), target_cel));
+                    }
+                }
+                created.push(copy);
+            }
+            if !pending_cels.is_empty() {
+                reserve_cels(project, pending_cels.len())?;
+            }
+            for (cel_id, pixels) in pending_cels {
+                *pixels_modified += pixels.len() / 4;
+                project.cel_store.insert(cel_id, pixels);
+            }
+            for (frame_index, layer_id, cel_id) in frame_updates {
+                project.manifest.frames[frame_index].cels.insert(layer_id, cel_id);
+            }
+            let count = created.len();
+            project.manifest.layers.extend(created);
+            Ok(format!("duplicateLayer -> {root_id} ({count} layers)"))
         }
         AgentOp::AddFrame {
             index,
@@ -1071,10 +1435,10 @@ fn apply_one(
                 .manifest
                 .frames
                 .get_mut(*frame)
-                .ok_or("帧索引越界。")?;
+                .ok_or_else(|| Kind::InvalidArgs.error("帧索引越界。"))?;
             if let Some(d) = duration_ms {
                 if *d == 0 {
-                    return Err("帧时长须大于 0 毫秒。".into());
+                    return Err(Kind::InvalidArgs.error("帧时长须大于 0 毫秒。"));
                 }
                 target.duration_ms = *d;
             }
@@ -1089,14 +1453,13 @@ fn apply_one(
             let mut built = Vec::with_capacity(tags.len());
             for spec in tags {
                 if spec.from > spec.to || spec.to > max_frame {
-                    return Err(format!(
+                    return Err(Kind::InvalidArgs.error(format!(
                         "标签 {:?} 的帧范围 {}..={} 越界（总帧数 {}）。",
                         spec.name,
                         spec.from,
                         spec.to,
                         project.manifest.frames.len()
-                    )
-                    .into());
+                    )));
                 }
                 parse_color(&spec.color)?;
                 let id = match &spec.id {
@@ -1107,7 +1470,7 @@ fn apply_one(
                     }),
                 };
                 if built.iter().any(|tag: &AnimationTag| tag.id == id) {
-                    return Err(format!("动画标签 ID 重复 / Duplicate animation tag ID: {id}").into());
+                    return Err(Kind::Conflict.error(format!("动画标签 ID 重复 / Duplicate animation tag ID: {id}")));
                 }
                 built.push(AnimationTag {
                     id,
@@ -1137,230 +1500,9 @@ fn apply_one(
             }
             Ok(format!("setTags -> {} tags", project.manifest.tags.len()))
         }
-        AgentOp::DrawGrid {
-            frame,
-            layer,
-            x,
-            y,
-            rows,
-            legend,
-            clear_dot,
-        } => {
-            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
-            let mut legend_rgba: BTreeMap<char, Option<[u8; 4]>> = BTreeMap::new();
-            for (k, v) in legend {
-                let mut chars = k.chars();
-                let ch = chars.next().ok_or("drawGrid legend 键不能为空。")?;
-                if chars.next().is_some() {
-                    return Err(format!("drawGrid legend 键须为单个字符：{k:?}").into());
-                }
-                let mapped = match v {
-                    Some(color_str) => Some(resolve_color(color_str, &project.manifest.palette)?),
-                    None => None,
-                };
-                legend_rgba.insert(ch, mapped);
-            }
-            let count = paint_cel(
-                project,
-                *frame,
-                layer.as_deref(),
-                serial,
-                trace,
-                |trace, buf, palette| {
-                    let mut count = 0usize;
-                    for (dy, row) in rows.iter().enumerate() {
-                        let py = y.saturating_add(dy as i32);
-                        if py < 0 || py >= height {
-                            continue;
-                        }
-                        for (dx, ch) in row.chars().enumerate() {
-                            let px = x.saturating_add(dx as i32);
-                            if px < 0 || px >= width {
-                                continue;
-                            }
-                            let rgba_opt = if let Some(entry) = legend_rgba.get(&ch) {
-                                *entry
-                            } else if ch == '.' || ch == ' ' {
-                                if *clear_dot {
-                                    Some([0, 0, 0, 0])
-                                } else {
-                                    None
-                                }
-                            } else if let Some(idx) = default_grid_char_index(ch) {
-                                let hex = palette.get(idx).ok_or_else(|| {
-                                    format!(
-                                        "drawGrid 字符 '{ch}' 对应调色板索引 {idx}，超出调色板长度 {}。",
-                                        palette.len()
-                                    )
-                                })?;
-                                let rgba = parse_color(hex)?;
-                                legend_rgba.insert(ch, Some(rgba));
-                                Some(rgba)
-                            } else {
-                                return Err(format!(
-                                    "drawGrid 遇到未定义字符 '{ch}'，请在 legend 中映射或使用 0-9/a-z/A-Z。"
-                                )
-                                .into());
-                            };
-                            if let Some(rgba) = rgba_opt {
-                                count += trace.put_pixel(buf, width as u32, px as u32, py as u32, rgba);
-                            }
-                        }
-                    }
-                    Ok(count)
-                },
-            )?;
-            *pixels_modified += count;
-            Ok(format!("drawGrid -> {count} pixels at ({x},{y})"))
-        }
-        AgentOp::SetPixels {
-            frame,
-            layer,
-            pixels,
-        } => {
-            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
-            let count = paint_cel(
-                project,
-                *frame,
-                layer.as_deref(),
-                serial,
-                trace,
-                |trace, buf, palette| {
-                    let mut count = 0usize;
-                    for pt in pixels {
-                        if pt.x >= 0 && pt.x < width && pt.y >= 0 && pt.y < height {
-                            let rgba = resolve_color(&pt.color, palette)?;
-                            count += trace.put_pixel(buf, width as u32, pt.x as u32, pt.y as u32, rgba);
-                        }
-                    }
-                    Ok(count)
-                },
-            )?;
-            *pixels_modified += count;
-            Ok(format!("setPixels -> {count} pixels"))
-        }
-        AgentOp::DrawLine {
-            frame,
-            layer,
-            x0,
-            y0,
-            x1,
-            y1,
-            color,
-            thickness,
-        } => {
-            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
-            let rgba = resolve_color(color, &project.manifest.palette)?;
-            let count = paint_cel(
-                project,
-                *frame,
-                layer.as_deref(),
-                serial,
-                trace,
-                |trace, buf, _| {
-                    if !(1..=32).contains(thickness) {
-                        return Err("drawLine 的笔宽须在 1 到 32 之间。".into());
-                    }
-                    Ok(draw_line(trace, buf, width, height, *x0, *y0, *x1, *y1, *thickness as i32, rgba))
-                },
-            )?;
-            *pixels_modified += count;
-            Ok(format!("drawLine -> {count} pixels"))
-        }
-        AgentOp::DrawRect {
-            frame,
-            layer,
-            x,
-            y,
-            w,
-            h,
-            color,
-            fill,
-        } => {
-            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
-            let rgba = resolve_color(color, &project.manifest.palette)?;
-            let count = paint_cel(
-                project,
-                *frame,
-                layer.as_deref(),
-                serial,
-                trace,
-                |trace, buf, _| draw_rect(trace, buf, width, height, *x, *y, *w, *h, *fill, rgba),
-            )?;
-            *pixels_modified += count;
-            Ok(format!("drawRect -> {count} pixels"))
-        }
-        AgentOp::DrawEllipse {
-            frame,
-            layer,
-            cx,
-            cy,
-            rx,
-            ry,
-            color,
-            fill,
-        } => {
-            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
-            let rgba = resolve_color(color, &project.manifest.palette)?;
-            let count = paint_cel(
-                project,
-                *frame,
-                layer.as_deref(),
-                serial,
-                trace,
-                |trace, buf, _| {
-                    Ok(draw_ellipse(trace, buf, width, height, *cx, *cy,
-                        checked_extent(*rx)?, checked_extent(*ry)?, *fill, rgba))
-                },
-            )?;
-            *pixels_modified += count;
-            Ok(format!("drawEllipse -> {count} pixels"))
-        }
-        AgentOp::FloodFill {
-            frame,
-            layer,
-            x,
-            y,
-            color,
-        } => {
-            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
-            if *x < 0 || *x >= width || *y < 0 || *y >= height {
-                return Err("floodFill 起点超出画布范围。".into());
-            }
-            let rgba = resolve_color(color, &project.manifest.palette)?;
-            let count = paint_cel(
-                project,
-                *frame,
-                layer.as_deref(),
-                serial,
-                trace,
-                |trace, buf, _| {
-                    Ok(flood_fill(trace, buf, width as u32, height as u32, *x as u32, *y as u32, rgba))
-                },
-            )?;
-            *pixels_modified += count;
-            Ok(format!("floodFill -> {count} pixels"))
-        }
-        AgentOp::ClearRect {
-            frame,
-            layer,
-            x,
-            y,
-            w,
-            h,
-        } => {
-            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
-            let count = paint_cel(
-                project,
-                *frame,
-                layer.as_deref(),
-                serial,
-                trace,
-                |trace, buf, _| draw_rect(trace, buf, width, height, *x, *y, *w, *h, true, [0; 4]),
-            )?;
-            *pixels_modified += count;
-            Ok(format!("clearRect -> {count} pixels"))
-        }
+        AgentOp::DrawGrid { .. } | AgentOp::SetPixels { .. } | AgentOp::DrawLine { .. }
+        | AgentOp::DrawRect { .. } | AgentOp::DrawEllipse { .. } | AgentOp::FloodFill { .. }
+        | AgentOp::ClearRect { .. } => apply_stroke(project, op, serial, pixels_modified, trace),
         AgentOp::ShiftCel {
             frame,
             layer,
@@ -1457,12 +1599,12 @@ fn apply_one(
                 .manifest
                 .frames
                 .get(*src_frame)
-                .ok_or("srcFrame 越界。")?
+                .ok_or_else(|| Kind::InvalidArgs.error("srcFrame 越界。"))?
                 .cels
                 .get(&src_lid)
                 .cloned();
             if *dst_frame >= project.manifest.frames.len() {
-                return Err("dstFrame 越界。".into());
+                return Err(Kind::InvalidArgs.error("dstFrame 越界。"));
             }
             match src_cel_id {
                 None => {
@@ -1477,7 +1619,7 @@ fn apply_one(
                     let pixels = project
                         .cel_store
                         .get(&cid)
-                        .ok_or("源 Cel 像素缺失。")?
+                        .ok_or_else(|| Kind::CorruptProject.error("源 Cel 像素缺失。"))?
                         .clone();
                     let new_id = unique_cel_id(project, "cel", serial);
                     *pixels_modified += pixels.len() / 4;
@@ -1491,6 +1633,242 @@ fn apply_one(
             }
             Ok(format!("copyCel -> frame #{src_frame} -> #{dst_frame}"))
         }
+        AgentOp::RotateCel {
+            frame,
+            layer,
+            quarter_turns,
+        } => {
+            if !(1..=3).contains(quarter_turns) {
+                return Err(Kind::InvalidArgs.error("quarterTurns 须为 1、2 或 3（顺时针 90°/180°/270°）。"));
+            }
+            let turns = *quarter_turns;
+            let (w, h) = (
+                project.manifest.width as usize,
+                project.manifest.height as usize,
+            );
+            if turns % 2 == 1 && w != h {
+                return Err(Kind::InvalidArgs.error(format!(
+                    "rotateCel 90°/270° 需要正方形画布（当前 {w}×{h}）；非正方形请改用 flipRegion/copyRegion。"
+                )));
+            }
+            *pixels_modified += edit_single_cel(
+                project,
+                *frame,
+                layer.as_deref(),
+                RasterEdit::Shape,
+                serial,
+                |_, _, src, _| {
+                    let mut dst = vec![0u8; src.len()];
+                    for y in 0..h {
+                        for x in 0..w {
+                            let (nx, ny) = match turns {
+                                1 => (h - 1 - y, x),
+                                2 => (w - 1 - x, h - 1 - y),
+                                _ => (y, w - 1 - x),
+                            };
+                            let s = (y * w + x) * 4;
+                            let d = (ny * w + nx) * 4;
+                            dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                        }
+                    }
+                    let changed = src
+                        .chunks_exact(4)
+                        .zip(dst.chunks_exact(4))
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    *src = dst;
+                    Ok(changed)
+                },
+            )?;
+            Ok(format!("rotateCel -> {}°", u32::from(turns) * 90))
+        }
+        AgentOp::ShiftRegion {
+            frame,
+            layer,
+            x,
+            y,
+            w,
+            h,
+            dx,
+            dy,
+            wrap,
+        } => {
+            let (rx, ry, rw, rh) = region_bounds(project, *x, *y, *w, *h)?;
+            let width = project.manifest.width as usize;
+            *pixels_modified += edit_single_cel(
+                project,
+                *frame,
+                layer.as_deref(),
+                RasterEdit::Shape,
+                serial,
+                |_, _, src, _| {
+                    let mut dst = src.clone();
+                    for py in ry..ry + rh {
+                        for px in rx..rx + rw {
+                            let d = (py * width + px) * 4;
+                            dst[d..d + 4].fill(0);
+                        }
+                    }
+                    let (rw_i, rh_i) = (rw as i32, rh as i32);
+                    for py in 0..rh_i {
+                        for px in 0..rw_i {
+                            let nx = if *wrap {
+                                (px + dx.rem_euclid(rw_i)).rem_euclid(rw_i)
+                            } else {
+                                px.saturating_add(*dx)
+                            };
+                            let ny = if *wrap {
+                                (py + dy.rem_euclid(rh_i)).rem_euclid(rh_i)
+                            } else {
+                                py.saturating_add(*dy)
+                            };
+                            if nx >= 0 && nx < rw_i && ny >= 0 && ny < rh_i {
+                                let s = ((ry + py as usize) * width + (rx + px as usize)) * 4;
+                                let d = ((ry + ny as usize) * width + (rx + nx as usize)) * 4;
+                                dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                            }
+                        }
+                    }
+                    let changed = src
+                        .chunks_exact(4)
+                        .zip(dst.chunks_exact(4))
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    *src = dst;
+                    Ok(changed)
+                },
+            )?;
+            Ok(format!("shiftRegion -> ({dx},{dy}) in {rw}x{rh}"))
+        }
+        AgentOp::FlipRegion {
+            frame,
+            layer,
+            x,
+            y,
+            w,
+            h,
+            horizontal,
+            vertical,
+        } => {
+            if !*horizontal && !*vertical {
+                return Err(Kind::InvalidArgs.error("flipRegion 需要 horizontal 或 vertical 至少一项为 true。"));
+            }
+            let (rx, ry, rw, rh) = region_bounds(project, *x, *y, *w, *h)?;
+            let width = project.manifest.width as usize;
+            *pixels_modified += edit_single_cel(
+                project,
+                *frame,
+                layer.as_deref(),
+                RasterEdit::Shape,
+                serial,
+                |_, _, src, _| {
+                    let mut dst = src.clone();
+                    for py in 0..rh {
+                        for px in 0..rw {
+                            let nx = if *horizontal { rw - 1 - px } else { px };
+                            let ny = if *vertical { rh - 1 - py } else { py };
+                            let s = ((ry + py) * width + (rx + px)) * 4;
+                            let d = ((ry + ny) * width + (rx + nx)) * 4;
+                            dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                        }
+                    }
+                    let changed = src
+                        .chunks_exact(4)
+                        .zip(dst.chunks_exact(4))
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    *src = dst;
+                    Ok(changed)
+                },
+            )?;
+            Ok(format!("flipRegion -> h={horizontal} v={vertical} in {rw}x{rh}"))
+        }
+        AgentOp::CopyRegion {
+            src_frame,
+            src_layer,
+            dst_frame,
+            dst_layer,
+            x,
+            y,
+            w,
+            h,
+            dst_x,
+            dst_y,
+        } => {
+            let (rx, ry, rw, rh) = region_bounds(project, *x, *y, *w, *h)?;
+            let src_frame = src_frame.unwrap_or(project.manifest.active_frame);
+            let dst_frame = dst_frame.unwrap_or(src_frame);
+            let total_frames = project.manifest.frames.len();
+            if src_frame >= total_frames || dst_frame >= total_frames {
+                return Err(Kind::InvalidArgs.error("copyRegion 帧索引越界。"));
+            }
+            let src_lid = resolve_raster_layer_id(project, src_layer.as_deref())?;
+            let dst_lid = resolve_raster_layer_id(
+                project,
+                dst_layer.as_deref().or(src_layer.as_deref()),
+            )?;
+            check_layer_writable(project, &dst_lid, RasterEdit::Color)?;
+            let (width, height) = (
+                project.manifest.width as usize,
+                project.manifest.height as usize,
+            );
+            // Snapshot the source region first: source and destination may be the same cel.
+            let source = match project.manifest.frames[src_frame].cels.get(&src_lid) {
+                Some(cid) => {
+                    let data = project.cel_store.get(cid).ok_or_else(|| Kind::CorruptProject.error("源 Cel 像素缺失。"))?;
+                    let mut out = Vec::with_capacity(rw * rh * 4);
+                    for py in ry..ry + rh {
+                        for px in rx..rx + rw {
+                            let o = (py * width + px) * 4;
+                            out.extend_from_slice(&data[o..o + 4]);
+                        }
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
+            let (tx, ty) = (dst_x.unwrap_or(*x), dst_y.unwrap_or(*y));
+            let count = edit_single_cel(
+                project,
+                Some(dst_frame),
+                Some(&dst_lid),
+                RasterEdit::Color,
+                serial,
+                |_, alpha_lock, buf, _| {
+                    let mut changed = 0usize;
+                    for py in 0..rh {
+                        for px in 0..rw {
+                            let dx_pos = tx.saturating_add(px as i32);
+                            let dy_pos = ty.saturating_add(py as i32);
+                            if dx_pos < 0
+                                || dy_pos < 0
+                                || dx_pos >= width as i32
+                                || dy_pos >= height as i32
+                            {
+                                continue;
+                            }
+                            let rgba = match &source {
+                                Some(data) => {
+                                    let o = (py * rw + px) * 4;
+                                    [data[o], data[o + 1], data[o + 2], data[o + 3]]
+                                }
+                                None => [0, 0, 0, 0],
+                            };
+                            let off = (dy_pos as usize * width + dx_pos as usize) * 4;
+                            if let Some(next) = paint_color(&buf[off..off + 4], rgba, alpha_lock) {
+                                buf[off..off + 4].copy_from_slice(&next);
+                                changed += 1;
+                            }
+                        }
+                    }
+                    Ok(changed)
+                },
+            )?;
+            *pixels_modified += count;
+            Ok(format!(
+                "copyRegion -> {rw}x{rh} @({tx},{ty}) frame #{src_frame} -> #{dst_frame}"
+            ))
+        }
         AgentOp::Outline {
             frame,
             layer,
@@ -1503,7 +1881,7 @@ fn apply_one(
             let rgba = resolve_color(color, &project.manifest.palette)?;
             let hex = format_rgba(rgba);
             if !matches!(connectivity, 4 | 8) || !matches!(thickness, 1 | 2) {
-                return Err("outline 的 connectivity 须为 4 或 8，thickness 须为 1 或 2。".into());
+                return Err(Kind::InvalidArgs.error("outline 的 connectivity 须为 4 或 8，thickness 须为 1 或 2。"));
             }
             let access = if *inner { RasterEdit::Color } else { RasterEdit::Shape };
             let fx = [LiveLayerFx::Outline {
@@ -1528,7 +1906,7 @@ fn apply_one(
             opacity,
         } => {
             if !(-16..=16).contains(offset_x) || !(-16..=16).contains(offset_y) || *opacity > 100 {
-                return Err("dropShadow 参数越界（offset -16..16, opacity 0..100）。".into());
+                return Err(Kind::InvalidArgs.error("dropShadow 参数越界（offset -16..16, opacity 0..100）。"));
             }
             let hex = format_rgba(resolve_color(color, &project.manifest.palette)?);
             let fx = [LiveLayerFx::DropShadow {
@@ -1543,45 +1921,75 @@ fn apply_one(
             *pixels_modified += changed;
             Ok(format!("dropShadow -> {count} cels"))
         }
-        AgentOp::Cleanup { max_island_size } => {
-            macro_runner::execute(
+        AgentOp::Cleanup { max_island_size, frame, layer } => {
+            if frame.is_none() && layer.is_none() {
+                macro_runner::execute(
+                    project,
+                    &MacroDef {
+                        name: "agent-cleanup".into(),
+                        steps: vec![MacroStep::Cleanup {
+                            max_island_size: *max_island_size,
+                        }],
+                    },
+                    None,
+                    None,
+                )?;
+                return Ok(format!("cleanup -> maxIslandSize={max_island_size}"));
+            }
+            if frame.is_some_and(|f| f >= project.manifest.frames.len()) {
+                return Err(Kind::InvalidArgs.error("cleanup 帧索引越界。"));
+            }
+            let (w, h) = (project.manifest.width, project.manifest.height);
+            let limit = *max_island_size;
+            let (cels, changed) = filter_cels(
                 project,
-                &MacroDef {
-                    name: "agent-cleanup".into(),
-                    steps: vec![MacroStep::Cleanup {
-                        max_island_size: *max_island_size,
-                    }],
+                *frame,
+                layer.as_deref(),
+                RasterEdit::Shape,
+                serial,
+                |raw, _| {
+                    let image = RgbaImage::from_raw(w, h, std::mem::take(raw))
+                        .ok_or_else(|| Kind::CorruptProject.error("Cel 缓冲尺寸无效。"))?;
+                    let result = macro_runner::cleanup(&image, limit);
+                    let changed = image
+                        .pixels()
+                        .zip(result.pixels())
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    *raw = result.into_raw();
+                    Ok(changed)
                 },
-                None,
-                None,
             )?;
-            Ok(format!("cleanup -> maxIslandSize={max_island_size}"))
+            *pixels_modified += changed;
+            Ok(format!("cleanup -> maxIslandSize={limit} ({cels} cels)"))
         }
-        AgentOp::AutoTrim { margin } => {
-            macro_runner::execute(
-                project,
-                &MacroDef {
-                    name: "agent-auto-trim".into(),
-                    steps: vec![MacroStep::AutoTrim { margin: *margin }],
-                },
-                None,
-                None,
-            )?;
+        AgentOp::AutoTrim { margin, layer } => {
+            if layer.is_none() {
+                macro_runner::execute(
+                    project,
+                    &MacroDef {
+                        name: "agent-auto-trim".into(),
+                        steps: vec![MacroStep::AutoTrim { margin: *margin }],
+                    },
+                    None,
+                    None,
+                )?;
+            } else {
+                macro_runner::auto_trim(project, *margin, layer.as_deref())?;
+            }
             Ok(format!(
                 "autoTrim -> {}x{}",
                 project.manifest.width, project.manifest.height
             ))
         }
-        AgentOp::GenerateNormals { bevel } => {
-            macro_runner::execute(
-                project,
-                &MacroDef {
-                    name: "agent-generate-normals".into(),
-                    steps: vec![MacroStep::GenerateNormals { bevel: *bevel }],
-                },
-                None,
-                None,
-            )?;
+        AgentOp::GenerateNormals { bevel, frame } => {
+            if frame.is_some_and(|f| f >= project.manifest.frames.len()) {
+                return Err(Kind::InvalidArgs.error("generateNormals 帧索引越界。"));
+            }
+            if !(1..=16).contains(bevel) {
+                return Err(Kind::InvalidArgs.error("generateNormals 的 bevel 须在 1 到 16 之间。"));
+            }
+            macro_runner::generate_normals(project, *bevel, *frame)?;
             Ok(format!("generateNormals -> bevel={bevel}"))
         }
         AgentOp::SetPivot {
@@ -1591,7 +1999,7 @@ fn apply_one(
             frame,
         } => {
             if !x.is_finite() || !y.is_finite() {
-                return Err("pivot 坐标必须为有限数字。".into());
+                return Err(Kind::InvalidArgs.error("pivot 坐标必须为有限数字。"));
             }
             let pivot = Pivot {
                 x: *x,
@@ -1600,7 +2008,7 @@ fn apply_one(
             };
             if let Some(f) = frame {
                 if *f >= project.manifest.frames.len() {
-                    return Err("pivot 帧索引越界。".into());
+                    return Err(Kind::InvalidArgs.error("pivot 帧索引越界。"));
                 }
                 project.manifest.metadata.frame_pivots.insert(*f, pivot);
             } else {
@@ -1610,8 +2018,10 @@ fn apply_one(
         }
         AgentOp::SetSlice9 { slice9 } => {
             if let Some(s) = slice9 {
-                if s.l + s.r > project.manifest.width || s.t + s.b > project.manifest.height {
-                    return Err("slice9 边距之和超过画布尺寸。".into());
+                if s.l.saturating_add(s.r) > project.manifest.width
+                    || s.t.saturating_add(s.b) > project.manifest.height
+                {
+                    return Err(Kind::InvalidArgs.error("slice9 边距之和超过画布尺寸。"));
                 }
             }
             project.manifest.metadata.slice9 = *slice9;
@@ -1628,10 +2038,10 @@ fn apply_one(
         } => {
             let max_frame = project.manifest.frames.len().saturating_sub(1);
             if *from_frame > *to_frame || *to_frame > max_frame {
-                return Err("判定框帧范围越界。".into());
+                return Err(Kind::InvalidArgs.error("判定框帧范围越界。"));
             }
             if rect.w <= 0.0 || rect.h <= 0.0 {
-                return Err("判定框宽高必须大于 0。".into());
+                return Err(Kind::InvalidArgs.error("判定框宽高必须大于 0。"));
             }
             let box_id = match id {
                 Some(explicit) => sanitize_id(explicit)?,
@@ -1695,7 +2105,9 @@ fn apply_one(
             for (frame_key, &kf) in keyframes {
                 let frame_idx: usize = frame_key
                     .parse()
-                    .map_err(|_| format!("Socket 关键帧索引须为非负整数：{frame_key:?}"))?;
+                    .map_err(|source| Kind::InvalidArgs.caused_by(
+                        format!("Socket 关键帧索引须为非负整数：{frame_key:?}"), source,
+                    ))?;
                 converted_keys.insert(frame_idx, kf.to_schema()?);
             }
             let entry = Socket {
@@ -1716,6 +2128,23 @@ fn apply_one(
             }
             Ok(format!("upsertSocket -> {socket_id} ({name})"))
         }
+        AgentOp::RemoveSocket { id, name } => {
+            let position = locate_by_id_or_name(
+                &project.manifest.metadata.sockets,
+                id.as_deref(),
+                name.as_deref(),
+                |socket| socket.id.as_str(),
+                |socket| socket.name.as_str(),
+                "挂点",
+            )?;
+            let removed = project.manifest.metadata.sockets.remove(position);
+            project
+                .manifest
+                .metadata
+                .socket_attachments
+                .retain(|attachment| attachment.socket_id != removed.id);
+            Ok(format!("removeSocket -> {} ({})", removed.id, removed.name))
+        }
         AgentOp::UpsertExportProfile { profile } => {
             let built = profile.to_schema()?;
             if let Some(existing) = project
@@ -1730,7 +2159,49 @@ fn apply_one(
             }
             Ok(format!("upsertExportProfile -> {}", built.name))
         }
+        AgentOp::RemoveExportProfile { id, name } => {
+            let position = locate_by_id_or_name(
+                &project.manifest.export_profiles,
+                id.as_deref(),
+                name.as_deref(),
+                |profile| profile.id.as_str(),
+                |profile| profile.name.as_str(),
+                "导出预设",
+            )?;
+            let removed = project.manifest.export_profiles.remove(position);
+            Ok(format!("removeExportProfile -> {} ({})", removed.id, removed.name))
+        }
     }
+}
+
+fn locate_by_id_or_name<T>(
+    items: &[T],
+    id: Option<&str>,
+    name: Option<&str>,
+    id_of: impl Fn(&T) -> &str,
+    name_of: impl Fn(&T) -> &str,
+    label: &str,
+) -> FileResult<usize> {
+    if id.is_none() && name.is_none() {
+        return Err(Kind::InvalidArgs.error(format!("{label}需要 id 或 name。")));
+    }
+    if let Some(wanted) = id {
+        if let Some(index) = items.iter().position(|item| id_of(item) == wanted) {
+            return Ok(index);
+        }
+        if name.is_none() {
+            return Err(Kind::InvalidInput.error(format!("找不到指定{label}。")));
+        }
+    }
+    if let Some(wanted) = name {
+        let mut matches = items.iter().enumerate().filter(|(_, item)| name_of(item) == wanted);
+        return match (matches.next(), matches.next()) {
+            (Some((index, _)), None) => Ok(index),
+            (Some(_), Some(_)) => Err(Kind::Conflict.error(format!("{label}名称 {wanted:?} 不唯一，请指定 id。"))),
+            _ => Err(Kind::InvalidInput.error(format!("找不到指定{label}。"))),
+        };
+    }
+    Err(Kind::InvalidInput.error(format!("找不到指定{label}。")))
 }
 
 fn default_grid_char_index(ch: char) -> Option<usize> {
@@ -1750,10 +2221,12 @@ pub fn resolve_color(input: &str, palette: &[String]) -> FileResult<[u8; 4]> {
     if let Some(rest) = trimmed.strip_prefix('@') {
         let idx: usize = rest
             .parse()
-            .map_err(|_| format!("无效的调色板索引颜色：{trimmed:?}"))?;
+            .map_err(|source| Kind::InvalidInput.caused_by(
+                format!("无效的调色板索引颜色：{trimmed:?}"), source,
+            ))?;
         let hex = palette
             .get(idx)
-            .ok_or_else(|| format!("调色板索引 @{idx} 越界（共 {} 色）。", palette.len()))?;
+            .ok_or_else(|| Kind::InvalidInput.error(format!("调色板索引 @{idx} 越界（共 {} 色）。", palette.len())))?;
         return parse_hex_or_transparent(hex);
     }
     parse_hex_or_transparent(trimmed)
@@ -1766,14 +2239,15 @@ fn parse_hex_or_transparent(input: &str) -> FileResult<[u8; 4]> {
     }
     if let Some(hex) = trimmed.strip_prefix('#') {
         if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let expand = |i: usize| -> Result<u8, String> {
-                let d = u8::from_str_radix(&hex[i..i + 1], 16).map_err(|e| e.to_string())?;
+            let expand = |i: usize| -> FileResult<u8> {
+                let d = u8::from_str_radix(&hex[i..i + 1], 16)
+                    .map_err(|e| Kind::InvalidInput.caused_by(e.to_string(), e))?;
                 Ok((d << 4) | d)
             };
             return Ok([expand(0)?, expand(1)?, expand(2)?, 255]);
         }
     }
-    Ok(parse_color(trimmed)?)
+    parse_color(trimmed).map_err(|msg| Kind::InvalidInput.error(msg))
 }
 
 pub fn format_rgba([r, g, b, a]: [u8; 4]) -> String {
@@ -1808,7 +2282,7 @@ fn sanitize_id(raw: &str) -> FileResult<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        return Err(format!("无效的标识符 {raw:?}（仅允许 1-128 位 ASCII 字母/数字/-/_）。").into());
+        return Err(Kind::InvalidArgs.error(format!("无效的标识符 {raw:?}（仅允许 1-128 位 ASCII 字母/数字/-/_）。")));
     }
     Ok(trimmed.to_string())
 }
@@ -1823,16 +2297,16 @@ fn unique_id(prefix: &str, serial: &mut usize, exists: impl Fn(&str) -> bool) ->
     }
 }
 
-fn unique_cel_id(project: &Project, prefix: &str, serial: &mut usize) -> String {
+fn unique_cel_id<P>(project: &Project<P>, prefix: &str, serial: &mut usize) -> String {
     unique_id(prefix, serial, |cand| {
         project.cel_store.contains_key(cand) || project.tilemap_store.contains_key(cand)
             || project.tile_pixel_store.contains_key(cand)
     })
 }
 
-fn find_layer_index(project: &Project, query: &str) -> FileResult<usize> {
+fn find_layer_index<P>(project: &Project<P>, query: &str) -> FileResult<usize> {
     if query.trim().is_empty() {
-        return Err("请指定非空图层 ID 或名称。".into());
+        return Err(Kind::InvalidArgs.error("请指定非空图层 ID 或名称。"));
     }
     if let Some(idx) = project.manifest.layers.iter().position(|l| l.id == query) {
         return Ok(idx);
@@ -1840,26 +2314,26 @@ fn find_layer_index(project: &Project, query: &str) -> FileResult<usize> {
     let mut matches = project.manifest.layers.iter().enumerate().filter(|(_, l)| l.name == query);
     if let Some((idx, _)) = matches.next() {
         if matches.next().is_some() {
-            return Err(format!("图层名称 {query:?} 不唯一，请指定图层 ID。").into());
+            return Err(Kind::Conflict.error(format!("图层名称 {query:?} 不唯一，请指定图层 ID。")));
         }
         return Ok(idx);
     }
-    Err(format!("找不到图层 {query:?}。").into())
+    Err(Kind::InvalidInput.error(format!("找不到图层 {query:?}。")))
 }
 
-pub(crate) fn resolve_raster_layer_id(project: &Project, layer: Option<&str>) -> FileResult<String> {
+pub(crate) fn resolve_raster_layer_id<P>(project: &Project<P>, layer: Option<&str>) -> FileResult<String> {
     if let Some(q) = layer {
         let idx = find_layer_index(project, q)?;
         let l = &project.manifest.layers[idx];
         if l.kind != LayerKind::Raster {
-            return Err(format!("图层 {:?} 不是光栅图层。", l.name).into());
+            return Err(Kind::InvalidInput.error(format!("图层 {:?} 不是光栅图层。", l.name)));
         }
         return Ok(l.id.clone());
     }
     let active = project.manifest.layers.get(project.manifest.active_layer)
-        .ok_or("当前图层不存在，请指定光栅图层 ID。")?;
+        .ok_or_else(|| Kind::CorruptProject.error("当前图层不存在，请指定光栅图层 ID。"))?;
     if active.kind != LayerKind::Raster {
-        return Err(format!("当前图层 {:?} 不是光栅图层，请指定光栅图层 ID。", active.name).into());
+        return Err(Kind::InvalidInput.error(format!("当前图层 {:?} 不是光栅图层，请指定光栅图层 ID。", active.name)));
     }
     Ok(active.id.clone())
 }
@@ -1870,18 +2344,18 @@ enum RasterEdit {
     Shape,
 }
 
-fn check_layer_writable(project: &Project, layer_id: &str, edit: RasterEdit) -> FileResult<bool> {
+fn check_layer_writable<P>(project: &Project<P>, layer_id: &str, edit: RasterEdit) -> FileResult<bool> {
     let layer = &project.manifest.layers[find_layer_index(project, layer_id)?];
     if project.manifest.layer_locked(layer) {
-        return Err(format!("图层 {:?} 或所在组已锁定。", layer.name).into());
+        return Err(Kind::Conflict.error(format!("图层 {:?} 或所在组已锁定。", layer.name)));
     }
     if edit == RasterEdit::Shape && layer.alpha_lock {
-        return Err(format!("图层 {:?} 已锁定透明度，无法改变像素形状。", layer.name).into());
+        return Err(Kind::Conflict.error(format!("图层 {:?} 已锁定透明度，无法改变像素形状。", layer.name)));
     }
     Ok(layer.alpha_lock)
 }
 
-fn has_other_reference(project: &Project, id: &str) -> bool {
+fn has_other_reference<P>(project: &Project<P>, id: &str) -> bool {
     let manifest = &project.manifest;
     manifest.frames.iter().flat_map(|f| &f.cels)
         .filter(|(layer, cel)| *cel == id && manifest.layers.iter()
@@ -1891,33 +2365,33 @@ fn has_other_reference(project: &Project, id: &str) -> bool {
 
 /// Private candidate buffers can be edited in place. Do not create a cel or
 /// detach a linked one until there is a real write (including alpha-lock skips).
-fn edit_single_cel(
-    project: &mut Project,
+fn edit_single_cel<P: Clone + AsRef<[u8]> + From<Vec<u8>>>(
+    project: &mut Project<P>,
     frame: Option<usize>,
     layer: Option<&str>,
     access: RasterEdit,
     serial: &mut usize,
-    edit: impl FnOnce(&str, bool, &mut Vec<u8>, &[String]) -> FileResult<usize>,
+    edit: impl FnOnce(&str, bool, &mut P, &[String]) -> FileResult<usize>,
 ) -> FileResult<usize> {
     let frame = frame.unwrap_or(project.manifest.active_frame);
     if frame >= project.manifest.frames.len() {
-        return Err(format!("帧索引 {frame} 越界（总帧数 {}）。", project.manifest.frames.len()).into());
+        return Err(Kind::InvalidArgs.error(format!("帧索引 {frame} 越界（总帧数 {}）。", project.manifest.frames.len())));
     }
     let layer = resolve_raster_layer_id(project, layer)?;
     let alpha_lock = check_layer_writable(project, &layer, access)?;
     let source = project.manifest.frames[frame].cels.get(&layer);
     let mut copy = if let Some(id) = source {
         let shared = has_other_reference(project, id);
-        let pixels = project.cel_store.get_mut(id).ok_or("找不到目标 Cel 像素。")?;
+        let pixels = project.cel_store.get_mut(id).ok_or_else(|| Kind::CorruptProject.error("找不到目标 Cel 像素。"))?;
         if !shared {
             return edit(id, alpha_lock, pixels, &project.manifest.palette);
         }
         pixels.clone()
     } else {
         if project.manifest.width > MAX_SIDE || project.manifest.height > MAX_SIDE {
-            return Err("光栅图层的画布尺寸超出上限。".into());
+            return Err(Kind::Limit.error("光栅图层的画布尺寸超出上限。"));
         }
-        vec![0; project.manifest.cel_byte_len()]
+        P::from(vec![0; project.manifest.cel_byte_len()])
     };
     let id = unique_cel_id(project, "cel", serial);
     let count = edit(&id, alpha_lock, &mut copy, &project.manifest.palette)?;
@@ -1929,8 +2403,283 @@ fn edit_single_cel(
     Ok(count)
 }
 
-fn paint_cel(
-    project: &mut Project,
+trait PaintBuffer: Clone + AsRef<[u8]> + From<Vec<u8>> {
+    fn writable(&mut self) -> &mut [u8];
+}
+
+impl PaintBuffer for Vec<u8> {
+    fn writable(&mut self) -> &mut [u8] { self }
+}
+
+impl PaintBuffer for Arc<[u8]> {
+    fn writable(&mut self) -> &mut [u8] { Arc::make_mut(self) }
+}
+
+fn apply_stroke<P: PaintBuffer>(
+    project: &mut Project<P>,
+    op: &AgentOp,
+    serial: &mut usize,
+    pixels_modified: &mut usize,
+    trace: &mut StrokeTrace,
+) -> FileResult<String> {
+    match op {
+        AgentOp::DrawGrid {
+            frame,
+            layer,
+            x,
+            y,
+            rows,
+            legend,
+            clear_dot,
+            mirror_x,
+            mirror_y,
+        } => {
+            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
+            let mut legend_rgba: BTreeMap<char, Option<[u8; 4]>> = BTreeMap::new();
+            for (k, v) in legend {
+                let mut chars = k.chars();
+                let ch = chars.next().ok_or_else(|| Kind::InvalidArgs.error("drawGrid legend 键不能为空。"))?;
+                if chars.next().is_some() {
+                    return Err(Kind::InvalidArgs.error(format!("drawGrid legend 键须为单个字符：{k:?}")));
+                }
+                let mapped = match v {
+                    Some(color_str) => Some(resolve_color(color_str, &project.manifest.palette)?),
+                    None => None,
+                };
+                legend_rgba.insert(ch, mapped);
+            }
+            trace.set_mirror(*mirror_x, *mirror_y);
+            let count = paint_cel(
+                project,
+                *frame,
+                layer.as_deref(),
+                serial,
+                trace,
+                |trace, buf, palette| {
+                    let mut count = 0usize;
+                    for (dy, row) in rows.iter().enumerate() {
+                        let py = y.saturating_add(dy as i32);
+                        if py < 0 || py >= height {
+                            continue;
+                        }
+                        for (dx, ch) in row.chars().enumerate() {
+                            let px = x.saturating_add(dx as i32);
+                            if px < 0 || px >= width {
+                                continue;
+                            }
+                            let rgba_opt = if let Some(entry) = legend_rgba.get(&ch) {
+                                *entry
+                            } else if ch == '.' || ch == ' ' {
+                                if *clear_dot {
+                                    Some([0, 0, 0, 0])
+                                } else {
+                                    None
+                                }
+                            } else if let Some(idx) = default_grid_char_index(ch) {
+                                let hex = palette.get(idx).ok_or_else(|| {
+                                    Kind::InvalidInput.error(format!(
+                                        "drawGrid 字符 '{ch}' 对应调色板索引 {idx}，超出调色板长度 {}。",
+                                        palette.len()
+                                    ))
+                                })?;
+                                let rgba = parse_color(hex)?;
+                                legend_rgba.insert(ch, Some(rgba));
+                                Some(rgba)
+                            } else {
+                                return Err(Kind::InvalidInput.error(format!(
+                                    "drawGrid 遇到未定义字符 '{ch}'，请在 legend 中映射或使用 0-9/a-z/A-Z。"
+                                )));
+                            };
+                            if let Some(rgba) = rgba_opt {
+                                count += trace.put_pixel(buf, width as u32, px as u32, py as u32, rgba);
+                            }
+                        }
+                    }
+                    Ok(count)
+                },
+            )?;
+            trace.set_mirror(false, false);
+            *pixels_modified += count;
+            Ok(format!("drawGrid -> {count} pixels at ({x},{y})"))
+        }
+        AgentOp::SetPixels {
+            frame,
+            layer,
+            pixels,
+            mirror_x,
+            mirror_y,
+        } => {
+            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
+            trace.set_mirror(*mirror_x, *mirror_y);
+            let count = paint_cel(
+                project,
+                *frame,
+                layer.as_deref(),
+                serial,
+                trace,
+                |trace, buf, palette| {
+                    let mut count = 0usize;
+                    for pt in pixels {
+                        if pt.x >= 0 && pt.x < width && pt.y >= 0 && pt.y < height {
+                            let rgba = resolve_color(&pt.color, palette)?;
+                            count += trace.put_pixel(buf, width as u32, pt.x as u32, pt.y as u32, rgba);
+                        }
+                    }
+                    Ok(count)
+                },
+            )?;
+            trace.set_mirror(false, false);
+            *pixels_modified += count;
+            Ok(format!("setPixels -> {count} pixels"))
+        }
+        AgentOp::DrawLine {
+            frame,
+            layer,
+            x0,
+            y0,
+            x1,
+            y1,
+            color,
+            thickness,
+            mirror_x,
+            mirror_y,
+        } => {
+            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
+            let rgba = resolve_color(color, &project.manifest.palette)?;
+            trace.set_mirror(*mirror_x, *mirror_y);
+            let count = paint_cel(
+                project,
+                *frame,
+                layer.as_deref(),
+                serial,
+                trace,
+                |trace, buf, _| {
+                    if !(1..=32).contains(thickness) {
+                        return Err(Kind::InvalidArgs.error("drawLine 的笔宽须在 1 到 32 之间。"));
+                    }
+                    Ok(draw_line(trace, buf, width, height, *x0, *y0, *x1, *y1, *thickness as i32, rgba))
+                },
+            )?;
+            trace.set_mirror(false, false);
+            *pixels_modified += count;
+            Ok(format!("drawLine -> {count} pixels"))
+        }
+        AgentOp::DrawRect {
+            frame,
+            layer,
+            x,
+            y,
+            w,
+            h,
+            color,
+            fill,
+            mirror_x,
+            mirror_y,
+        } => {
+            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
+            let rgba = resolve_color(color, &project.manifest.palette)?;
+            trace.set_mirror(*mirror_x, *mirror_y);
+            let count = paint_cel(
+                project,
+                *frame,
+                layer.as_deref(),
+                serial,
+                trace,
+                |trace, buf, _| draw_rect(trace, buf, width, height, *x, *y, *w, *h, *fill, rgba),
+            )?;
+            trace.set_mirror(false, false);
+            *pixels_modified += count;
+            Ok(format!("drawRect -> {count} pixels"))
+        }
+        AgentOp::DrawEllipse {
+            frame,
+            layer,
+            cx,
+            cy,
+            rx,
+            ry,
+            color,
+            fill,
+            mirror_x,
+            mirror_y,
+        } => {
+            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
+            let rgba = resolve_color(color, &project.manifest.palette)?;
+            trace.set_mirror(*mirror_x, *mirror_y);
+            let count = paint_cel(
+                project,
+                *frame,
+                layer.as_deref(),
+                serial,
+                trace,
+                |trace, buf, _| {
+                    Ok(draw_ellipse(trace, buf, width, height, *cx, *cy,
+                        checked_extent(*rx)?, checked_extent(*ry)?, *fill, rgba))
+                },
+            )?;
+            trace.set_mirror(false, false);
+            *pixels_modified += count;
+            Ok(format!("drawEllipse -> {count} pixels"))
+        }
+        AgentOp::FloodFill {
+            frame,
+            layer,
+            x,
+            y,
+            color,
+            mirror_x,
+            mirror_y,
+        } => {
+            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
+            if *x < 0 || *x >= width || *y < 0 || *y >= height {
+                return Err(Kind::InvalidArgs.error("floodFill 起点超出画布范围。"));
+            }
+            let rgba = resolve_color(color, &project.manifest.palette)?;
+            trace.set_mirror(*mirror_x, *mirror_y);
+            let count = paint_cel(
+                project,
+                *frame,
+                layer.as_deref(),
+                serial,
+                trace,
+                |trace, buf, _| {
+                    Ok(flood_fill(trace, buf, width as u32, height as u32, *x as u32, *y as u32, rgba))
+                },
+            )?;
+            trace.set_mirror(false, false);
+            *pixels_modified += count;
+            Ok(format!("floodFill -> {count} pixels"))
+        }
+        AgentOp::ClearRect {
+            frame,
+            layer,
+            x,
+            y,
+            w,
+            h,
+            mirror_x,
+            mirror_y,
+        } => {
+            let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
+            trace.set_mirror(*mirror_x, *mirror_y);
+            let count = paint_cel(
+                project,
+                *frame,
+                layer.as_deref(),
+                serial,
+                trace,
+                |trace, buf, _| draw_rect(trace, buf, width, height, *x, *y, *w, *h, true, [0; 4]),
+            )?;
+            trace.set_mirror(false, false);
+            *pixels_modified += count;
+            Ok(format!("clearRect -> {count} pixels"))
+        }
+        _ => Err(Kind::InvalidArgs.error("INVALID_ARGS: Only raster strokes can use the shared stream base.")),
+    }
+}
+
+fn paint_cel<P: PaintBuffer>(
+    project: &mut Project<P>,
     frame: Option<usize>,
     layer: Option<&str>,
     serial: &mut usize,
@@ -1945,20 +2694,20 @@ fn paint_cel(
         serial,
         |id, alpha_lock, buf, palette| {
             trace.bind(id, alpha_lock);
-            draw(trace, buf, palette)
+            draw(trace, buf.writable(), palette)
         },
     )
 }
 
 // Reclaim cells displaced by an earlier copy or removal before rejecting a
 // batch. Limit temporary growth as well as validating the final manifest.
-fn reserve_cels(project: &mut Project, additional: usize) -> FileResult<()> {
+fn reserve_cels<P: AsRef<[u8]>>(project: &mut Project<P>, additional: usize) -> FileResult<()> {
     let area = project.manifest.cel_byte_len() / 4;
     if (project.cel_store.len() + additional).saturating_mul(area) > MAX_UNIQUE_CEL_PIXELS {
         prune_unused_cels(project);
-        let used = project.cel_store.values().map(|buf| buf.len() / 4).sum::<usize>();
+        let used = project.cel_store.values().map(|buf| buf.as_ref().len() / 4).sum::<usize>();
         if used + additional * area > MAX_UNIQUE_CEL_PIXELS {
-            return Err("唯一 Cel 像素总数超出工程上限。".into());
+            return Err(Kind::Limit.error("唯一 Cel 像素总数超出工程上限。"));
         }
     }
     Ok(())
@@ -1975,7 +2724,7 @@ fn filter_cels(
     mut filter: impl FnMut(&mut Vec<u8>, bool) -> FileResult<usize>,
 ) -> FileResult<(usize, usize)> {
     if frame.is_some_and(|f| f >= project.manifest.frames.len()) {
-        return Err("帧索引越界。".into());
+        return Err(Kind::InvalidArgs.error("帧索引越界。"));
     }
     let layer = layer.map(|query| resolve_raster_layer_id(project, Some(query))).transpose()?;
     if let Some(id) = &layer {
@@ -2015,7 +2764,7 @@ fn filter_cels(
         if target.cells.is_empty() {
             continue;
         }
-        let raw = project.cel_store.get_mut(&id).ok_or("找不到目标 Cel 像素。")?;
+        let raw = project.cel_store.get_mut(&id).ok_or_else(|| Kind::CorruptProject.error("找不到目标 Cel 像素。"))?;
         let changed = if target.shared {
             let mut copy = raw.clone();
             let count = filter(&mut copy, target.alpha_lock)?;
@@ -2050,7 +2799,7 @@ fn filter_fx(
 ) -> FileResult<(usize, usize)> {
     let (w, h) = (project.manifest.width, project.manifest.height);
     filter_cels(project, frame, layer, access, serial, |raw, _| {
-        let image = RgbaImage::from_raw(w, h, std::mem::take(raw)).ok_or("Cel 缓冲尺寸无效。")?;
+        let image = RgbaImage::from_raw(w, h, std::mem::take(raw)).ok_or_else(|| Kind::CorruptProject.error("Cel 缓冲尺寸无效。"))?;
         let result = apply_layer_live_fx(&image, fx);
         let changed = image.pixels().zip(result.pixels()).filter(|(a, b)| a != b).count();
         *raw = result.into_raw();
@@ -2074,9 +2823,13 @@ fn paint_color(pixel: &[u8], mut rgba: [u8; 4], alpha_lock: bool) -> Option<[u8;
 #[derive(Default)]
 pub struct StrokeTrace {
     deadline: Option<Instant>,
+    scope: Option<WriteScope>,
+    brushes: Option<Box<brushes::BrushTrace>>,
+    clipped_writes: usize,
     enabled: bool,
     alpha_lock: bool,
     tip_only: bool,
+    mirror: Option<(bool, bool)>,
     pending_cel: Option<String>,
     last_cel: String,
     last_point: Option<(u32, u32)>,
@@ -2090,6 +2843,15 @@ pub struct StrokeTrace {
 }
 
 impl StrokeTrace {
+    pub(crate) fn with_scope(mut self, scope: Option<WriteScope>) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    fn allows(&self, x: u32, y: u32) -> bool {
+        self.scope.as_ref().is_none_or(|scope| scope.contains(x, y))
+    }
+
     fn before_op(&mut self, op: &AgentOp, manifest: &ProjectManifest) {
         if !self.enabled {
             return;
@@ -2109,8 +2871,10 @@ impl StrokeTrace {
             }
             AgentOp::RemapPalette { .. } | AgentOp::QuantizeToPalette { .. }
             | AgentOp::ShiftCel { .. } | AgentOp::FlipCel { .. } | AgentOp::CopyCel { .. }
+            | AgentOp::RotateCel { .. } | AgentOp::ShiftRegion { .. } | AgentOp::FlipRegion { .. }
+            | AgentOp::CopyRegion { .. }
             | AgentOp::Outline { .. } | AgentOp::DropShadow { .. } | AgentOp::Cleanup { .. }
-            | AgentOp::GenerateNormals { .. } | AgentOp::RemoveLayer { .. }
+            | AgentOp::GenerateNormals { .. } | AgentOp::RemoveLayer { .. } | AgentOp::DuplicateLayer { .. }
             | AgentOp::RemoveFrame { .. } | AgentOp::AddFrame { duplicate_from: Some(_), .. } => {}
             _ => return,
         }
@@ -2141,7 +2905,13 @@ impl StrokeTrace {
         self
     }
 
+    /// Mirror every subsequent write about the canvas center axes. Cleared by each stroke arm.
+    fn set_mirror(&mut self, mirror_x: bool, mirror_y: bool) {
+        self.mirror = (mirror_x || mirror_y).then_some((mirror_x, mirror_y));
+    }
+
     fn check_deadline(&self) -> FileResult<()> {
+        crate::project_io::operation::checkpoint()?;
         if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("EXPIRED: Agent operation timed out. Inspect the document before retrying.".into());
         }
@@ -2166,6 +2936,40 @@ impl StrokeTrace {
     }
 
     fn put_pixel(&mut self, buf: &mut [u8], width: u32, x: u32, y: u32, rgba: [u8; 4]) -> usize {
+        let mut count = self.write_pixel(buf, width, x, y, rgba);
+        if let Some((mirror_x, mirror_y)) = self.mirror {
+            let height = (buf.len() / (width as usize * 4)) as u32;
+            // On an odd-sized axis the center pixel is its own reflection.
+            // Visit each destination once, including when the scope clips it.
+            let (mx, my) = (width - 1 - x, height - 1 - y);
+            let (mirror_x, mirror_y) = (mirror_x && mx != x, mirror_y && my != y);
+            if mirror_x {
+                count += self.write_pixel(buf, width, mx, y, rgba);
+            }
+            if mirror_y {
+                count += self.write_pixel(buf, width, x, my, rgba);
+            }
+            if mirror_x && mirror_y {
+                count += self.write_pixel(buf, width, mx, my, rgba);
+            }
+        }
+        count
+    }
+
+    fn write_pixel(&mut self, buf: &mut [u8], width: u32, x: u32, y: u32, rgba: [u8; 4]) -> usize {
+        // A brush boundary is a hard contract even for mirrored, transparent
+        // or unselected pixels. Reject the candidate, never clip it silently.
+        if let Some(brushes) = &mut self.brushes
+            && !brushes.contains(x, y) {
+            brushes.escaped = true;
+            return 0;
+        }
+        // Mirror destinations and erasers pass through here too. Never publish
+        // a clipped position in a transient playback trace or the final pen tip.
+        if !self.allows(x, y) {
+            self.clipped_writes += 1;
+            return 0;
+        }
         let index = y * width + x;
         let offset = index as usize * 4;
         let pixel = &mut buf[offset..offset + 4];
@@ -2204,7 +3008,13 @@ impl StrokeTrace {
 
     pub fn packet_metadata(self) -> Option<String> {
         if self.tip_only {
-            return self.last_point.map(|(x,y)| json!({"cel":self.last_cel,"x":x,"y":y}).to_string());
+            return self.last_point.map(|(x,y)| {
+                let mut packet = json!({"cel":self.last_cel,"x":x,"y":y});
+                if let Some(brushes) = self.brushes {
+                    packet["tips"] = brushes.tips();
+                }
+                packet.to_string()
+            });
         }
         if !self.enabled || self.bytes.is_empty() {
             return None;
@@ -2226,7 +3036,19 @@ impl StrokeTrace {
 }
 
 fn checked_extent(value: u32) -> FileResult<i32> {
-    i32::try_from(value).map_err(|_| "绘图尺寸超出有效范围。".into())
+    i32::try_from(value).map_err(|source| Kind::Limit.caused_by("绘图尺寸超出有效范围。", source))
+}
+
+/// Validate a region rect that must sit fully inside the canvas.
+fn region_bounds(project: &Project, x: i32, y: i32, w: u32, h: u32) -> FileResult<(usize, usize, usize, usize)> {
+    let (cw, ch) = (i64::from(project.manifest.width), i64::from(project.manifest.height));
+    let (rx, ry, rw, rh) = (i64::from(x), i64::from(y), i64::from(w), i64::from(h));
+    if rw <= 0 || rh <= 0 || rx < 0 || ry < 0 || rx + rw > cw || ry + rh > ch {
+        return Err(Kind::InvalidArgs.error(format!(
+            "区域 ({rx},{ry},{rw}×{rh}) 必须在 {cw}×{ch} 画布内。"
+        )));
+    }
+    Ok((rx as usize, ry as usize, rw as usize, rh as usize))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2348,6 +3170,10 @@ fn flood_fill(
     sy: u32,
     replacement: [u8; 4],
 ) -> usize {
+    if !trace.allows(sx, sy) {
+        trace.clipped_writes += 1;
+        return 0;
+    }
     let start_off = ((sy * width + sx) * 4) as usize;
     let target = [
         buf[start_off],
@@ -2359,12 +3185,15 @@ fn flood_fill(
         return 0;
     };
     let mut visited = vec![false; (width * height) as usize];
-    let mut queue = VecDeque::new();
-    queue.push_back((sx, sy));
+    // A mirrored write can cover the only route to an unvisited pixel. Find
+    // the component on the untouched cel and keep its BFS order for playback.
+    let mut region = vec![sy * width + sx];
     visited[(sy * width + sx) as usize] = true;
-    let mut count = 0usize;
-    while let Some((x, y)) = queue.pop_front() {
-        count += trace.put_pixel(buf, width, x, y, replacement);
+    let mut cursor = 0;
+    while cursor < region.len() {
+        let index = region[cursor];
+        cursor += 1;
+        let (x, y) = (index % width, index / width);
         for (nx, ny) in [
             (x.wrapping_sub(1), y),
             (x + 1, y),
@@ -2375,15 +3204,19 @@ fn flood_fill(
                 let idx = (ny * width + nx) as usize;
                 if !visited[idx] {
                     let off = idx * 4;
-                    if buf[off..off + 4] == target {
+                    // A protected gap must not connect two islands of the mask.
+                    if trace.brushes.as_ref().is_none_or(|b| b.contains(nx, ny))
+                        && trace.allows(nx, ny) && buf[off..off + 4] == target {
                         visited[idx] = true;
-                        queue.push_back((nx, ny));
+                        region.push(idx as u32);
                     }
                 }
             }
         }
     }
-    count
+    region.into_iter()
+        .map(|index| trace.put_pixel(buf, width, index % width, index / width, replacement))
+        .sum()
 }
 
 fn resize_canvas(
@@ -2394,7 +3227,8 @@ fn resize_canvas(
     serial: &mut usize,
 ) -> FileResult<()> {
     if !(1..=MAX_SIDE).contains(&new_w) || !(1..=MAX_SIDE).contains(&new_h) {
-        return Err(format!("画布尺寸须在 1 到 {MAX_SIDE} 像素之间。").into());
+        let kind = if new_w == 0 || new_h == 0 { Kind::InvalidArgs } else { Kind::Limit };
+        return Err(kind.error(format!("画布尺寸须在 1 到 {MAX_SIDE} 像素之间。")));
     }
     let (old_w, old_h) = (project.manifest.width, project.manifest.height);
     if (old_w, old_h) == (new_w, new_h) {
@@ -2459,7 +3293,7 @@ fn resize_canvas(
     Ok(())
 }
 
-fn prune_unused_cels(project: &mut Project) {
+fn prune_unused_cels<P>(project: &mut Project<P>) {
     let manifest = &project.manifest;
     let tiles: BTreeSet<_> = manifest.layers.iter().filter(|l| l.kind == LayerKind::Tilemap)
         .map(|l| l.id.as_str()).collect();
@@ -2488,31 +3322,39 @@ pub fn schema_json() -> Value {
         json!({ "op": "addLayer", "fields": { "id?": "string", "name": "string", "kind?": "raster|group", "parentId?": "string", "opacity?": "0..100", "blendMode?": "normal|multiply|...", "visible?": "boolean" } }),
         json!({ "op": "updateLayer", "fields": { "layer": "id|name", "name?": "string", "visible?": "boolean", "opacity?": "0..100", "locked?": "boolean", "blendMode?": "BlendMode", "liveFx?": "LiveLayerFx[]" } }),
         json!({ "op": "removeLayer", "fields": { "layer": "id|name" } }),
+        json!({ "op": "moveLayer", "fields": { "layer": "id|name", "index": "0..layerCount-1 (final position, 0 is bottom)" } }),
+        json!({ "op": "duplicateLayer", "fields": { "layer": "id|name", "id?": "string", "name?": "string", "linked?": "boolean" }, "notes": "Copies a raster layer or a group subtree and appends the copy above the current top. linked=true shares source cels instead of copying pixels." }),
         json!({ "op": "addFrame", "fields": { "index?": "0..frameCount", "durationMs?": "10..10000", "duplicateFrom?": "number", "linked?": "boolean" } }),
         json!({ "op": "updateFrame", "fields": { "frame": "number", "durationMs?": "10..10000", "events?": "FrameEvent[]" } }),
         json!({ "op": "removeFrame", "fields": { "frame": "number" } }),
         json!({ "op": "setTags", "fields": { "tags": "TagSpec[]", "replace?": "boolean" } }),
-        json!({ "op": "drawGrid", "fields": { "frame?": "number", "layer?": "string", "x?": "number", "y?": "number", "rows": "string[]", "legend?": "Record<char, color|null>", "clearDot?": "boolean" } }),
-        json!({ "op": "setPixels", "fields": { "frame?": "number", "layer?": "string", "pixels": "{x,y,color}[]" } }),
-        json!({ "op": "drawLine", "fields": { "frame?": "number", "layer?": "string", "x0": "number", "y0": "number", "x1": "number", "y1": "number", "color": "color", "thickness?": "1..32" } }),
-        json!({ "op": "drawRect", "fields": { "frame?": "number", "layer?": "string", "x": "number", "y": "number", "w": "number", "h": "number", "color": "color", "fill?": "boolean" } }),
-        json!({ "op": "drawEllipse", "fields": { "frame?": "number", "layer?": "string", "cx": "number", "cy": "number", "rx": "number", "ry": "number", "color": "color", "fill?": "boolean" } }),
-        json!({ "op": "floodFill", "fields": { "frame?": "number", "layer?": "string", "x": "number", "y": "number", "color": "color" } }),
-        json!({ "op": "clearRect", "fields": { "frame?": "number", "layer?": "string", "x": "number", "y": "number", "w": "number", "h": "number" } }),
+        json!({ "op": "drawGrid", "fields": { "frame?": "number", "layer?": "string", "x?": "number", "y?": "number", "rows": "string[]", "legend?": "Record<char, color|null>", "clearDot?": "boolean", "mirrorX?": "boolean", "mirrorY?": "boolean" }, "notes": "mirrorX/mirrorY also paint the canvas-centered mirror image of every written pixel." }),
+        json!({ "op": "setPixels", "fields": { "frame?": "number", "layer?": "string", "pixels": "{x,y,color}[]", "mirrorX?": "boolean", "mirrorY?": "boolean" } }),
+        json!({ "op": "drawLine", "fields": { "frame?": "number", "layer?": "string", "x0": "number", "y0": "number", "x1": "number", "y1": "number", "color": "color", "thickness?": "1..32", "mirrorX?": "boolean", "mirrorY?": "boolean" } }),
+        json!({ "op": "drawRect", "fields": { "frame?": "number", "layer?": "string", "x": "number", "y": "number", "w": "number", "h": "number", "color": "color", "fill?": "boolean", "mirrorX?": "boolean", "mirrorY?": "boolean" } }),
+        json!({ "op": "drawEllipse", "fields": { "frame?": "number", "layer?": "string", "cx": "number", "cy": "number", "rx": "number", "ry": "number", "color": "color", "fill?": "boolean", "mirrorX?": "boolean", "mirrorY?": "boolean" } }),
+        json!({ "op": "floodFill", "fields": { "frame?": "number", "layer?": "string", "x": "number", "y": "number", "color": "color", "mirrorX?": "boolean", "mirrorY?": "boolean" } }),
+        json!({ "op": "clearRect", "fields": { "frame?": "number", "layer?": "string", "x": "number", "y": "number", "w": "number", "h": "number", "mirrorX?": "boolean", "mirrorY?": "boolean" } }),
         json!({ "op": "shiftCel", "fields": { "frame?": "number", "layer?": "string", "dx": "number", "dy": "number", "wrap?": "boolean" } }),
         json!({ "op": "flipCel", "fields": { "frame?": "number", "layer?": "string", "horizontal?": "boolean", "vertical?": "boolean" } }),
+        json!({ "op": "rotateCel", "fields": { "frame?": "number", "layer?": "string", "quarterTurns": "1|2|3" }, "notes": "Rotates the whole cel clockwise around the canvas center. 90/270 require a square canvas; use flipRegion/copyRegion otherwise." }),
         json!({ "op": "copyCel", "fields": { "srcFrame": "number", "srcLayer?": "string", "dstFrame": "number", "dstLayer?": "string", "linked?": "boolean" } }),
+        json!({ "op": "shiftRegion", "fields": { "frame?": "number", "layer?": "string", "x": "number", "y": "number", "w": "number", "h": "number", "dx": "number", "dy": "number", "wrap?": "boolean" }, "notes": "Moves pixels inside the region only; pixels shifted out of the region clear, outside pixels stay untouched." }),
+        json!({ "op": "flipRegion", "fields": { "frame?": "number", "layer?": "string", "x": "number", "y": "number", "w": "number", "h": "number", "horizontal?": "boolean", "vertical?": "boolean" } }),
+        json!({ "op": "copyRegion", "fields": { "srcFrame?": "number", "srcLayer?": "string", "dstFrame?": "number", "dstLayer?": "string", "x": "number", "y": "number", "w": "number", "h": "number", "dstX?": "number", "dstY?": "number" }, "notes": "Copies one rectangular region into a destination cel without clearing the rest of the destination. Source defaults to the active frame; destination frame/layer default to the source." }),
         json!({ "op": "outline", "fields": { "frame?": "number", "layer?": "string", "mode?": "solid|selOut", "connectivity?": "4|8", "inner?": "boolean", "thickness?": "1|2", "color?": "color" } }),
         json!({ "op": "dropShadow", "fields": { "frame?": "number", "layer?": "string", "offsetX?": "-16..16", "offsetY?": "-16..16", "color?": "color", "opacity?": "0..100" } }),
-        json!({ "op": "cleanup", "fields": { "maxIslandSize?": "number" } }),
-        json!({ "op": "autoTrim", "fields": { "margin?": "number" } }),
-        json!({ "op": "generateNormals", "fields": { "bevel?": "1..16" } }),
+        json!({ "op": "cleanup", "fields": { "maxIslandSize?": "number", "frame?": "number", "layer?": "string" }, "notes": "Without frame/layer applies to every writable raster cel; with scope only that frame and/or layer." }),
+        json!({ "op": "autoTrim", "fields": { "margin?": "number", "layer?": "string" }, "notes": "layer scopes the trim bounds to one raster layer." }),
+        json!({ "op": "generateNormals", "fields": { "bevel?": "1..16", "frame?": "number" }, "notes": "frame regenerates only that frame's normal map." }),
         json!({ "op": "setPivot", "fields": { "x": "number", "y": "number", "normalized?": "boolean", "frame?": "number" } }),
         json!({ "op": "setSlice9", "fields": { "slice9": "{l,r,t,b}|null" } }),
         json!({ "op": "upsertBox", "fields": { "id?": "string", "kind": "hitbox|hurtbox|collider|trigger", "name": "string", "fromFrame": "number", "toFrame": "number", "rect": "{x,y,w,h}", "props?": "object" } }),
         json!({ "op": "removeBox", "fields": { "id?": "string", "name?": "string" } }),
         json!({ "op": "upsertSocket", "fields": { "id?": "string", "name": "string", "keyframes": "Record<frameIdx, {x,y,angle}>" } }),
+        json!({ "op": "removeSocket", "fields": { "id?": "string", "name?": "string" }, "notes": "Also removes socket attachments that reference the socket." }),
         json!({ "op": "upsertExportProfile", "fields": { "profile": "ExportProfile" } }),
+        json!({ "op": "removeExportProfile", "fields": { "id?": "string", "name?": "string" } }),
     ];
     json!({
         "schemaVersion": "1.0",
@@ -2529,21 +3371,46 @@ pub fn schema_json() -> Value {
         },
         "cliCommands": crate::cli::command_signatures(),
         "mcpEntrypoint": "PixelPen --mcp",
+        "mcp": {
+            "protocolVersion": "2025-06-18",
+            "toolsList": "Every tool exposes title, annotations (title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint=false) and outputSchema {type:'object'}.",
+            "structuredContent": "Object results repeat content[0].text JSON in structuredContent; tool errors expose {ok:false, code, error}.",
+            "progress": "tools/call params._meta.progressToken receives notifications/progress with progress 0/1 at start and 1/1 at end.",
+            "cancellation": "notifications/cancelled with a matching requestId suppresses that request's response.",
+            "resourceTemplates": ["pixelpen://guide/{topic}", "pixelpen://guide-en/{topic}"]
+        },
         "live": {
             "target": "tabId from live-status or live-inspect. Use expectedRevision with tabId to reject stale edits.",
+            "tabs": "Each tab in update_live_session_state/live_status accepts agentLocked. Non-read-only writes to a locked tab return READ_ONLY; inspect, preview, compare and dry-run remain available.",
+            "writeScope": "When present on a tab or inspect reply, use only the seven drawing ops. Specify the allowed zero-based frame and layer ID from writeScope on each single-brush op or on each collaborative brush spec. Omit both fields from batched ops. Request inspect.region to read regionMask (1 = selected). Pixels outside the mask are clipped. Other targets and structural ops return WRITE_SCOPE without committing the step. Stop on valid=false. Scope is set only in the desktop Agent hub.",
+            "discovery": "One PixelPen desktop instance writes live-session.json (Unix 0600, Windows ACL restricted to the current user). Use tabId to address any number of open tabs in that window; clients read this single discovery file and connect over the authenticated localhost bridge.",
+            "audit": "LiveBridge keeps the most recent 200 Agent stream/apply/open/compare operations in memory. The desktop Tauri command agent_audit_log and /status recentAudit expose atMs, tabId, label, source, opCount, result, revision and errorCode.",
             "stream": {
                 "tool": "pixelpen_live_stream",
-                "begin": "Use tabId, expectedRevision, optional label and first ops. Returns tabId, streamId and nextSeq.",
-                "append": "Send tabId, streamId, seq=nextSeq, ops immediately. Inspect with tabId and streamId. Visible before finish.",
-                "finish": "Use tabId, streamId and seq=nextSeq to commit as one undo step.",
-                "autosave": "Each nonempty step saves a local draft before acknowledgement. Only finish with autosave.kind=project writes the original. Otherwise check autosave.kind and autosave.error. Idle expiry keeps partial work.",
-                "cancel": "Use tabId and streamId to discard the draft. Stop after CANCELLED.",
+                "begin": "Use tabId, expectedRevision, optional label and operations. Optional setup ops (addLayer, updateLayer, addFrame, updateFrame, setTags, setPalette) must come before strokes. Returns tabId, streamId and nextSeq.",
+                "append": "Send tabId, streamId, seq=nextSeq and ops (single brush) or batches (collaboration) immediately. Inspect with tabId and streamId. Visible before finish.",
+                "brushes": {
+                    "max":MAX_BRUSHES,"defaultLimit":3,
+                    "begin":"Check tab.brushPolicy.maxBrushes and suggestedBrushes. Use tabId, expectedRevision and 2..8 brushes within the limit, omitting ops. One coordinator sequences all batches into a shared draft.",
+                    "spec":"{id: 1..32 ASCII letters, digits, _ or -, name?: 1..32 non-control characters, frame: 0-based index, layer: exact raster layer ID, bounds?: {x,y,w,h}}. Unique IDs. Whole layer if bounds omitted. Same frame and layer require disjoint rectangles.",
+                    "append":"Use batches: [{brushId,ops}] in drawing order. Include optional name (1..32 characters) with the first strokes of a new task on the same brushId. It updates only on acceptance. Send 1..8 distinct active brushes per step, each with strokes omitting frame and layer. Total 1..256. All writes including mirrors must fit the brush bounds. Flood fill stays within bounds. writeScope still applies.",
+                    "stopBrush":"Use tabId, streamId, brushId without seq or ops. Accepted strokes and nextSeq are retained. Respect stopped brushes in replies and live_status. Finish even if all brushes stopped."
+                },
+                "heartbeat": "Send tabId and streamId to reset the idle timer without changing the draft or nextSeq. Takes no ops or seq.",
+                "finish": "Use tabId, streamId and seq=nextSeq. Multi-brush finish always requests whole-draft review, even after all brushes stop. The user chooses whether to apply changes and whether to save to an eligible original. Applied changes form one undo step.",
+                "autosave": "Each nonempty step saves a local draft before acknowledgement. Only finish with autosave.kind=project writes the original. Otherwise check autosave.kind and autosave.error. With write confirmation enabled, idle expiry keeps only the independent draft.",
+                "cancel": "Use tabId and streamId to stop. Multi-brush or confirmation-protected streams keep accepted work in an independent draft. Otherwise cancel discards the draft. Stop after CANCELLED.",
                 "allowedOps": ["drawGrid","setPixels","drawLine","drawRect","drawEllipse","floodFill","clearRect"],
+                "preparedOps": ["addLayer","updateLayer","addFrame","updateFrame","setTags","setPalette"],
                 "maxOpsPerStep": 256, "idleSeconds": 180
             },
             "inspect": {"tabId?":"string","streamId?":"string","expectedRevision?":"integer","deep?":"boolean","asciiFrame?":"index","region?":"{x,y,w,h,frame?,layer?}, 1..4096 pixels, omit layer for composite"},
-            "preview": {"tabId?":"string","streamId?":"string","expectedRevision?":"integer","ops?":"AgentOp[] simulated only","view?":"color (default) | grayscale | silhouette","options":"frame, contactSheet, scale, grid, overlays, checker, columns"},
-            "apply": {"tabId?":"string","expectedRevision?":"integer","ops":"AgentOp[]","dryRun?":"boolean","label?":"string","durationMs?":"0..12000, 0 for instant, omit for desktop speed"}
+            "preview": {"tabId?":"string","streamId?":"string","expectedRevision?":"integer","ops?":"AgentOp[] simulated only","view?":"color (default) | grayscale | silhouette","options":"frame, contactSheet, scale, grid, overlays, checker, columns, region, onionSkin"},
+            "compare": {"tabId?":"string","streamId?":"string","expectedRevision?":"integer","baselinePath?":"string (.pxp file)","options":"frame, view, scale, grid, overlays, checker, region","report":"report.visualDiff carries changedPixels, changedRatio, bbox, regions[], regionCount, colorChanges[], uniqueColorsBefore/After; baseline is the previous committed Agent revision, the pre-stream document with streamId, or baselinePath"},
+            "open": {"tool":"pixelpen_live_open","args":"path (.pxp)","returns":"tabId, path, revision, created","notes":"Opens a disk project as a desktop tab; may activate it. Existing tabs for the same path are reused without switching."},
+            "apply": {"tabId?":"string","expectedRevision?":"integer","ops":"AgentOp[]","dryRun?":"boolean","label?":"string","durationMs?":"0..12000, 0 for instant, omit for desktop speed"},
+            "errorCodes": crate::agent_errors::ERROR_CODES,
+            "errorShape": "{ok:false, code, error} in tool error text and live bridge HTTP bodies; error keeps the original message."
         },
         "exportTargets": [
             "godot-spriteframes", "godot-tileset", "godot-tilemap",
@@ -2562,7 +3429,11 @@ pub fn schema_json() -> Value {
             "enforcePaletteOnly": "boolean",
             "requiredTags": "string[]",
             "forbidOutOfBoundsHitbox": "boolean",
-            "requireFreshSync": "boolean"
+            "requireFreshSync": "boolean",
+            "maxUniqueColors": "number (optional), visible colors per composite frame excluding fully transparent pixels",
+            "maxIsolatedPixels": "number (optional), eight-neighbor isolated visible pixels per composite frame",
+            "pivotInBounds": "boolean",
+            "socketFrameBounds": "boolean"
         },
         "macroSteps": [
             { "kind": "outline", "mode": "solid|selOut", "connectivity": "4|8", "inner": "boolean", "thickness": "1|2", "color": "#rrggbb" },

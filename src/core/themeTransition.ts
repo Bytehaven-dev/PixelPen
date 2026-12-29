@@ -1,4 +1,5 @@
 import { computeThemeTransitionRadius } from "./uiControlMath";
+import { recordDiagnostic } from "./diagnostics";
 
 export type ThemeOrigin = { x: number; y: number };
 
@@ -62,7 +63,8 @@ export function runThemeTransition(
 
   if (typeof doc.startViewTransition === "function") {
     if (activeTransition) {
-      try { activeTransition.skipTransition?.(); } catch { /* ignore */ }
+      try { activeTransition.skipTransition?.(); }
+      catch (error) { recordDiagnostic("theme.skip", error, null); }
       activeTransition = null;
     }
 
@@ -78,7 +80,8 @@ export function runThemeTransition(
         commit();
         applyDomTheme();
       });
-    } catch {
+    } catch (error) {
+      recordDiagnostic("theme.start", error, null);
       root.classList.remove("is-theme-capturing");
       commit();
       applyDomTheme();
@@ -105,12 +108,16 @@ export function runThemeTransition(
           },
         );
       })
-      .catch(() => {
+      .catch(error => {
+        // A superseded transition normally rejects ready with AbortError.
+        if (error?.name !== "AbortError") recordDiagnostic("theme.animate", error, null);
         root.classList.remove("is-theme-capturing");
       });
 
     void transition.finished
-      .catch(() => { /* ignore aborted/skipped transition */ })
+      .catch(error => {
+        if (error?.name !== "AbortError") recordDiagnostic("theme.finish", error, null);
+      })
       .finally(() => {
         root.classList.remove("is-theme-capturing");
         if (activeTransition === transition) activeTransition = null;

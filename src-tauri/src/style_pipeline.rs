@@ -83,6 +83,8 @@ pub struct StylePipelineEntry {
     pub frame_count: usize,
     pub success: bool,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,6 +185,7 @@ fn run_reviewed_pipeline(options: &StylePipelineOptions, approved: Option<&[Asse
     let master_palette = resolve_master_palette(options)?;
     let mut entries = Vec::with_capacity(plan.len());
     for item in plan {
+        crate::project_io::operation::checkpoint()?;
         let entry = process_single(&item, options, &master_palette).unwrap_or_else(|err| {
             StylePipelineEntry {
                 input: item.input.display().to_string(),
@@ -193,6 +196,7 @@ fn run_reviewed_pipeline(options: &StylePipelineOptions, approved: Option<&[Asse
                 frame_count: 0,
                 success: false,
                 error: Some(err.to_string()),
+                code: crate::project_io::error::classify(&err),
             }
         });
         entries.push(entry);
@@ -323,6 +327,8 @@ fn process_single(
     if options.cleanup_max_island > 0 {
         ops.push(AgentOp::Cleanup {
             max_island_size: options.cleanup_max_island,
+            frame: None,
+            layer: None,
         });
     }
 
@@ -341,7 +347,7 @@ fn process_single(
     }
 
     if let Some(margin) = options.auto_trim_margin {
-        ops.push(AgentOp::AutoTrim { margin });
+        ops.push(AgentOp::AutoTrim { margin, layer: None });
     }
 
     if !ops.is_empty() {
@@ -355,6 +361,7 @@ fn process_single(
         let h = project.manifest.height;
         let mut sheet = flattened_sheet(w, h, frames)?;
         for i in 0..frames {
+            crate::project_io::operation::checkpoint()?;
             let img = renderer.diffuse(i)?;
             for y in 0..h {
                 for x in 0..w {
@@ -371,6 +378,7 @@ fn process_single(
     // between preflight and publication, including by another CLI process.
     let dir = item.output_pxp.parent().ok_or("输出文件没有父目录。")?;
     check_asset(item)?;
+    crate::project_io::operation::checkpoint()?;
     fs::create_dir_all(dir)?;
     let pxp = NamedTempFile::new_in(dir)?.into_temp_path();
     write_project_archive(&pxp, &project)?;
@@ -386,6 +394,7 @@ fn process_single(
         None
     };
     check_asset(item)?;
+    let publication = crate::project_io::operation::claim()?;
     pxp.persist_noclobber(&item.output_pxp)
         .map_err(|e| format!("写入 {} 失败：{}", item.output_pxp.display(), e.error))?;
     let mut entry = StylePipelineEntry {
@@ -397,22 +406,29 @@ fn process_single(
         frame_count: project.manifest.frames.len(),
         success: true,
         error: None,
+        code: None,
     };
     if let (Some((temp, staged)), Some(path)) = (png, &item.output_png) {
         match temp.persist_noclobber(path) {
             Ok(()) => entry.output_png = Some(path.display().to_string()),
             Err(error) => {
                 let message = format!("写入 {} 失败：{}", path.display(), error.error);
+                let kind = crate::project_io::error::io_kind(&error.error);
                 if let Err(rollback) = staged.rollback(&item.output_pxp, None) {
+                    publication.uncertain();
                     entry.success = false;
+                    entry.code = Some(kind.code());
                     entry.error = Some(format!(
                         "{message}；无法撤回 {}：{rollback}", item.output_pxp.display()
                     ));
                 } else {
-                    return Err(message.into());
+                    return Err(kind.caused_by(message, error.error));
                 }
             }
         }
+    }
+    if entry.success {
+        publication.committed("asset", std::iter::once(&item.output_pxp).chain(item.output_png.iter()));
     }
     Ok(entry)
 }
@@ -551,8 +567,10 @@ fn downsample_with_alpha(project: &mut Project, max_side: u32, snap_alpha: bool)
     for b in &mut metadata.boxes {
         b.rect.x *= rx;
         b.rect.y *= ry;
-        b.rect.w = (b.rect.w * rx).max(1.0);
-        b.rect.h = (b.rect.h * ry).max(1.0);
+        // A one-pixel edge box may become smaller than a pixel. Rounding
+        // its extent up would push it beyond the resized canvas.
+        b.rect.w *= rx;
+        b.rect.h *= ry;
         if b.props.get("asepriteSlice").and_then(serde_json::Value::as_bool) == Some(true) {
             for name in ["center", "pivot"] {
                 if let Some(local) = b.props.get_mut(name).and_then(serde_json::Value::as_object_mut) {
@@ -691,7 +709,7 @@ mod tests {
         assert_eq!((meta.pivot.x, meta.pivot.y), (4.5,3.5));
         let slice = meta.slice9.unwrap();
         assert_eq!((slice.l + slice.r, slice.t + slice.b), (9,7));
-        agent_ops::apply_ops(&mut doc, &[AgentOp::AutoTrim { margin: 0 }], false).unwrap();
+        agent_ops::apply_ops(&mut doc, &[AgentOp::AutoTrim { margin: 0, layer: None }], false).unwrap();
         assert!(doc.manifest.width < 9 && doc.manifest.height < 7);
         let pose = doc.manifest.metadata.sockets[0].keyframes[&0];
         let pivot = doc.manifest.metadata.pivot;

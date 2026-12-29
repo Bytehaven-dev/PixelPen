@@ -2,13 +2,15 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, FolderOpen, ShieldCheck, X } from "lucide-react";
 import { AssetBrowser } from "./AssetBrowser";
 import type { AssetBrowserProps } from "./AssetBrowser";
+import type { Result } from "../core/errors";
+import { recordDiagnostic } from "../core/diagnostics";
 import { defaultLintRules } from "../core/lint";
 import { pathKey } from "../core/projectAssets";
 import type { FileLintFindings, LintRules, LintViolation } from "../core/lint";
 import { ScrubNumber, SegmentedControl, ToggleSwitch } from "./ui/Controls";
 import "./panels.css";
 
-type CurrentFinding = (FileLintFindings & { tabId: string }) | null;
+type CurrentFinding = (FileLintFindings & { tabId: string }) | null | Extract<Result<never>, { ok: false }>;
 
 export type ProjectHubDrawerProps = AssetBrowserProps & {
   open: boolean;
@@ -20,12 +22,37 @@ export type ProjectHubDrawerProps = AssetBrowserProps & {
 };
 
 function lintMessage(issue: LintViolation, english: boolean) {
+  // The same panel displays local and workspace results. Leave backend
+  // diagnostics intact when they don't include the values needed to translate.
+  if (english) {
+    const { width, height, limit, actual, rule } = issue;
+    if (rule === "requiredTags" && issue.tag) return `Add the animation tag “${issue.tag}”.`;
+    if (rule === "maxCanvasSide" && width != null && height != null && limit != null)
+      return `Canvas ${width}×${height} px exceeds the ${limit} px side limit.`;
+    if (rule === "maxAtlasMemoryKb" && issue.actualBytes != null && issue.limitKb != null)
+      return `Estimated atlas memory ${(issue.actualBytes / 1024).toFixed(1)} KB exceeds ${issue.limitKb} KB.`;
+    if (rule === "forbidOutOfBoundsHitbox" && (issue.name || issue.hitboxId))
+      return `Hitbox “${issue.name || issue.hitboxId}” extends beyond the canvas.`;
+    if (rule === "pivotInBounds" && issue.pivot)
+      return `Pivot (${issue.pivot.x}, ${issue.pivot.y}) is outside the canvas.`;
+    if (rule === "socketFrameBounds" && (issue.name || issue.socketId)) {
+      if (issue.frameKey !== undefined)
+        return `Socket “${issue.name || issue.socketId}” has an invalid keyframe index ${JSON.stringify(issue.frameKey)}.`;
+      if (issue.frame != null)
+        return `Socket “${issue.name || issue.socketId}” has a keyframe outside the animation.`;
+    }
+    if (rule === "requireFreshSync") return "Project output is missing or out of date.";
+    if (rule === "maxUniqueColors" && actual != null && limit != null)
+      return `${actual} visible colors exceed the budget of ${limit}.`;
+    if (rule === "maxIsolatedPixels" && actual != null && limit != null)
+      return `${actual} isolated pixels exceed the limit of ${limit}.`;
+  }
   if (issue.rule !== "enforcePaletteOnly") return issue.message;
   const color = issue.color ?? "";
   const base = english ? `${color} is outside the base palette.` : `${color} 不在主色板内。`;
   switch (issue.fixBlocked) {
     case "tileSource": return base + (english ? ` Edit tile #${issue.tileIndex} or add the color.` : `请编辑瓦片 #${issue.tileIndex} 或补色。`);
-    case "locked": return base + (english ? " A locked layer uses this cel." : "此单元格被锁定图层引用。");
+    case "locked": return base + (english ? " These pixels are used by a locked layer, material map or custom brush." : "锁定图层、材质贴图或自定义笔刷正在使用这些像素。");
     case "missingAlpha": return base + (english ? " No swatch matches its alpha." : "没有相同透明度的色块。");
     default: return base;
   }
@@ -63,7 +90,23 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
     const element = panel.current;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const onDocumentKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Tab") {
+        if (!element || event.ctrlKey || event.metaKey || event.altKey) return;
+        const target = event.target;
+        if (!(target instanceof HTMLElement) || (target !== document.body && !element.contains(target))) return;
+        if (element.closest("[inert]") || document.querySelector("dialog[open], .popup, .pp-palette-backdrop")) return;
+        const controls = [...element.querySelectorAll<HTMLElement>("button, input, select, textarea, summary, [tabindex]")]
+          .filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length);
+        const edge = event.shiftKey ? controls[0] : controls.at(-1);
+        // A check disables its button. Tab can arrive before or after the browser blurs it to the body.
+        if (target === edge || target === element || target === document.body || target.matches(":disabled")) {
+          event.preventDefault();
+          (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
+        }
+        return;
+      }
+      if (event.key !== "Escape" || event.repeat) return;
       if (document.querySelector("dialog[open], .popup, .pp-select-popover, .pp-palette-backdrop")) return;
       event.preventDefault();
       event.stopPropagation();
@@ -110,9 +153,17 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
     setLintResults(null);
     try {
       const finding = await onLintCurrent(parsedRules(), request.signal);
-      if (!request.signal.aborted) setLintResults(finding ? [finding] : null);
+      if (request.signal.aborted) return;
+      if (finding && "error" in finding) {
+        if (finding.error.kind !== "cancelled") setLintError(finding.error.message);
+        return;
+      }
+      setLintResults(finding ? [finding] : null);
     } catch (err) {
-      if (!request.signal.aborted) setLintError(err instanceof Error ? err.message : String(err));
+      if (!request.signal.aborted) {
+        recordDiagnostic("lint.current", err);
+        setLintError(english ? "Project check failed. Check the project data and retry." : "工程检查失败，请检查工程数据后重试。");
+      }
     } finally {
       if (currentCheck.current === request) {
         currentCheck.current = null;
@@ -151,9 +202,13 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
       maxCanvasSide: ["尺寸超限", "Canvas size"],
       maxAtlasMemoryKb: ["显存超预算", "Atlas VRAM"],
       requiredTags: ["缺少标签", "Missing tag"],
-      forbidOutOfBoundsHitbox: ["判定框越界", "OOB hitbox"],
+      forbidOutOfBoundsHitbox: ["判定框越界", "Hitbox bounds"],
       requireFreshSync: ["同步过期", "Stale sync"],
       enforcePaletteOnly: ["色板越界", "Off-palette"],
+      maxUniqueColors: ["颜色超预算", "Color budget"],
+      maxIsolatedPixels: ["孤点超限", "Isolated pixels"],
+      pivotInBounds: ["锚点越界", "Pivot bounds"],
+      socketFrameBounds: ["挂点帧越界", "Socket frame"],
       projectRead: ["读取失败", "Read error"],
     };
     const pair = map[rule];
@@ -165,17 +220,6 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
     tabIndex={-1}
     className="pp-project-hub"
     aria-label={title}
-    onKeyDown={(event) => {
-      if (event.key !== "Tab" || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
-      const controls = [...event.currentTarget.querySelectorAll<HTMLElement>("button, input, select, textarea, [tabindex]")]
-        .filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length);
-      if (!controls.length) return;
-      const edge = event.shiftKey ? controls[0] : controls.at(-1);
-      if (event.target === edge || event.target === event.currentTarget) {
-        event.preventDefault();
-        (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
-      }
-    }}
   >
     <header className="pp-panel-head pp-hub-head">
       <div className="pp-hub-title">
@@ -184,9 +228,6 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
         </span>
         <h2>{title}</h2>
         {hubTab === "assets" && rootDir && <span className="pp-hub-count mono">{assets.length}</span>}
-        {hubTab === "lint" && lintResults !== null && (
-          <span className={"pp-hub-count mono" + (totalViolations > 0 ? " is-warn" : " is-ok")}>{countLabel}</span>
-        )}
       </div>
       <button type="button" className="pp-icon" aria-label={closeLabel} data-tip={closeLabel} onClick={onClose}>
         <X aria-hidden="true" />
@@ -234,12 +275,18 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
           <ToggleSwitch checked={rules.forbidOutOfBoundsHitbox}
             label={english ? "Forbid out-of-bounds hitboxes" : "禁止判定框超出画布"}
             onChange={(forbidOutOfBoundsHitbox) => setRules((r) => ({ ...r, forbidOutOfBoundsHitbox }))} />
+          <ToggleSwitch checked={rules.pivotInBounds ?? false}
+            label={english ? "Pivot must be inside the canvas" : "锚点须在画布范围内"}
+            onChange={(pivotInBounds) => setRules((r) => ({ ...r, pivotInBounds }))} />
+          <ToggleSwitch checked={rules.socketFrameBounds ?? false}
+            label={english ? "Socket keyframes must match frames" : "挂点关键帧须在帧范围内"}
+            onChange={(socketFrameBounds) => setRules((r) => ({ ...r, socketFrameBounds }))} />
           <ToggleSwitch checked={rules.enforcePaletteOnly}
             label={english ? "Enforce palette colors only" : "严格限制在调色板内"}
             onChange={(enforcePaletteOnly) => setRules((r) => ({ ...r, enforcePaletteOnly }))} />
           {rules.enforcePaletteOnly && <small className="pp-lint-scope">{english
-            ? "All frames against the base palette, including hidden layers and placed tiles."
-            : "按主色板检查全部帧的工程源色，含隐藏层和已摆放的瓦片。"}</small>}
+            ? "Checks source colors in all frames against the base palette, including hidden layers and placed tiles."
+            : "对照主色板检查所有帧的源色，含隐藏层和已摆放的瓦片。"}</small>}
           <ToggleSwitch checked={rules.requireFreshSync}
             label={english ? "Require fresh engine sync" : "要求引擎同步为最新"}
             onChange={(requireFreshSync) => setRules((r) => ({ ...r, requireFreshSync }))} />
@@ -274,8 +321,10 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
             {totalViolations === 0 ? (
               <div className="pp-lint-pass">
                 <CheckCircle2 size={20} aria-hidden="true" />
-                <strong>{english ? "All checks passed" : "全部质检通过"}</strong>
-                <span>{english ? `${lintResults.length} project(s) checked · 0 issues` : `已检查 ${lintResults.length} 个工程 · 0 项问题`}</span>
+                <strong>{!lintResults.length
+                  ? (english ? "No projects to check" : "没有可检查的工程")
+                  : english ? `All checks passed · ${lintResults.length} ${lintResults.length === 1 ? "project" : "projects"}`
+                  : `${lintResults.length} 个工程全部质检通过`}</strong>
               </div>
             ) : (
               <ul className="pp-hub-list" aria-label={english ? "Lint violations" : "质检问题列表"}>
@@ -297,9 +346,9 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
                           <span className="pp-ellipsis pp-lint-file">{fileName}</span>
                         </div>
                         <p className="pp-lint-msg">{lintMessage(v, english)}</p>
-                        {(v.frame !== undefined || v.layer || v.x !== undefined) && (
+                        {((v.frame !== undefined && v.frameKey === undefined) || v.layer || v.x !== undefined) && (
                           <div className="pp-lint-loc mono">
-                            {v.frame !== undefined && <span>F{v.frame + 1}</span>}
+                            {v.frame !== undefined && v.frameKey === undefined && <span>F{v.frame + 1}</span>}
                             {v.layer && <span>{v.layer}</span>}
                             {v.x !== undefined && v.y !== undefined && <span>({v.x},{v.y})</span>}
                           </div>

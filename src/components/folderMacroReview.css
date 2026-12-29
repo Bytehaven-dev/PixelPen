@@ -4,7 +4,6 @@
   min-height: 0;
   flex: 1;
   padding-top: 10px;
-  border-top: 1px solid var(--rule);
   overflow-wrap: anywhere;
 }
 .folder-review h3, .folder-review-summary, .folder-review-list label {
@@ -12,9 +11,10 @@
   gap: 8px;
   align-items: center;
 }
-.folder-review h3 { margin: 0; font-size: 13px; }
+.folder-review h3 { margin: 0; font-size: inherit; }
 .folder-review-path, .folder-review-list label span, .folder-review-list details { color: var(--muted); }
-.folder-review-path, .folder-review-conflict { max-height: 4em; overflow: auto; user-select: text; margin-block: 4px; }
+.folder-review-path, .folder-review > .folder-review-conflict { max-height: 3lh; overflow: auto; user-select: text; margin-block: 4px; }
+.folder-review-path, .folder-review-list label span, .folder-results .mono { font-size: var(--font-control); }
 .folder-review-summary { justify-content: space-between; flex-wrap: wrap; margin: 4px 0; }
 .folder-review-warning { color: var(--warning); margin-block: 4px; }
 .folder-review-conflict { color: var(--danger); }
@@ -27,11 +27,11 @@
 .folder-review-list label strong { flex: 1; }
 .folder-review-list label span { max-width: 55%; font-weight: 400; }
 .folder-review-list [data-excluded=true] strong { color: var(--muted); }
-.folder-review-list details, .folder-review-list .folder-review-conflict { margin: 6px 0 0 22px; font-size: 11.5px; user-select: text; }
-.folder-review-list summary { cursor: pointer; }
+.folder-review-list details, .folder-review-list li > .folder-review-conflict { margin: 6px 0 0 22px; font-size: var(--font-control); user-select: text; }
+.folder-review-list summary { cursor: pointer; font-size: var(--font-heading); }
 .folder-review-list details div { margin-top: 4px; }
 .folder-results { overflow-wrap: anywhere; }
-.folder-results h3 { margin: 0; font-size: 13px; }
+.folder-results h3 { margin: 0; font-size: inherit; }
 .folder-results .folder-review-summary { margin-top: 8px; }
 .folder-results .folder-review-list details { margin: 0; }
 .folder-results summary {

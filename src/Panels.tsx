@@ -25,6 +25,8 @@ import type { AgentDrawing } from "./core/agentDrawing";
 import { SelectionControls } from "./components/SelectionControls";
 import type { SelectionControlsProps } from "./components/SelectionControls";
 import { BrushPresets } from "./components/BrushPresets";
+import { MaterialTools } from "./components/MaterialTools";
+import type { MaterialControls } from "./core/materialControls";
 import { isFreehand } from "./core/drawing/brushPresets";
 import type { BrushSettings, BrushLibrary } from "./core/drawing/brushPresets";
 import type { ToolContext } from "./core/drawing/toolContext";
@@ -37,7 +39,7 @@ import type { MenuItem, OpenMenu } from "./ui";
 import type { AnnotationMode } from "./components/MetadataOverlay";
 import type { EnginePanelProps } from "./components/EnginePanel";
 import type { ColorPickerTarget } from "./components/InlineColorPicker";
-import { useRampAnchor } from "./components/useRampAnchor";
+import { useRampAnchor, type RampAnchor } from "./components/useRampAnchor";
 import { ColorRamp } from "./components/ColorRamp";
 import type { PickerOptions } from "./core/palette/eyedropper";
 import type { PaperDollChange } from "./components/PaperDollPanel";
@@ -49,14 +51,16 @@ import { createLivePreviewPlan, previewStepForFrame, type PreviewOccurrence } fr
 import { getCelId } from "./core/timeline/ops";
 import { PALETTE_PRESETS } from "./core/palette/presets";
 import { parseColor, formatColor } from "./core/palette/color";
-import { createPaletteStrip, parseGpl, parseHex, parsePaletteStrip, parsePal, serializeGpl, serializeHex, serializePal } from "./core/palette/formats";
-import { appendUniqueColors, applyExtractedPalette, removePaletteColor, removeUnusedColors, reorderPaletteColor, sortPalette } from "./core/palette/ops";
+import { tryCreatePaletteStrip, tryImportPaletteText, tryParsePaletteStrip, trySerializeGpl, trySerializeHex, trySerializePal } from "./core/palette/formats";
+import { appendUniqueColors, applyExtractedPalette, tryRemovePaletteColor, removeUnusedColors, tryReorderPaletteColor, sortPalette } from "./core/palette/ops";
 import { removePaletteVariant } from "./core/palette/swap";
 import {
-  groupLayersByParent, isLayerEffectivelyVisible,
-  canTransformReference, placeReferenceLayer, reorderLayer, setGroupMode, transformReferenceLayer, updateLayer,
+  isLayerEffectivelyVisible,
+  canTransformReference, tryPlaceReferenceLayer, tryReorderLayer, trySetGroupMode, tryTransformReferenceLayer, tryUpdateLayer,
 } from "./core/layers";
-import { dropLayers, layerRoots } from "./core/layers/multi";
+import type { Result } from "./core/errors";
+import type { ValidationResult } from "./core/validation";
+import { tryDropLayers, layerRoots } from "./core/layers/multi";
 import { layerCommandState } from "./core/layers/layerList";
 import type { LayerCommand, LayerListState, LayerListView } from "./core/layers/layerList";
 import type { LayerAction } from "./core/layers/multi";
@@ -82,9 +86,11 @@ const annotationNames: Record<AnnotationMode, readonly [string, string]> = {
   collider: ["碰撞框", "Collider"], trigger: ["触发区", "Trigger"], socket: ["挂点", "Socket"],
 };
 
-export function ToolRail({ tool, fg, bg, modeFor, activate, select, color, swap, disabled, shortcut, showMenu, menuCommand, hasStamp }: {
+// Memoized so App re-renders from unrelated state (such as a stroke draft) skip the rail.
+export const ToolRail = memo(function ToolRail({ tool, fg, bg, modeFor, activate, select, color, swap, shortcut, showMenu, menuCommand, hasStamp }: {
+  locale: Locale; // Invalidate memoized tool labels when the status bar switches languages.
   tool: Tool; fg: string; bg: string; modeFor: (family: ToolFamily) => Tool; activate: (family: ToolFamily) => void;
-  select: (tool: Tool) => void; color: (secondary: boolean) => void; swap: () => void; disabled: boolean;
+  select: (tool: Tool) => void; color: (secondary: boolean) => void; swap: () => void;
   shortcut: (id: ShortcutId) => string; showMenu: OpenMenu; menuCommand?: string; hasStamp: boolean;
 }) {
   function slot(name: ToolFamily) {
@@ -104,7 +110,7 @@ export function ToolRail({ tool, fg, bg, modeFor, activate, select, color, swap,
     const group = modes.map(toolName).join(" / ");
     const disclosure = label(`展开工具组 ${group}`, `Show tools ${group}`);
     function open(event: MouseEvent<HTMLButtonElement> | KeyboardEvent<HTMLButtonElement>) {
-      if (disabled || !grouped) return;
+      if (!grouped) return;
       event.preventDefault();
       event.stopPropagation();
       event.currentTarget.focus({ preventScroll: true });
@@ -122,11 +128,11 @@ export function ToolRail({ tool, fg, bg, modeFor, activate, select, color, swap,
         aria-label={[title, keys].filter(Boolean).join(" · ")} aria-description={hint}
         aria-keyshortcuts={grouped ? "ArrowDown Shift+F10" : undefined}
         data-tip={[title, hint].filter(Boolean).join(" · ")} data-tip-keys={keys || undefined}
-        disabled={disabled} onClick={() => activate(name)} onContextMenu={open} onKeyDown={onKeyDown}>
+        onClick={() => activate(name)} onContextMenu={open} onKeyDown={onKeyDown}>
         <Icon aria-hidden />
       </button>
       {grouped && <button type="button" className="tool-disclosure" aria-label={disclosure} data-tip={disclosure}
-        aria-haspopup="menu" aria-expanded={expanded} disabled={disabled} onClick={open} onContextMenu={open} onKeyDown={onKeyDown} />}
+        aria-haspopup="menu" aria-expanded={expanded} onClick={open} onContextMenu={open} onKeyDown={onKeyDown} />}
     </div>;
   }
   return <aside className="rail" aria-label={label("绘制工具", "Drawing tools")}>
@@ -143,13 +149,14 @@ export function ToolRail({ tool, fg, bg, modeFor, activate, select, color, swap,
       <IconButton icon={ArrowLeftRight} title={[label("交换前背景色", "Swap colors"), shortcut("swap")].filter(Boolean).join(" · ")} click={swap} />
     </div>
   </aside>;
-}
+});
 
 type ControlsProps = SelectionControlsProps & {
   context: ToolContext;
+  material?: MaterialControls;
   move: MoveOptions; setMove: (next: MoveOptions) => void; moveCount: number; frameCount: number;
   moveSelectedOnly: boolean; onMoveAuto: (auto: boolean) => void;
-  picker: PickerOptions; changePicker: (patch: Partial<PickerOptions>) => void;
+  picker: PickerOptions; skinPicker: boolean; changePicker: (patch: Partial<PickerOptions>) => void;
   library: BrushLibrary; setLibrary: (next: BrushLibrary) => void;
   tool: Tool; brush: BrushSettings; changeBrush: (patch: Partial<BrushSettings>) => void;
   customPattern: () => void; editRamp: () => void;
@@ -204,8 +211,11 @@ function TileFields({ tool, tiles }: { tool: Tool; tiles: TilemapPaletteView }) 
   return <><span>{label("贴图刷", "Stamp tiles")}</span><span>{multi ? `${stamp.width}×${stamp.height}` : tile}</span></>;
 }
 
-export function ToolControls(props: ControlsProps) {
+// Memoized so App re-renders from unrelated state (such as a stroke draft) skip the controls.
+export const ToolControls = memo(function ToolControls(props: ControlsProps) {
   const { tool, brush, changeBrush, floating, zoom, showMenu, view, dock } = props;
+  // A pending transform owns its target until it is committed or cancelled.
+  const material = floating ? undefined : props.material;
   const { tiles, size } = props.context;
   const vertical = dock === "left" || dock === "right";
   const selectAlign = dock === "right" ? "right" : "left";
@@ -213,6 +223,9 @@ export function ToolControls(props: ControlsProps) {
     ? Grid2X2 : toolIcons[tool];
   const modes = familyModes(tool);
   const selectTool = isSelectionTool(tool);
+  const normal = material?.channel === "normal";
+  const presets = isFreehand(tool) && <BrushPresets key={tool} tool={tool} library={props.library}
+    setLibrary={props.setLibrary} select={props.onTool} />;
   const fill = !tiles && (tool === "fill" || tool === "wand");
   const densityPressure = (tool === "dither" && brush.pattern.kind.startsWith("bayer")) || tool === "spray" || tool === "jumble";
   const pressure = brush.pressure === "density" && !densityPressure ? "off" : brush.pressure;
@@ -249,7 +262,7 @@ export function ToolControls(props: ControlsProps) {
     className={`controls${vertical ? " is-vertical" : " is-horizontal"}`}
     data-dock={dock} data-selection={selectTool || !!floating || undefined} data-transform={!!floating || undefined}
     data-brush={!floating && !tiles && isFreehand(tool) || undefined} data-pressure={pressure} data-region={!floating && fill ? tool : undefined}
-    data-tile-mode={tiles?.mode}
+    data-tile-mode={tiles?.mode} data-material={material?.channel}
     aria-label={label("工具属性", "Tool properties")}
   >
     <div className="controls-head">
@@ -263,13 +276,23 @@ export function ToolControls(props: ControlsProps) {
             onChange={(next) => props.onTool(next as Tool)} />
         : vertical && <span className="controls-tool-title">{floating ? label("变换", "Transform") : tiles ? label("瓦片", "Tiles") : toolName(tool)}</span>}
     </div>
-    <ToolFields key={floating ? "transform" : tiles ? tool + tiles.mode : tool} vertical={vertical}>
+    {material && <MaterialTools material={material} showMenu={showMenu} />}
+    <ToolFields key={floating ? "transform" : tiles ? tool + tiles.mode : normal ? tool + "-normal" : tool} vertical={vertical}>
       {tiles && <TileFields tool={tool} tiles={tiles} />}
       {!floating && !tiles && <>
       {tool === "picker" && <>
         <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("取色来源", "Sample source")} value={props.picker.source}
           options={[{ value: "visible", label: label("可见层", "Visible") }, { value: "layer", label: label("当前层", "Layer") }]}
           onChange={(source) => props.changePicker({ source })} />
+        {props.skinPicker && <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("换皮取色", "Skin sampling")}
+          value={props.picker.skin ?? "source"}
+          options={[
+            { value: "source", label: label("取源色", "Source"),
+              title: label("取源色 · 取换皮前的颜色，保留色板映射", "Source · Sample before applying the skin to keep palette mappings") },
+            { value: "display", label: label("取显示色", "Display"),
+              title: label("取显示色 · 直接取换皮后的颜色，补画可能不随换皮变化", "Display · Sample the skin color directly. New pixels may stay the same when switching skins.") },
+          ]}
+          onChange={(skin) => props.changePicker({ skin })} />}
         <ToggleChip icon={<Search size={12} />} label={label("放大镜", "Loupe")} checked={props.picker.loupe}
           onChange={(loupe) => props.changePicker({ loupe })} />
         <ToggleChip icon={<Lock size={12} />} label={label("保留透明度", "Keep alpha")}
@@ -292,10 +315,11 @@ export function ToolControls(props: ControlsProps) {
             { value: "all", label: label("全部帧", "All frames") },
           ]} onChange={(scope) => props.setMove({ ...props.move, scope })} />
       </>}
-      {isFreehand(tool) && <BrushPresets key={tool} tool={tool} library={props.library} setLibrary={props.setLibrary} select={props.onTool} />}
+      {!normal && presets}
       {size === "width" && <ToolNumber label={label("笔宽", "Size")} unit="px"
         prefix={<BrushDotGlyph shape={brush.shape} size={brush.width} />}
         value={brush.width} resetValue={1} min={1} max={32} change={(width) => changeBrush({ width })} />}
+      {normal && presets}
       {tool === "stamp" && <>
         {!props.hasStamp && <>
           <span role="status">{label("尚无印章", "No stamp loaded")}</span>
@@ -318,7 +342,7 @@ export function ToolControls(props: ControlsProps) {
           options={gradientDitherOptions} onChange={(gradientDither) => changeBrush({ gradientDither })} />
         <ToolNumber label={label("中点", "Mid")} unit="%" value={brush.gradientMidpoint} min={1} max={99}
           change={(gradientMidpoint) => changeBrush({ gradientMidpoint })} />
-        <button type="button" onClick={props.editRamp}>{label("色阶", "Ramp")}</button>
+        <button type="button" onClick={props.editRamp}>{label("自定义色带", "Custom ramp")}</button>
       </>}
       {tool === "bezier" && <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("曲线阶数", "Curve degree")} value={String(brush.curveDegree)}
         options={[{ value: "2", label: label("二次", "Quad") }, { value: "3", label: label("三次", "Cubic") }]}
@@ -329,10 +353,10 @@ export function ToolControls(props: ControlsProps) {
           change={(sprayRadius) => changeBrush({ sprayRadius })} />
         <ToolNumber label={label("密度", "Density")} unit="%" value={brush.sprayDensity} min={5} max={100}
           change={(sprayDensity) => changeBrush({ sprayDensity })} />
-        {tool === "spray" && <button type="button" onClick={props.editRamp}>{label("色阶", "Ramp")}</button>}
+        {tool === "spray" && <button type="button" onClick={props.editRamp}>{label("自定义色带", "Custom ramp")}</button>}
       </>}
       {(tool === "pencil" || tool === "eraser" || tool === "line") &&
-        <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("笔刷形状", "Brush shape")} value={brush.shape}
+        <SegmentedControl className="brush-shape" size="xs" fullWidth={vertical} ariaLabel={label("笔刷形状", "Brush shape")} value={brush.shape}
           options={[
             { value: "square", icon: <Square size={12} />, title: label("方形笔刷", "Square brush") },
             { value: "circle", icon: <Circle size={12} />, title: label("圆形笔刷", "Circle brush") },
@@ -377,7 +401,7 @@ export function ToolControls(props: ControlsProps) {
           options={[{ value: "auto", label: label("色相偏移", "Hue shift") }, { value: "ramp", label: label("色阶", "Ramp") }]}
           onChange={(shadeMode) => changeBrush({ shadeMode })} />
         {brush.shadeMode === "auto" ? <ToolNumber label={label("强度", "Str")} unit="%" value={brush.shadeStrength} min={1} max={100}
-          change={(shadeStrength) => changeBrush({ shadeStrength })} /> : <button type="button" onClick={props.editRamp}>{label("选取色阶", "Choose ramp")}</button>}
+          change={(shadeStrength) => changeBrush({ shadeStrength })} /> : <button type="button" onClick={props.editRamp}>{label("自定义色带", "Custom ramp")}</button>}
       </>}
       {isFreehand(tool) && <VisualSelect size="sm" align={selectAlign} ariaLabel={label("笔迹稳定器", "Stroke stabilizer")}
         value={brush.stabilizer} options={[
@@ -457,9 +481,14 @@ export function ToolControls(props: ControlsProps) {
       <IconButton icon={Focus} title={keyTitle(label("适应窗口", "Fit view"), "fit")} click={() => view?.fit()} />
     </div>
   </section>;
-}
+});
 
-type EditDoc = (apply: (doc: PixelDocument) => PixelDocument, label?: string) => void;
+// Inspector sections never read the live preview pixels, so the Inspector keeps
+// rendering them unchanged while a stroke draft streams new frames.
+type InspectorSectionProps = Omit<PanelProps, "pixels" | "litPreview" | "blankPreview" | "tile" | "lighting" | "engine">;
+
+type EditDoc = (apply: (doc: PixelDocument) => PixelDocument | Result<PixelDocument>, label?: string) => void;
+type EditLayer = (apply: (doc: PixelDocument) => ValidationResult<PixelDocument>, label?: string) => void;
 
 type PanelProps = LayoutControls & {
   scrollPositions: InspectorPositions;
@@ -471,10 +500,11 @@ type PanelProps = LayoutControls & {
   appendLayer: (group?: boolean) => void;
   moveTool: () => void;
   frameCache?: import("./core/frameCache").FrameCache | null;
-  doc: PixelDocument; frame: number; layer: number; pixels: Pixels; blankPreview: boolean;
+  doc: PixelDocument; frame: number; layer: number; pixels: Pixels; litPreview?: Pixels | null; blankPreview: boolean;
   valueCheck: boolean; themeChecker: "light" | "dark" | "slate";
   fg: string; bg: string; variant: string | null; liveRecolor: boolean; tab: InspectorTab;
   selectTab: (tab: InspectorTab) => void; edit: EditDoc; error: (error: unknown) => void;
+  beginPaletteImport: () => { edit: EditDoc; error: (error: unknown) => void };
   selectLayer: (id: LayerId, toggle?: boolean, range?: boolean, order?: LayerId[]) => void; setVariant: (id: string | null) => void; setLiveRecolor: (value: boolean) => void;
   choose: (color: string, secondary: boolean, remember?: boolean) => void; editColor: (index: number) => void; selectColor: (color: string) => void;
   locatedLayer?: { id: LayerId };
@@ -504,8 +534,7 @@ function PreviewStage({ animated, active, renderTools }: { animated: boolean; ac
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
-  const title = animated ? label("防滑步滚轴、实景衬底与 Tag 串联", "Scroll stage, game backdrop & tag queue")
-    : label("实景衬底缩放倍率", "Backdrop scale");
+  const title = animated ? label("动画预览设置", "Animation preview settings") : label("实景图缩放", "Backdrop scale");
   useLayoutEffect(() => {
     const button = trigger.current, popup = panel.current;
     if (!open || !button || !popup) return;
@@ -558,8 +587,8 @@ function PreviewStage({ animated, active, renderTools }: { animated: boolean; ac
   </>;
 }
 
-function Preview({ agentJob, scrollPositions, doc, frame, pixels, variant, frameCache, blankPreview, valueCheck, themeChecker, layout, adjust }: LayoutControls & Pick<PanelProps,
-  "agentJob" | "scrollPositions" | "doc" | "frame" | "pixels" | "variant" | "frameCache" | "blankPreview" | "valueCheck" | "themeChecker">) {
+function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, variant, frameCache, blankPreview, valueCheck, themeChecker, layout, adjust }: LayoutControls & Pick<PanelProps,
+  "agentJob" | "scrollPositions" | "doc" | "frame" | "pixels" | "litPreview" | "variant" | "frameCache" | "blankPreview" | "valueCheck" | "themeChecker">) {
   const collapsed = layout.hidePreview;
   const animated = doc.frames.length > 1;
   const [saved] = useState(() => previewViews.get(doc.frames));
@@ -580,9 +609,18 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, variant, frame
   }>();
   const [followAgent, setFollowAgent] = useState(() => followAgentTabs.has(scrollPositions));
   const following = !!agentJob && followAgent;
-  const watchTip = following && !collapsed && animated;
+  // A batch can add a frame and remove the old one, leaving a single new ID.
+  const playback = agentJob?.kind === "playback";
+  const draftFrames = following && !collapsed ? agentJob.strokes.preview.frames : null;
+  const watchTip = !!draftFrames && (draftFrames.length > 1
+    || (playback && (animated || draftFrames[0]?.id !== doc.frames[0]?.id)));
   const agent = useAgentDisplay(watchTip ? agentJob : undefined, doc, "live");
-  const tracking = agent?.target != null;
+  // Keep existing playback frames in timeline coordinates. Streams and new
+  // playback frames use the draft's index and pixels together, only in this panel.
+  const editorTip = playback ? agent?.target : null;
+  const tip = editorTip ?? agent?.draftTarget;
+  const tracking = tip != null;
+  const displayDoc = !editorTip && agent?.draftTarget ? agent.doc : doc;
   const waitingForTip = watchTip && !tracking;
 
   function changeFollow(enabled: boolean) {
@@ -620,7 +658,7 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, variant, frame
     if (item === cursor.occurrence && doc.frames[item.frameIndex].id === cursor.id) return cursor.step;
     return Math.max(0, previewStepForFrame(plan, doc.frames.findIndex(f => f.id === cursor.id), cursor.occurrence));
   }, [transport, heldStep, cursor, plan, doc.frames]);
-  const displayed = agent?.target?.frameIndex ?? plan.steps[currentStep]?.frameIndex ?? frame;
+  const displayed = tip?.frameIndex ?? plan.steps[currentStep]?.frameIndex ?? frame;
   const chainCursor = plan.steps[currentStep]?.slot ?? 0;
   const activeChainTagId = validChain[chainCursor]?.id;
   const tagData = validChain[chainCursor] ?? selected;
@@ -673,8 +711,11 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, variant, frame
     return () => cancelAnimationFrame(raf);
   }, [playing, collapsed, scrollSpeed]);
 
-  const liveInk = useAgentFrame(collapsed ? undefined : agentJob, doc, displayed, variant);
+  const liveInk = useAgentFrame(collapsed ? undefined : agentJob, displayDoc, displayed, variant);
   const hasLiveInk = !!liveInk;
+  // Only the canvas-following preview can reuse its light result. An independent
+  // preview must not flash a single lit frame when playback crosses the cursor.
+  const canvasLight = !transport && !tracking && displayed === frame ? litPreview : null;
   const preview = useMemo(() => hasLiveInk ? null : displayed === frame ? blankPreview ? null : pixels
     : Object.keys(doc.frames[displayed].cels).length ? frameCache?.pixels(displayed) ?? compositeFrame(doc, displayed, { forExport: true, variantId: variant }) : null,
     [hasLiveInk, doc, displayed, frame, pixels, variant, frameCache, blankPreview]);
@@ -710,7 +751,7 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, variant, frame
         className={"preview-agent-follow" + (tracking ? " is-tracking" : waitingForTip ? " is-waiting" : "")}
         title={waitingForTip ? label("跟随 Agent 作画帧 · 等待落笔", "Follow Agent frame · Waiting for a stroke")
           : tracking ? label(`预览跟随 Agent 第 ${displayed + 1} 帧`, `Following Agent frame ${displayed + 1} in preview`)
-            + (displayed === frame ? "" : label(` · 编辑第 ${frame + 1} 帧`, ` · Editing frame ${frame + 1}`))
+            + (displayed === frame && tip.frameId === doc.frames[frame]?.id ? "" : label(` · 编辑第 ${frame + 1} 帧`, ` · Editing frame ${frame + 1}`))
           : label("跟随 Agent 作画帧", "Follow Agent frame")}
         click={() => {
           if (collapsed && !following) adjust({ hidePreview: false });
@@ -728,13 +769,13 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, variant, frame
         data-tip={label(`回到当前帧（第 ${frame + 1} 帧）`, `Return to current frame (${frame + 1})`)}
         onClick={() => setTransport(null)}>
         <Undo2 size={12} aria-hidden />{displayed + 1}/{doc.frames.length}
-      </button> : <span className="mono preview-index">{displayed + 1} / {doc.frames.length}</span>}
+      </button> : <span className="mono preview-index">{displayed + 1} / {displayDoc.frames.length}</span>}
     </header>
     <CollapsibleSection open={!collapsed}>
       <div className={"live-preview" + (useBackdrop ? " is-backdrop" : " checker " + previewBackground) + (size === "fit" ? " fit" : "")}
         style={previewStyle}>
         <div className="preview-art" style={size !== "fit" ? { width: doc.width * size, height: doc.height * size } : undefined}>
-          <Artwork width={doc.width} height={doc.height} pixels={liveInk?.pixels ?? preview} className={valueCheck ? "value-check-art" : undefined}
+          <Artwork width={doc.width} height={doc.height} pixels={liveInk?.pixels ?? canvasLight ?? preview} className={valueCheck ? "value-check-art" : undefined}
             label={label("播放预览图像", "Playback preview image")} />
         </div>
       </div>
@@ -789,10 +830,10 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, variant, frame
   function renderStageTools() {
     return <>
       {animated && <div className="pp-stage-row">
-        <span className="pp-stage-label">{label("背景滚轴", "Scroll")}</span>
+        <span className="pp-stage-label">{label("背景滚动", "Scroll speed")}</span>
         <SegmentedControl
           size="xs"
-          ariaLabel={label("防滑步滚轴速度", "Background scroll speed")}
+          ariaLabel={label("背景滚动速度", "Background scroll speed")}
           value={String(scrollSpeed)}
           options={[
             { value: "-64", label: "«" },
@@ -806,10 +847,10 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, variant, frame
       </div>}
       {useBackdrop && (
         <div className="pp-stage-row">
-          <span className="pp-stage-label">{label("衬底倍率", "Backdrop")}</span>
+          <span className="pp-stage-label">{label("实景图缩放", "Backdrop scale")}</span>
           <SegmentedControl
             size="xs"
-            ariaLabel={label("实景衬底缩放倍率", "Backdrop scale")}
+            ariaLabel={label("实景图缩放", "Backdrop scale")}
             value={String(backdropScale)}
             options={[
               { value: "1", label: "1×" },
@@ -823,7 +864,7 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, variant, frame
       {animated && (doc.tags.length > 1 || validChain.length > 0) && (
         <div className="pp-stage-chain">
           <div className="pp-stage-row">
-            <span className="pp-stage-label"><ListVideo size={11} aria-hidden="true" />{label("串联试播", "Tag queue")}</span>
+            <span className="pp-stage-label"><ListVideo size={14} aria-hidden="true" />{label("播放队列", "Tag queue")}</span>
             {validChain.length > 0 && (
               <button type="button" className="pp-chip-btn" onClick={() => selectRange(tag)}>
                 {label("清空", "Clear")}
@@ -872,18 +913,34 @@ function replaceSlots(doc: PixelDocument, palette: readonly string[]): PixelDocu
 
 const normalizedSwatch = (color: string) => formatColor(parseColor(color));
 
-function PaletteCard(props: PanelProps & { pickerTarget: ColorPickerTarget; openRamp: (button: HTMLButtonElement) => void; rampOpen: boolean }) {
+const PaletteCard = memo(function PaletteCard(props: InspectorSectionProps & {
+  pickerTarget: ColorPickerTarget; setPickerTarget: (target: ColorPickerTarget) => void; rampAnchor: RampAnchor;
+}) {
+  const { pickerTarget, setPickerTarget, rampAnchor, layout, adjust, locale } = props;
+  const [rampTrigger, setRampTrigger] = useState<HTMLButtonElement | null>(null);
+  const closeRamp = useCallback((event?: MouseEvent<HTMLButtonElement>) => {
+    setRampTrigger(null);
+    if (event?.type === "click") rampTrigger?.focus({ preventScroll: true });
+  }, [rampTrigger]);
+  const setPickerCollapsed = useCallback((hidePicker: boolean) => adjust({ hidePicker }), [adjust]);
+  const pickerColor = useCallback((target: ColorPickerTarget, hex: string, remember?: boolean) =>
+    props.choose(hex, target === "background", remember), [props.choose]);
+  const openFullPicker = useCallback((target: ColorPickerTarget) => props.openColor(target === "background"), [props.openColor]);
   const { doc, edit, fg, bg, variant, choose, editColor, selectColor, showMenu } = props;
   const source = useRef<HTMLInputElement>(null);
   const grid = useRef<HTMLDivElement>(null);
   const [reveal, setReveal] = useState<{ index: number }>();
   const lastReveal = useRef<typeof reveal>(undefined);
-  const swatchSort = usePointerSort("x", (from, to) => edit((doc) => reorderPaletteColor(doc, Number(from), Number(to.key))));
+  const dragPalette = useRef(doc.palette);
+  const swatchSort = usePointerSort("x", (from, to) => {
+    const expected = dragPalette.current;
+    edit(latest => tryReorderPaletteColor(latest, Number(from), Number(to.key), expected));
+  });
   const activeVariant = doc.paletteVariants.find(({ id }) => id === variant);
   const bases = useMemo(() => doc.palette.map(normalizedSwatch), [doc.palette]);
   const colors = useMemo(() => activeVariant ? bases.map((base, i) => normalizedSwatch(activeVariant.colors[i] ?? base)) : bases,
     [bases, activeVariant]);
-  const secondary = props.pickerTarget === "background";
+  const secondary = pickerTarget === "background";
   const background = normalizedSwatch(bg);
   const current = secondary ? background : normalizedSwatch(fg);
   // The first matching source owns the mapping, even when several skins look identical.
@@ -898,19 +955,23 @@ function PaletteCard(props: PanelProps & { pickerTarget: ColorPickerTarget; open
   const preset = PALETTE_PRESETS.find(({ colors }) => colors.length === doc.palette.length && colors.every((color, i) => color === doc.palette[i]));
   function addOrLocate() {
     if (slot < 0) edit((latest) => appendUniqueColors(latest, [current]));
-    if (props.layout.hidePalette) props.adjust({ hidePalette: false });
+    if (layout.hidePalette) adjust({ hidePalette: false });
     setReveal({ index: slot < 0 ? bases.length : slot });
   }
   // Move focus only. Native Tab order and Enter/Space color selection stay intact.
   function navigateSwatch(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
-    const columns = 8; // .palette-grid
     let next: number;
     switch (event.key) {
       case "ArrowLeft": next = index - 1; break;
       case "ArrowRight": next = index + 1; break;
-      case "ArrowUp": next = index - columns; break;
-      case "ArrowDown": next = index + columns; break;
+      case "ArrowUp":
+      case "ArrowDown": {
+        if (!grid.current) return;
+        const columns = getComputedStyle(grid.current).gridTemplateColumns.split(" ").length;
+        next = index + (event.key === "ArrowDown" ? columns : -columns);
+        break;
+      }
       case "Home": next = 0; break;
       case "End": next = colors.length - 1; break;
       default: return;
@@ -921,33 +982,58 @@ function PaletteCard(props: PanelProps & { pickerTarget: ColorPickerTarget; open
     button.focus({ preventScroll: true });
     button.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
   }
-  // Only an explicit action can move the grid. Never scroll the inspector or steal focus.
+  // Only Add/Locate may reveal a swatch. Leave keyboard focus on the trigger.
   useLayoutEffect(() => {
-    if (!reveal || lastReveal.current === reveal) return;
-    lastReveal.current = reveal;
+    if (!reveal || lastReveal.current === reveal || layout.hidePalette) return;
     const list = grid.current;
     const item = list?.children[reveal.index];
     if (!list || !item) return;
+    // A collapsed accordion still has children, but its final scrollport isn't measurable yet.
+    const opening = list.closest(".palette-body")?.getAnimations();
+    if (opening?.length) {
+      let cancelled = false;
+      void Promise.allSettled(opening.map(animation => animation.finished)).then(() => {
+        if (!cancelled) setReveal({ ...reveal });
+      });
+      return () => { cancelled = true; };
+    }
+    lastReveal.current = reveal;
     const box = item.getBoundingClientRect();
     const bounds = list.getBoundingClientRect();
-    const pane = list.closest(".inspector-colors");
-    const outer = list.closest(".inspector-content");
-    const bottom = Math.min(pane?.getBoundingClientRect().bottom ?? Infinity, outer?.getBoundingClientRect().bottom ?? Infinity);
+    const pane = list.closest<HTMLElement>(".inspector-colors");
+    const outer = list.closest<HTMLElement>(".inspector-content");
+    const fade = pane && pane.scrollHeight - pane.clientHeight - pane.scrollTop > 2 ? 20 : 0;
+    const bottom = Math.min((pane?.getBoundingClientRect().bottom ?? Infinity) - fade, outer?.getBoundingClientRect().bottom ?? Infinity);
     // A pinned layer panel can clip the last rows. Give them room to scroll above the fade
     // without resizing the card. Drop the extra inset when the surrounding view changes.
     const available = Math.floor(bottom - bounds.top);
     const clipped = available >= box.height && available < list.clientHeight && list.scrollHeight > list.clientHeight;
-    const height = clipped ? Math.max(box.height, available - 20) : list.clientHeight;
+    const height = clipped ? available : list.clientHeight;
     const listeners = new AbortController();
     const clearInset = () => { listeners.abort(); list.style.paddingBottom = ""; };
-    if (clipped) {
-      list.style.paddingBottom = `${list.clientHeight - height + 2}px`;
-      pane?.addEventListener("scroll", clearInset, { signal: listeners.signal });
-      outer?.addEventListener("scroll", clearInset, { signal: listeners.signal });
-      window.addEventListener("resize", clearInset, { signal: listeners.signal });
-    }
+    if (clipped) list.style.paddingBottom = `${list.clientHeight - height + 2}px`;
     const top = box.top - bounds.top;
     if (top < 0 || top + box.height > height) list.scrollTop += top - (height - box.height) / 2;
+    // A short palette has no internal overflow. A tall layer panel may leave
+    // less than a row above the fade. Only then move the enclosing scrollport.
+    for (const port of [pane, outer]) {
+      if (!port || port.scrollHeight <= port.clientHeight || getComputedStyle(port).overflowY !== "auto") continue;
+      const row = item.getBoundingClientRect(), viewport = port.getBoundingClientRect();
+      const bottom = viewport.bottom - (port === pane ? fade : 0);
+      if (row.top < viewport.top) port.scrollTop -= Math.ceil(viewport.top - row.top);
+      else if (row.bottom > bottom) port.scrollTop += Math.ceil(row.bottom - bottom);
+    }
+    if (clipped) {
+      // A scroll queued before Locate can arrive after this reveal has finished.
+      for (const port of [pane, outer]) {
+        if (!port) continue;
+        const initialTop = port.scrollTop;
+        port.addEventListener("scroll", () => {
+          if (port.scrollTop !== initialTop) clearInset();
+        }, { signal: listeners.signal });
+      }
+      window.addEventListener("resize", clearInset, { signal: listeners.signal });
+    }
     if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       item.animate([{ outlineOffset: "2px", outlineWidth: "3px" }, { outlineOffset: "-1px", outlineWidth: "2px" }], { duration: 380 });
     }
@@ -955,26 +1041,27 @@ function PaletteCard(props: PanelProps & { pickerTarget: ColorPickerTarget; open
   }, [reveal, bases, props.layout]);
   const extension = (file: File) => file.name.split(".").pop()?.toLowerCase();
   async function importPalette(file: File) {
+    const target = props.beginPaletteImport();
     try {
       const suffix = extension(file);
-      let colors: string[];
-      if (suffix === "png") colors = parsePaletteStrip(await decodeLocalImage(file));
-      else {
-        const text = await file.text();
-        colors = suffix === "gpl" ? parseGpl(text).colors : suffix === "pal" ? parsePal(text) : parseHex(text);
-      }
-      if (!colors.length) throw new Error(label("选中的文件没有可导入的颜色。", "No importable colors found in the selected file."));
-      edit((latest) => replaceSlots(latest, colors));
-    } catch (error) { props.error(error); }
+      const result = suffix === "png" ? tryParsePaletteStrip(await decodeLocalImage(file))
+        : tryImportPaletteText(await file.text(), suffix);
+      if (!result.ok) return target.error(result.error);
+      target.edit((latest) => replaceSlots(latest, result.value));
+    } catch (error) { target.error(error); }
   }
   function exportPalette(kind: "gpl" | "hex" | "pal" | "png") {
     try {
       const base = doc.name.replace(/[<>:"/\\|?*]/g, "_") || "palette";
       if (kind === "png") {
-        const { pixels, width, height } = createPaletteStrip(colors);
+        const result = tryCreatePaletteStrip(colors);
+        if (!result.ok) return props.error(result.error);
+        const { pixels, width, height } = result.value;
         downloadPng(pixels, width, height, base + ".png");
       } else {
-        const text = kind === "gpl" ? serializeGpl({ name: doc.name, colors }) : kind === "hex" ? serializeHex(colors) : serializePal(colors);
+        const result = kind === "gpl" ? trySerializeGpl({ name: doc.name, colors }) : kind === "hex" ? trySerializeHex(colors) : trySerializePal(colors);
+        if (!result.ok) return props.error(result.error);
+        const text = result.value;
         downloadBlob(new Blob([text], { type: "text/plain" }), base + "." + kind);
       }
     } catch (error) { props.error(error); }
@@ -1008,55 +1095,65 @@ function PaletteCard(props: PanelProps & { pickerTarget: ColorPickerTarget; open
           : (favorite ? label("取消收藏此色", "Remove favorite") : label("收藏此色", "Favorite color")),
         action: () => props.favorite(color) },
       { text: mapped ? label("选中源色像素", "Select source pixels") : label("选中该颜色的像素", "Select pixels of this color"), action: () => selectColor(color) }, null,
-      { text: label("删除色块", "Delete swatch"), action: () => edit((doc) => removePaletteColor(doc, index)) },
+      { text: label("删除色块", "Delete swatch"), action: () => edit(latest => tryRemovePaletteColor(latest, index, doc.palette)) },
     ];
   }
-  return <section className={"inspector-card palette-card" + (props.layout.hidePalette ? " is-collapsed" : "")}>
-    <header><button type="button" className="section-toggle" aria-expanded={!props.layout.hidePalette} aria-description={countTip} data-tip={countTip}
-      onClick={() => props.adjust({ hidePalette: !props.layout.hidePalette })}>
-      <CollapseChevron open={!props.layout.hidePalette} size={14} />{label("调色板", "Palette")}
+  return <section className={"inspector-card palette-card" + (layout.hidePalette ? " is-collapsed" : "")}>
+    <header><button type="button" className="section-toggle" aria-expanded={!layout.hidePalette} aria-description={countTip} data-tip={countTip}
+      onClick={() => adjust({ hidePalette: !layout.hidePalette })}>
+      <CollapseChevron open={!layout.hidePalette} size={14} />{label("调色板", "Palette")}
       <span className={"palette-count" + (overLut ? " over-lut" : "")} aria-hidden>{bases.length}</span></button>
-      <IconButton icon={Sparkles} title={label("色阶工具", "Color ramps")} popup="dialog" expanded={props.rampOpen}
-        click={(e) => props.openRamp(e.currentTarget)} />
+      <IconButton icon={Sparkles} title={label("色阶工具", "Color ramps")} popup="dialog" expanded={!!rampTrigger}
+        click={(e) => setRampTrigger(rampTrigger ? null : e.currentTarget)} />
       <IconButton icon={Link2} title={activeVariant ? label("仅默认皮肤可联动改色", "Live recolor is only available on the default skin") : label("联动改色", "Live recolor")}
         disabled={!!activeVariant} active={!activeVariant && props.liveRecolor} click={() => props.setLiveRecolor(!props.liveRecolor)} />
       <IconButton icon={slot < 0 ? Plus : Crosshair} title={action} click={addOrLocate} />
       <IconButton icon={Ellipsis} title={label("调色板菜单", "Palette menu")} click={(event) => showMenu(event.currentTarget, menu())} /></header>
-    <CollapsibleSection open={!props.layout.hidePalette}>
-    <div className="palette-selectors">
-      <VisualSelect size="xs" ariaLabel={label("调色板预设", "Palette preset")} value={preset?.id ?? ""}
-        options={[
-          { value: "", label: label("工程调色板", "Project palette") },
-          ...PALETTE_PRESETS.map(({ id, name }) => ({ value: id, label: name })),
-        ]}
-        onChange={(val) => {
-          const item = PALETTE_PRESETS.find(({ id }) => id === val);
-          if (item) edit((doc) => replaceSlots(doc, item.colors));
-        }} />
-      <VisualSelect size="xs" align="right" ariaLabel={label("配色皮肤", "Palette skin")} value={activeVariant?.id ?? ""}
-        options={[
-          { value: "", label: label("默认皮肤", "Default skin") },
-          ...doc.paletteVariants.map(({ id, name }) => ({ value: id, label: name })),
-        ]}
-        onChange={(val) => props.setVariant(val || null)} />
-    </div>
-    <div className="palette-grid" ref={grid} data-sort-list onClickCapture={swatchSort.guardClick}>{colors.map((color, i) => {
-      const base = bases[i];
-      const tip = base === color ? color : label(`源色 ${base} → 皮肤色 ${color}`, `Source ${base} → Skin ${color}`);
-      return <button key={i} type="button" className={"swatch checker checker-slate" + (swatchSort.active?.target === String(i) ? " sort-over" : "")}
-        data-sort-key={String(i)} aria-label={tip} title={tip} aria-pressed={base === current}
-        onKeyDown={(event) => navigateSwatch(event, i)}
-        onPointerDown={(event) => swatchSort.start(event, String(i))} onClick={(event) => choose(base, secondary || event.shiftKey)} onDoubleClick={() => editColor(i)}
-        onContextMenu={(event) => { event.preventDefault(); showMenu({ x: event.clientX, y: event.clientY }, swatchMenu(i, base)); }}>
-        <span style={{ backgroundColor: color }} />{base === background && <i aria-hidden />}
-      </button>;
-    })}</div>
+    <ColorRamp trigger={rampTrigger} dismiss={closeRamp} anchor={rampAnchor} secondary={secondary}
+      fg={fg} bg={bg} choose={choose} addRamp={props.addRamp}
+      setShadingRamp={props.setShadingRamp} setGradientRamp={props.setGradientRamp} />
+    <CollapsibleSection open={!layout.hidePalette} className="palette-body">
+      {props.paintReady && <Suspense fallback={null}><LazyInlineColorPicker foreground={fg} background={bg} target={pickerTarget}
+        collapsed={layout.hidePicker} recentColors={props.recentColors} onCollapsedChange={setPickerCollapsed} onTargetChange={setPickerTarget}
+        anchor={rampAnchor}
+        favorites={props.favorites} favorite={props.favorite}
+        onColorChange={pickerColor} onAddRamp={props.addRamp}
+        onOpenFullPicker={openFullPicker} locale={locale} /></Suspense>}
+      <div className="palette-selectors">
+        <VisualSelect size="xs" ariaLabel={label("调色板预设", "Palette preset")} value={preset?.id ?? ""}
+          placeholder={label("应用预设", "Apply preset")}
+          options={PALETTE_PRESETS.map(({ id, name }) => ({ value: id, label: name }))}
+          onChange={(val) => {
+            const item = PALETTE_PRESETS.find(({ id }) => id === val);
+            if (item) edit((doc) => replaceSlots(doc, item.colors));
+          }} />
+        <VisualSelect size="xs" align="right" ariaLabel={label("配色皮肤", "Palette skin")} value={activeVariant?.id ?? ""}
+          options={[
+            { value: "", label: label("默认皮肤", "Default skin") },
+            ...doc.paletteVariants.map(({ id, name }) => ({ value: id, label: name })),
+          ]}
+          onChange={(val) => props.setVariant(val || null)} />
+      </div>
+      <div className="palette-grid" ref={grid} data-sort-list onClickCapture={swatchSort.guardClick}>{colors.map((color, i) => {
+        const base = bases[i];
+        const tip = base === color ? color : label(`源色 ${base} → 皮肤色 ${color}`, `Source ${base} → Skin ${color}`);
+        return <button key={i} type="button" className={"swatch checker checker-slate" + (swatchSort.active?.target === String(i) ? " sort-over" : "")}
+          data-sort-key={String(i)} aria-label={tip} title={tip} aria-pressed={base === current}
+          onKeyDown={(event) => navigateSwatch(event, i)}
+          onPointerDown={(event) => {
+            if (event.button === 0) dragPalette.current = doc.palette;
+            swatchSort.start(event, String(i));
+          }} onClick={(event) => choose(base, secondary || event.shiftKey)} onDoubleClick={() => editColor(i)}
+          onContextMenu={(event) => { event.preventDefault(); showMenu({ x: event.clientX, y: event.clientY }, swatchMenu(i, base)); }}>
+          <span style={{ backgroundColor: color }} />{base === background && <i aria-hidden />}
+        </button>;
+      })}</div>
     </CollapsibleSection>
     <input ref={source} type="file" hidden accept=".gpl,.hex,.pal,.png" onChange={(event) => {
       const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) void importPalette(file);
     }} />
   </section>;
-}
+});
 
 const modes: Record<BlendMode, readonly [string, string]> = {
   normal: ["正常", "Normal"], multiply: ["正片叠底", "Multiply"], screen: ["滤色", "Screen"],
@@ -1065,7 +1162,7 @@ const modes: Record<BlendMode, readonly [string, string]> = {
   colorBurn: ["颜色加深", "Color burn"], color: ["颜色", "Color"], luminosity: ["明度", "Luminosity"],
 };
 
-function Opacity({ layer, edit, preview }: { layer: Layer; edit: EditDoc; preview: PanelProps["setOpacityDraft"] }) {
+function Opacity({ layer, edit, preview }: { layer: Layer; edit: EditLayer; preview: PanelProps["setOpacityDraft"] }) {
   const [opacity, setOpacity] = useState(layer.opacity);
   const pending = useRef<number | null>(null);
   useEffect(() => { setOpacity(layer.opacity); }, [layer.opacity]);
@@ -1075,7 +1172,7 @@ function Opacity({ layer, edit, preview }: { layer: Layer; edit: EditDoc; previe
     pending.current = null;
     if (next === null) return;
     preview(null);
-    if (next !== layer.opacity) edit((doc) => updateLayer(doc, layer.id, { opacity: next }));
+    if (next !== layer.opacity) edit((doc) => tryUpdateLayer(doc, layer.id, { opacity: next }));
   }
   return <FillSlider label={label("不透明度", "Opacity")} min={0} max={100} value={opacity} displayValue={`${opacity}%`}
     className="opacity-field"
@@ -1084,8 +1181,8 @@ function Opacity({ layer, edit, preview }: { layer: Layer; edit: EditDoc; previe
     }} onCommit={commit} />;
 }
 
-function LayerNameInput({ layer, edit, renameLayer, order, finish }: Pick<PanelProps, "edit" | "renameLayer">
-  & { layer: Layer; order: LayerId[]; finish: () => void }) {
+function LayerNameInput({ layer, edit, renameLayer, order, finish }: Pick<PanelProps, "renameLayer">
+  & { edit: EditLayer; layer: Layer; order: LayerId[]; finish: () => void }) {
   return <input type="text" className="layer-name-input" aria-label={label("图层名称", "Layer name")}
     defaultValue={layer.name} maxLength={128} autoFocus spellCheck={false}
     onFocus={(event) => {
@@ -1115,7 +1212,7 @@ function LayerNameInput({ layer, edit, renameLayer, order, finish }: Pick<PanelP
       const name = value.trim();
       renameLayer(null);
       if (name && name !== layer.name && value !== layer.name) {
-        edit((doc) => updateLayer(doc, layer.id, { name }), label("重命名图层", "Rename layer"));
+        edit((doc) => tryUpdateLayer(doc, layer.id, { name }), label("重命名图层", "Rename layer"));
       }
     }} />;
 }
@@ -1129,8 +1226,14 @@ const LayerThumbnail = memo(function LayerThumbnail({ width, height, pixels, pla
   return <Artwork width={width} height={height} pixels={source} maxSide={26} />;
 });
 
-function LayersCard(props: PanelProps) {
-  const { doc, layer: selectedIndex, selectLayer, edit, showMenu, frame, solo, setOpacityDraft } = props;
+const LayersCard = memo(function LayersCard(props: InspectorSectionProps) {
+  const { doc, layer: selectedIndex, selectLayer, showMenu, frame, solo, setOpacityDraft } = props;
+  const edit: EditLayer = (apply, title) => props.edit(base => {
+    const result = apply(base);
+    if (result.ok) return result.value;
+    props.error(result.error);
+    return base;
+  }, title);
   const source = useRef<HTMLInputElement>(null);
 
   const selected = doc.layers[selectedIndex];
@@ -1146,7 +1249,7 @@ function LayersCard(props: PanelProps) {
   const list = useRef<HTMLDivElement>(null);
   const focusRow = useRef(false);
   const located = props.locatedLayer?.id === selected.id ? props.locatedLayer : undefined;
-  const { order, rangeOrder, expanded, matches, filtering } = props.layerList;
+  const { order, rangeOrder, expanded, matches, filtering, children, channels, materialRoot, path, indexById } = props.layerList;
   // Rows and editing stay on the user's frame. The draft owns its own cel IDs
   // (including empty cells and links detached on write), even after a frame move.
   const display = useAgentDisplay(props.agentJob, doc);
@@ -1154,7 +1257,7 @@ function LayersCard(props: PanelProps) {
   const thumbDoc = display && draftFrame >= 0 ? display.doc : doc;
   const thumbFrame = thumbDoc.frames[draftFrame >= 0 ? draftFrame : frame];
   const target = display?.target;
-  const targetPath = target ? layerAncestors(doc.layers, doc.layers.findIndex(layer => layer.id === target.layerId)) : [];
+  const targetPath = target ? path(target.layerId) : [];
   const markedLayer = targetPath.find((node, index) => order.includes(node.id) && (index === 0 || !expanded.has(node.id)));
   const agentHint = target && markedLayer ? label(`Agent 正在绘制第 ${target.frameIndex + 1} 帧 · ${targetPath[0].name}`,
     `Agent drawing frame ${target.frameIndex + 1} · ${targetPath[0].name}`) : undefined;
@@ -1214,19 +1317,23 @@ function LayersCard(props: PanelProps) {
   }
   function toggleGroup(id: LayerId) {
     const closing = expanded.has(id);
-    const hidesSelection = closing && doc.layers.some((node, index) => selectedIds.includes(node.id)
-      && layerAncestors(doc.layers, index).slice(1).some(parent => parent.id === id));
+    const hidesSelection = closing && selectedIds.some(key => path(key).slice(1).some(parent => parent.id === id));
     props.patchLayerList({ layerFolds: new Map(layerFolds).set(id, closing),
       foldedAt: hidesSelection ? id : id === foldedAt ? null : foldedAt });
   }
   const roots = layerRoots(doc.layers, selectedIds);
   const groupsOnly = roots.every((node) => node.kind === "group");
-  const children = useMemo(() => groupLayersByParent(doc.layers), [doc.layers]);
   const siblings = children.get(selected.parentId) ?? [];
   const selectionAt = siblings.indexOf(selected);
   const overLimit = doc.layers.length >= MAX_LAYERS;
   function shift(direction: number) {
-    edit((doc) => reorderLayer(doc, selected.id, { parentId: selected.parentId, index: selectionAt + direction }));
+    const next = siblings[selectionAt + direction];
+    if (selectionAt < 0 || !next) return;
+    if (materialRoot) {
+      edit((doc) => tryDropLayers(doc, [selected.id], next.id, direction > 0 ? 0 : 1));
+      return;
+    }
+    edit((doc) => tryReorderLayer(doc, selected.id, { parentId: selected.parentId, index: selectionAt + direction }));
   }
   function layerMenu(layer: Layer): MenuItem[] {
     const ids = selectedIds.includes(layer.id) ? selectedIds : [layer.id];
@@ -1246,40 +1353,48 @@ function LayersCard(props: PanelProps) {
       ...(layer.kind === "raster" || layer.clippingMask ? [{ text: label("剪贴蒙版", "Clipping mask"), keys: props.shortcut("clipping"),
         checked: Boolean(layer.clippingMask), action: () => props.runLayerCommand("clip", layer.id, ids), disabled: !commands.clip }] : []),
       ...(layer.kind === "group" && !layer.parentId ? [{ text: label("装备槽", "Equipment slot"),
-        checked: layer.groupMode === "slot", action: () => edit((doc) => setGroupMode(doc, layer.id, layer.groupMode === "slot" ? "normal" : "slot"),
+        checked: layer.groupMode === "slot", action: () => edit((doc) => trySetGroupMode(doc, layer.id, layer.groupMode === "slot" ? "normal" : "slot"),
           label("切换装备槽", "Toggle equipment slot")) }] : []),
       ...(layer.kind !== "reference" ? [{ text: label("实时图层特效", "Live layer effects"), action: () => props.openFx(layer.id) }] : []),
-      { text: label("删除图层", "Delete layer"), action: action("delete"), disabled: !commands.remove },
-      ...(layer.parentId ? [{ text: label("移到顶层", "Move to root"), action: () => edit((doc) => reorderLayer(doc, layer.id, { parentId: null })) }] : []),
+      { text: label("删除图层", "Delete layer"), action: action("delete"), disabled: !commands.remove,
+        detail: commands.materialProtected ? t("layer.materialRequired") : undefined,
+        description: commands.materialProtected ? t("layer.materialDelete") : undefined },
+      ...(layer.parentId && !channels.has(layer.id) ? [{ text: label("移到顶层", "Move to root"), action: () => edit((doc) => tryReorderLayer(doc, layer.id, { parentId: null })) }] : []),
     ];
   }
   const layerSort = usePointerSort("y", (from, { key, fraction }) => {
     if (filtering || (outside && selectedIds.includes(from))) return;
     const moving = selectedIds.includes(from) ? selectedIds : [from];
+    if (moving.some(id => channels.has(id))) return;
     if (!selectedIds.includes(from)) selectLayer(from);
-    edit((doc) => dropLayers(doc, moving, key, fraction), label("移动图层顺序", "Reorder layers"));
+    if (materialRoot && channels.has(key)) { key = materialRoot; fraction = 1; }
+    edit((doc) => tryDropLayers(doc, moving, key, fraction), label("移动图层顺序", "Reorder layers"));
   });
   function rows(parent: LayerId | null, depth: number, lockedGroup?: Layer): ReactNode[] {
     return [...(children.get(parent) ?? [])].reverse().flatMap((layer) => {
       if (!order.includes(layer.id)) return [];
-      const index = doc.layers.indexOf(layer);
+      const index = indexById.get(layer.id)!;
+      const isBase = layer.id === materialRoot;
+      const isMap = channels.has(layer.id);
       const celId = layer.kind === "raster" ? getCelId(thumbFrame, layer.id) : null;
       const pixels = celId ? thumbDoc.celStore.get(celId) : undefined;
       const playbackVersion = celId && props.agentJob?.kind === "playback" ? display?.celVersion(celId) ?? 0 : 0;
       const drawingHere = markedLayer === layer;
       const access = layer === selected ? currentAccess : null;
       const visible = access?.visible ?? isLayerEffectivelyVisible(doc.layers, index);
-      const inheritedLock = lockedGroup
-        ? label(`所在组「${lockedGroup.name}」已锁定`, `Locked by group “${lockedGroup.name}”`)
+      const lockParent = isMap ? layerAncestors(doc.layers, index).slice(1).find(node => node.locked) : lockedGroup;
+      const inheritedLock = lockParent
+        ? label(`所在组「${lockParent.name}」已锁定`, `Locked by group “${lockParent.name}”`)
         : !layer.locked && access?.locked ? label("关联像素已锁定", "Linked pixels are locked") : "";
       const inheritedAlpha = !layer.alphaLock && access?.alphaLock
         ? label("关联像素的透明度已锁定", "Linked pixels have Alpha Lock") : "";
       const lockAction = (layer.locked ? label("解锁 ", "Unlock ") : label("锁定 ", "Lock ")) + layer.name;
       const renaming = props.renamingLayer === layer.id;
-      const position = layerSort.active?.target === layer.id ? layerSort.active.fraction : undefined;
+      const position = layerSort.active?.target === layer.id ? isMap ? 1 : layerSort.active.fraction : undefined;
       const drop = position == null ? "" : layer.kind === "group" && position > .25 && position < .75
         ? " layer-drop" : position < .5 ? " layer-before" : " layer-after";
       const row = <div key={layer.id} className={"layer-row" + (selectedIds.includes(layer.id) ? " selected" : "") + (layer.id === selected.id ? " current" : "")
+        + (isBase ? " material-base-row" : isMap ? " material-map-row" : "")
         + (visible ? "" : " hidden-layer") + (layer.id === candidate ? " layer-search-hit" : "") + drop}
         data-agent-drawing={drawingHere || undefined} data-agent-frame={drawingHere ? target?.frameIndex : undefined}
         data-sort-key={layer.id} data-selected={selectedIds.includes(layer.id)} onContextMenu={(event) => {
@@ -1289,16 +1404,24 @@ function LayersCard(props: PanelProps) {
           click={(event) => {
             if (!props.settleLayerEdit()) return;
             if (event.altKey) solo(layer.id);
-            else edit((doc) => updateLayer(doc, layer.id, { visible: !layer.visible }));
+            else edit((doc) => tryUpdateLayer(doc, layer.id, { visible: !layer.visible }));
           }} />
         {depth > 0 && <span aria-hidden className="layer-indent" style={{ width: `calc(${depth} * var(--layer-step))` }} />}
-        {layer.kind === "group" && !filtering && <IconButton className="layer-expand" icon={expanded.has(layer.id) ? ChevronDown : ChevronRight}
-          title={(expanded.has(layer.id) ? label("收起 ", "Collapse ") : label("展开 ", "Expand ")) + layer.name}
-          click={() => toggleGroup(layer.id)} />}
+        {(layer.kind === "group" || isBase) && !filtering && <button type="button" className="icon-button layer-expand"
+          aria-expanded={expanded.has(layer.id)}
+          aria-label={(expanded.has(layer.id) ? label("收起 ", "Collapse ") : label("展开 ", "Expand ")) + (isBase ? label("PBR 通道", "PBR channels") : layer.name)}
+          data-tip={isBase ? label("PBR 通道", "PBR channels") : layer.name}
+          onClick={() => toggleGroup(layer.id)}>
+          {expanded.has(layer.id) ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
+        </button>}
         <button type="button" className={renaming ? "layer-select renaming" : "layer-select"} aria-current={layer.id === selected.id} title={layer.name}
           aria-description={[drawingHere && agentHint, layer.locked && label("图层已锁定", "Layer locked"), inheritedLock,
             layer.alphaLock ? label("透明度已锁定", "Alpha Lock") : inheritedAlpha].filter(Boolean).join(" · ") || undefined}
-          onPointerDown={(event) => { if (!filtering && !(outside && selectedIds.includes(layer.id))) layerSort.start(event, layer.id); }}
+          onPointerDown={(event) => {
+            if (!filtering && !isMap && !(selectedIds.includes(layer.id) && (outside || selectedIds.some(id => channels.has(id))))) {
+              layerSort.start(event, layer.id);
+            }
+          }}
           onClick={(event) => {
             if (filtering) setCursor(layer.id);
             selectLayer(layer.id, event.ctrlKey || event.metaKey, event.shiftKey, rangeOrder);
@@ -1310,6 +1433,7 @@ function LayersCard(props: PanelProps) {
                 : <LayerThumbnail width={doc.width} height={doc.height} pixels={pixels ?? null} playbackVersion={playbackVersion} />}</span>
           {layer.clippingMask && <CornerDownRight className="layer-mark" size={12} aria-label={label("剪贴蒙版", "Clipping mask")} />}
           {!renaming && <span className="layer-name">{layer.name}</span>}
+          {isBase && !renaming && <span className="layer-pbr-mark" aria-hidden>PBR</span>}
           {drawingHere && target && !renaming && <span className="layer-agent-pen" aria-hidden data-tip={agentHint}>
             <Pencil size={12} />{target.frameIndex !== frame && target.frameIndex + 1}
           </span>}</button>
@@ -1318,15 +1442,15 @@ function LayersCard(props: PanelProps) {
         {Boolean(layer.liveFx?.length) && <IconButton icon={Sparkles} className="layer-mark"
           title={label("实时图层特效 · ", "Live effects · ") + layer.name} active={layer.liveFx!.some(({ enabled }) => enabled)}
           click={() => props.openFx(layer.id)} />}
-        {layer.kind === "raster" && <IconButton icon={Grid2X2} active={layer.alphaLock} className={inheritedAlpha ? "layer-protected" : ""}
+        {(layer.kind === "raster" || (layer.kind === "tilemap" && layer.alphaLock)) && <IconButton icon={Grid2X2} active={layer.alphaLock} className={inheritedAlpha ? "layer-protected" : ""}
           title={"Alpha Lock · " + layer.name + (inheritedAlpha ? " · " + inheritedAlpha : "")}
-          click={() => { if (props.settleLayerEdit()) edit((doc) => updateLayer(doc, layer.id, { alphaLock: !layer.alphaLock })); }} />}
+          click={() => { if (props.settleLayerEdit()) edit((doc) => tryUpdateLayer(doc, layer.id, { alphaLock: !layer.alphaLock })); }} />}
         <IconButton icon={layer.locked || inheritedLock ? Lock : LockOpen} active={layer.locked}
           className={inheritedLock && !layer.locked ? "layer-protected" : ""}
           title={inheritedLock ? lockAction + " · " + inheritedLock : lockAction}
-          click={() => { if (props.settleLayerEdit()) edit((doc) => updateLayer(doc, layer.id, { locked: !layer.locked })); }} />
+          click={() => { if (props.settleLayerEdit()) edit((doc) => tryUpdateLayer(doc, layer.id, { locked: !layer.locked })); }} />
       </div>;
-      return expanded.has(layer.id) ? [row, ...rows(layer.id, depth + 1, layer.locked ? layer : lockedGroup)] : [row];
+      return expanded.has(layer.id) ? [row, ...rows(layer.id, depth + 1, layer.kind === "group" && layer.locked ? layer : lockedGroup)] : [row];
     });
   }
   const ref = selected.refImage;
@@ -1382,7 +1506,8 @@ function LayersCard(props: PanelProps) {
       <IconButton icon={Copy} title={label("复制所选图层", "Duplicate selected")} disabled={!props.layerCommands.duplicate} click={() => layerAction("duplicate")} />
       <IconButton icon={roots.every((node) => node.visible) ? EyeOff : Eye} title={label("显示或隐藏所选图层", "Toggle selected visibility")} click={() => layerAction("visible")} />
       <IconButton icon={roots.every((node) => node.locked) ? LockOpen : Lock} title={label("锁定或解锁所选图层", "Toggle selected locks")} click={() => layerAction("locked")} />
-      <IconButton icon={Trash2} title={label("删除所选图层", "Delete selected")} disabled={!props.layerCommands.remove} click={() => layerAction("delete")} />
+      <IconButton icon={Trash2} title={props.layerCommands.materialProtected ? t("layer.materialDelete") : label("删除所选图层", "Delete selected")}
+        disabled={!props.layerCommands.remove} click={() => layerAction("delete")} />
     </div>}
     <div className="layer-list" ref={list} data-sort-list onClickCapture={layerSort.guardClick}>
       {rows(null, 0)}
@@ -1405,8 +1530,8 @@ function LayersCard(props: PanelProps) {
             { value: "color", label: label(...modes.color), group: label("色彩", "Color") },
             { value: "luminosity", label: label(...modes.luminosity), group: label("色彩", "Color") },
           ]}
-          onChange={(blendMode) => edit((doc) => updateLayer(doc, selected.id, { blendMode }))} />
-        <span className="spacer" /><IconButton icon={ArrowUp} title={label("图层上移", "Move layer up")} disabled={selectionAt >= siblings.length - 1} click={() => shift(1)} />
+          onChange={(blendMode) => edit((doc) => tryUpdateLayer(doc, selected.id, { blendMode }))} />
+        <span className="spacer" /><IconButton icon={ArrowUp} title={label("图层上移", "Move layer up")} disabled={selectionAt < 0 || selectionAt >= siblings.length - 1} click={() => shift(1)} />
         <IconButton icon={ArrowDown} title={label("图层下移", "Move layer down")} disabled={selectionAt <= 0} click={() => shift(-1)} /></div>
       <Opacity key={selected.id} layer={selected} edit={edit} preview={setOpacityDraft} />
       {ref && <details className="reference-options"><summary>{label("参考图位置与缩放", "Reference position and scale")}</summary>
@@ -1417,12 +1542,12 @@ function LayersCard(props: PanelProps) {
             onBlur={(e) => {
               const next = e.currentTarget.valueAsNumber;
               if (Number.isFinite(next) && next !== ref[key] && (key !== "scale" || next > 0)) {
-                edit((doc) => transformReferenceLayer(doc, selected.id, { [key]: next }));
+                edit((doc) => tryTransformReferenceLayer(doc, selected.id, { [key]: next }));
               } else e.currentTarget.value = String(ref[key]);
             }} /></label>)}</div>
         <div className="reference-fields">
-          <button type="button" className="pp-panel-btn" style={{ flex: 1 }} onClick={() => edit((doc) => placeReferenceLayer(doc, selected.id, "top"))}>{label("置顶", "Bring to top")}</button>
-          <button type="button" className="pp-panel-btn" style={{ flex: 1 }} onClick={() => edit((doc) => placeReferenceLayer(doc, selected.id, "bottom"))}>{label("置底", "Send to bottom")}</button>
+          <button type="button" className="pp-panel-btn" style={{ flex: 1 }} onClick={() => edit((doc) => tryPlaceReferenceLayer(doc, selected.id, "top"))}>{label("置顶", "Bring to top")}</button>
+          <button type="button" className="pp-panel-btn" style={{ flex: 1 }} onClick={() => edit((doc) => tryPlaceReferenceLayer(doc, selected.id, "bottom"))}>{label("置底", "Send to bottom")}</button>
         </div>
       </details>}
     </div>}
@@ -1430,7 +1555,7 @@ function LayersCard(props: PanelProps) {
       const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) props.importReference(file);
     }} />
   </section>;
-}
+});
 
 // Lazy cards may not exist at mount. Restore once they can be measured, unless
 // the user has already started navigating. Scroll offsets live only in this tab.
@@ -1478,17 +1603,8 @@ export function Inspector(props: PanelProps) {
   const [pickerTarget, setPickerTarget] = useState<ColorPickerTarget>("foreground");
   const foregroundRamp = useRampAnchor(props.fg);
   const backgroundRamp = useRampAnchor(props.bg);
-  type RampSource = "picker" | "palette";
-  const [rampTrigger, setRampTrigger] = useState<{ source: RampSource; button: HTMLButtonElement } | null>(null);
-  const closeRamp = useCallback((event?: MouseEvent<HTMLButtonElement>) => {
-    setRampTrigger(null);
-    // Only the explicit close button passes a click. Outside dismissal keeps its new focus.
-    if (event?.type === "click") rampTrigger?.button.focus({ preventScroll: true });
-  }, [rampTrigger]);
-  const rampButton = (source: RampSource) => ({
-    rampOpen: rampTrigger?.source === source,
-    openRamp: (button: HTMLButtonElement) => setRampTrigger(current => current?.button === button ? null : { source, button }),
-  });
+  // Sections ignore the live preview pixels; keep them out of their props entirely.
+  const { pixels: _pixels, blankPreview: _blankPreview, litPreview, tile: _tile, lighting: _lighting, engine: _engine, ...sections } = props;
   const rampAnchor = pickerTarget === "foreground" ? foregroundRamp : backgroundRamp;
   const [dollCollapsed, setDollCollapsed] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -1521,35 +1637,27 @@ export function Inspector(props: PanelProps) {
     { value: "paint" as const, label: t("inspector.drawing"), icon: <Paintbrush size={12} /> },
     { value: "engine" as const, label: t("inspector.engine"), icon: <Gamepad2 size={12} /> },
     { value: "tile" as const, label: t("inspector.tiles"), icon: <Grid2X2 size={12} /> },
-    { value: "light" as const, label: t("inspector.lighting"), icon: <Sun size={12} /> },
+    { value: "light" as const, label: doc.material3d ? label("材质", "Material") : t("inspector.lighting"), icon: <Sun size={12} /> },
   ];
   return <aside className={"inspector" + (maximized ? " layers-maximized" : "")} aria-label={label("检查器", "Inspector")}>
     <LayoutHandle size="width" title={label("调整侧栏宽度", "Resize sidebar")} layout={layout} adjust={adjust} />
-    <Preview agentJob={props.agentJob} scrollPositions={props.scrollPositions} layout={layout} adjust={adjust} frameCache={props.frameCache} doc={doc} frame={frame} pixels={pixels} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
+    <Preview agentJob={props.agentJob} scrollPositions={props.scrollPositions} layout={layout} adjust={adjust} frameCache={props.frameCache} doc={doc} frame={frame} pixels={pixels} litPreview={litPreview} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
     <SegmentedControl className="inspector-tabs" fullWidth size="md" ariaLabel={label("检查器分页", "Inspector tabs")} value={tab} options={tabs} onChange={selectTab} />
     <div ref={contentRef} key={tab} className={"inspector-content" + (tab === "paint" && pinned ? " layers-pinned" : "")}
       data-auto-layers={!maximized && !layout.layers || undefined} role="tabpanel" id="inspector-panel">
       <div className="inspector-pane">
       {tab === "paint" && <>
         <div ref={colorsRef} className="inspector-colors" data-scroll-more={colorsMore || undefined}>
-        {props.paintReady && <Suspense fallback={null}><LazyInlineColorPicker foreground={props.fg} background={props.bg} target={pickerTarget}
-          collapsed={layout.hidePicker} recentColors={props.recentColors} onCollapsedChange={(hidePicker) => adjust({ hidePicker })} onTargetChange={setPickerTarget}
-          anchor={rampAnchor} {...rampButton("picker")}
-          favorites={props.favorites} favorite={props.favorite}
-          onColorChange={(target, hex, remember) => props.choose(hex, target === "background", remember)} onAddRamp={props.addRamp}
-          onOpenFullPicker={(target) => props.openColor(target === "background")} locale={locale} /></Suspense>}
-        <PaletteCard {...props} pickerTarget={pickerTarget} {...rampButton("palette")} />
-        <ColorRamp trigger={rampTrigger?.button ?? null} dismiss={closeRamp} anchor={rampAnchor} secondary={pickerTarget === "background"}
-          fg={props.fg} bg={props.bg} choose={props.choose} addRamp={props.addRamp}
-          setShadingRamp={props.setShadingRamp} setGradientRamp={props.setGradientRamp} />
+          <PaletteCard {...sections} pickerTarget={pickerTarget} setPickerTarget={setPickerTarget} rampAnchor={rampAnchor} />
         </div>
         {pinned && !maximized && <LayoutHandle size="layers" layout={layout} adjust={adjust} title={label("调整图层面板高度", "Resize layers")} />}
-        <LayersCard {...props} />
+        <LayersCard {...sections} />
       </>}
       <Suspense fallback={<p className="panel-loading" role="status">{label("正在加载…", "Loading…")}</p>}>
         {tab === "engine" && <>
           <LazyEngine {...props.engine} doc={doc} frameIndex={frame} previewPixels={pixels} />
           <LazyPaperDoll doc={doc} variantId={variant} collapsed={dollCollapsed} onCollapsedChange={setDollCollapsed}
+            frameIndex={frame} selectedFrameIds={props.engine.selectedFrameIds} onBeginFrameEdit={props.engine.onBeginFrameEdit}
             onChange={props.onPaperDoll} onExport={props.exportSlots} locale={locale} />
         </>}
         {tab === "tile" && props.tile}

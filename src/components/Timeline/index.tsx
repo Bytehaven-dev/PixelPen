@@ -1,18 +1,18 @@
 
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Flag, Repeat2, ZoomIn, ZoomOut, Tags, AudioLines, ChevronLeft, ChevronRight, Copy, Film, Grid2X2, Link2, Lock, MoveRight, Pause, LocateFixed, Play, Plus, Trash2, X } from "lucide-react";
 import { Artwork } from "../../Artwork";
 import type { AgentDrawing } from "../../core/agentDrawing";
-import { thumbnailSlices } from "../../core/frameThumbnail";
+import type { Locale } from "../../core/settings";
 import { layerAncestors } from "../../core/layers/tree";
 import { rasterCelAccess } from "../../core/selection/rasterTargets";
 import { MAX_FRAMES } from "../../core/types";
 import type { AnimationTag, CelId, LayerId, PixelDocument, Pixels } from "../../core/types";
 import type { OnionSettings } from "../../core/timeline/onion";
 import {
-  applyPositionPlan, canPasteCels, clearCels, copyCels, countCelReferences, cutPixelsUnchanged, deleteFrame, deleteFrames, duplicateFrame, duplicateFrames, getCelId, insertFrame, linkSelectedCels,
+  applyPositionPlan, canPasteCels, clearCels, copyCels, countCelReferences, createFrameLockCheck, cutPixelsUnchanged, deleteFrame, deleteFrames, duplicateFrame, duplicateFrames, getCelId, insertFrame, linkSelectedCels,
   moveCels, moveFrame, pasteCels, planFrameAlignment, positionLayerAccess, removeTag, reverseFrameSelection, saveTag, scaleFrameDurations, setFrameMarker, setFrameDurations, setTimelineFps, unlinkSelectedCels, writableCelLayers,
 } from "../../core/timeline/ops";
 import type { CelAddress, CelClipboard, TagDraft } from "../../core/timeline/ops";
@@ -21,6 +21,7 @@ import type { FrameSelectModifiers } from "../../core/timeline/selection";
 import { FrameRuler } from "./FrameRuler";
 import { useAgentDisplay } from "../AgentDrawing";
 import type { AgentDisplay } from "../AgentDrawing";
+import { agentThumbnailSlices } from "../../core/frameThumbnail";
 import { celHasInk, createAgentThumbnails, createCelProjection, revealOffset } from "./agentPreview";
 import type { PlaybackTag, PreviewLoop } from "../../core/timeline/playback";
 import { MIN_FRAME_MS, normalizeDurationMs } from "../../core/timeline/playback";
@@ -36,6 +37,7 @@ import { computeReorderShift, computeReorderSlot } from "../../core/uiControlMat
 import "./timeline.css";
 
 export type TimelineProps = {
+  locale: Locale; // Invalidate the memoized labels without remounting the timeline.
   doc: PixelDocument;
   agentJob?: AgentDrawing;
   variantId?: string | null;
@@ -74,7 +76,8 @@ export type TimelineProps = {
 };
 
 type CellPoint = { row: number; frame: number };
-type TimelineSelection = { kind: "frames" | "cells"; keys: ReadonlySet<number> };
+// A deliberate single-frame pick overrides a paused loop without arming a batch edit.
+type TimelineSelection = { kind: "current" } | { kind: "frames" | "cells"; keys: ReadonlySet<number> };
 const NO_SELECTION: ReadonlySet<number> = new Set();
 type DragBase = { pointerId: number; x: number; y: number; originX: number; originY: number; moved: boolean };
 type FrameDrag = DragBase & {
@@ -159,23 +162,27 @@ function revealLayer(scroll: HTMLElement, top: number) {
   }
 }
 
-function AgentThumbnail({ doc, index, version, variantId, request }: {
-  doc: PixelDocument; index: number; version: number; variantId?: string | null;
+function AgentThumbnail({ strokes, index, priority, variantId, request }: {
+  strokes: AgentDrawing["strokes"]; index: number; priority: boolean; variantId?: string | null;
   request: ReturnType<typeof createAgentThumbnails>;
 }) {
+  const doc = strokes.preview, variant = variantId ?? null;
   const scale = Math.min(1, 56 / Math.max(doc.width, doc.height));
   const width = Math.max(1, Math.round(doc.width * scale)), height = Math.max(1, Math.round(doc.height * scale));
   const id = doc.frames[index].id;
-  const [ready, setReady] = useState<{ request: typeof request; id: string; version: number; pixels: Pixels }>();
+  const version = strokes.frameKey(index, variant);
+  const [ready, setReady] = useState<{ request: typeof request; id: string; version: string; pixels: Pixels }>();
   const shown = ready?.request === request && ready.id === id ? ready : undefined;
   const needsPaint = shown?.version !== version;
-  const paintLatest = useEffectEvent(() => request(JSON.stringify([id, version]),
-    thumbnailSlices(doc, index, variantId, width, height), pixels => setReady({ request, id, version, pixels })));
-  // Let an expensive FX pass finish even as newer strokes arrive. Then sample the
-  // latest revision, skipping any intermediate versions without blanking the card.
+  const paintLatest = useEffectEvent(() => request(version,
+    agentThumbnailSlices(strokes, index, variant, width, height),
+    pixels => setReady({ request, id, version, pixels }), priority,
+    () => strokes.preview.frames[index]?.id === id && strokes.frameKey(index, variant) === version));
+  // Keep the last successful card until its replacement is ready. Drop stale
+  // work before the next RAF, including playback buffers changed in place.
   useLayoutEffect(() => {
     if (needsPaint) return paintLatest();
-  }, [request, id, needsPaint, shown?.version]);
+  }, [request, id, needsPaint, version, priority]);
   return <span className="frame-thumbnail" data-agent-preview="true">
     <Artwork width={width} height={height} pixels={shown?.pixels ?? null} />
   </span>;
@@ -200,7 +207,7 @@ function linkGaps(frames: PixelDocument["frames"]): Map<LayerId, { from: number;
   return gaps;
 }
 
-export function Timeline(props: TimelineProps) {
+export const Timeline = memo(function Timeline(props: TimelineProps) {
   const { doc, frameIndex, activeLayerId, playing, collapsed, selectedTagId, onSelect, onPlayingChange, onSelectedTagChange } = props;
   const total = doc.frames.length;
   const [matrix, setMatrix] = useState(false);
@@ -264,6 +271,15 @@ export function Timeline(props: TimelineProps) {
     [celFrames, doc.layers, doc.normalMap, doc.materialMaps, doc.customBrushes, showCells]);
   const gaps = useMemo(() => showCells ? linkGaps(celFrames) : null, [celFrames, showCells]);
   const writableLayers = useMemo(() => writableCelLayers(doc.layers), [doc.layers]);
+  const lockedCels = useMemo(() => {
+    let count = 0;
+    for (const key of cellSelection) {
+      if (!writableLayers.has(doc.layers[Math.floor(key / MAX_FRAMES)]?.id)) count++;
+    }
+    return count;
+  }, [cellSelection, doc.layers, writableLayers]);
+  const frameHasLock = useMemo(() => createFrameLockCheck(doc), [doc.layers, doc.frames]);
+  const deleteLockHint = uiLabel("含锁定或透明度锁定的单元格，无法删除整帧", "Cannot delete frames containing locked or alpha-locked cels");
   const firstColumn = clamp(Math.floor(viewport.left / column) - 1, 0, Math.max(0, total - 1));
   const lastColumn = clamp(Math.ceil((viewport.left + viewport.width - gutter) / column) + 1, firstColumn, total);
   const columns = Array.from({ length: lastColumn - firstColumn }, (_, index) => firstColumn + index);
@@ -297,8 +313,9 @@ export function Timeline(props: TimelineProps) {
       && trackHeight + STRIP_HEADER_HEIGHT > viewport.top && RULER_HEIGHT + trackHeight < viewport.top + viewport.height);
     const version = visible && display ? display.frameVersion(index) : 0;
     const draftIndex = version && display ? display.frame(index) : -1;
-    if (!display || draftIndex < 0) return props.renderThumbnail(index);
-    return <AgentThumbnail doc={display.doc} index={draftIndex} version={version}
+    if (!display || !props.agentJob || draftIndex < 0) return props.renderThumbnail(index);
+    return <AgentThumbnail strokes={props.agentJob.strokes} index={draftIndex}
+      priority={ghost || index === frameIndex || index === pen?.frameIndex}
       variantId={props.variantId} request={requestThumbnail} />;
   }
 
@@ -378,6 +395,12 @@ export function Timeline(props: TimelineProps) {
     }
     expectedPosition.current = { frameIndex, activeLayerId };
   }, [frameIndex, activeLayerId]);
+
+  useLayoutEffect(() => {
+    // Resuming can stop on the very same frame before the first playback tick.
+    if (props.loop && playing) clearSelection();
+    else if (!props.loop && selection?.kind === "current") setSelection(null);
+  }, [playing, props.loop]);
 
   useLayoutEffect(() => {
     if (collapsed) return;
@@ -545,7 +568,7 @@ export function Timeline(props: TimelineProps) {
     frameAnchor.current = next.anchor;
     rangeLeadRef.current = modifiers.shift || modifiers.toggle ? clamp(index, 0, Math.max(0, total - 1)) : next.activeFrame;
     cellAnchor.current = null;
-    setSelection(next.selected.size ? { kind: "frames", keys: next.selected } : null);
+    setSelection(next.selected.size ? { kind: "frames", keys: next.selected } : props.loop ? { kind: "current" } : null);
     activate(next.activeFrame, layerId);
   }
 
@@ -580,7 +603,6 @@ export function Timeline(props: TimelineProps) {
     setMenu({ x: event.clientX, y: event.clientY, items });
   }
 
-  const tagLabel = uiLabel("从所选帧新建 Tag…", "New tag from selection…");
   function newTag(indices: readonly number[]) {
     pause();
     const names = new Set(doc.tags.map(({ name }) => name));
@@ -592,7 +614,11 @@ export function Timeline(props: TimelineProps) {
     };
     setTagEditor({ tag: draft, selected: indices });
   }
-  const newTagItem = (indices: readonly number[]): MenuItem => ({ label: tagLabel, run: () => newTag(indices) });
+  const newTagItem = (indices: readonly number[]): MenuItem => ({
+    label: props.loop && indices.length === 1 ? uiLabel(`从当前帧新建 Tag（第 ${indices[0] + 1} 帧）…`, `New tag from current frame (${indices[0] + 1})…`)
+      : uiLabel("从所选帧新建 Tag…", "New tag from selection…"),
+    run: () => newTag(indices),
+  });
   const fpsLabel = uiLabel("默认 FPS 与帧时长…", "Default FPS and frame durations…");
   function openFps(indices: readonly number[]) {
     pause();
@@ -634,7 +660,8 @@ export function Timeline(props: TimelineProps) {
         if (multi) duplicateSelection(indices);
         else duplicate(index);
       } },
-      { label: multi ? uiLabel(`批量删除 ${indices.length} 帧`, `Delete ${indices.length} frames`) : uiLabel("删除此帧", "Delete frame"), disabled: total - indices.length < 1, run: () => {
+      { label: matrix ? deleteFramesLabel(indices.length) : multi ? uiLabel(`批量删除 ${indices.length} 帧`, `Delete ${indices.length} frames`) : uiLabel("删除此帧", "Delete frame"),
+        disabled: total - indices.length < 1 || indices.some(frameHasLock), run: () => {
         if (multi) edit((base) => deleteFrames(base, indices), uiLabel("批量删除帧", "Delete frames"));
         else edit((base) => deleteFrame(base, index), uiLabel("删除帧", "Delete frame"));
       } },
@@ -662,6 +689,20 @@ export function Timeline(props: TimelineProps) {
       const index = key % MAX_FRAMES;
       return layer?.kind === "raster" && index < total ? [{ layerId: layer.id, frameIndex: index }] : [];
     });
+  }
+
+  function deleteFramesLabel(count: number) {
+    return uiLabel(`删除 ${count} 帧（所有图层）`, `Delete ${count} ${count === 1 ? "frame" : "frames"} (all layers)`);
+  }
+
+  const clearLockHint = uiLabel("图层或透明度已锁定，无法清空", "Cannot clear cels with layer or alpha lock");
+  function clearSelectedCels(cells: CelAddress[], locked = lockedCels) {
+    if (locked === cells.length) {
+      setFeedback(clearLockHint);
+      return;
+    }
+    edit(base => clearCels(base, cells), uiLabel("清空单元格", "Clear cels"));
+    if (locked) setFeedback(uiLabel(`已跳过 ${locked} 个锁定的单元格`, `Skipped ${locked} locked ${locked === 1 ? "cel" : "cels"}`));
   }
 
   function copySelection(cells: CelAddress[], move = false) {
@@ -716,7 +757,7 @@ export function Timeline(props: TimelineProps) {
       { label: uiLabel("复制单元格", "Copy cels"), run: () => copySelection(selection) },
       { label: uiLabel("剪切单元格", "Cut cels"), disabled: writable.length !== selection.length, run: () => copySelection(selection, true) },
       { label: uiLabel("粘贴到此处", "Paste here"), disabled: !clipboard || !canPasteCels(doc, clipboard.content, current), run: () => pasteSelection(current) },
-      { label: uiLabel("清空单元格", "Clear cels"), disabled: !writable.length, run: () => edit((base) => clearCels(base, selection), uiLabel("清空单元格", "Clear cels")) },
+      { label: uiLabel("清空单元格", "Clear cels"), disabled: !writable.length, run: () => clearSelectedCels(selection, selection.length - writable.length) },
       newTagItem(indices),
       { label: uiLabel("反转所选帧顺序", "Reverse selected frames"), disabled: indices.length < 2, run: () =>
         edit((base) => reverseFrameSelection(base, indices), uiLabel("反转帧序", "Reverse frames")) },
@@ -743,7 +784,7 @@ export function Timeline(props: TimelineProps) {
     scroller.current!.setPointerCapture(event.pointerId);
     // Keep the rows under the pointer until release. Showing the batch toolbar
     // mid-drag otherwise shifts a horizontal selection onto the adjacent layer.
-    setDragging({ showBatch: multiSelected });
+    setDragging({ showBatch: batchSelection });
     return true;
   }
 
@@ -919,11 +960,7 @@ export function Timeline(props: TimelineProps) {
         const target = selected.find(cell => cell.frameIndex === frameIndex && cell.layerId === activeLayerId);
         if (target) pasteSelection(target);
       } else if (command === "clear") {
-        if (!selected.some(cell => writableLayers.has(cell.layerId))) {
-          setFeedback(uiLabel("图层或透明度已锁定，无法清空", "Cannot clear cels with layer or alpha lock"));
-        } else {
-          edit((base) => clearCels(base, selected), uiLabel("清空单元格", "Clear cels"));
-        }
+        clearSelectedCels(selected);
       } else {
         copySelection(selected, command === "cut");
       }
@@ -949,7 +986,11 @@ export function Timeline(props: TimelineProps) {
     ? [...new Set([...cellSelection].map((key) => key % MAX_FRAMES))].sort((a, b) => a - b)
     : sortedSelectedFrames(selectedFrameSet, frameIndex, total), [cellSelection, selectedFrameSet, frameIndex, total]);
   const multiSelected = tagIndices.length > 1;
-  const showBatch = dragging?.showBatch ?? multiSelected;
+  const currentLocked = frameHasLock(frameIndex);
+  const batchLocked = tagIndices.some(frameHasLock);
+  const clearCount = cellSelection.size - lockedCels;
+  const batchSelection = multiSelected || cellSelection.size > 1;
+  const showBatch = dragging?.showBatch ?? batchSelection;
   // The strip minimum includes the 8px scrollbar. Reserve one more lane
   // for tags without letting a deep stack take over the canvas.
   const tagSpace = !matrix && tracks.length ? TAG_LANE_HEIGHT : 0;
@@ -968,6 +1009,12 @@ export function Timeline(props: TimelineProps) {
 
   const toggleTitle = collapsed ? uiLabel("展开时间轴", "Expand timeline") : uiLabel("收起时间轴", "Collapse timeline");
   const loopRange = props.loop && `${props.loop.from + 1}–${props.loop.to + 1}`;
+  // Only tag creation inherits the loop. Frame actions and the canvas still use the actual selection.
+  const tagLoop = !selection && props.loop;
+  const createTag = tagLoop ? {
+    label: uiLabel(`从临时循环新建 Tag（第 ${loopRange} 帧）…`, `New tag from preview loop (frames ${loopRange})…`),
+    run: () => newTag(Array.from({ length: tagLoop.to - tagLoop.from + 1 }, (_, i) => tagLoop.from + i)),
+  } : newTagItem(tagIndices);
   const addFrame = <TimelineIcon title={uiLabel("添加空白帧", "Insert blank frame")} disabled={total >= MAX_FRAMES}
     action={() => edit((base) => insertFrame(base, frameIndex + 1), uiLabel("添加帧", "Insert frame"))}><Plus /></TimelineIcon>;
   return <section ref={timeline} tabIndex={-1} className="pp-timeline" data-collapsed={collapsed || undefined} data-dragging-frame={dragGhost ? "true" : undefined} aria-label={uiLabel("动画时间轴", "Animation timeline")} data-compact={column < 76} style={{ height: collapsed ? undefined : height }} onKeyDown={keyboard}>
@@ -1030,13 +1077,14 @@ export function Timeline(props: TimelineProps) {
           <div className="pp-timeline-controls">
             {addFrame}
             <TimelineIcon title={uiLabel("复制当前帧", "Duplicate current frame")} disabled={total >= MAX_FRAMES} action={() => duplicate(frameIndex)}><Copy /></TimelineIcon>
-            <TimelineIcon title={uiLabel("删除当前帧", "Delete current frame")} disabled={total <= 1}
+            <TimelineIcon title={matrix ? uiLabel(`删除第 ${frameIndex + 1} 帧（所有图层）`, `Delete frame ${frameIndex + 1} (all layers)`) : uiLabel("删除当前帧", "Delete current frame")}
+              hint={currentLocked ? deleteLockHint : undefined} disabled={currentLocked || total <= 1}
               action={() => edit((base) => deleteFrame(base, frameIndex), uiLabel("删除帧", "Delete frame"))}><Trash2 /></TimelineIcon>
           </div>
           <div className="pp-timeline-controls">
             <TimelineIcon title={uiLabel("帧标记与备注", "Frame marker and note")} pressed={doc.frames[frameIndex].marker !== undefined}
               action={() => showMarker(frameIndex)}><Flag /></TimelineIcon>
-            <TimelineIcon title={tagLabel} action={() => newTag(tagIndices)}><Tags /></TimelineIcon>
+            <TimelineIcon title={createTag.label} action={createTag.run}><Tags /></TimelineIcon>
           </div>
           <OnionControls layers={doc.layers} activeLayerId={activeLayerId} holdKey={props.onionHoldKey} playing={playing} enabled={props.onionEnabled} settings={props.onionSettings} change={props.onOnionChange} />
           <TimelineIcon audioToggle title={uiLabel("音频轨", "Audio track")} pressed={audioOpen} action={() => setAudioOpen(!audioOpen)}><AudioLines /></TimelineIcon>
@@ -1076,7 +1124,7 @@ export function Timeline(props: TimelineProps) {
               icon: <span style={{ width: 8, height: 8, borderRadius: "50%", background: tag.color, display: "inline-block" }} />,
             })),
           ]}
-          onChange={(val) => onSelectedTagChange(val || null)}
+          onChange={(val) => { clearSelection(); onSelectedTagChange(val || null); }}
         />}
         <div className="pp-transport pp-timeline-controls">
           <TimelineIcon title={uiLabel("上一帧", "Previous frame")} disabled={total <= 1}
@@ -1089,9 +1137,13 @@ export function Timeline(props: TimelineProps) {
         </div>
       </div>
       {!collapsed && showBatch && (
-        <div className="pp-timeline-batch" role="toolbar" aria-label={uiLabel("多帧批量操作", "Batch frame actions")}>
+        <div className="pp-timeline-batch" role="toolbar" data-matrix={matrix || undefined} aria-label={uiLabel("多帧批量操作", "Batch frame actions")}>
           <span className="pp-timeline-batch-count mono">{uiLabel(`已选 ${tagIndices.length} 帧`, `${tagIndices.length} sel`)}</span>
           <TimelineTools batch>
+            {cellSelection.size > 0 && <button type="button" className="pp-timeline-batch-btn" disabled={!clearCount}
+              data-tip={!clearCount ? clearLockHint
+                : uiLabel(`清空所选的 ${clearCount} 个可编辑单元格，保留所有帧`, `Clear ${clearCount} editable ${clearCount === 1 ? "cel" : "cels"} and keep all frames`)}
+              onClick={() => clearSelectedCels(addresses(cellSelection))}>{uiLabel("清空所选格", "Clear selected cels")}</button>}
             <button type="button" className="pp-timeline-batch-btn" disabled={!contiguousSelected}
               data-tip={uiLabel("连续选择多帧后临时循环", "Loop a contiguous selection")}
               onClick={() => previewRange(tagIndices[0], tagIndices[tagIndices.length - 1])}><Repeat2 />{uiLabel("循环预览", "Loop selection")}</button>
@@ -1104,9 +1156,9 @@ export function Timeline(props: TimelineProps) {
               onClick={() => edit((base) => scaleFrameDurations(base, tagIndices, 2), uiLabel("批量减速帧时长", "Slow down frames"))}>
               {uiLabel("时长", "Duration")} <span className="mono">×2</span>
             </button>
-            <button type="button" className="pp-timeline-batch-btn" data-tip={uiLabel("反转所选帧顺序", "Reverse selected frames")}
+            <button type="button" className="pp-timeline-batch-btn" disabled={!multiSelected} data-tip={uiLabel("反转所选帧顺序", "Reverse selected frames")}
               onClick={() => edit((base) => reverseFrameSelection(base, tagIndices), uiLabel("反转帧序", "Reverse frames"))}>{uiLabel("反转", "Rev")}</button>
-            <button type="button" className="pp-timeline-batch-btn"
+            <button type="button" className="pp-timeline-batch-btn" disabled={!multiSelected}
               data-tip={uiLabel("所选帧对齐到最低轮廓底边", "Align selected frames to unified ground baseline")}
               onClick={() => alignFrames(tagIndices, "bottom")}>
               {uiLabel("贴地", "Ground")}
@@ -1120,9 +1172,11 @@ export function Timeline(props: TimelineProps) {
             <button type="button" className="pp-timeline-batch-btn" disabled={total + tagIndices.length > MAX_FRAMES}
               data-tip={uiLabel("批量复制所选帧", "Duplicate selected frames")}
               onClick={() => duplicateSelection(tagIndices)}>{uiLabel("复制", "Dup")}</button>
-            <button type="button" className="pp-timeline-batch-btn is-danger" disabled={total - tagIndices.length < 1}
-              data-tip={uiLabel("批量删除所选帧", "Delete selected frames")}
-              onClick={() => edit((base) => deleteFrames(base, tagIndices), uiLabel("批量删除帧", "Delete frames"))}>{uiLabel("删除", "Del")}</button>
+            <button type="button" className="pp-timeline-batch-btn is-danger" disabled={batchLocked || total - tagIndices.length < 1}
+              data-tip={batchLocked ? deleteLockHint : matrix ? deleteFramesLabel(tagIndices.length) : uiLabel("批量删除所选帧", "Delete selected frames")}
+              onClick={() => edit((base) => deleteFrames(base, tagIndices), uiLabel("批量删除帧", "Delete frames"))}>
+              {matrix ? deleteFramesLabel(tagIndices.length) : uiLabel("删除", "Del")}
+            </button>
           </TimelineTools>
           <button type="button" className="pp-timeline-batch-close" aria-label={uiLabel("取消多选", "Clear selection")}
             onClick={clearSelection}><X aria-hidden="true" /></button>
@@ -1140,7 +1194,7 @@ export function Timeline(props: TimelineProps) {
         <FrameRuler frames={doc.frames} frame={frameIndex} agentFrame={pen?.frameIndex} columns={columns} gutter={gutter} column={column}
           loop={props.loop} seek={chooseFrame} pause={pause} range={previewRange} mark={showMarker} />
         {tracks.length > 0 && <div className="pp-timeline-tag-lane" style={{ height: trackHeight }} aria-label={uiLabel("Tag 轨道", "Tag lane")}
-          onContextMenu={(event) => openMenu(event, [newTagItem(tagIndices)])}>
+          onContextMenu={(event) => openMenu(event, [createTag])}>
           {visibleTracks.map(({ tag, lane }) => <button key={tag.id} type="button" className="pp-timeline-tag"
             onFocus={() => setFocusedTagId(tag.id)} onBlur={() => setFocusedTagId(null)}
             aria-pressed={!props.loop && tag.id === selectedTagId} data-tip={tag.name + " · " + (tag.from + 1) + "–" + (tag.to + 1)}
@@ -1148,12 +1202,12 @@ export function Timeline(props: TimelineProps) {
               left: gutter + tag.from * column + 2, width: (tag.to - tag.from + 1) * column - 4,
               top: lane * TAG_LANE_HEIGHT + 3, "--tag-color": tag.color,
             } as CSSProperties}
-            onClick={() => { onSelectedTagChange(tag.id); onPlayingChange(true); }}
+            onClick={() => { clearSelection(); onSelectedTagChange(tag.id); onPlayingChange(true); }}
             onDoubleClick={() => { pause(); setTagEditor({ tag }); }}
             onContextMenu={(event) => openMenu(event, [
               { label: uiLabel("编辑 Tag", "Edit tag"), run: () => setTagEditor({ tag }) },
               { label: uiLabel("删除 Tag", "Delete tag"), run: () => edit((base) => removeTag(base, tag.id), uiLabel("删除动画 Tag", "Delete animation tag")) },
-              newTagItem(tagIndices),
+              createTag,
             ])}>{tag.name}</button>)}
         </div>}
 
@@ -1352,4 +1406,4 @@ export function Timeline(props: TimelineProps) {
       document.body,
     )}
   </section>;
-}
+});

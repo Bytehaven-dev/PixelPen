@@ -4,6 +4,7 @@
 //! Legal masks in ascending numeric order occupy slots in row-major order.
 //! Blob16 is 4 × 4. Blob47 is 8 × 6 (12 × 4 is also accepted); slot 47 is spare.
 
+use crate::project_io::{FileResult, Kind};
 use std::fmt::Write;
 
 use crate::atlas::{Size, TileSheet};
@@ -29,7 +30,7 @@ pub struct TileTopology {
 }
 
 impl TileTopology {
-    pub fn new(mode: AutoTileMode, columns: u32, rows: u32) -> Result<Self, String> {
+    pub fn new(mode: AutoTileMode, columns: u32, rows: u32) -> FileResult<Self> {
         let masks = match mode {
             AutoTileMode::None => Vec::new(),
             AutoTileMode::Blob16 if (columns, rows) == (4, 4) => (0u8..16)
@@ -42,9 +43,9 @@ impl TileTopology {
             AutoTileMode::Blob47 if matches!((columns, rows), (8, 6) | (12, 4)) => {
                 (0..=u8::MAX).filter(|&mask| legal_blob47(mask)).collect()
             }
-            AutoTileMode::Blob16 => return Err("Blob16 requires a 4 × 4 tile canvas.".into()),
+            AutoTileMode::Blob16 => return Err(Kind::InvalidInput.error("Blob16 requires a 4 × 4 tile canvas.")),
             AutoTileMode::Blob47 => {
-                return Err("Blob47 requires an 8 × 6 or 12 × 4 tile canvas.".into())
+                return Err(Kind::InvalidInput.error("Blob47 requires an 8 × 6 or 12 × 4 tile canvas."))
             }
         };
         let count = if masks.is_empty() {
@@ -66,7 +67,7 @@ fn legal_blob47(mask: u8) -> bool {
     })
 }
 
-pub(super) fn validate_tile_grid(tiles: &TileSheet) -> Result<(), String> {
+pub(super) fn validate_tile_grid(tiles: &TileSheet) -> FileResult<()> {
     let Size { w, h } = tiles.cell;
     let image_width = tiles.sheet.width();
     let image_height = tiles.sheet.height();
@@ -74,7 +75,7 @@ pub(super) fn validate_tile_grid(tiles: &TileSheet) -> Result<(), String> {
     let expected_rows = (image_height - 2 * tiles.margin + tiles.spacing) / (h + tiles.spacing);
     let rows = tiles.count.div_ceil(tiles.columns);
     if expected_columns != tiles.columns || expected_rows != rows {
-        return Err("Tiled 图集尺寸约束产生了额外格子，请使用自由尺寸或匹配的网格。 / This Tiled sheet's size constraint adds extra cells. Use free size or a compatible tile grid.".into());
+        return Err(Kind::InvalidInput.error("Tiled 图集尺寸约束产生了额外格子，请使用自由尺寸或匹配的网格。 / This Tiled sheet's size constraint adds extra cells. Use free size or a compatible tile grid."));
     }
     Ok(())
 }
@@ -84,7 +85,7 @@ pub fn serialize(
     tiles: &TileSheet,
     topology: &TileTopology,
     has_lut: bool,
-) -> Result<Vec<u8>, String> {
+) -> FileResult<Vec<u8>> {
     validate_tile_grid(tiles)?;
     let Size { w, h } = tiles.cell;
     let image_width = tiles.sheet.width();

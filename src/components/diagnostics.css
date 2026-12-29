@@ -1,0 +1,21 @@
+/* Startup normally hides the body until preferences load. Rescue must also work before then. */
+.pp-rescue { visibility: visible; height: 100%; overflow: auto; padding: clamp(12px, 5vh, 72px) 16px; background: var(--bg-app); }
+.pp-rescue > section { max-width: 620px; margin: 0 auto; padding: clamp(16px, 4vw, 32px); background: var(--panel); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); }
+.pp-rescue-brand { color: var(--accent-text); font-weight: 650; letter-spacing: .03em; }
+.pp-rescue h1 { margin: 14px 0; font-size: 21px; }
+.pp-rescue p, .pp-diagnostics p { color: var(--text-soft); margin: 8px 0; line-height: 1.6; }
+.pp-rescue-project { margin: 12px 0; background: var(--well); border-radius: var(--radius-md); padding: 4px 14px; }
+.pp-rescue-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 0; }
+.pp-rescue-row + .pp-rescue-row { border-top: 1px solid var(--border-subtle); }
+.pp-rescue-row > div { min-width: 0; flex: 1 1 200px; display: grid; gap: 2px; overflow-wrap: anywhere; }
+.pp-rescue-row span { color: var(--muted); font-size: var(--font-control); }
+.pp-rescue-row span[role="status"] { color: var(--text); }
+.pp-rescue-row span:empty { display: none; }
+.pp-diagnostics { padding-block: 12px; min-width: 0; }
+.pp-rescue .pp-diagnostics { margin: 16px 0; border-block: 1px solid var(--border-subtle); }
+.pp-diagnostics summary { width: fit-content; cursor: pointer; color: var(--accent-text); }
+.status .status-error-badge[data-severity="warning"], .status .status-issue-details[data-severity="warning"] strong,
+.project-home-recover > span { color: var(--warning); }
+.status .status-problem:hover .status-error-badge[data-severity="warning"] { background: color-mix(in srgb, var(--warning) 16%, transparent); }
+.pp-diagnostics-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.pp-diagnostics textarea { display: block; width: 100%; resize: vertical; height: 150px; margin-top: 10px; padding: 8px; background: var(--well); border: 1px solid var(--border-control); border-radius: var(--radius-sm); font-size: var(--font-control); }

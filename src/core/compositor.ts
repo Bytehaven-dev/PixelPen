@@ -1,8 +1,11 @@
 import type { BlendMode, Color, Layer, LayerId, LiveLayerFx, PixelDocument, Pixels, Rect } from "./types";
+import type { Result } from "./errors";
 import { intersectRects } from "./drawing/geometry";
 import { pixelWords } from "./drawing/pixels";
-import { groupLayersByParent, topVisibleLayer } from "./layers/tree";
-import { packRgba, parseColor, unpackRgba, writeColor } from "./palette/color";
+import { topVisibleLayer } from "./layers/tree";
+import { layersForFrame } from "./layers/frameOrder";
+import { packRgba, tryParseColor, unpackRgba, writeColor } from "./palette/color";
+import { projectRangeError, projectError } from "./projectErrors";
 import type { PackedRGBA32, RgbaImage } from "./palette/color";
 import { buildPaletteSwap, findPaletteVariant } from "./palette/swap";
 import { getTilemapContext, rasterizeTilemap } from "./tiles/tilemap";
@@ -85,7 +88,7 @@ function setLum(r: number, g: number, b: number, target: number): Rgb {
 }
 
 function percent(opacity: number): number {
-  if (!Number.isFinite(opacity)) throw new RangeError("不透明度须为 0 到 100 的百分比。");
+  if (!Number.isFinite(opacity)) throw projectError("INVALID_INPUT", "不透明度须为 0 到 100 的百分比。", "Opacity must be a percentage from 0 to 100.");
   return Math.min(100, Math.max(0, Math.round(opacity)));
 }
 
@@ -151,7 +154,7 @@ export function blendPixels(
   swap?: ReadonlyMap<PackedRGBA32, PackedRGBA32>,
 ): void {
   if (dst.length !== src.length || dst.length % 4 !== 0) {
-    throw new RangeError("像素缓冲区的 RGBA 尺寸不一致。");
+    throw projectRangeError("INTERNAL", "合成的像素尺寸不一致。", "Mismatched pixel dimensions during blending.");
   }
   blendView(dst, { pixels: src, start: 0, stride: src.length, swap }, src.length, percent(opacity), mode);
 }
@@ -364,13 +367,10 @@ export function applyLayerLiveFx(image: RgbaImage, fxList: readonly LiveLayerFx[
   let { pixels } = image;
   for (const fx of fxList) {
     if (!fx.enabled) continue;
-    let color: Color;
-    try {
-      color = unpackRgba(parseColor(fx.color));
-    } catch (error) {
-      if (!(error instanceof RangeError)) throw error;
-      continue;
-    }
+    const text = fx.color;
+    const packed = typeof text === "string" ? tryParseColor(text) : undefined;
+    if (packed === undefined) continue;
+    const color = unpackRgba(packed);
     switch (fx.kind) {
       case "outline": pixels = applyOutline(pixels, width, height, fx, color); break;
       case "dropShadow":
@@ -409,7 +409,7 @@ type ClipCheckpoint = {
 };
 
 type StrokeRenderPlan = {
-  children: ReturnType<typeof groupLayersByParent>;
+  children: ReturnType<typeof layersForFrame>;
   changedLayers: ReadonlySet<LayerId>;
   affected: ReadonlySet<LayerId>;
   firstRoot: number;
@@ -427,7 +427,7 @@ type StrokeRender = { plan: StrokeRenderPlan } & (
 function referencePixels(bounds: Rect, ref: NonNullable<Layer["refImage"]>, image: RgbaImage): Pixels {
   if (!Number.isInteger(image.width) || !Number.isInteger(image.height)
     || image.width < 1 || image.height < 1 || image.pixels.length !== image.width * image.height * 4) {
-    throw new RangeError("参考图像素缓冲区尺寸无效。");
+    throw projectError("INTERNAL", "参考图像素尺寸无效，请重新载入参考图。", "Invalid reference image dimensions. Reload the reference image.");
   }
   const pixels = new Uint8ClampedArray(bounds.w * bounds.h * 4);
   const startX = Math.max(bounds.x, Math.ceil(ref.x - 0.5));
@@ -484,13 +484,29 @@ function colorSwap(doc: PixelDocument, variantId?: string | null): ReadonlyMap<P
   return variant && buildPaletteSwap(doc.palette, variant);
 }
 
+function frameAt(doc: PixelDocument, frameIndex: number) {
+  const frame = doc.frames[frameIndex];
+  if (!frame) throw projectError("INTERNAL", "帧索引无效，请重新选择帧。", "Invalid frame index. Select the frame again.");
+  if (!frame.cels) throw projectError("CORRUPT_PROJECT", "帧的图层数据缺失。", "Missing layer data for the frame.");
+  return frame;
+}
+
+/** An unpainted layer has no entry. A referenced plane must exist even on a hidden layer. */
+export function rasterPixels(doc: PixelDocument, cels: Record<string, string>, layerId: LayerId): Pixels | null {
+  if (!Object.hasOwn(cels, layerId)) return null;
+  const pixels = doc.celStore?.get(cels[layerId]);
+  if (!pixels || pixels.length !== doc.width * doc.height * 4) {
+    throw projectError("CORRUPT_PROJECT", "图层像素缺失或尺寸不符。", "Layer pixels are missing or have incorrect dimensions.");
+  }
+  return pixels;
+}
+
 function renderBounds(
   doc: PixelDocument, frameIndex: number, options: CompositeFrameOptions, bounds: Rect,
-  children = groupLayersByParent(doc.layers),
+  children = layersForFrame(doc.layers, frameIndex),
   stroke?: StrokeRender,
 ): Pixels {
-  const frame = doc.frames[frameIndex];
-  if (!frame) throw new RangeError("帧索引无效。");
+  const frame = frameAt(doc, frameIndex);
   const { cels } = frame;
   const rowBytes = bounds.w * 4;
   const output = new Uint8ClampedArray(rowBytes * bounds.h);
@@ -509,10 +525,10 @@ function renderBounds(
     return { pixels, start: (bounds.y * doc.width + bounds.x) * 4, stride: doc.width * 4, swap: colors };
   }
 
-  function rasterInput(layer: Layer): Pixels | null | undefined {
+  function rasterInput(layer: Layer): Pixels | null {
     if (stroke?.capture === false && stroke.plan.changedLayers.has(layer.id)) return stroke.replacement;
     if (draft?.layerId === layer.id) return draft.pixels;
-    return Object.hasOwn(cels, layer.id) ? doc.celStore.get(cels[layer.id]) : null;
+    return rasterPixels(doc, cels, layer.id);
   }
 
   function layerSource(layer: Layer): RasterView | undefined {
@@ -538,18 +554,17 @@ function renderBounds(
       case "tilemap": {
         if (!Object.hasOwn(cels, layer.id)) return;
         const grid = getTilemapContext(doc, layer.id, frameIndex);
-        if (!grid) throw new RangeError("瓦片图层的瓦片库无效。");
+        if (!grid) throw projectError("CORRUPT_PROJECT", "瓦片图层的瓦片库无效。", "Invalid tileset for the tilemap layer.");
         const pixels = rasterizeTilemap(grid, doc.width, doc.height, grid.tileset, doc.tilePixelStore ?? EMPTY_TILE_PIXELS, bounds);
         view = packed(pixels, swap);
         break;
       }
       case "raster": {
         const pixels = rasterInput(layer);
-        if (!pixels) {
-          if (pixels === undefined) throw new RangeError("图层 Cel 像素缺失。");
-          return;
+        if (pixels === null) return;
+        if (pixels.length !== doc.width * doc.height * 4) {
+          throw projectError("INTERNAL", "预览像素尺寸与画布不符。", "Preview dimensions do not match the canvas.");
         }
-        if (pixels.length !== doc.width * doc.height * 4) throw new RangeError("像素缓冲区的 RGBA 尺寸不一致。");
         view = viewOf(pixels, swap);
         break;
       }
@@ -636,7 +651,7 @@ function renderBounds(
 
   const roots = children.get(null) ?? [];
   if (options.rootLayerId !== undefined && !roots.some((layer) => layer.id === options.rootLayerId)) {
-    throw new RangeError("导出目标须为顶层图层或图层组。");
+    throw projectError("INVALID_INPUT", "导出目标须为顶层图层或图层组。", "Choose a top-level layer or group to export.");
   }
 
   if (stroke?.capture === false) {
@@ -652,10 +667,15 @@ function canvasBounds(doc: PixelDocument): Rect {
   return { x: 0, y: 0, w: doc.width, h: doc.height };
 }
 
-function clippedRect(canvas: Rect, rect: Rect): Rect {
+function rectIssue(rect: Rect) {
   if (![rect.x, rect.y, rect.w, rect.h].every(Number.isSafeInteger) || rect.w < 0 || rect.h < 0) {
-    throw new RangeError("合成区域必须使用整数像素坐标及非负尺寸。");
+    return projectError("INVALID_INPUT", "合成区域必须使用整数像素坐标及非负尺寸。", "Use whole pixel coordinates and non-negative dimensions.");
   }
+}
+
+function clippedRect(canvas: Rect, rect: Rect): Rect {
+  const issue = rectIssue(rect);
+  if (issue) throw issue;
   return intersectRects(canvas, rect);
 }
 
@@ -772,13 +792,12 @@ export type StrokePreparation = { plan: StrokeRenderPlan; pixels: Pixels; readHa
 export function prepareStrokeData(
   doc: PixelDocument, frameIndex: number, layerId: LayerId, options: StrokeCompositeOptions = {},
 ): StrokePreparation {
-  const frame = doc.frames[frameIndex];
-  if (!frame) throw new RangeError("帧索引无效。");
+  const frame = frameAt(doc, frameIndex);
   if (doc.layers.find(({ id }) => id === layerId)?.kind !== "raster") {
-    throw new RangeError("笔画合成需要栅格图层。");
+    throw projectError("INVALID_INPUT", "笔画合成需要栅格图层。", "Select a raster layer for the stroke.");
   }
   const canvas = canvasBounds(doc);
-  const children = groupLayersByParent(doc.layers);
+  const children = layersForFrame(doc.layers, frameIndex);
   const celId = Object.hasOwn(frame.cels, layerId) ? frame.cels[layerId] : undefined;
   const changedLayers = new Set(doc.layers.filter((layer) => layer.kind === "raster"
     && (layer.id === layerId || (celId !== undefined && Object.hasOwn(frame.cels, layer.id) && frame.cels[layer.id] === celId)))
@@ -802,8 +821,7 @@ export function prepareStrokeData(
     cacheBytes: Math.min(canvas.w * canvas.h * 4 * 2, 8 * 1024 * 1024),
   };
   const writeHalo = liveFxHalo(children, null, affected);
-  const source = celId === undefined ? null : doc.celStore.get(celId);
-  if (source === undefined) throw new RangeError("图层 Cel 像素缺失。");
+  rasterPixels(doc, frame.cels, layerId);
   const pixels = renderBounds(doc, frameIndex, options, canvas, children, { capture: true, plan });
   const remaining = new Map(children);
   remaining.set(null, roots.slice(firstRoot));
@@ -820,9 +838,10 @@ export function prepareStrokeComposite(
   const { changedLayers, firstRoot } = plan;
   const roots = plan.children.get(null) ?? [];
   const canvas = canvasBounds(doc);
-  const cels = doc.frames[frameIndex].cels;
-  const source = Object.hasOwn(cels, layerId) ? doc.celStore.get(cels[layerId]) : null;
-  if (source === undefined) throw new RangeError("图层 Cel 像素缺失。");
+  const source = rasterPixels(doc, frameAt(doc, frameIndex).cels, layerId);
+  if (!changedLayers.has(layerId) || pixels.length !== canvas.w * canvas.h * 4) {
+    throw projectError("INTERNAL", "笔画合成缓存与当前画布不匹配。", "The stroke cache does not match the current canvas.");
+  }
   const base = { source, pixels, regions: [] };
   const results = new WeakSet<StrokeComposite>([base]);
 
@@ -830,9 +849,9 @@ export function prepareStrokeComposite(
     return {
       base,
       render(pixels, previous = base, sourceDirty) {
-        if (!results.has(previous)) throw new RangeError("笔画预览与当前合成缓存不匹配。");
+        if (!results.has(previous)) throw projectError("INTERNAL", "笔画预览与当前合成缓存不匹配。", "The stroke preview does not match the current cache.");
         if (pixels && pixels.length !== canvas.w * canvas.h * 4) {
-          throw new RangeError("像素缓冲区的 RGBA 尺寸不一致。");
+          throw projectError("INTERNAL", "笔画像素尺寸与画布不符。", "Stroke dimensions do not match the canvas.");
         }
         if (firstRoot === roots.length) {
           const unchanged = { source: pixels, pixels: previous.pixels, regions: [] };
@@ -902,21 +921,37 @@ export function compositeFrame(
 }
 
 /** Reuse immutable layer structure and effect padding across tiles of a single frame. */
-export function frameViewportReader(doc: PixelDocument, frameIndex: number, options: CompositeFrameOptions,
+export function tryFrameViewportReader(doc: PixelDocument, frameIndex: number, options: CompositeFrameOptions,
   maxReadPixels = Infinity) {
   const canvas = canvasBounds(doc);
-  const children = groupLayersByParent(doc.layers);
+  const children = layersForFrame(doc.layers, frameIndex);
   const halo = liveFxHalo(children);
-  return (viewport: Rect): Pixels => {
-    const rect = clippedRect(canvas, viewport);
-    if (rect.w === 0 || rect.h === 0) return new Uint8ClampedArray();
+  return (viewport: Rect): Result<Pixels> => {
+    const issue = rectIssue(viewport);
+    if (issue) return { ok: false, error: issue };
+    const rect = intersectRects(canvas, viewport);
+    if (rect.w === 0 || rect.h === 0) return { ok: true, value: new Uint8ClampedArray() };
     const read = padBounds(rect, canvas, halo);
-    if (read.w * read.h > maxReadPixels) throw new RangeError("实时特效范围超出分块预览上限。");
+    if (read.w * read.h > maxReadPixels) {
+      return { ok: false, error: projectError("LIMIT_EXCEEDED", "实时特效范围超出分块预览上限。请减少描边或阴影范围后重试。",
+        "The live effect exceeds the tiled preview limit. Reduce the outline or shadow extent and retry.") };
+    }
     const pixels = renderBounds(doc, frameIndex, options, read, children);
-    if (read.w === rect.w && read.h === rect.h) return pixels;
+    if (read.w === rect.w && read.h === rect.h) return { ok: true, value: pixels };
     const output = new Uint8ClampedArray(rect.w * rect.h * 4);
     copyRect(pixels, read, output, rect, rect);
-    return output;
+    return { ok: true, value: output };
+  };
+}
+
+/** Existing callers read prevalidated rectangles. Bounded previews handle each read as a Result. */
+export function frameViewportReader(doc: PixelDocument, frameIndex: number, options: CompositeFrameOptions,
+  maxReadPixels = Infinity) {
+  const read = tryFrameViewportReader(doc, frameIndex, options, maxReadPixels);
+  return (viewport: Rect): Pixels => {
+    const result = read(viewport);
+    if (!result.ok) throw result.error;
+    return result.value;
   };
 }
 
@@ -934,13 +969,13 @@ export function compositeFrameViewport(
 export function compositeFrameRegion(
   doc: PixelDocument, frameIndex: number, options: CompositeFrameOptions, region: Rect, previous: Pixels,
 ): Pixels {
-  if (!doc.frames[frameIndex]) throw new RangeError("帧索引无效。");
-  if (previous.length !== doc.width * doc.height * 4) throw new RangeError("上一次合成的 RGBA 尺寸不一致。");
+  frameAt(doc, frameIndex);
+  if (previous.length !== doc.width * doc.height * 4) throw projectError("INTERNAL", "上一次合成的像素尺寸不一致。", "The previous composite has incorrect dimensions.");
   const canvas = canvasBounds(doc);
   const dirty = clippedRect(canvas, region);
   if (dirty.w === 0 || dirty.h === 0) return previous;
 
-  const children = groupLayersByParent(doc.layers);
+  const children = layersForFrame(doc.layers, frameIndex);
   const halo = liveFxHalo(children);
   // Expand once for changed output pixels and again for the surrounding samples they read.
   const write = padBounds(dirty, canvas, halo);

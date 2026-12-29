@@ -1,0 +1,71 @@
+.pp-mcp-clients, .pp-mcp-info, .pp-mcp-manual-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+.pp-mcp-clients, .pp-mcp-manual {
+  font-size: var(--font-control);
+  line-height: var(--line-control);
+  color: var(--text-soft);
+}
+.pp-mcp-clients button.pp-panel-btn, .pp-mcp-manual button.pp-panel-btn {
+  font-size: var(--font-control);
+  font-weight: var(--weight-control);
+  --action-size: 26px;
+}
+.pp-mcp-clients .pp-agent-section-head { color: var(--text); }
+.pp-mcp-list { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
+.pp-mcp-client + .pp-mcp-client { border-top: 1px solid var(--rule); }
+.pp-mcp-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(88px, auto);
+  align-items: center;
+  padding: 7px 10px;
+  gap: 10px;
+}
+.pp-mcp-name, .pp-mcp-actions, .pp-mcp-notice, .pp-mcp-title {
+  display: flex; align-items: center; gap: 6px;
+}
+.pp-mcp-title { min-width: 0; flex-wrap: wrap; }
+.pp-mcp-title .pp-select { width: auto; font-size: var(--font-control); }
+.pp-mcp-move { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; }
+.pp-mcp-move code { color: var(--text); }
+.pp-mcp-name {
+  justify-self: start; max-width: 100%; min-width: 0;
+  color: var(--text); font-size: var(--font-heading);
+  font-weight: var(--weight-heading); line-height: 18px;
+  border: 0; background: none; padding: 4px 0; text-align: left;
+}
+.pp-mcp-name > svg { flex: none; color: var(--muted); }
+.pp-mcp-name[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.pp-mcp-name:hover, .pp-mcp-name:hover > svg { color: var(--accent-text); }
+.pp-mcp-name span { overflow-wrap: anywhere; }
+.pp-mcp-status { text-align: end; }
+.pp-mcp-status[data-receipt="verified"], .pp-mcp-instructions { color: var(--accent-text); }
+.pp-mcp-status[data-receipt]:not([data-receipt="verified"]) { color: var(--warning); }
+.pp-mcp-status:is([data-state="invalid"],[data-state="conflict"],[data-state="inaccessible"],[data-state="outdated"]) { color: var(--warning); }
+.pp-mcp-clients .pp-panel-btn.is-accent {
+  background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-text);
+}
+.pp-mcp-clients .pp-panel-btn.is-accent:enabled:hover { background: var(--accent-soft-hover); }
+.pp-mcp-info { gap: 6px; padding: 0 10px 11px 30px; overflow-wrap: anywhere; }
+.pp-mcp-info code { user-select: text; font-size: inherit; white-space: pre-wrap; }
+.pp-mcp-actions { flex-wrap: wrap; }
+.pp-mcp-manual summary { width: fit-content; cursor: pointer; padding: 3px 0; }
+.pp-mcp-manual-content { margin-top: 8px; }
+.pp-mcp-manual-content .pp-seg-full { grid-template-columns: 1fr 1.5fr .75fr 1.65fr 1fr .65fr; }
+.pp-agent-hub .pp-mcp-manual .pp-seg-btn { padding-inline: 3px; font-size: var(--font-control); }
+.pp-mcp-manual summary:hover { color: var(--accent-text); }
+@media (min-width: 480px) {
+  .pp-agent-setup.is-compact:has(.pp-mcp-manual:not([open])) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .pp-agent-setup.is-compact > :is(.pp-agent-program, .pp-mcp-clients, .pp-agent-advanced) { grid-column: 1 / -1; }
+}
+@media (max-width: 520px) {
+  .pp-mcp-line { grid-template-columns: minmax(0, 1fr) auto; gap: 1px 6px; }
+  .pp-mcp-line > button.pp-panel-btn { grid-area: 1 / 2 / 3 / 3; }
+  .pp-mcp-status { text-align: left; margin-left: 20px; }
+}

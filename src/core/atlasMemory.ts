@@ -3,6 +3,7 @@ import { atlasSources, buildAtlasPreview, buildTilePreview } from "./atlasPrevie
 import type { AtlasSource } from "./atlasPreview";
 import { exportFormat } from "./exportProfile";
 import { layerAncestors } from "./layers/tree";
+import { spriteBaseView } from "./material3d/maps";
 import { TILE_INDEX_MASK, TILE_ROT_90 } from "./types";
 import type { ExportProfile, PackingOptions, PixelDocument, Tileset } from "./types";
 
@@ -70,7 +71,8 @@ function mapBytes(doc: PixelDocument, profile: ExportProfile, source: AtlasSourc
 }
 
 /** Largest single output and associated channels, as in sync.rs max_atlas_memory. */
-export function maxAtlasMemory(doc: PixelDocument) {
+export function maxAtlasMemory(input: PixelDocument) {
+  const doc = spriteBaseView(input);
   const profiles = doc.exportProfiles.filter(({ target }) => target !== "png-sequence" && !exportFormat(target).animationTarget);
   if (!profiles.length) {
     return buildAtlasPreview(doc, { layout: "packed", padding: 1, extrude: 0, trim: true, dedup: true,

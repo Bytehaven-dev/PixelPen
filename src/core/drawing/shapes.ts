@@ -1,6 +1,6 @@
 import type { Color, Pixels, Point, Rect } from "../types";
 import type { BrushOptions } from "./brushes";
-import { visitBrushPixels } from "./brushes";
+import { paintBrush } from "./brushes";
 import { checkPixelPoint, ellipseSpan, rasterLine, rectBetween } from "./geometry";
 import { PixelEditor } from "./pixels";
 import type { PixelEdit } from "./pixels";
@@ -69,9 +69,7 @@ export function drawShape(
   checkPixelPoint(end);
   const edit = new PixelEditor(pixels, width, height);
   const paint = (points: Iterable<Point>, color: Color, brush?: BrushOptions["brush"]) => {
-    visitBrushPixels(width, height, points, { ...options, brush }, (index) => {
-      edit.write(index, color, options.alphaLock);
-    });
+    paintBrush(edit, width, height, points, color, { ...options, brush });
   };
 
   if (kind === "line") {

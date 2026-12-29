@@ -40,7 +40,7 @@
   max-height: calc(100vh - 12px); overscroll-behavior: contain;
   display: flex; flex-direction: column; gap: var(--space-md); padding: 10px;
   border: 1px solid var(--border-control); border-radius: var(--radius-md); outline: none;
-  font-size: var(--font-control); background: var(--popover-bg); color: var(--text);
+  background: var(--popover-bg); color: var(--text);
   backdrop-filter: var(--material-blur); box-shadow: var(--shadow-float);
 }
 .brush-library header, .brush-library form, .brush-row, .brush-library .brush-pick {
@@ -48,9 +48,9 @@
 }
 .brush-library > :not(.brush-list) { flex-shrink: 0; }
 .brush-library header { padding-left: 4px; white-space: nowrap; }
-.brush-library header strong { font-weight: var(--weight-heading); font-size: var(--font-heading); }
+.brush-library header strong { font-weight: var(--weight-heading); }
 .brush-library header span {
-  margin-right: auto; margin-left: var(--space-xs); color: var(--muted); font-size: var(--font-caption);
+  margin-right: auto; margin-left: var(--space-xs); color: var(--muted); font-size: var(--font-control);
   overflow: hidden; text-overflow: ellipsis;
 }
 .brush-library .brush-favorite[aria-pressed=true] { background: transparent; color: var(--accent-text); }
@@ -70,13 +70,13 @@
 }
 .brush-pick span { display: grid; min-width: 0; gap: 2px; }
 .brush-pick b, .brush-pick small { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
-.brush-pick b { font-size: 12px; font-weight: 500; }
-.brush-pick small { font-size: 10.5px; color: var(--muted); }
+.brush-pick b { font-weight: 500; }
+.brush-pick small { color: var(--muted); }
 .brush-library .brush-save, .brush-library .brush-confirm {
   display: flex; align-items: center; justify-content: center; flex: none; gap: 5px;
   padding: 0 9px; height: 28px; background: var(--accent-soft); border: 1px solid var(--accent-border);
-  border-radius: var(--radius-sm); color: var(--accent-text); font-size: 12px;
+  border-radius: var(--radius-sm); color: var(--accent-text);
 }
 .brush-library .brush-save:hover, .brush-library .brush-confirm:hover { background: var(--accent-soft-hover); }
-.brush-library .brush-remove { color: var(--danger); padding: 4px 6px; font-size: 11px; background: var(--danger-soft); }
-.brush-library form input { flex: 1; min-width: 0; height: 28px; padding: 0 7px; font-size: 12px; }
+.brush-library .brush-remove { color: var(--danger); padding: 4px 6px; background: var(--danger-soft); }
+.brush-library form input { flex: 1; min-width: 0; height: 28px; padding: 0 7px; }

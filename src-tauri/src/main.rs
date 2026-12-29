@@ -2,12 +2,14 @@
 
 use tauri::Manager;
 
+mod agent_errors;
 mod agent_ops;
 mod agent_preview;
 mod art_guide;
 mod atlas;
 mod blend;
 mod cli;
+mod diagnostics;
 mod exporters;
 #[cfg(target_os = "macos")]
 mod finder_files;
@@ -16,7 +18,9 @@ mod lint;
 mod live_bridge;
 mod live_fx;
 mod macro_runner;
+mod material3d;
 mod mcp;
+mod mcp_clients;
 mod project_io;
 mod recovery;
 mod restore_points;
@@ -60,7 +64,44 @@ fn attach_cli_console() {
     }
 }
 
-fn main() {
+#[cfg(target_os = "macos")]
+fn macos_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
+
+    // The predefined Quit item calls NSApplication.terminate: directly. Send
+    // Cmd+Q through the same CloseRequested guard as the window's close button.
+    let menu = Menu::default(app)?;
+    let title = PredefinedMenuItem::quit(app, None)?.text()?;
+    if let Some(MenuItemKind::Submenu(application)) = menu.items()?.first() {
+        for (index, item) in application.items()?.iter().enumerate() {
+            let MenuItemKind::Predefined(native) = item else {
+                continue;
+            };
+            if native.text()? != title {
+                continue;
+            }
+            let quit = MenuItem::new(app, title, true, Some("CmdOrCtrl+Q"))?;
+            let id = quit.id().clone();
+            application.remove(native)?;
+            application.insert(&quit, index)?;
+            app.on_menu_event(move |app, event| {
+                if event.id() == &id
+                    && let Some(window) = app.get_webview_window("main")
+                    && window.close().is_err()
+                {
+                    diagnostics::record("desktop.quit.failed");
+                }
+            });
+            return Ok(menu);
+        }
+    }
+    diagnostics::record("desktop.quit.itemMissing");
+    Ok(menu)
+}
+
+fn main() -> std::process::ExitCode {
+    diagnostics::install();
+    project_io::error::set_diagnostic_sink(diagnostics::record);
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.iter().any(|arg| arg == "--mcp") {
         let status = mcp::run_stdio();
@@ -80,10 +121,14 @@ fn main() {
 
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
-    let builder = builder.manage(finder_files::Pending::default());
-    builder
+    let builder = builder
+        .manage(finder_files::Pending::default())
+        .menu(macos_menu);
+    let app = builder
         .setup(|app| {
             window_frame::setup(app);
+            app.manage(live_bridge::WriteClients::default());
+            app.manage(mcp_clients::ClientRegistry::default());
             app.manage(live_bridge::LiveBridge::start(app.handle().clone()));
             app.manage(recovery::AgentStages::default());
             Ok(())
@@ -92,7 +137,7 @@ fn main() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(diagnostics::guarded_handler(tauri::generate_handler![
             project_io::launch_path,
             #[cfg(target_os = "macos")]
             finder_files::take_finder_files,
@@ -137,25 +182,42 @@ fn main() {
             live_bridge::update_live_session_state,
             live_bridge::watch_open_paths,
             live_bridge::mark_self_saved_path,
+            live_bridge::check_agent_write,
             live_bridge::complete_agent_op_request,
+            live_bridge::complete_agent_compare_request,
             live_bridge::confirm_agent_op_request,
             live_bridge::confirm_agent_stream,
+            live_bridge::stage_agent_draft,
             live_bridge::reject_agent_op_request,
             live_bridge::agent_connect_info,
+            mcp_clients::discover_mcp_clients,
+            mcp_clients::change_mcp_client,
+            mcp_clients::begin_mcp_check,
+            live_bridge::agent_audit_log,
+            live_bridge::agent_phase,
+            live_bridge::agent_diagnostics,
+            live_bridge::agent_operation_status,
+            live_bridge::export_agent_diagnostics,
             live_bridge::agent_drawing_demo,
             live_bridge::export_skill_file,
             art_guide::export_skill_archive,
             exporters::bmfont::preview_bmfont_output,
             exporters::bmfont::export_bmfont_packet,
+            material3d::material_3d_package,
+            material3d::save_material_glb,
             style_pipeline::preview_style_pipeline,
             style_pipeline::run_style_pipeline
-        ])
-        .build(tauri::generate_context!())
-        .expect("PixelPen could not start")
-        .run(|_app, _event| {
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Opened { urls } = _event {
-                finder_files::enqueue(_app, urls);
-            }
-        });
+        ]))
+        .build(tauri::generate_context!());
+    let Ok(app) = app else {
+        diagnostics::record("desktop.start.failed");
+        return std::process::ExitCode::FAILURE;
+    };
+    app.run(|_app, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = _event {
+            finder_files::enqueue(_app, urls);
+        }
+    });
+    std::process::ExitCode::SUCCESS
 }

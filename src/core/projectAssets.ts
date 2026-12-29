@@ -1,4 +1,5 @@
 import type { WorkspaceAsset, SyncChoice, BatchSyncReport, WorkspaceProfile, FolderMacroEntry } from "./bridge";
+import { recordDiagnostic } from "./diagnostics";
 
 export type AssetFilter = {
   kind: "all" | WorkspaceAsset["kind"];
@@ -10,7 +11,16 @@ export const initialFilter: AssetFilter = { kind: "all", status: "all", order: "
 export const bookmarkKey = "pixelpen.assetStars.v1";
 
 export function pathKey(path: string) {
-  return /^[A-Z]:[\\/]|^\\\\/i.test(path) ? path.replaceAll("/", "\\").toLowerCase() : path;
+  // Asset paths use //server/share while native dialogs return \\server\share.
+  if (!/^[A-Z]:[\\/]|^\\\\|^\/\/[^\\/]+[\\/][^\\/]+/i.test(path)) return path;
+  const windows = path.replaceAll("/", "\\");
+  if (/^[\x00-\x7f]*$/.test(windows)) return windows.toLowerCase();
+  // A fallback for paths without a native key. Fold reversible UTF-16 pairs
+  // only, with no word context (Σ) or compatibility substitutions (K).
+  return windows.replace(/[A-Z\u0080-\uffff]/g, ch => {
+    const lower = ch.toLowerCase();
+    return lower.length === 1 && lower.toUpperCase() === ch ? lower : ch;
+  });
 }
 
 export function parentDirectory(path?: string | null) {
@@ -24,7 +34,7 @@ export function readStars(raw: string | null): Set<string> {
   try {
     const parsed = JSON.parse(raw ?? "[]");
     if (Array.isArray(parsed)) return new Set(parsed.filter((item) => typeof item === "string" && item).map(pathKey));
-  } catch { /* Ignore malformed local preferences. */ }
+  } catch (error) { recordDiagnostic("favorites.decode", error, null); }
   return new Set();
 }
 
@@ -152,9 +162,13 @@ export function planSync(assets: readonly WorkspaceAsset[], dirty: ReadonlySet<s
       if (!scope?.checks.has(p.id) && (excluded.has(key) || (scope && !scope.writes.has(p.id)))) continue;
       // Reserve the paths of fresh profiles as well. Otherwise a stale job can
       // silently replace their outputs before the server checks freshness.
-      for (const name of p.outputFiles?.length ? p.outputFiles : p.firstFile ? [p.firstFile] : []) {
+      const names = p.outputFiles?.length ? p.outputFiles : p.firstFile ? [p.firstFile] : [];
+      for (const [index, name] of names.entries()) {
         const output = pathKey(p.outputDir.replace(/[\\/]+$/, "") + "/" + name);
-        if (claimOutput(outputs, plan.conflicts, output, key)) plan.duplicate ??= output;
+        const native = p.outputKeys?.[index];
+        const duplicate = claimOutput(outputs, plan.conflicts, native?.key ?? output, key);
+        const alias = native?.identity && claimOutput(outputs, plan.conflicts, native.identity, key);
+        if (duplicate || alias) plan.duplicate ??= output;
       }
       if (scope && (scope.checks.has(p.id) || excluded.has(key) || !includeManual && !p.autoSyncOnSave)) {
         checks.push(p.id);

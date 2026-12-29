@@ -1,7 +1,7 @@
 import type { BrushSettings, FreehandTool } from "./brushPresets";
 import type { BrushOptions } from "./brushes";
 import type { Color, Pixels } from "../types";
-import { createBrushMask, visitBrushPixels } from "./brushes";
+import { createBrushMask, paintBrush } from "./brushes";
 import { paintDither } from "./dither";
 import { paintJumble, paintSpray } from "./spray";
 import { PixelEditor } from "./pixels";
@@ -62,7 +62,7 @@ function paintSamples(
         ? { kind, coverage } : brush.pattern;
       paintDither(edit, width, height, points, { ...options, brush: mask, ...mode, pattern, foreground: color });
     } else {
-      visitBrushPixels(width, height, points, { ...options, brush: mask }, (index) => edit.write(index, color, options.alphaLock));
+      paintBrush(edit, width, height, points, color, { ...options, brush: mask });
     }
   }
 }

@@ -116,9 +116,13 @@ export function playSyncedAudio(
   const spans = planAudioSpans(plan, getFrameStartTimes(frames), settings.offsetMs, audio.duration * 1000);
   if (!spans.length || settings.muted || settings.volume <= 0) return () => {};
   return playWhenReady(context, () => {
-    const output = audioOutput(context, audio, settings.volume);
     const now = context.currentTime;
     const elapsed = session.elapsedMs();
+    // Audio can resume or run ahead while animation frames are throttled.
+    const cycles = plan.loop ? plan.plays ?? Infinity : 1;
+    const remainingMs = cycles * plan.totalMs - elapsed;
+    if (remainingMs <= 0) return () => {};
+    const output = audioOutput(context, audio, settings.volume);
     const rate = session.rate ?? 1;
     const origin = now - elapsed / (1000 * rate);
     const first = spans[0];
@@ -129,6 +133,7 @@ export function playSyncedAudio(
       source.loopStart = first.sourceMs / 1000;
       source.loopEnd = (first.sourceMs + first.lengthMs) / 1000;
       source.start(now, source.loopStart + (elapsed % plan.totalMs) / 1000);
+      if (Number.isFinite(remainingMs)) source.stop(now + remainingMs / (1000 * rate));
       return output.stop;
     }
 
@@ -142,7 +147,7 @@ export function playSyncedAudio(
         cycle = Math.floor((head - origin) / period);
         index = 0;
       }
-      while (plan.loop || cycle === 0) {
+      while (cycle < cycles) {
         const span = spans[index];
         const at = origin + cycle * period + span.startMs / (1000 * rate);
         if (at > horizon) break;

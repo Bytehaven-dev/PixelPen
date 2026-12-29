@@ -11,6 +11,8 @@
   --font-caption: 11px;
   --font-control: 12px;
   --font-heading: 13px;
+  --line-control: 16px;
+  --weight-control: 500;
   --weight-heading: 600;
 
   --control-xs: 24px;
@@ -118,33 +120,31 @@
   --scrollbar-thumb: #ffffff38;
   --scrollbar-thumb-hover: #ffffff57;
   --scrollbar-thumb-active: #ffffff7a;
-  --ruler-bg: #232325;
-  --ruler-border: #ffffff15;
   --ruler-major: #adadb5;
   --ruler-minor: #57575d;
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg-app: #eeeef0;
+  --bg-app: #eeece6;
   --canvas-stage: #dedee1;
-  --titlebar-bg: #fafafb;
-  --titlebar-unfocused: #f4f4f6;
-  --top: #f6f6f8;
-  --panel: #f3f3f5;
-  --raised: #ffffff;
+  --titlebar-bg: #faf9f4;
+  --titlebar-unfocused: #f4f2ec;
+  --top: #f6f4ee;
+  --panel: #f3f1eb;
+  --raised: #fcfbf6;
   --well: #15151b0d;
   --well-hover: #15151b17;
   --hover-fill: #15151b0f;
   --active-fill: #15151b1c;
-  --field-bg: #ffffffd9;
-  --button-bg: #ffffff;
-  --button-hover: #f5f5f7;
-  --glass-bg: #fafafad9;
-  --popover-bg: #fafafaf0;
-  --dialog-bg: #f6f6f8;
+  --field-bg: #fffdf7d9;
+  --button-bg: var(--raised);
+  --button-hover: #f5f3ec;
+  --glass-bg: #faf9f4d9;
+  --popover-bg: #fbfaf5f0;
+  --dialog-bg: #f7f5ef;
   --dialog-backdrop: #17171b33;
-  --tooltip-bg: #fffffff5;
+  --tooltip-bg: #fdfbf6f5;
 
   --border-subtle: #1c1c1e19;
   --border-control: #1c1c1e2b;
@@ -167,7 +167,7 @@
   --accent-soft-hover: color-mix(in srgb, var(--accent) 16%, transparent);
   --switch-off: #78788052;
   --seg-track: #76768021;
-  --seg-thumb-bg: #fff;
+  --seg-thumb-bg: var(--raised);
   --seg-thumb-border: #00000005;
   --seg-thumb-shadow: 0 1px 3px #0000001c, 0 0 1px #0000001c;
 
@@ -176,13 +176,11 @@
   --danger-soft: #dc262620;
   --danger-active: #dc262637;
   --warning: #985000;
-  --kbd-bg: #ffffffd9;
+  --kbd-bg: var(--field-bg);
   --kbd-shadow: inset 0 -1px 0 #1c1c1e12;
   --scrollbar-thumb: #1c1c1e33;
   --scrollbar-thumb-hover: #1c1c1e5c;
   --scrollbar-thumb-active: #1c1c1e80;
-  --ruler-bg: #e9e9eb;
-  --ruler-border: #1c1c1e1a;
   --ruler-major: #55555b;
   --ruler-minor: #9e9ea6;
 }

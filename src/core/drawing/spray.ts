@@ -1,6 +1,6 @@
 import type { Color, Pixels, Point } from "../types";
 import { isSelected } from "../selection/mask";
-import { createPaintProjector } from "./brushes";
+import { brushCenter, createColorProjector } from "./brushes";
 import type { BrushMask, PaintOptions } from "./brushes";
 import { checkPixelPoint } from "./geometry";
 import { PixelEditor, readColor } from "./pixels";
@@ -36,9 +36,10 @@ function circleOffsets(radius: number): Point[] {
 }
 
 export function sprayMask(radius: number): BrushMask {
+  const offsets = circleOffsets(radius);
   const size = radius * 2 + 1;
   const mask = new Uint8Array(size * size);
-  for (const { x, y } of circleOffsets(radius)) mask[(y + radius) * size + x + radius] = 1;
+  for (const { x, y } of offsets) mask[(y + radius) * size + x + radius] = 1;
   return { size, anchor: { x: radius, y: radius }, mask };
 }
 
@@ -59,10 +60,10 @@ export function paintSpray(
   }
   const offsets = circleOffsets(radius);
   const random = randomSource(options);
-  const project = createPaintProjector<Color>(width, height, options,
-    (index, _x, _y, color) => edit.write(index, color, options.alphaLock));
-  for (const point of points) {
-    checkPixelPoint(point);
+  const project = createColorProjector(edit, width, height, options);
+  for (const sample of points) {
+    checkPixelPoint(sample);
+    const point = brushCenter(sample, width, height, options);
     for (const { x, y } of offsets) {
       if (density < 1 && random() >= density) continue;
       const color = ramp?.length ? ramp[Math.floor(random() * ramp.length)] : foreground;
@@ -94,7 +95,9 @@ export function paintJumble(
   const indexAt = (x: number, y: number): number => {
     x = resolveAxis(x, width, wrapX);
     y = resolveAxis(y, height, wrapY);
-    return x >= 0 && y >= 0 && isSelected(selection, x, y) ? y * width + x : -1;
+    if (x < 0 || y < 0 || !isSelected(selection, x, y)) return -1;
+    if (options.selectionContact) options.selectionContact.hit = true;
+    return y * width + x;
   };
 
   for (const point of points) {

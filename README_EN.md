@@ -25,7 +25,7 @@
 
 ---
 
-**PixelPen** is a lightweight, offline-first pixel art desktop studio built with **Tauri 2 + Rust + React 19**. It unifies pixel drawing, frame animation, tilemap authoring, 2D PBR lighting maps, game-engine metadata (pivots, 9-slice, hitboxes, sockets, frame events), paper-doll outfit rigging, and multi-engine export into one cohesive workflow—hit `Ctrl+S` to paint and auto-sync assets straight into Godot, Unity, and more. The interface supports Simplified Chinese and English.
+**PixelPen** is a lightweight, offline-first pixel art desktop studio built with **Tauri 2 + Rust + React 19**. It unifies pixel drawing, frame animation, tilemap authoring, 2D PBR lighting maps, game-engine metadata (pivots, 9-slice, hitboxes, sockets, frame events), paper-doll outfit rigging, and multi-engine export into one cohesive workflow. Once you save an export profile with sync enabled, `Ctrl+S` updates the assets in your Godot or Unity project as you save your work. The interface supports Simplified Chinese and English.
 
 <a id="samples"></a>
 ## Sample projects
@@ -38,14 +38,16 @@ Select a sample on the home screen to open an editable copy. If recent projects 
   <tr>
     <td align="center" width="50%"><a href="src-tauri/assets/harbor.pxp"><img src="docs/samples/harbor.gif" width="400" alt="Tidewatch at sunset with a moving pennant, waves and a sailboat" /></a></td>
     <td align="center" width="25%"><a href="src-tauri/assets/fox.pxp"><img src="docs/samples/fox.gif" width="160" alt="Forest Courier fox animation with six frames" /></a></td>
-    <td align="center" width="25%"><a href="src-tauri/assets/potion.pxp"><img src="docs/samples/potion.gif" width="144" alt="Starlight Potion drawing steps from outline to highlights" /></a></td>
+    <td align="center" width="25%"><a href="src-tauri/assets/potion.pxp"><img src="docs/samples/potion.gif" width="144" alt="Starlight Potion under a moving light with and without an emissive star" /></a></td>
   </tr>
   <tr>
-    <td valign="top"><b><a href="src-tauri/assets/harbor.pxp">Tidewatch</a></b> · 160 × 96 · 8 frames<br/>Edit the 16 × 16 ocean tiles and toggle the wave layer to see how reflected light changes the scene.</td>
-    <td valign="top"><b><a href="src-tauri/assets/fox.pxp">Forest Courier</a></b> · 48 × 48 · 6 frames<br/>Play the timeline. Inspect the fox, shadow and scarf layers separately.</td>
-    <td valign="top"><b><a href="src-tauri/assets/potion.pxp">Starlight Potion</a></b> · 32 × 32<br/>The download contains the finished sprite. In the desktop app, choose <b>Agent → Try in new tab</b> in the top bar to watch it being drawn without an external model.</td>
+    <td valign="top"><b><a href="src-tauri/assets/harbor.pxp">Tidewatch</a></b> · 160 × 96 · 8 frames<br/>Choose the moonlit palette skin (月下归航), show the lighthouse beam (航标灯束) and play the waves.</td>
+    <td valign="top"><b><a href="src-tauri/assets/fox.pxp">Forest Courier</a></b> · 48 × 48 · 6 frames<br/>Try the cherry, iris and amber scarf palettes across the six-frame loop.</td>
+    <td valign="top"><b><a href="src-tauri/assets/potion.pxp">Starlight Potion</a></b> · 32 × 32 · 1 frame<br/>Enable lighting preview, choose Dungeon torch, drag the light and toggle the emission channel to reveal the 17-pixel star. Use <b>Agent → Built-in demo</b> to see the original drawing steps.</td>
   </tr>
 </table>
+
+On first launch, try **Forest Courier** to change the scarf, play the animation and export a single transparent PNG. To try it later, open **Help → Interactive feature tour** on the home screen and go to the sample projects step.
 
 Open Tidewatch and choose **View → Artwork inspection and color usage**. Switch to grayscale to see how the lighthouse stands out against the distant hills. Pick a color and choose **Locate on canvas** to find it. After the Starlight Potion demo, open **View → Compare and set baseline → Compare Agent edits** and drag the divider to compare the two images.
 
@@ -57,10 +59,14 @@ Samples and previews © 2026 PixelPen contributors, [CC BY 4.0](examples/LICENSE
 
 - **Import artwork.** Use **File → Open or import** for PNG, GIF, Aseprite and PXP files. Choose **Import sprite sheet** to preview individual frames in grid or smart mode.
 - **Adjust timing.** Click the default FPS on the timeline to set the duration of new frames. To retime existing animation, choose **Selected** or **All frames**. Use preview speed to review the animation faster or slower.
-- **Export an animation clip.** Select frames on the timeline and create a tag with the desired direction and loop setting. Press `Ctrl+E`, choose GIF, APNG or WebP with merged layers, then choose **Frame range → By tag**. Scrub through the output order before exporting. This range applies only to the current export.
+- **Sample a color while using skins.** Try switching scarves in the fox sample. The eyedropper defaults to **Source** so new palette pixels change with the skin. Choose **Display** to sample the visible color directly.
+- **Export one PNG.** Select a frame. Choose **File → Export current frame as PNG** or press `Ctrl+K` and search for PNG. Check the frame, skin and dimensions, then choose the output folder. This produces one PNG at the original size with transparency.
+- **Edit a sequence.** In the matrix, **Clear selected cels** and `Delete` clear the selected editable cells. Deleting frames affects all layers. Pause a preview loop to create a tag from that range.
+- **Export an animation clip.** Press `Ctrl+E` and select GIF, APNG or WebP with merged layers. Use the timeline playback range, or select **Frame range → By tag** to preserve direction and loop settings. Scrub through the output order before exporting. The range applies only to the current export.
 - **Check for foot sliding.** Set up sockets at the soles of the feet in the Engine inspector. In **Animation → Foot slide check**, choose a socket for one or both feet. Click the first contact frame and Shift-click the last to mark at least two consecutive frames. Enter horizontal speed in source pixels per second, positive to the right. Click a result to jump to the frame. Contact marks last until you close the tab.
 - **Compare edits.** Choose **View → Compare and set baseline → Capture frame as visual diff baseline**. Open **Compare artwork** to switch between your pinned frame, the last save and the latest Agent edit. Use the slider, blend or difference view to inspect changes.
-- **Review files.** Press `Ctrl+E`, select a target and frame range, then choose **Preview output** to check paths, dimensions and conflicts before exporting. For batch asset processing, rename inputs that share a base name. Choose a different folder if files already exist.
+- **Resume work.** If you postpone recovery, return to **Pending recovery** on Home. When closing the latest recovered copy, choose **Close and keep snapshot** to resume later. Permanently discarding the group removes its recovery versions and leaves the saved project intact.
+- **Review files.** Press `Ctrl+E`, select a target and frame range, then choose **Output files** to check paths, dimensions and conflicts before exporting. For batch asset processing, rename inputs that share a base name. Choose a different folder if files already exist.
 
 <a id="highlights"></a>
 ## Highlights
@@ -109,7 +115,7 @@ Samples and previews © 2026 PixelPen contributors, [CC BY 4.0](examples/LICENSE
         <li><b>Quick navigation</b> opens with <code>Ctrl+P</code>. Search layers and groups, animation tags, markers, events or projects. Enter <code>#128</code> to jump to frame 128. Use <code>Ctrl+K</code> to switch to commands.</li>
         <li><b>Action library</b> opens with <code>Ctrl+Shift+M</code>. Edit outlines, cleanup, auto-trim, normal maps and sync steps. The preview updates automatically. Run saved actions via <code>Ctrl+K</code>. Try the <a href="examples/sprite-tools.pxpack.json">sprite tools sample pack</a> or follow the <a href="docs/action-packs.md">pack format guide (Chinese)</a>.</li>
         <li><b>Project assets and batch sync</b> are available with <code>Ctrl+Shift+B</code>. Filter by path, preset, engine or sync status, star assets, review outputs across projects and retry failed projects. By default only changed automatic profiles run. Manual profiles are optional.</li>
-        <li><b>Save-to-Sync</b> updates engine folders for profiles with auto-sync enabled when you press <code>Ctrl+S</code>. Press <code>Ctrl+Shift+E</code> to sync all profiles of the current project.</li>
+        <li><b>Sync on save</b> enables automatic updates. Choose <b>Save profile and export</b>, then press <code>Ctrl+S</code> to save the project and sync its assets. Press <code>Ctrl+Shift+E</code> to sync all profiles manually. One-off skins and frame ranges apply only to the current export. Use a different filename to preserve that output.</li>
       </ul>
     </td>
   </tr>
@@ -162,11 +168,27 @@ flowchart LR
 
 | Format / Source | Details |
 | --- | --- |
-| **PixelPen Project (`.pxp`)** | Native v1 project format supporting up to `1024×1024` canvas, 64 layers, and 512 frames, with OS file association |
+| **PixelPen Project (`.pxp`)** | Native v1 and v2 projects supporting up to `1024×1024` canvas, 64 layers, and 512 frames, with OS file association |
 | **PNG & Sprite Sheets** | Single transparent PNGs, uniform grid slicing, and **auto-detected Smart Slice** |
 | **Aseprite (`.ase` / `.aseprite`)** | Direct import of layers, frames, tags, and palettes, plus CLI batch conversion to `.pxp` |
 | **Animated GIF (`.gif`)** | Automatic frame extraction with timing preservation and cel deduplication |
 | **Audio Reference Track** | WAV / OGG / MP3 / FLAC / M4A / AAC / OPUS / AIFF / WebM for animation timing sync |
+
+Select or drop several same-size PNGs and import them as one animation. Reorder frames, keep empty transparent frames and edit individual durations before import. You can also open them in separate tabs.
+
+**Sharing projects with older versions**  PixelPen 1.7.1 opens v1 and v2 files. Ordinary projects still save as v1. Saving automatically uses v2 for 3D materials, −Y normals, per-frame draw order, or export presets with Godot specular packing or Unity URP 2D lit prefabs enabled. Version 1.7.0 cannot open v2 files. Use Save As to keep a copy that still opens in the older editor.
+
+### Paint materials for 3D models
+
+In **Layers**, expand the base color row marked **PBR** to edit its six subchannels. Selecting or searching for a channel reveals it. Collapsing the list keeps all seven raster layers intact. You can clear their pixels, but the material needs all seven layers.
+
+1. Press `Ctrl+N` and choose **3D material** for one repeating surface or **3D atlas** for a fixed grid. The tile size must divide both canvas dimensions.
+2. Paint base color and height in the **Material** sidebar. Adjust **Relief**. To touch up an edge, choose **Refine from height** and paint on the canvas or model. This copies the current frame into the painted normal layer and sets the project’s **Normal source** to **Painted**. Switch back to **From height** at any time. Both maps are retained. Browsing channels leaves the output source unchanged.
+3. Drag to orbit or Shift-drag to move the light. Pick a point to locate its texel or paint directly on visible faces. For an atlas, pick a tile and apply it to a face. Check which faces share a texel before painting.
+4. Save the material layers to `.pxp` with `Ctrl+S`. Use the model view's download button to save a GLB copy with UV edits. Imports support uncompressed static GLB with UV0 up to 64 MB and 100,000 triangles. The copy bakes transforms into geometry and uses the current material.
+5. In the desktop app press `Ctrl+E` to export a Godot 4 `ORMMaterial3D` resource, a Unity URP Lit `.mat` inside Assets, or four PNG maps. Re-export updates textures while preserving recognized material files and their hand-tuned properties.
+
+Switch to **2D sprite lighting** in the same project to work on sprites. Normal generation, sprite exports and synced image presets use the base color and visible artwork. Browsing 3D data maps leaves that image intact. Turning off the 2D normal track brings back the original image. Select **Normals** or **Overlay** in the display menu to inspect existing strokes without enabling the track.
 
 ### 14 Export Targets
 
@@ -174,15 +196,45 @@ The native Rust atlas packer supports **trimming, frame deduplication, edge extr
 
 | Category | Target (`--target`) | Output |
 | --- | --- | --- |
-| **Godot 4** | `godot-spriteframes` | `.tres` SpriteFrames, atlas, `.meta.json`, optional PBR maps & paper-doll manifest |
+| **Godot 4** | `godot-spriteframes` | `.tres` SpriteFrames, atlas, `.meta.json`, optional PBR maps and paper-doll manifest. Includes a `_pbr.tscn` scene when emission is enabled |
 | | `godot-tileset` / `godot-tilemap` | Native Godot `TileSet` resources and `TileMapLayer` `.tscn` scenes |
-| **Unity 2D** | `unity-2d` | Atlas, `.pixelpen.json`, optional `_n` / `_e` / `_s` / `_lut` maps for automatic import |
+| **Unity 2D** | `unity-2d` | Atlas, `.pixelpen.json`, optional maps and LUT. Emission or URP 2D lighting adds a ready-to-use `_pbr.prefab` with optional frame metadata support |
 | **Unreal** | `unreal-paper2d` | Paper2D-compatible sprite sheet and descriptor data |
 | **Maps & Interchange** | `tiled-tsx` / `tiled-tmx` | Tiled tileset (`.tsx`) and tilemap (`.tmx`) files |
 | | `ldtk-json` | LDtk-compatible level/tileset JSON |
 | | `aseprite-json` | Aseprite JSON (`hash` or `array` format) |
 | **General Media** | `png-sheet` / `png-sequence` | Packed sprite sheets or per-frame PNG sequences |
 | | `gif` / `apng` / `webp` | Animated and lossless raster image exports |
+
+### Paint normals for a 2D sprite
+
+Press `Ctrl+K` and search for **Edit normals**, or open **Lighting → Normal**. Choose **Paint** to start with a faint reference image. Use Direction, Flat, Raise, Dent or Smooth on the toolbar. Hold `Alt` and click to sample a direction. Switch between Original, Normals, Overlay and Lighting to check your work. Browsing layers preserves the edit target. Select **Base** to return to color painting.
+
+Choose **Try lighting** to preview a generated map. Adjust the profile, bevel width and bump strength, then drag the sun to check the edges. Raise the alpha threshold to exclude faint shadows from the silhouette. The default of 1 includes every nontransparent pixel.
+
+- **Current frame** can fill empty pixels while keeping hand-painted normals, or replace the frame.
+- **All frames** can fill missing frames. **Replace all** overwrites existing normals, including manual edits. Cancel a batch while it runs, or undo it with one `Ctrl+Z` after it finishes.
+- The direction wheel shows the color the brush writes. Mirroring, rotating and drawing with symmetry also transform normal vectors. Paint **None** in the specular channel to remove highlights locally. Erasing restores the default highlight.
+
+All 2D normal maps in a project share one Y convention. Older files default to +Y. For a project authored in DirectX coordinates, enable **Source normals use −Y (DirectX)** and save. This sets the interpretation and generation direction while preserving the existing bytes. Generic images keep the source encoding. Godot and Unity export +Y, and Unreal exports −Y.
+
+### Set lighting in the export dialog
+
+Press `Ctrl+E` on desktop and choose an output under **Lighting & materials**. You can leave the lighting sidebar closed. The dialog starts with the project settings. Overrides last until the dialog closes and leave the project, saved profiles and sync settings unchanged.
+
+Under **PBR maps**, the optional **Godot specular format** writes intensity into RGB and smoothness into alpha. **URP 2D lit prefab** supports normals, skins and emission together. Use the 2D Renderer and enable normals on Light 2D in Unity. The `_s` map is available for custom shaders. Engines calculate highlights and light falloff differently. Bake the lighting to keep the editor's appearance.
+
+- **Base only** exports the artwork without material maps.
+- **PBR maps** keeps the base colors and adds separate normal `_n`, specular `_s` and emission `_e` maps. Enable saved channels directly here. With no maps, the dialog generates normals from the silhouette. You can also pick a specular material and choose which source colors emit light. Gaps in existing animation tracks are preserved. Click a channel above the preview to inspect its map without changing the output.
+- **Bake lighting** renders visible layers with the preview skin, lights, bloom and CRT. Keep the canvas lighting or choose a preset. Use **Edit maps** for temporary materials. Export a single PNG, sprite sheet, PNG sequence, GIF, APNG or WebP. Prefer APNG or WebP for animation with translucent glow and precise frame timing.
+
+Map generation and lighting bakes support canvases up to 1024 × 1024. Baked images are flattened and have no separate material files. Use a different filename for a one-off export if a synced profile could overwrite it on the next save.
+
+**For Godot**, choose **Godot SpriteFrames** and enable **Emission** under **PBR maps**. Leave **Godot resource folder** empty, keep the exported files together in your project and drag `{name}_pbr.tscn` into a scene. The animation and emission work on their own. Normal and specular maps respond to Light2D. Enable the updated [PixelPen Runtime](plugins/godot/addons/pixelpen_runtime/README.md) to load frame pivots, events, sockets and collision boxes automatically from the matching `.meta.json` in the same scene. Existing manual bindings take precedence.
+
+**For Unity**, choose **Unity 2D** and enable **Emission** under **PBR maps**. Copy the entire export folder into `Assets`, including the `.meta` files, C# player, material and shader. After compilation, drag `{name}_pbr.prefab` into your scene for animation and emission. Install the updated [PixelPen 2D Importer](plugins/unity/com.pixelpen.importer/README.md) through Package Manager to connect the same prefab to frame pivots, events, sockets and collision boxes automatically at runtime. The package also generates slices and animation clips for Animator.
+
+### Maps and engine animations
 
 Editable Tiled, Godot and LDtk maps include raster effects in the layer images. If a visible tile layer or group has live effects, the exporter identifies the affected layer. Disable the effects or choose **Omit tile and group effects** (`--omit-map-effects`) to keep the map editable. The separate `--allow-map-approximation` flag covers group opacity, blending and clipping only.
 
@@ -205,13 +257,28 @@ The Godot and Unity plugins are MIT-licensed and can be used in proprietary comm
 <a id="cli"></a>
 ## Headless CLI & Automation
 
-Right-click a project tab and choose “Assign tab to Agent”. Send drawing instructions as they are generated with `pixelpen_live_stream`, or pipe model text deltas directly into `pixelpen --cli live-stream`. Progress stays on that tab while you work in another project. Open Help → AI Agent & MCP Hub to try drawing in a new tab or copy client settings and canvas context. Agents can inspect unsaved art, simulate edits on a copy and submit undoable edits with a revision check. Use `pixelpen_art_guide` for [pixel art direction](plugins/agent-skill/SKILL.md), including character proportions, expression, joint placement and lighting. The `style` topic covers pixel rendering, costume, cape and hem silhouettes, and shoe scale. Check selective outlines in silhouette, grayscale and native-size color.
+Open **Agent → Client setup** to configure MCP for local Codex, Antigravity, or supported versions of DeepSeek Harness. Select Desktop or Web for DSH. After an upgrade, review and confirm any path changes. Reconnect, send the verification prompt to the assistant, and keep issuing drawing requests in your preferred client.
+
+Right-click a project tab and choose “Assign tab to Agent”. Send drawing instructions as they are generated with `pixelpen_live_stream`, or pipe model text deltas directly into `pixelpen --cli live-stream`. Progress stays on that tab while you work in another project. Choose **Agent → Client setup → Copy read-only check**. Ask your assistant to report the project, frame, layer and revision. For a locked tab, copied instructions request a read-only review. Agents can inspect unsaved art, simulate edits on a copy and submit undoable edits with a revision check. Use `pixelpen_art_guide` for [pixel art direction](plugins/agent-skill/SKILL.md), including character proportions, expression, joint placement and lighting. The `style` topic covers pixel rendering, costume, cape and hem silhouettes, and shoe scale. Check selective outlines in silhouette, grayscale and native-size color.
 
 Choose **Export skill ZIP** in the hub to take the art guide, eight topic references and [installation instructions](plugins/agent-skill/INSTALL.md) offline. Extract the `pixelpen-studio` folder and install it in a client that supports skills.
 
 Timeline and layer thumbnails update as the Agent draws. A pencil beside the frame number marks the latest stroke. Click the frame locator in the timeline toolbar to jump to it. Turn on **Follow Agent frame** in Live preview to watch another frame while keeping your editing frame in place.
 
-Each live drawing step saves a layered local draft before acknowledgement. Recover it after a crash from Recover workspace, or press Ctrl+S during drawing to save a separate copy. On finish, PixelPen updates a saved project only if it has no other unsaved edits and the file on disk is unchanged. Otherwise it keeps a recovery copy. Idle streams keep their progress. While sampling a color, `Esc` cancels sampling and the Agent keeps drawing. With no canvas gesture in progress, `Esc` discards the Agent draft on the current tab.
+Each live drawing step saves a layered draft locally before acknowledgement. Press `Ctrl+S` during drawing to save a separate copy. On finish, PixelPen writes changes to a saved project only if it has no other unsaved edits and the file on disk is unchanged. Otherwise it keeps a recovery copy.
+
+Enable **Confirm Agent writes** under **Agent → Drawing**. Approve individual steps or choose **One scoped stream**. Check the tab, revision, layer, frames and selection once. At the end, compare the original, draft and changes before applying, keeping or discarding the draft. Switching tabs keeps the drawing in progress.
+
+The table covers live streams with saved progress. With no canvas gesture in progress, `Esc` stops drawing on the current tab. While sampling a color, `Esc` cancels sampling and the Agent keeps drawing.
+
+| Confirm Agent writes | CLI or MCP `cancel`, or `Esc` on the canvas | After 3 minutes idle |
+|---|---|---|
+| Off (default) | Discard this draft and keep the original | Apply changes to the tab and save a recovery copy. The file on disk stays unchanged. |
+| On | Keep a separate draft and leave the tab unchanged | Keep a separate draft and leave the tab unchanged |
+
+Right-click the drawing tab to choose **Stop and keep draft** or **Discard draft and keep original**. Open **Pending recovery** on Home or **Recover workspace** after a crash. Select the **Agent draft** and click **Recover selected** to open an unsaved copy. To keep drawing, choose **Continue from this draft**. Give the Agent the instructions for the new tab and approve a fresh stream. **Discard selected… → Confirm discard** permanently deletes all recovery versions in the checked groups. Saved files stay intact.
+
+Agents can address base color, height, painted normals, roughness, metallic, ambient occlusion and emission layers in a 3D material project. Choose painted normals as the normal source to use them in the 3D preview and exports.
 
 Check the `--cli` exit code first (`0` success, `1` execution failure, `2` invalid arguments). Add `--json-errors` to get JSON on standard output for argument errors and failures before export starts. By default, those errors go to standard error as text. See the [Agent integration guide (Chinese)](docs/ai-agent-integration.md) for example responses.
 
@@ -338,14 +405,21 @@ Build outputs are generated in `dist/` and `src-tauri/target/release/` (NSIS ins
 ### Tests & Cross-Runtime Verification
 
 ```powershell
-# Frontend unit tests (drawing, selection, layers, timeline, tiles, normal, PBR, motion)
+# Frontend and tooling tests, using the same suite as CI
 npm test
+
+# Agent drawing and timeline previews only
+npm run test:agent
 
 # Rust unit tests and CLI / exporter E2E integration tests
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
 
-The root `tests/` directory stays local. The commands above check individual files in `tests/fixtures/` and skip only cases missing a required fixture. With the complete local suite, run `node tests/blend-parity.mjs` to compare TypeScript and Rust blend results pixel by pixel.
+`npm test` and `npm run test:ci` collect `*.test.mjs` under `src/` and `scripts/`. Put self-contained regression cases next to the modules they cover. TypeScript and Rust share [four blend and slicing fixtures](tests/fixtures/). Rust generates minimal legacy projects to check that renaming them does not bypass format checks. It also checks any original archives available locally.
+
+**Local regressions**　If you have the local scripts, run `npm run test:local` for the Node suites under the root `tests/` directory or `npm run test:all` for both repository and local Node suites. `npm run test:agent:local` includes additional approval, recovery and playback cases.
+
+**Full automated regression**　With the local `tests/` scripts and a Rust toolchain installed, run `npm run test:regression`. This runs Rust and both Node suites with native slot ordering and pixel comparisons enabled. Each run generates fresh playback and material inputs. Builds share `src-tauri/target/` by default, or the directory specified by `CARGO_TARGET_DIR`. Run browser and engine checks separately.
 
 ---
 

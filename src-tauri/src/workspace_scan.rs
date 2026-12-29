@@ -17,10 +17,10 @@ use crate::{
     importers::{aseprite, extension, gif, open_png},
     project_io::{FileResult, open_project, run_file},
     schema::{
-        LayerKind, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, Project, TILE_INDEX_MASK,
-        WorkspaceAsset, WorkspaceAssetKind, WorkspaceProfile, WorkspaceSyncStatus,
+        ExportTarget, LayerKind, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, Project, TILE_INDEX_MASK,
+        WorkspaceAsset, WorkspaceAssetKind, WorkspaceOutputKey, WorkspaceProfile, WorkspaceSyncStatus,
     },
-    sync::{files_fresh, workspace_profile_outputs},
+    sync::{files_fresh, keyed_outputs, output_guard::output_identity, workspace_profile_outputs, ProfileOutputs},
 };
 
 const THUMB_SIDE: u32 = 32;
@@ -42,7 +42,8 @@ struct CachedThumbnail {
 struct SourcePreview {
     thumbnail: ProjectThumbnail,
     tag_count: usize,
-    profiles: Vec<(WorkspaceProfile, Vec<PathBuf>)>,
+    // None means the output list must be planned again, not an empty project.
+    fixed_outputs: Option<ProfileOutputs>,
 }
 
 impl SourcePreview {
@@ -50,14 +51,19 @@ impl SourcePreview {
         Self {
             thumbnail,
             tag_count: 0,
-            profiles: Vec::new(),
+            fixed_outputs: Some(Vec::new()),
         }
     }
 
-    fn cacheable(&self) -> bool {
+    fn fixed_plan(outputs: &ProfileOutputs) -> bool {
         // Bound retained metadata even for profiles that expand into long PNG sequences.
         let mut bytes = 0;
-        for (profile, paths) in &self.profiles {
+        for (profile, paths, expected) in outputs {
+            // Existing scenes, materials and prefabs can change the set of
+            // outputs without changing the source PXP or its thumbnail.
+            if expected.is_none() || matches!(profile.target, ExportTarget::GodotSpriteframes | ExportTarget::Unity2d) {
+                return false;
+            }
             bytes += std::mem::size_of::<WorkspaceProfile>()
                 + profile.id.len()
                 + profile.name.len()
@@ -67,7 +73,7 @@ impl SourcePreview {
                 return false;
             }
             for path in paths {
-                bytes += std::mem::size_of::<PathBuf>() + path.as_os_str().len();
+                bytes += std::mem::size_of::<(PathBuf, u64, u64)>() + path.as_os_str().len();
                 if bytes > MAX_CACHED_PLAN_BYTES {
                     return false;
                 }
@@ -104,6 +110,7 @@ pub(crate) fn asset_paths(root: &Path) -> Result<Vec<AssetPath>, String> {
         let entries = fs::read_dir(&directory)
             .map_err(|error| format!("无法扫描 {}：{error}", directory.display()))?;
         for entry in entries {
+            crate::project_io::operation::checkpoint()?;
             let entry = entry
                 .map_err(|error| format!("无法读取 {} 的目录项：{error}", directory.display()))?;
             let path = entry.path();
@@ -199,7 +206,7 @@ pub fn scan(root: &Path) -> Result<Vec<WorkspaceAsset>, String> {
         .collect())
 }
 
-fn decode_preview(asset: &AssetPath) -> FileResult<SourcePreview> {
+fn decode_preview(asset: &AssetPath, current: &mut Option<ProfileOutputs>) -> FileResult<SourcePreview> {
     if asset.kind == WorkspaceAssetKind::Png {
         let image = open_png(&asset.path, MAX_UNIQUE_CEL_PIXELS as u64)?;
         return Ok(SourcePreview::plain(image_thumbnail(image, THUMB_SIDE)?));
@@ -208,31 +215,49 @@ fn decode_preview(asset: &AssetPath) -> FileResult<SourcePreview> {
         WorkspaceAssetKind::Aseprite => aseprite::import(&asset.path)?,
         _ => open_project(&asset.path)?,
     };
-    Ok(SourcePreview {
-        thumbnail: project_thumbnail(&project, 0, THUMB_SIDE)?,
-        tag_count: project.manifest.tags.len(),
-        profiles: if asset.kind == WorkspaceAssetKind::Pxp {
-            workspace_profile_outputs(&project, &asset.path)
+    let mut preview = SourcePreview::plain(project_thumbnail(&project, 0, THUMB_SIDE)?);
+    preview.tag_count = project.manifest.tags.len();
+    if asset.kind == WorkspaceAssetKind::Pxp {
+        let outputs = workspace_profile_outputs(&project, &asset.path, asset.modified);
+        if SourcePreview::fixed_plan(&outputs) {
+            preview.fixed_outputs = Some(outputs);
         } else {
-            Vec::new()
-        },
-    })
+            // Use this scan's plan once, without retaining it in the thumbnail cache.
+            *current = Some(outputs);
+            preview.fixed_outputs = None;
+        }
+    }
+    Ok(preview)
 }
 
 fn summarize(asset: &AssetPath, summary: &mut WorkspaceAsset) -> FileResult<()> {
+    let mut current = None;
     let preview = cached_thumbnail(&asset.path, asset.modified, asset.length, THUMB_SIDE, || {
-        decode_preview(asset)
+        decode_preview(asset, &mut current)
     })?;
     summary.width = Some(preview.thumbnail.width);
     summary.height = Some(preview.thumbnail.height);
     summary.frame_count = Some(preview.thumbnail.frame_count);
     summary.tag_count = Some(preview.tag_count);
     summary.thumbnail_png = Some(preview.thumbnail.png.clone());
-    summary.profiles = preview
-        .profiles
+    let refreshed;
+    let outputs = match preview.fixed_outputs.as_ref().or(current.as_ref()) {
+        Some(outputs) => outputs,
+        None => {
+            refreshed = workspace_profile_outputs(&open_project(&asset.path)?, &asset.path, asset.modified);
+            &refreshed
+        }
+    };
+    summary.profiles = outputs
         .iter()
-        .map(|(profile, files)| WorkspaceProfile {
-            fresh: files_fresh(files, asset.modified),
+        .map(|(profile, files, expected)| WorkspaceProfile {
+            fresh: files_fresh(files, asset.modified) && expected.as_ref().is_some_and(|e| e.matches(files)),
+            // A hard link or a directory alias can change without a PXP edit.
+            output_keys: keyed_outputs(files.iter().take(profile.output_files.len()).cloned().collect())
+                .unwrap_or_default().into_iter().map(|(path, key)| WorkspaceOutputKey {
+                    key: key.to_string_lossy().into_owned(),
+                    identity: output_identity(&path),
+                }).collect(),
             ..profile.clone()
         })
         .collect();
@@ -316,6 +341,18 @@ pub(crate) async fn recent_project_thumbnail(path: PathBuf) -> Result<ProjectThu
     run_file(move || recent_thumbnail(&path)).await
 }
 
+fn thumbnail_cache<T>(entries: &Mutex<VecDeque<T>>) -> std::sync::MutexGuard<'_, VecDeque<T>> {
+    // These are derived previews only. Discard the whole suspect cache and
+    // render from the source file again, never reuse a partial entry.
+    entries.lock().unwrap_or_else(|poisoned| {
+        let mut cache = poisoned.into_inner();
+        cache.clear();
+        entries.clear_poison();
+        crate::diagnostics::record("workspace.thumbnail_cache.reset");
+        cache
+    })
+}
+
 fn cached_thumbnail(
     path: &Path,
     modified: SystemTime,
@@ -324,9 +361,7 @@ fn cached_thumbnail(
     render: impl FnOnce() -> FileResult<SourcePreview>,
 ) -> FileResult<Arc<SourcePreview>> {
     {
-        let mut cache = THUMBNAILS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = thumbnail_cache(&THUMBNAILS);
         if let Some(index) = cache.iter().position(|item| {
             item.path == path
                 && item.modified == modified
@@ -335,19 +370,14 @@ fn cached_thumbnail(
         }) {
             let item = cache
                 .remove(index)
-                .expect("cache index came from the locked list");
+                .ok_or("INTERNAL: Thumbnail cache entry unavailable.")?;
             let preview = Arc::clone(&item.preview);
             cache.push_back(item);
             return Ok(preview);
         }
     }
     let preview = Arc::new(render()?);
-    if !preview.cacheable() {
-        return Ok(preview);
-    }
-    let mut cache = THUMBNAILS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = thumbnail_cache(&THUMBNAILS);
     cache.retain(|item| item.path != path || item.side != side);
     if cache.len() >= CACHE_ENTRIES {
         cache.pop_front();
@@ -466,7 +496,152 @@ pub(crate) async fn list_workspace_projects(root_dir: PathBuf) -> Result<Vec<Str
 mod tests {
     use super::*;
     use crate::project_io::{read_project, write_project};
+    use crate::schema::{BatchSyncStatus, ExportProfile};
+    use crate::sync::{sync_workspace, workspace_sync_status};
     use std::io::Cursor;
+
+    #[test]
+    fn interrupted_thumbnail_cache_is_rebuilt_without_partial_entries() {
+        let entries = Mutex::new(VecDeque::from([1]));
+        assert!(std::panic::catch_unwind(|| {
+            let mut guard = entries.lock().unwrap();
+            guard.push_back(2);
+            panic!("interrupted cache update");
+        }).is_err());
+        assert!(thumbnail_cache(&entries).is_empty());
+        assert!(!entries.is_poisoned());
+        thumbnail_cache(&entries).push_back(3);
+        assert_eq!(thumbnail_cache(&entries).pop_front(), Some(3));
+    }
+
+    fn engine_project(path: &Path, target: ExportTarget, emission: bool) -> Project {
+        let mut project = crate::exporters::test_support::project();
+        let mut maps = project.manifest.effective_material_maps().into_owned();
+        maps.emission_enabled = emission;
+        project.manifest.set_material_maps(maps);
+        let profile: ExportProfile = serde_json::from_value(serde_json::json!({
+            "id": "sprite", "name": "Sprite", "target": target, "baseName": "hero",
+            "outputDir": "assets", "autoSyncOnSave": true, "engineOptions": {},
+            "packingOptions": { "layout": "stripH", "pot": false, "padding": 0,
+                "extrude": 0, "trim": false, "dedup": false, "layerSplit": "merged", "scale": 1 }
+        })).unwrap();
+        project.manifest.export_profiles = vec![profile];
+        write_project(path, &project).unwrap();
+        let first = sync_workspace(path.parent().unwrap(), true, false).unwrap();
+        assert_eq!(first.entries[0].status, BatchSyncStatus::Synced, "{first:?}");
+        project
+    }
+
+    fn rescan(path: &Path, project: &Project, status: WorkspaceSyncStatus) -> WorkspaceProfile {
+        let asset = scan(path.parent().unwrap()).unwrap().into_iter()
+            .find(|item| item.kind == WorkspaceAssetKind::Pxp).unwrap();
+        assert_eq!(asset.error, None);
+        let modified = fs::metadata(path).unwrap().modified().unwrap();
+        assert_eq!(workspace_sync_status(project, path, modified), status);
+        assert_eq!(asset.sync_status, status);
+        assert_eq!(asset.profiles[0].fresh, status == WorkspaceSyncStatus::Synced);
+        asset.profiles.into_iter().next().unwrap()
+    }
+
+    fn warm_preview(path: &Path) -> Arc<SourcePreview> {
+        let meta = fs::metadata(path).unwrap();
+        cached_thumbnail(&std::path::absolute(path).unwrap(), meta.modified().unwrap(),
+            meta.len(), THUMB_SIDE, || panic!("workspace lost its cached thumbnail")).unwrap()
+    }
+
+    #[test]
+    fn fix171r2_09_rescan_adds_and_removes_external_companions_without_rerendering() {
+        use WorkspaceSyncStatus::{Stale, Synced};
+        for (target, name) in [
+            (ExportTarget::GodotSpriteframes, "hero_pbr.tscn"),
+            (ExportTarget::Unity2d, "hero_pbr.mat"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("sprite.pxp");
+            let project = engine_project(&path, target, false);
+            let initial = rescan(&path, &project, Synced);
+            let thumb = warm_preview(&path);
+            assert!(!initial.output_files.iter().any(|file| file == name));
+            let companion = temp.path().join("assets").join(name);
+            fs::write(&companion, "external asset").unwrap();
+            let stale = rescan(&path, &project, Stale);
+            assert!(stale.file_count > initial.file_count);
+            assert!(stale.output_files.iter().any(|file| file == name));
+            let failed = sync_workspace(temp.path(), true, false).unwrap();
+            assert_eq!(failed.entries[0].status, BatchSyncStatus::Failed);
+            assert_eq!(fs::read_to_string(&companion).unwrap(), "external asset");
+            fs::remove_file(&companion).unwrap();
+            assert_eq!(rescan(&path, &project, Synced), initial);
+            let skipped = sync_workspace(temp.path(), true, false).unwrap();
+            assert_eq!(skipped.entries[0].status, BatchSyncStatus::Skipped);
+            assert!(Arc::ptr_eq(&thumb, &warm_preview(&path)));
+        }
+    }
+
+    #[test]
+    fn fix171r2_09_rescan_refreshes_retired_godot_emission_once() {
+        use WorkspaceSyncStatus::{Stale, Synced};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = root.join("sprite.pxp");
+        let project = engine_project(&path, ExportTarget::GodotSpriteframes, false);
+        let initial = rescan(&path, &project, Synced);
+        let thumb = warm_preview(&path);
+        let old = tempfile::tempdir().unwrap();
+        engine_project(&old.path().join("sprite.pxp"), ExportTarget::GodotSpriteframes, true);
+        let scene = root.join("assets/hero_pbr.tscn");
+        fs::copy(old.path().join("assets/hero_pbr.tscn"), &scene).unwrap();
+        let earlier = fs::metadata(&path).unwrap().modified().unwrap() - std::time::Duration::from_secs(20);
+        fs::File::options().write(true).open(&scene).unwrap().set_modified(earlier).unwrap();
+        assert!(fs::read_to_string(&scene).unwrap().contains("hero_e.png"));
+        let stale = rescan(&path, &project, Stale);
+        assert_eq!(stale.file_count, initial.file_count + 1);
+        assert!(stale.output_files.iter().any(|name| name == "hero_pbr.tscn"));
+        let result = sync_workspace(root, true, false).unwrap();
+        assert_eq!(result.entries[0].status, BatchSyncStatus::Synced, "{result:?}");
+        assert_eq!(result.entries[0].files.len(), stale.file_count);
+        assert!(!fs::read_to_string(&scene).unwrap().contains("hero_e.png"));
+        assert_eq!(rescan(&path, &project, Synced).output_files, stale.output_files);
+        assert_eq!(sync_workspace(root, true, false).unwrap().entries[0].status, BatchSyncStatus::Skipped);
+        fs::remove_file(&scene).unwrap();
+        let removed = rescan(&path, &project, Synced);
+        assert_eq!(removed.output_files, initial.output_files);
+        assert!(removed.output_keys.iter().map(|item| &item.key)
+            .eq(initial.output_keys.iter().map(|item| &item.key)));
+        assert!(Arc::ptr_eq(&thumb, &warm_preview(&path)));
+    }
+
+    #[test]
+    fn fix171r2_09_rescan_revalidates_unity_importer_and_accepts_repairs() {
+        use WorkspaceSyncStatus::{Stale, Synced};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sprite.pxp");
+        let project = engine_project(&path, ExportTarget::Unity2d, true);
+        let importer = temp.path().join("assets/hero.png.meta");
+        let original = fs::read_to_string(&importer).unwrap();
+        let bad = original.replace("sRGBTexture: 1", "sRGBTexture: 0");
+        assert_ne!(original, bad);
+        let stamp = fs::metadata(&importer).unwrap().modified().unwrap();
+        let change = |text: &str| {
+            fs::write(&importer, text).unwrap();
+            fs::File::options().write(true).open(&importer).unwrap().set_modified(stamp).unwrap();
+        };
+        change(&bad);
+        let before = rescan(&path, &project, Stale);
+        let thumb = warm_preview(&path);
+        assert!(before.output_files.iter().any(|f| f == "hero.png.meta"));
+        change(&original);
+        let repaired = rescan(&path, &project, Synced);
+        assert_eq!(before.output_files, repaired.output_files);
+        assert_eq!(sync_workspace(temp.path(), true, false).unwrap().entries[0].status, BatchSyncStatus::Skipped);
+        change(&bad);
+        assert_eq!(rescan(&path, &project, Stale), before);
+        assert_eq!(sync_workspace(temp.path(), true, false).unwrap().entries[0].status, BatchSyncStatus::Failed);
+        assert_eq!(fs::read_to_string(&importer).unwrap(), bad);
+        change(&original);
+        assert_eq!(rescan(&path, &project, Synced), repaired);
+        assert!(Arc::ptr_eq(&thumb, &warm_preview(&path)));
+    }
 
     #[test]
     fn folder_actions_enumerate_only_sorted_projects_without_decoding() {

@@ -23,6 +23,8 @@ var _players: Dictionary = {}
 var _palette_materials: Dictionary = {}
 var _previous_materials: Dictionary = {}
 var _active: Dictionary = {}
+var _layer_keys: Array = []
+var _last_source_frame := -2
 var _seeded_frames: SpriteFrames
 var _clock_alpha := 1.0
 var _owns_clock_alpha := false
@@ -67,6 +69,7 @@ func reload_manifest() -> bool:
 			if is_instance_valid(sprite):
 				sprite.hide()
 		_active.clear()
+		_layer_keys.clear()
 		_manifest.clear()
 		_outfit_id = ""
 		_restore_clock()
@@ -95,6 +98,22 @@ func apply_outfit(outfit: String) -> bool:
 	return not preset.is_empty() and _apply_selection(_manifest, preset)
 
 
+## Change a single slot without restarting the animation or changing the other slots.
+## An empty item ID unequips the slot.
+func equip_item(slot_id: String, item_id: String) -> bool:
+	var slot := _find_item(_manifest.get("slots", []), slot_id)
+	if slot.is_empty() or (not item_id.is_empty() and _find_item(slot["items"], item_id).is_empty()):
+		return false
+	var selection := {}
+	for group in _manifest["slots"]:
+		var key: String = group["id"]
+		selection[key] = _active[key]["item"] if _active.has(key) else null
+	selection[slot_id] = null if item_id.is_empty() else item_id
+	var preset := _find_outfit(_manifest, _outfit_id).duplicate()
+	preset["activeItems"] = selection
+	return _apply_selection(_manifest, preset)
+
+
 ## Restore the active items exported from the original PixelPen project.
 func reset_outfit() -> bool:
 	return not _manifest.is_empty() and _apply_selection(_manifest, {})
@@ -110,7 +129,8 @@ func _apply_selection(manifest: Dictionary, outfit: Dictionary) -> bool:
 		if not part is Dictionary or not _plan_part(plan, part, part, variant):
 			return _load_error("could not load a base layer")
 	for slot in manifest["slots"]:
-		if not slot is Dictionary or not slot.get("items") is Array:
+		if not slot is Dictionary or not slot.get("id") is String or not slot.get("items") is Array \
+				or not slot.get("frameOrder", {}) is Dictionary:
 			return _load_error("invalid slot")
 		var item_id: Variant = selection.get(slot.get("id"), slot.get("activeItem"))
 		if item_id == null:
@@ -129,7 +149,10 @@ func _apply_selection(manifest: Dictionary, outfit: Dictionary) -> bool:
 		sprite.pause()
 		if sprite.sprite_frames != entry["frames"]:
 			sprite.sprite_frames = entry["frames"]
-		sprite.z_index = entry["z"]
+		# Keep the entire actor on one world Z. Only sibling order changes.
+		sprite.z_as_relative = true
+		sprite.z_index = 0
+		sprite.show_behind_parent = false
 		var player := _players[key] as Node
 		if player.get(&"metadata_path") != entry["metadata"]:
 			player.set(&"metadata_path", entry["metadata"])
@@ -149,6 +172,10 @@ func _apply_selection(manifest: Dictionary, outfit: Dictionary) -> bool:
 			_palette_materials.erase(key)
 
 	_active = plan
+	y_sort_enabled = false
+	_layer_keys = plan.keys()
+	_layer_keys.sort_custom(func(a, b): return plan[a]["z"] < plan[b]["z"])
+	_last_source_frame = -2
 	_outfit_id = outfit.get("id", "")
 	if _clock.sprite_frames == null and not plan.is_empty():
 		_seeded_frames = plan.values()[0]["frames"]
@@ -166,7 +193,8 @@ func _apply_selection(manifest: Dictionary, outfit: Dictionary) -> bool:
 func _plan_part(plan: Dictionary, layer: Dictionary, part: Dictionary, variant: Variant) -> bool:
 	var key: Variant = layer.get("id")
 	var exports: Variant = part.get("exports")
-	if not key is String or key.is_empty() or plan.has(key) or not exports is Array:
+	if not key is String or key.is_empty() or plan.has(key) or not exports is Array \
+			or not part.get("id") is String:
 		return false
 	var chosen: Dictionary = {}
 	for entry in exports:
@@ -186,15 +214,19 @@ func _plan_part(plan: Dictionary, layer: Dictionary, part: Dictionary, variant: 
 	var frames := load(frames_path) as SpriteFrames
 	if frames == null:
 		return false
-	var lut_path := _asset_path(chosen, directory, "_lut.png")
+	# The part itself can be named "lut". Only its exact companion is a palette.
+	var lut_path := frames_path.get_basename() + "_lut.png"
 	var lut: Texture2D
 	var index: Texture2D
-	if not lut_path.is_empty() and ResourceLoader.exists(lut_path, "Texture2D"):
+	if lut_path.get_file() in chosen.get("files", []) and ResourceLoader.exists(lut_path, "Texture2D"):
 		lut = load(lut_path) as Texture2D
 		var image_path := frames_path.get_basename() + ".png"
 		if ResourceLoader.exists(image_path, "Texture2D"):
 			index = load(image_path) as Texture2D
-	plan[key] = {"frames": frames, "metadata": metadata, "z": int(layer.get("zOrder", 0)), "lut": lut, "index": index}
+	plan[key] = {
+		"frames": frames, "metadata": metadata, "lut": lut, "index": index, "item": part["id"],
+		"z": int(layer.get("zOrder", 0)), "order": layer.get("frameOrder", {}) if layer.has("items") else {},
+	}
 	return true
 
 
@@ -235,9 +267,37 @@ func _defer_sync_frames() -> void:
 	_sync_frames.call_deferred()
 
 
+func _sync_order() -> void:
+	if _layer_keys.is_empty():
+		return
+	# All parts share one sequence, including expanded repeats and ping-pong slots.
+	var player = _players[_layer_keys[0]]
+	var source: int = player.source_frame_index(_clock.animation, _clock.frame) if is_instance_valid(player) else -1
+	if source == _last_source_frame:
+		return
+	_last_source_frame = source
+	var frame_key := str(source)
+	var target := 0
+	# Stable partition of the original zOrder. Absence means default on THIS frame.
+	for band in ["back", "", "front"]:
+		for key in _layer_keys:
+			var order: Variant = _active[key]["order"].get(frame_key)
+			if order != "back" and order != "front":
+				order = ""
+			if order != band:
+				continue
+			var sprite := _sprites[key] as AnimatedSprite2D
+			if not is_instance_valid(sprite):
+				continue
+			if sprite.get_index() != target:
+				move_child(sprite, target)
+			target += 1
+
+
 func _sync_frames() -> void:
 	if not is_instance_valid(_clock):
 		return
+	_sync_order()
 	for key in _active:
 		var sprite := _sprites.get(key) as AnimatedSprite2D
 		if not is_instance_valid(sprite) or sprite.sprite_frames == null:

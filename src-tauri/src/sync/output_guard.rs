@@ -6,6 +6,82 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use tempfile::{NamedTempFile, TempPath};
+use crate::project_io::{FileResult, Kind, error::io_kind};
+
+// Windows compares UTF-16 code units with the NT upcase table. Unicode
+// lowercasing merges distinct names (K and K), and can expand a single unit.
+#[cfg(windows)]
+pub(super) fn folded_name(name: &str) -> String {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlUpcaseUnicodeChar(ch: u16) -> u16;
+    }
+    if name.is_ascii() {
+        return name.to_ascii_uppercase();
+    }
+    let units: Vec<_> = name.encode_utf16().map(|ch| {
+        // SAFETY: the function accepts a single WCHAR by value.
+        unsafe { RtlUpcaseUnicodeChar(ch) }
+    }).collect();
+    String::from_utf16_lossy(&units)
+}
+
+#[cfg(not(windows))]
+pub(super) fn folded_name(name: &str) -> String {
+    name.to_lowercase()
+}
+
+#[cfg(windows)]
+pub(super) fn case_sensitive(directory: &Path) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FileCaseSensitiveInfo,
+        GetFileInformationByHandleEx,
+    };
+    // New directories inherit the nearest existing parent's case mode.
+    for parent in directory.ancestors() {
+        let handle = match File::options().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(parent) {
+            Ok(handle) => handle,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        let mut info = FILE_CASE_SENSITIVE_INFO::default();
+        // SAFETY: handle remains live and the buffer matches the information class.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle(), FileCaseSensitiveInfo, (&mut info as *mut FILE_CASE_SENSITIVE_INFO).cast(),
+                size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+            )
+        };
+        const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 1;
+        return ok != 0 && info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0;
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub(super) fn case_sensitive(_: &Path) -> bool {
+    !cfg!(target_os = "macos")
+}
+
+// A name continues to be reserved after a file is replaced. Keep a separate
+// identity for existing aliases (hard links and Windows short names).
+pub(crate) fn output_identity(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    let FileId(volume, index) = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = File::options().access_mode(0).open(path).ok()?;
+        file_id(&file).ok()?
+    };
+    #[cfg(unix)]
+    let (volume, index) = {
+        use std::os::unix::fs::MetadataExt;
+        let info = fs::symlink_metadata(path).ok()?;
+        if !info.is_file() { return None; }
+        (info.dev(), info.ino())
+    };
+    (index != 0).then(|| format!("file:{volume:x}:{index:x}"))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileId(u64, u128);
@@ -18,14 +94,35 @@ fn file_id(file: &File) -> io::Result<FileId> {
 }
 
 #[cfg(windows)]
+fn basic_file_info(file: &File) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is live and the output buffer matches the requested type.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+pub(super) fn has_other_links(file: &File) -> bool {
+    #[cfg(windows)]
+    { basic_file_info(file).is_ok_and(|info| info.nNumberOfLinks > 1) }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().is_ok_and(|info| info.nlink() > 1)
+    }
+}
+
+#[cfg(windows)]
 fn file_id(file: &File) -> io::Result<FileId> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo,
-        GetFileInformationByHandle, GetFileInformationByHandleEx,
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
     };
     let mut info = FILE_ID_INFO::default();
-    // SAFETY: both calls borrow the live handle and a correctly sized output struct.
+    // SAFETY: the call borrows the live handle and a correctly sized output struct.
     if unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(), FileIdInfo, (&mut info as *mut FILE_ID_INFO).cast(),
@@ -35,10 +132,7 @@ fn file_id(file: &File) -> io::Result<FileId> {
         return Ok(FileId(info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)));
     }
     // Some volumes only support the older 64-bit file index.
-    let mut basic = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut basic) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let basic = basic_file_info(file)?;
     Ok(FileId(
         u64::from(basic.dwVolumeSerialNumber),
         (u128::from(basic.nFileIndexHigh) << 32) | u128::from(basic.nFileIndexLow),
@@ -56,14 +150,14 @@ impl SourceFile {
         Ok(Self { canonical: fs::canonicalize(path)?, id: file_id(&File::open(path)?)? })
     }
 
-    pub(crate) fn check_output(&self, output: &Path) -> Result<(), String> {
+    pub(crate) fn check_output(&self, output: &Path) -> FileResult<()> {
         let target = match Self::open(output) {
             Ok(target) => target,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(format!("无法检查输出 / Cannot check output {}: {err}", output.display())),
+            Err(err) => return Err(io_kind(&err).caused_by(format!("无法检查输出 / Cannot check output {}: {err}", output.display()), err)),
         };
         if self.canonical == target.canonical || self.id == target.id {
-            return Err(format!("输出与源文件重合 / Output would overwrite the source: {}", output.display()));
+            return Err(Kind::Conflict.error(format!("输出与源文件重合 / Output would overwrite the source: {}", output.display())));
         }
         Ok(())
     }
@@ -103,36 +197,44 @@ impl PublishedVersion {
         Self::read(path).is_ok_and(|v| v == *self)
     }
 
-    pub(crate) fn rollback(&self, path: &Path, mut backup: Option<TempPath>) -> Result<(), String> {
+    pub(crate) fn rollback(&self, path: &Path, mut backup: Option<TempPath>) -> FileResult<()> {
         let result = (|| {
             if !self.matches(path) {
-                return Err("输出已被外部更改 / Output changed externally".to_string());
+                return Err(Kind::Conflict.error("输出已被外部更改 / Output changed externally"));
             }
             // Move aside first, then recheck the exact file we took. Never
             // overwrite a new arrival in the gap between checking and restoring.
-            let dir = path.parent().ok_or("Missing output directory")?;
-            let taken = NamedTempFile::new_in(dir).map_err(|e| e.to_string())?.into_temp_path();
-            fs::rename(path, &taken).map_err(|e| e.to_string())?;
+            let dir = path.parent().ok_or_else(|| Kind::InvalidInput.error("Missing output directory"))?;
+            let taken = NamedTempFile::new_in(dir)?.into_temp_path();
+            fs::rename(path, &taken)?;
             if !self.matches(&taken) {
                 let mut reason = "回滚时输出已变化 / Output changed during rollback".to_string();
                 if let Err(err) = taken.persist_noclobber(path) {
                     retain(err.path, &mut reason);
                 }
-                return Err(reason);
+                return Err(Kind::Conflict.error(reason));
             }
-            if let Some(previous) = backup.take() {
+            if let Some(previous) = backup.as_ref()
+                && File::open(previous).is_ok_and(|file| has_other_links(&file))
+            {
+                // Reattach the original without resetting attributes on its
+                // other names. Creating a link also fails on a new arrival.
+                fs::hard_link(previous, path)?;
+            } else if let Some(previous) = backup.take() {
                 if let Err(err) = previous.persist_noclobber(path) {
                     backup = Some(err.path);
-                    return Err(err.error.to_string());
+                    return Err(err.error.into());
                 }
             }
             Ok(())
         })();
-        result.map_err(|mut reason| {
+        result.map_err(|error| {
             if let Some(previous) = backup {
+                let mut reason = error.to_string();
                 retain(previous, &mut reason);
+                return error.context(reason);
             }
-            reason
+            error
         })
     }
 }

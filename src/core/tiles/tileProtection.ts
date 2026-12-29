@@ -1,4 +1,4 @@
-import { getLocale } from "../i18n";
+import { asserting, invalid, valid, type ValidationResult } from "../validation";
 import { isLayerEffectivelyLocked } from "../layers/tree";
 import { TILE_INDEX_MASK } from "../types";
 import type { CelId, PixelDocument, TilemapStore } from "../types";
@@ -13,9 +13,9 @@ type Protection = {
 // references unchanged. Cache by immutable document parts, never by tab or ID.
 const cache = new WeakMap<TilemapStore, Pick<PixelDocument, "frames" | "layers" | "tilesets"> & Protection>();
 
-export function tileProtection({ layers, frames, tilesets, tilemapStore }: PixelDocument): Protection {
+export function tryTileProtection({ layers, frames, tilesets, tilemapStore }: PixelDocument): ValidationResult<Protection> {
   const cached = tilemapStore && cache.get(tilemapStore);
-  if (cached && cached.layers === layers && cached.frames === frames && cached.tilesets === tilesets) return cached;
+  if (cached && cached.layers === layers && cached.frames === frames && cached.tilesets === tilesets) return valid(cached);
 
   const locked = new Map<string, Set<number>>();
   const alphaLocked = new Map<string, Set<number>>();
@@ -35,7 +35,7 @@ export function tileProtection({ layers, frames, tilesets, tilemapStore }: Pixel
       if (seen.has(id)) continue;
       seen.add(id);
       const cells = tilemapStore?.get(id);
-      if (!cells) throw new RangeError(getLocale() === "en-US" ? "Missing tilemap buffer." : "工程缺少瓦片地图缓冲。");
+      if (!cells) return invalid("CORRUPT_PROJECT", "project.tileGrid", "tilemapStore");
       for (const raw of cells) {
         const tile = raw & TILE_INDEX_MASK;
         if (tile) indices.add(tile);
@@ -53,11 +53,16 @@ export function tileProtection({ layers, frames, tilesets, tilemapStore }: Pixel
   }
   const result = { locked, pixels, alpha };
   if (tilemapStore) cache.set(tilemapStore, { layers, frames, tilesets, ...result });
-  return result;
+  return valid(result);
+}
+
+export const tileProtection = asserting(tryTileProtection);
+
+export function lockedTileIssue(index: number) {
+  return invalid("EDIT_REJECTED", "tile.locked", "index", { index });
 }
 
 export function lockedTileError(index: number) {
-  return new RangeError(getLocale() === "en-US"
-    ? `Tile #${index} is used by a locked layer or group. Unlock it before changing the shared tile.`
-    : `瓦片 #${index} 被锁定图层或组引用，请先解锁再修改共享瓦片。`);
+  const { error } = lockedTileIssue(index);
+  return Object.assign(new RangeError(error.message), { code: error.code, details: error.details });
 }

@@ -1,11 +1,12 @@
 import type { Color, Pixels, Point } from "../types";
-import { stampBrush } from "./brushes";
+import { brushCenter, paintBrush, stampBrush } from "./brushes";
 import type { BrushOptions } from "./brushes";
 import { clampUnit } from "./color";
 import { rasterLine } from "./geometry";
 import { pixelPerfectPoints } from "./pixelPerfect";
 import type { PixelEdit } from "./pixels";
-import { radialSymmetryTransforms } from "./symmetry";
+import { PixelEditor } from "./pixels";
+import { radialCopies } from "./symmetry";
 
 export type BezierControls = readonly [Point, Point, Point] | readonly [Point, Point, Point, Point];
 export type BezierOptions = BrushOptions & { pixelPerfect?: boolean };
@@ -81,10 +82,28 @@ export function drawBezier(
 ): PixelEdit {
   const perfect = options.pixelPerfect !== false && (options.brush?.size ?? 1) === 1;
   if (options.symmetry?.mode === "radial") {
+    // Rotate in the tile containing the controls, including a preview copy.
+    // Across a seam each dab needs its own tile pivot. Joining local endpoints
+    // there would draw a spurious line through the middle of the canvas.
+    let local: readonly Point[] = controls;
+    if (options.wrapX || options.wrapY) {
+      const first = brushCenter(controls[0], width, height, options);
+      const dx = first.x - controls[0].x, dy = first.y - controls[0].y;
+      local = controls.map(({ x, y }) => ({ x: x + dx, y: y + dy }));
+      if (local.some(p => (options.wrapX && (p.x < 0 || p.x >= width)) || (options.wrapY && (p.y < 0 || p.y >= height)))) {
+        return stampBrush(pixels, width, height, rasterizeBezier(controls, perfect), color, options);
+      }
+    }
     // Keep each centerline connected and give every copy a full brush footprint.
-    const transforms = radialSymmetryTransforms(width, height, options.symmetry);
-    const points = transforms.flatMap((transform) => rasterizeBezier(controls.map(transform), perfect));
-    return stampBrush(pixels, width, height, points, color, { ...options, symmetry: undefined });
+    const copies = radialCopies(width, height, options.symmetry, options.normalInvertY);
+    const edit = new PixelEditor(pixels, width, height);
+    const brush = { ...options, symmetry: undefined };
+    // At the shared pivot keep the original orientation.
+    for (const { project, orient } of copies.reverse()) {
+      const points = rasterizeBezier(local.map(project), perfect);
+      paintBrush(edit, width, height, points, orient ? orient(color) : color, brush);
+    }
+    return edit.finish();
   }
   return stampBrush(pixels, width, height, rasterizeBezier(controls, perfect), color, options);
 }

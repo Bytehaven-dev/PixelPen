@@ -1,5 +1,6 @@
 import { validSide } from "../canvasSize";
-import { getLocale } from "../i18n";
+import type { Result } from "../errors";
+import { asRangeError, projectError } from "../projectErrors";
 import { MAX_SIDE } from "../types";
 import type { Color, Pixels } from "../types";
 import { pixelFonts } from "./pixelFonts";
@@ -22,25 +23,33 @@ const white: Color = [255, 255, 255, 255];
 export type PixelTextRaster = { pixels: Pixels; w: number; h: number; fill: Uint8Array };
 
 /** Validate the final scaled raster, including effects, before allocating any image buffers. */
+export function validatePixelTextSize(w: number, h: number): Result<void> {
+  if (validSide(w) && validSide(h)) return { ok: true, value: undefined };
+  return { ok: false, error: projectError("LIMIT_EXCEEDED",
+    `文字尺寸为 ${w} × ${h} 像素，请减少文字、倍率或字距，每边最多 ${MAX_SIDE} 像素。`,
+    `Text is ${w} × ${h} px. Reduce the text, scale or spacing to fit ${MAX_SIDE} px per side.`) };
+}
+
+/** Compatibility for callers that assert the dimensions of a known raster. */
 export function assertPixelTextSize(w: number, h: number): void {
-  if (!validSide(w) || !validSide(h)) throw new RangeError(getLocale() === "en-US"
-    ? `Text is ${w} × ${h} px. Reduce the text, scale or spacing to fit ${MAX_SIDE} px per side.`
-    : `文字尺寸为 ${w} × ${h} 像素，请减少文字、倍率或字距，每边最多 ${MAX_SIDE} 像素。`);
+  const size = validatePixelTextSize(w, h);
+  if (!size.ok) throw asRangeError(size.error);
 }
 
 /** Rasterize monochrome bitmaps with a one-pixel outline and a hard (+1, +1) shadow. */
-export function rasterizePixelText(
+export function rasterizePixelTextResult(
   text: string, options: PixelTextOptions = {},
-): PixelTextRaster {
+): Result<PixelTextRaster> {
   const { font = "mini5x7", color = white, scale = 1, letterSpacing = scale,
     lineSpacing = scale, align = "left", outline, shadow } = options;
-  const bitmap = pixelFonts[font];
-  if (!bitmap || !Number.isInteger(scale) || scale < 1 || scale > 4 ||
+  if (!Object.hasOwn(pixelFonts, font) || !Number.isInteger(scale) || scale < 1 || scale > 4 ||
     ![letterSpacing, lineSpacing].every((spacing) => Number.isSafeInteger(spacing) && spacing >= 0)) {
-    throw new RangeError("Pixel text requires a built-in font, a scale of 1–4 and integer spacing.");
+    return { ok: false, error: projectError("INVALID_INPUT", "请选择内置字体、1 至 4 倍缩放和非负整数字距。",
+      "Choose a built-in font, a scale of 1–4 and nonnegative integer spacing.") };
   }
-  if (!text.length) return { pixels: new Uint8ClampedArray(4), w: 1, h: 1, fill: new Uint8Array(1) };
+  if (!text.length) return { ok: true, value: { pixels: new Uint8ClampedArray(4), w: 1, h: 1, fill: new Uint8Array(1) } };
 
+  const bitmap = pixelFonts[font];
   const lines = text.replace(/\r\n?/g, "\n").replace(/\t/g, "    ").split("\n").map((line) => Array.from(line));
   const cellW = bitmap.w * scale;
   const cellH = bitmap.h * scale;
@@ -50,7 +59,8 @@ export function rasterizePixelText(
   const drop = shadow?.[3] ? 1 : 0;
   const w = bodyW + border * 2 + drop;
   const h = lines.length * cellH + (lines.length - 1) * lineSpacing + border * 2 + drop;
-  assertPixelTextSize(w, h);
+  const size = validatePixelTextSize(w, h);
+  if (!size.ok) return size;
   const fill = new Uint8Array(w * h);
 
   for (let line = 0; line < lines.length; line++) {
@@ -70,7 +80,14 @@ export function rasterizePixelText(
     }
   }
 
-  return renderPixelTextMask(fill, w, h, { color, outline, shadow });
+  return { ok: true, value: renderPixelTextMask(fill, w, h, { color, outline, shadow }) };
+}
+
+/** Fixed built-in font strips and existing consumers expect a raster or RangeError. */
+export function rasterizePixelText(text: string, options?: PixelTextOptions): PixelTextRaster {
+  const raster = rasterizePixelTextResult(text, options);
+  if (!raster.ok) throw asRangeError(raster.error);
+  return raster.value;
 }
 
 /** Both fonts supply a padded glyph mask. The shadow follows the outlined silhouette. */

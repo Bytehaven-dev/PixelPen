@@ -5,9 +5,9 @@
   align-items: center;
   gap: 6px;
   color: var(--muted);
-  font-size: 12px;
   white-space: nowrap;
 }
+.motion-review-summary .mono, .motion-review-player .mono { font-size: var(--font-control); }
 .motion-review-summary strong { color: var(--text); }
 .motion-review-summary [title] { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .motion-review-summary .mono { margin-left: auto; }

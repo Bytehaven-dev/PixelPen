@@ -4,7 +4,10 @@ import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { downloadBlob, downloadPng } from "../Artwork";
 import { BMFONT_MAX_SIDE, BMFONT_PRESET_CHARSETS, bmfontAtlasPreview, bmfontDownloadStem, buildBmfontAtlas, renderBmfontSample } from "../core/bmfont";
+import { describeMissing, missingSampleGlyphs } from "../core/buttonFit";
 import * as bridge from "../core/bridge";
+import { AppError, toAppError } from "../core/errors";
+import { reportError } from "../core/statusBar";
 import type { PixelDocument } from "../core/types";
 import { Dialog, label } from "../ui";
 import { ScrubNumber, ToggleSwitch, VisualSelect } from "./ui/Controls";
@@ -17,7 +20,7 @@ export type BmfontDialogProps = {
 
 export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
   const [fontName, setFontName] = useState(() => {
-    const clean = doc.name.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+    const clean = doc.name.replace(/[^\p{L}\p{N}_-]+/gu, "_").replace(/^_+|_+$/g, "");
     return clean || "PixelFont";
   });
   const [preset, setPreset] = useState("digits");
@@ -51,10 +54,9 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
     [doc, safeName, charset, autoAdvance, letterSpacing, spaceAdvance, padding],
   );
 
-  const sample = useMemo(
-    () => renderBmfontSample(built, sampleText || charset.slice(0, 12)),
-    [built, sampleText, charset],
-  );
+  const previewText = sampleText || built.glyphs.slice(0, 12).map(g => g.char).join("");
+  const sample = useMemo(() => renderBmfontSample(built, previewText), [built, previewText]);
+  const missing = useMemo(() => missingSampleGlyphs(built.glyphs, previewText), [built, previewText]);
   const charCount = useMemo(() => {
     let count = 0;
     for (const _ch of charset) count++;
@@ -84,11 +86,19 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
     }
   }, [built]);
 
+  function exportFailed(cause: unknown) {
+    setReview(undefined);
+    const error = toAppError(cause, "EXPORT_FAILED");
+    if (error.kind === "cancelled") return;
+    const failure = error.kind === "unknown" ? new AppError("EXPORT_FAILED", "", { cause: error }) : error;
+    reportError(failure, { scope: "inline", source: "save", inline: setError });
+  }
+
   async function handleExport(confirmed?: bridge.BmfontExportPayload) {
     if (busy || blocked || (review && review !== confirmed)) return;
     setError(null);
     if (!built.glyphs.length) {
-      setError(label("请填写至少 1 个字符。", "Enter at least 1 glyph character."));
+      setError(label("请至少输入一个字符。", "Enter at least one character."));
       return;
     }
     setBusy(true);
@@ -111,6 +121,9 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
           }
         }
         const res = await bridge.exportBmfontPacket(doc, payload);
+        if (typeof res?.fntPath !== "string" || !res.fntPath.trim() || typeof res.pngPath !== "string" || !res.pngPath.trim()) {
+          return exportFailed(new AppError("INVALID_RESPONSE", "Missing BMFont output paths."));
+        }
         setReview(undefined);
         onDone?.(label("已导出位图字体 · ", "Exported BMFont · ") + res.fntPath);
         onClose();
@@ -120,9 +133,8 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
         onDone?.(label(`已下载 ${safeName}.fnt 与 ${safeName}.png`, `Downloaded ${safeName}.fnt & ${safeName}.png`));
         onClose();
       }
-    } catch (err) {
-      setReview(undefined);
-      setError(err instanceof Error ? err.message : String(err));
+    } catch (cause) {
+      exportFailed(cause);
     } finally {
       setBusy(false);
     }
@@ -130,7 +142,7 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
 
   return (
     <Dialog
-      title={label("位图像素字体导出", "Export Bitmap Pixel Font")}
+      title={label("导出位图字体", "Export bitmap font")}
       icon={Type}
       close={() => { if (!busy) { if (review) setReview(undefined); else onClose(); } }}
       className="pp-bmfont-dialog"
@@ -143,13 +155,6 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
         }}
       >
         <div className="pp-fixed-body" inert={busy || !!review}>
-          <p className="confirm-message" style={{ margin: 0, paddingBottom: 2 }}>
-          {label(
-            `将当前工程第 1–${doc.frames.length} 帧按顺序映射为字形，导出标准 AngelCode BMFont（.fnt + .png），可直接导入 Godot FontFile 与 Unity TMP。`,
-            `Maps frames 1–${doc.frames.length} in order to glyphs and exports standard AngelCode BMFont (.fnt + .png) for Godot FontFile and Unity TMP.`,
-          )}
-        </p>
-
         <div className="two-fields">
           <label>
             {label("字体名称", "Font name")}
@@ -163,7 +168,7 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
               value={preset}
               options={[
                 ...BMFONT_PRESET_CHARSETS.map((p) => ({ value: p.id, label: label(p.labelZh, p.labelEn) })),
-                { value: "custom", label: label("自定义字符顺序", "Custom charset") },
+                { value: "custom", label: label("自定义", "Custom") },
               ]}
               onChange={(id) => {
                 setPreset(id);
@@ -175,8 +180,11 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
         </div>
 
         <label>
-          {label(`字形字符顺序（按帧映射，已匹配 ${mappedCount} / ${charCount} 字）`,
-            `Glyph charset order (mapped ${mappedCount} / ${charCount})`)}
+          <span className="inline-field">
+            {label("按帧排列字符", "Characters in frame order")}<span className="spacer" />
+            <small>{label(`共 ${doc.frames.length} 帧 · 已匹配 ${mappedCount} / ${charCount} 个字符`,
+              `${doc.frames.length} ${doc.frames.length === 1 ? "frame" : "frames"} · mapped ${mappedCount} / ${charCount}`)}</small>
+          </span>
           <input
             type="text"
             className="mono"
@@ -191,8 +199,8 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
         </label>
 
         {duplicate && <p className="field-error" id="bmfont-repeat" role="alert">{label(
-          `字符“${repeated}”重复映射到第 ${duplicate.first + 1}、${duplicate.second + 1} 帧，请为每帧指定不同字符。`,
-          `“${repeated}” maps to frames ${duplicate.first + 1} and ${duplicate.second + 1}. Use a different character for each frame.`,
+          `第 ${duplicate.first + 1}、${duplicate.second + 1} 帧的字符“${repeated}”重复，请修改其中一个。`,
+          `“${repeated}” repeats in frames ${duplicate.first + 1} and ${duplicate.second + 1}. Change one of them.`,
         )}</p>}
         <div className="pp-bmfont-grid-controls">
           <ScrubNumber label={label("字距", "Spacing")} unit="px" value={letterSpacing} min={-4} max={16} onChange={setLetterSpacing} />
@@ -201,44 +209,47 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
         </div>
         <ToggleSwitch
           checked={autoAdvance}
-          label={label("自动裁宽（比例字距；关闭则严格等宽）", "Auto proportional advance (off = fixed monospace)")}
+          label={label("自动调整字宽（关闭时等宽）", "Proportional widths (off for fixed width)")}
           onChange={setAutoAdvance}
         />
 
         {built.overLimit ? <p className="field-error" id="bmfont-size" role="alert">{label(
-          `图集尺寸 ${built.atlasWidth} × ${built.atlasHeight} 超出单页上限 ${BMFONT_MAX_SIDE} × ${BMFONT_MAX_SIDE}。请减少字符数、边距或画布尺寸。`,
-          `The ${built.atlasWidth} × ${built.atlasHeight} atlas exceeds the ${BMFONT_MAX_SIDE} × ${BMFONT_MAX_SIDE} page limit. Use fewer glyphs, less padding or a smaller canvas.`,
+          `图集 ${built.atlasWidth}×${built.atlasHeight} px 超出 ${BMFONT_MAX_SIDE}×${BMFONT_MAX_SIDE} px 上限。请减少字符或边距，或缩小画布。`,
+          `Atlas ${built.atlasWidth}×${built.atlasHeight} px exceeds the ${BMFONT_MAX_SIDE}×${BMFONT_MAX_SIDE} px limit. Use fewer characters, less padding or a smaller canvas.`,
         )}</p> : <div className="pp-bmfont-preview-grid">
           <div className="pp-bmfont-preview-box">
             <div className="pp-bmfont-preview-head">
-              <span>{label("实时打字试看", "Live typing preview")}</span>
+              <label htmlFor="bmfont-sample">{label("试排", "Sample")}</label>
               <input
+                id="bmfont-sample"
                 type="text"
                 className="mono"
                 value={sampleText}
-                placeholder={label("输入测试文字…", "Type test string…")}
+                placeholder={label("输入文字…", "Type here…")}
                 onChange={(e) => setSampleText(e.currentTarget.value)}
               />
             </div>
             <div className="pp-bmfont-stage checker checker-slate">
-              <canvas ref={sampleCanvasRef} style={{ width: sample.width * 3, height: sample.height * 3 }} />
+              <canvas ref={sampleCanvasRef} style={{ width: "auto", height: sample.height * 3, maxHeight: "100%" }} />
             </div>
           </div>
           <div className="pp-bmfont-preview-box">
             <div className="pp-bmfont-preview-head">
-              <span>{label("图集预览", "Atlas")}</span>
-              <span className="mono">{built.atlasWidth}×{built.atlasHeight}px</span>
+              <span>{label("图集", "Atlas")}</span>
+              <span className="mono">{built.atlasWidth}×{built.atlasHeight} px</span>
             </div>
             <div className="pp-bmfont-stage checker checker-slate">
               <canvas ref={atlasCanvasRef} className="pp-bmfont-atlas" />
             </div>
           </div>
         </div>}
-
-        {error && <p className="field-error" role="alert">{error}</p>}
+        {!blocked && missing.length > 0 && <small role="status" style={{ color: "var(--warning)", overflowWrap: "anywhere" }}>
+          {label("试排缺字", "Missing in sample")} · {describeMissing(missing)}
+        </small>}
         </div>
 
-        {review && <div role="alert" className="confirm-message" style={{ overflowWrap: "anywhere", maxHeight: "8em", overflowY: "auto" }}>
+        {error && <p className="field-error" role="alert">{error}</p>}
+        {review && <div role="alert" className="confirm-message">
           <strong>{label("将覆盖以下已有文件，是否继续？", "Overwrite the following existing files?")}</strong>
           {review.approved.filter(file => file.version !== null).map(file => <div key={file.path}>{file.path}</div>)}
         </div>}

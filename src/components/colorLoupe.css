@@ -13,11 +13,11 @@
   content: ""; position: absolute; inset: 33px; box-shadow: 0 0 0 1px #fff, 0 0 0 2px #101013;
 }
 .pp-loupe-info { display: grid; gap: 2px; flex: 1; min-width: 0; color: var(--text); }
-.pp-loupe-info strong { font-size: 12px; }
-.pp-loupe-info small { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+.pp-loupe-info strong { font-size: var(--font-control); font-weight: var(--weight-heading); line-height: var(--line-control); }
+.pp-loupe-info small { font-size: var(--font-caption); line-height: 15px; color: var(--muted); white-space: nowrap; }
 .pp-loupe-chip { height: 19px; margin: 1px 0; }
 .pp-loupe-chip span { display: block; height: 100%; }
 .canvas-viewport .pp-loupe[data-compact] { padding: 2px 4px; border-radius: var(--radius-xs); box-shadow: none; }
 .pp-loupe[data-compact] .pp-loupe-info { display: flex; align-items: center; gap: 4px; }
 .pp-loupe[data-compact] .pp-loupe-chip { flex: none; width: 13px; height: 13px; }
-.pp-loupe[data-compact] strong { font-size: 10.5px; }
+.pp-loupe[data-compact] strong { font-size: var(--font-caption); line-height: 15px; }

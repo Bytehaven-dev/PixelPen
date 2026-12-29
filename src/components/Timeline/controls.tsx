@@ -154,8 +154,8 @@ export function TagForm({ tag, selected, frameCount, apply, close }: {
     </div>
     {selected && extra.length > 0 && <p className="pp-timeline-range-note" role="status">
       {uiLabel(
-        `已选 ${selected.length} 帧。Tag 将覆盖第 ${from}–${to} 帧，含 ${extra.length} 个未选帧（${added}）。`,
-        `${selected.length} selected. The tag spans frames ${from}–${to}, including ${extra.length} unselected frame${extra.length === 1 ? "" : "s"} (${added}).`,
+        `Tag 范围为第 ${from}–${to} 帧，含 ${extra.length} 个未选帧（${added}）。`,
+        `Frames ${from}–${to} include ${extra.length} unselected frame${extra.length === 1 ? "" : "s"} (${added}).`,
       )}
     </p>}
     <div style={{ display: "grid", gap: 4 }}>
@@ -199,10 +199,8 @@ export function FpsForm({ fps, frames, selected, apply, close }: {
     event.preventDefault();
     if (valid) apply(rate, indices);
   }}>
-    <label>{uiLabel("新帧的默认帧率", "Default rate for new frames")}
-      <input data-initial-focus type="number" required min={1} max={MAX_DEFAULT_FPS} step={1}
-        value={value} aria-label={title} aria-invalid={!valid} onChange={event => setValue(event.currentTarget.value)} />
-    </label>
+    <input data-initial-focus type="number" required min={1} max={MAX_DEFAULT_FPS} step={1}
+      value={value} aria-label={title} aria-invalid={!valid} onChange={event => setValue(event.currentTarget.value)} />
     <SegmentedControl fullWidth ariaLabel={uiLabel("应用范围", "Apply to")} value={scope}
       options={[
         { value: "new", label: uiLabel("仅新帧", "New only") },
@@ -212,11 +210,11 @@ export function FpsForm({ fps, frames, selected, apply, close }: {
     {valid ? <p role="status" className="pp-timeline-range-note">
       {uiLabel(`新帧默认 ${ms} ms。`, `New frames last ${ms} ms. `)}
       {indices ? uiLabel(`范围内 ${indices.length} 帧中有 ${changed} 帧将同步。`,
-        `${changed} of ${indices.length} existing frames will be updated.`)
+        `${changed} of ${indices.length} existing frame${indices.length === 1 ? "" : "s"} will be updated.`)
         : uiLabel("保留现有帧时长。", "Existing durations stay unchanged.")}
     </p> : <p role="alert" className="pp-timeline-range-note">
-      {uiLabel(`每帧至少 ${MIN_FRAME_MS} ms。请输入 1–${MAX_DEFAULT_FPS} 的整数。`,
-        `Each frame lasts at least ${MIN_FRAME_MS} ms. Enter a whole number from 1 to ${MAX_DEFAULT_FPS}.`)}
+      {uiLabel(`请输入 1–${MAX_DEFAULT_FPS} 的整数（每帧至少 ${MIN_FRAME_MS} ms）。`,
+        `Enter a whole number from 1 to ${MAX_DEFAULT_FPS} (minimum ${MIN_FRAME_MS} ms per frame).`)}
     </p>}
   </TimelineDialog>;
 }
@@ -255,8 +253,8 @@ export function TweenForm({ doc, layer, fromFrame, toFrame, apply, close }: {
   }}>
     <p className="pp-timeline-tween-hint">
       {uiLabel(
-        `「${layer.name}」· 从第 ${fromFrame + 1} 帧平移，写入第 ${targets} 帧。`,
-        `“${layer.name}” · Move from frame ${fromFrame + 1} and write to ${toFrame === fromFrame + 1 ? "frame" : "frames"} ${targets}.`,
+        `「${layer.name}」· 从第 ${fromFrame + 1} 帧写入第 ${targets} 帧`,
+        `“${layer.name}” · Write frame ${fromFrame + 1} to ${toFrame === fromFrame + 1 ? "frame" : "frames"} ${targets}`,
       )}
     </p>
     <div className="pp-timeline-field-row">
@@ -271,15 +269,15 @@ export function TweenForm({ doc, layer, fromFrame, toFrame, apply, close }: {
         ariaLabel={uiLabel("缓动曲线", "Easing")}
         value={ease}
         options={[
-          { value: "linear", label: uiLabel("匀速线性", "Linear") },
+          { value: "linear", label: uiLabel("匀速", "Linear") },
           { value: "easeInOut", label: uiLabel("缓入缓出", "Ease In-Out") },
         ]}
         onChange={setEase}
       />
     </div>
     {!plan.moves.length && !plan.overBudget && <p className="field-error" role="alert">{uiLabel(
-      "没有可写入的变化。请调整位移，或确认图层可见、未锁定且起始帧有像素。",
-      "No changes to apply. Adjust the offset or use a visible, unlocked layer with pixels in the start frame.")}</p>}
+      "没有变化。请调整位移，或检查图层是否可见、未锁定且起始帧有像素。",
+      "No changes. Adjust the offset or choose a visible, unlocked layer with pixels in the start frame.")}</p>}
     {notice}
   </TimelineDialog>;
 }
@@ -393,7 +391,7 @@ export function OnionControls({ enabled, playing, settings, change, layers, acti
           displayValue={`${Math.round(settings.falloff * 100)}%`}
           onChange={(falloff) => update({ falloff })}
         />
-        <div className="pp-timeline-field-row">
+        <div className="pp-timeline-field-row pp-ghost-options">
           <div style={{ display: "grid", gap: 3 }}>
             <span className="pp-section-caption">{uiLabel("图层", "Layers")}</span>
             <SegmentedControl

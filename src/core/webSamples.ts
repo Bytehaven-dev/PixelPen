@@ -1,6 +1,6 @@
-import { unzipSync, strFromU8 } from "fflate";
-import { materialMapsFromNormalMap, withMaterialMaps } from "./types";
-import type { CelStore, DecodedPixelDocument, ProjectManifest, TilemapStore, TilePixelStore } from "./types";
+import { decodeBundledSample } from "./sampleArchive";
+import { AppError, toAppError, type Result } from "./errors";
+import type { DecodedPixelDocument } from "./types";
 import type { SampleKind } from "./bridge";
 import fox from "../../src-tauri/assets/fox.pxp?url";
 import harbor from "../../src-tauri/assets/harbor.pxp?url";
@@ -8,22 +8,29 @@ import potion from "../../src-tauri/assets/potion.pxp?url";
 
 // Only the bundled examples. User files go through the native PXP validator.
 export async function readSample(kind: SampleKind): Promise<DecodedPixelDocument> {
-  const response = await fetch({ fox, harbor, potion }[kind]);
-  if (!response.ok) throw new Error("Sample unavailable");
-  const files = unzipSync(new Uint8Array(await response.arrayBuffer()));
-  const { materialMaps, ...manifest } = JSON.parse(strFromU8(files["project.json"])) as ProjectManifest;
-  const celStore: CelStore = new Map();
-  const tilemapStore: TilemapStore = new Map();
-  const tilePixelStore: TilePixelStore = new Map();
-  for (const [name, data] of Object.entries(files)) {
-    const id = name.split("/")[1]?.split(".")[0];
-    if (name.startsWith("cels/")) celStore.set(id, new Uint8ClampedArray(data));
-    if (name.startsWith("tilesets/")) tilePixelStore.set(id, new Uint8ClampedArray(data));
-    if (name.startsWith("tilemaps/")) {
-      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-      tilemapStore.set(id, Uint32Array.from({ length: data.length / 4 }, (_, i) => view.getUint32(4 * i, true)));
-    }
+  const result = await tryReadSample(kind);
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
+export async function tryReadSample(kind: SampleKind, signal?: AbortSignal): Promise<Result<DecodedPixelDocument>> {
+  const cancelled = () => ({ ok: false as const, error: new AppError("CANCELLED", "Sample loading cancelled.") });
+  if (signal?.aborted) return cancelled();
+  const resources = { fox, harbor, potion };
+  if (!Object.hasOwn(resources, kind)) return { ok: false, error: new AppError("INVALID_ARGS", "Unknown sample.") };
+  let data: ArrayBuffer;
+  try {
+    const response = await fetch(resources[kind], { signal });
+    if (signal?.aborted) return cancelled();
+    if (!response.ok) return { ok: false, error: new AppError("IO", "Sample unavailable", { details: { status: response.status } }) };
+    data = await response.arrayBuffer();
+  } catch (error) {
+    return signal?.aborted ? cancelled() : { ok: false, error: toAppError(error, "IO") };
   }
-  return withMaterialMaps({ ...manifest, celStore, tilemapStore, tilePixelStore },
-    materialMapsFromNormalMap({ enabled: false, cels: {} }, materialMaps));
+  if (signal?.aborted) return cancelled();
+  try {
+    return { ok: true, value: decodeBundledSample(new Uint8Array(data)) };
+  } catch (cause) {
+    return { ok: false, error: new AppError("CORRUPT_PROJECT", "Invalid sample archive.", { cause }) };
+  }
 }

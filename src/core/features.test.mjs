@@ -156,6 +156,37 @@ test("lintDocument flags canvas side, required tags, palette purity, OOB hitboxe
   assert.ok(codes.has("requireFreshSync"));
 });
 
+test("lintDocument enforces visible color budget, isolated pixels, pivot and socket frame bounds", () => {
+  const doc = makeDoc(4, 4, [[255, 0, 0, 255]]);
+  const pixels = doc.celStore.get("cel_0");
+  pixels.set([0, 255, 0, 255], 0); // (0,0) isolated green
+  pixels.set([0, 0, 255, 255], 3 * 4 * 4); // (0,3) isolated blue
+  doc.metadata = {
+    ...doc.metadata,
+    pivot: { x: 9, y: -1, normalized: false },
+    framePivots: { 0: { x: 1.5, y: 0.5, normalized: true } },
+    sockets: [{ id: "hand", name: "Hand", keyframes: { 0: { x: 1, y: 1, angle: 0 }, 4: { x: 1, y: 1, angle: 0 } } }],
+  };
+  const rules = {
+    ...defaultLintRules(), maxUniqueColors: 2, maxIsolatedPixels: 1,
+    pivotInBounds: true, socketFrameBounds: true,
+  };
+  const violations = lintDocument(doc, rules, "hero.pxp").violations;
+  const byRule = (rule) => violations.filter((v) => v.rule === rule);
+  assert.equal(byRule("maxUniqueColors").length, 1);
+  assert.equal(byRule("maxUniqueColors")[0].actual, 3);
+  assert.equal(byRule("maxIsolatedPixels").length, 1);
+  assert.equal(byRule("maxIsolatedPixels")[0].actual, 2);
+  const pivots = byRule("pivotInBounds");
+  assert.equal(pivots.length, 2);
+  assert.deepEqual(pivots[0].suggestedOp, { op: "setPivot", x: 4, y: 0, normalized: false });
+  assert.deepEqual(pivots[1].suggestedOp, { op: "setPivot", x: 1, y: 0.5, normalized: true, frame: 0 });
+  const sockets = byRule("socketFrameBounds");
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].socketId, "hand");
+  assert.equal(sockets[0].frame, 4);
+});
+
 test("sheetSlicer detects grid cells, smart islands, and creates multi-frame documents", () => {
   // 16x8 sheet with two 8x8 sprites (each with a 2x2 block inside)
   const w = 16, h = 8;

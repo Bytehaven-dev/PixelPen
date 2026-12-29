@@ -1,9 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, ChevronLeft, ChevronRight, FilePlus2, RefreshCw, Save } from "lucide-react";
 import { FrameThumbnail } from "../Artwork";
-import { FILE_CHANGED, FILE_MISSING, openProjectFile } from "../core/bridge";
+import { FILE_MISSING, openProjectFile } from "../core/bridge";
+import { diskConflict, redirectedProject, type Review, type WriteResult } from "../app/files";
+import { toAppError, type Result } from "../core/errors";
+import { reportError } from "../core/statusBar";
 import type { Locale } from "../core/settings";
-import type { ProjectWriteResult, SaveRequest, StatusIssue, SyncOutcome } from "../core/statusBar";
+import type { SaveRequest, StatusIssue, SyncOutcome } from "../core/statusBar";
 import type { PixelDocument } from "../core/types";
 import { canBatchSave, isTabDirty } from "../core/workspace";
 import type { DocTab } from "../core/workspace";
@@ -14,15 +17,14 @@ import { confirmationEvents, useConfirmFocus } from "./confirmation";
 import "./panels.css";
 import "./saveManager.css";
 
-type Review = { path: string; revision: number; version: string };
 type Props = {
   tabs: readonly DocTab[];
   initialId: string;
   review: boolean;
   issues: readonly StatusIssue[];
-  save: (id: string, request: SaveRequest, review?: Review, batchRevision?: number, pending?: DocTab[]) => Promise<ProjectWriteResult>;
+  save: (id: string, request: SaveRequest, review?: Review, batchRevision?: number, pending?: DocTab[]) => Promise<WriteResult>;
   syncSaved: (saved: DocTab[], selected: readonly DocTab[], firstSavePaths: ReadonlyMap<string, string>) => Promise<SyncOutcome[]>;
-  reload: (id: string, path: string, review: Review) => Promise<void>;
+  reload: (id: string, path: string, review: Review) => Promise<Result<void>>;
   onClose: () => void;
   locale: Locale;
 };
@@ -67,7 +69,7 @@ export default function SaveManager({ tabs, initialId, review, issues, save, syn
     info,
   ].filter(Boolean).join(" · ");
   const syncWarning = !working && autoSync ? t(`所选 ${autoSync} 个工程会自动同步，可能覆盖导出文件。`,
-    `Auto-sync for ${autoSync} selected project${autoSync === 1 ? "" : "s"} may overwrite exports.`) : "";
+    `Auto-sync may overwrite exports for ${autoSync} selected project${autoSync === 1 ? "" : "s"}.`) : "";
   const blocked = working || !!confirm;
   const preview = current?.diskConflict && disk?.id === current.id ? disk : undefined;
 
@@ -80,12 +82,19 @@ export default function SaveManager({ tabs, initialId, review, issues, save, syn
     setPage(undefined);
     if (!conflictPath) return;
     let stopped = false;
-    void openProjectFile(conflictPath).then(({ doc, diskVersion }) => {
-      if (!stopped) setDisk({ id: selected, version: diskVersion, doc });
+    void openProjectFile(conflictPath).then(({ doc, diskVersion, destination }) => {
+      if (stopped) return;
+      if (redirectedProject(conflictPath, destination)) {
+        setDisk({ id: selected, error: t("此路径已指向其他文件。请重新打开文件或将当前工程另存为副本。",
+          "This path now points to a different file. Reopen it or save a copy of this project.") });
+      } else setDisk({ id: selected, version: diskVersion, doc });
     }).catch((error) => {
       if (stopped) return;
-      if (error === FILE_MISSING) setDisk({ id: selected, version: FILE_MISSING });
-      else setDisk({ id: selected, error: error === FILE_CHANGED ? t("文件仍在变化，请刷新。", "File is changing. Refresh to retry.") : String(error) });
+      const failure = toAppError(error, "IO");
+      // FILE_MISSING is also the native compare-and-create version for an absent file.
+      if (failure.code === "FILE_MISSING") setDisk({ id: selected, version: FILE_MISSING });
+      else reportError(failure, { scope: "inline", source: "reload", tabId: selected,
+        inline: error => setDisk({ id: selected, error }) });
     });
     return () => { stopped = true; };
   }, [selected, conflictPath, refresh]);
@@ -120,25 +129,33 @@ export default function SaveManager({ tabs, initialId, review, issues, save, syn
         setInfo(t("处理中 ", "Working ") + (index + 1) + "/" + items.length + " · " + title(item));
         let issue = "";
         const request: SaveRequest = { as: mode === "copy" };
-        try {
-          if (mode === "reload" && review) await reload(id, review.path, review);
+        const inline = (error: unknown) => reportError(error, { scope: "inline", tabId: id,
+          source: mode === "reload" ? "reload" : "save", inline: text => { issue = text; } });
+        let success = false;
+        if (mode === "reload" && review) {
+          const result = await reload(id, review.path, review);
+          success = result.ok;
+          if (!result.ok) {
+            if (diskConflict(result.error)) refreshDisk();
+            inline(result.error);
+          }
+        } else {
+          const result = await save(id, request, review, mode === "batch" ? item.revision : undefined, pending);
+          if (!result.ok) {
+            // A failed first write still reserves its relative outputs. Cancellation reserves nothing.
+            if (pending && !item.path && request.path && result.error.code !== "CANCELLED") firstSavePaths.set(id, request.path);
+            if (result.review && id === selected) refreshDisk();
+            // Persistent save failures come from writeErrors, including the original retry path.
+            if (result.review || result.error.severity === "info") inline(result.error);
+          } else if (!result.value.saved) issue = t("已取消或内容有变化", "Canceled or changed");
           else {
-            const result = await save(id, request, review, mode === "batch" ? item.revision : undefined, pending);
-            if (!result.saved) issue = t("已取消或内容有变化", "Canceled or changed");
-            else countSync(result.sync);
+            success = true;
+            countSync(result.value.sync);
           }
-          if (!issue) {
-            completed++;
-            setChosen((prev) => { const next = new Set(prev); next.delete(id); return next; });
-          }
-        } catch (error) {
-          // The failed first write still determines relative outputs and the default base name.
-          // A cancelled picker or declined overwrite returns saved:false and reserves no new path.
-          if (pending && !item.path && request.path) firstSavePaths.set(id, request.path);
-          if (error === FILE_CHANGED || error === FILE_MISSING) {
-            issue = t("请重新核对磁盘版本", "Review disk changes");
-            if (id === selected) refreshDisk();
-          } else if (mode === "reload") issue = error instanceof Error ? error.message : String(error);
+        }
+        if (success) {
+          completed++;
+          setChosen((prev) => { const next = new Set(prev); next.delete(id); return next; });
         }
         setNotes((prev) => ({ ...prev, [id]: issue }));
       }
@@ -149,6 +166,8 @@ export default function SaveManager({ tabs, initialId, review, issues, save, syn
       if (mode === "reload") setInfo(completed ? t("已加载磁盘版本", "Reloaded from disk") : "");
       else setInfo(t("工程已保存 ", "Projects saved ") + completed + "/" + items.length
         + (failedProfiles ? t(" · 预设同步失败 ", " · Profile sync failures ") + failedProfiles + "/" + attemptedProfiles : ""));
+    } catch (error) {
+      reportError(error, { scope: "inline", source: "save", tabId: selected, inline: setInfo });
     } finally {
       job.current = false;
       setWorking(false);
@@ -159,7 +178,7 @@ export default function SaveManager({ tabs, initialId, review, issues, save, syn
     return <figure>
       <div className="save-art checker checker-slate"><ComparisonFrame doc={doc} index={frame} maxSide={196} /></div>
       <figcaption>{caption}</figcaption>
-      <small>{doc.width} × {doc.height} · {frame < doc.frames.length && (frame + 1) + "/"}{doc.frames.length} {t("帧", "frames")}</small>
+      <small>{doc.width}×{doc.height} · {frame < doc.frames.length && (frame + 1) + "/"}{doc.frames.length} {t("帧", doc.frames.length === 1 ? "frame" : "frames")}</small>
     </figure>;
   }
 
@@ -174,11 +193,13 @@ export default function SaveManager({ tabs, initialId, review, issues, save, syn
     const problem = notes[item.id] || (error && [error.save?.as && error.save.path, error.text].filter(Boolean).join(" · "));
     return <section className="save-detail">
       <div className="save-title">
-        <b>{title(item)}</b>
+        <b title={title(item)}>{title(item)}</b>
         {item.diskConflict && <button className="pp-icon" disabled={blocked} onClick={refreshDisk}
           aria-label={t("刷新磁盘版本", "Refresh disk version")}><RefreshCw /></button>}
       </div>
-      <span className="save-path" title={item.path ?? undefined}>{item.path ?? t("首次保存时选择文件位置", "Choose a destination on first save")}</span>
+      <span className="save-path" title={item.path ?? item.recovery?.sourcePath}>{item.path ?? (item.recovery?.sourcePath
+        ? t("另存副本 · 来源 ", "Save a copy · Source ") + item.recovery.sourcePath
+        : t("首次保存时选择路径", "Choose a path on first save"))}</span>
       <div className="save-versions">
         {picture(item.doc, t("编辑器", "Editor"), frame)}
         {item.diskConflict && (preview?.doc ? picture(preview.doc, t("磁盘", "Disk"), frame)
@@ -194,7 +215,10 @@ export default function SaveManager({ tabs, initialId, review, issues, save, syn
           onClick={() => setPage(frame + 1)}><ChevronRight /></button>
       </div>}
       {item.diskConflict && !confirm && <p className="save-warning">
-        {t("批量保存会跳过此工程。重新加载会替换编辑器中的内容，另存为可保留两个版本。", "Batch save skips this file. Reload replaces the editor contents. Save As keeps both versions.")}
+        {t("批量保存将跳过此工程。", "Batch save skips this file.")}
+        {preview?.doc && (item.history.redoDepth > 0
+          ? t("重新加载会替换当前内容并清除可重做的步骤。另存为可保留两个版本。", " Reload replaces your edits and clears redo history. Save As keeps both versions.")
+          : t("重新加载会替换当前内容，另存为可保留两个版本。", " Reload replaces your edits. Save As keeps both versions."))}
       </p>}
       {problem && <p role="alert" className="save-warning">{problem}</p>}
       {failed && <p className="save-warning">{t("同步失败 · ", "Sync failed · ")}{failed.join(t("、", ", "))}</p>}
@@ -240,10 +264,12 @@ export default function SaveManager({ tabs, initialId, review, issues, save, syn
             const warning = !!(item.diskConflict || notes[item.id] || writeErrors.has(item.id) || failed);
             const file = !item.path ? t("未选择路径", "No path yet") : dirty ? t("未保存", "Unsaved") : t("已保存", "Saved");
             const name = title(item);
-            const folder = item.path && tabs.some(other => other.id !== item.id && title(other) === name)
+            const folder = item.recovery?.sourcePath ? t("来源 · ", "Source · ") + item.recovery.sourcePath
+              : item.path && tabs.some(other => other.id !== item.id && title(other) === name)
               ? item.path.slice(0, -name.length) : "";
             return <div key={item.id} className="save-row" data-active={selected === item.id} data-warning={warning}>
-              <input type="checkbox" disabled={blocked || !available} aria-label={t("选择保存 ", "Save ") + folder + name}
+              <input type="checkbox" disabled={blocked || !available}
+                aria-label={t("选择保存 ", "Save ") + (item.recovery?.sourcePath ? name + " · " + folder : folder + name)}
                 checked={available && chosen.has(item.id)}
                 onChange={() => setChosen((prev) => {
                   const next = new Set(prev);
@@ -252,7 +278,7 @@ export default function SaveManager({ tabs, initialId, review, issues, save, syn
                   return next;
                 })} />
               <button className="save-pick" disabled={blocked} aria-pressed={selected === item.id}
-                title={item.path ?? name} onClick={() => setSelected(item.id)}>
+                title={item.path ?? item.recovery?.sourcePath ?? name} onClick={() => setSelected(item.id)}>
                 <span className="checker checker-slate"><FrameThumbnail doc={item.doc} index={item.activeFrame} maxSide={40} /></span>
                 <span className="save-caption">
                   <b>{name}</b>

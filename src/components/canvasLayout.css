@@ -92,7 +92,11 @@
 }
 
 /* Keep the warning inside the 24px ruler strip, even with a side dock in a split. */
-.stage-shell .canvas-viewport output.layer-move-delta.canvas-crop {
+.canvas-viewport .selection-miss {
+  position: absolute; z-index: 8; pointer-events: none; overflow: hidden; text-overflow: ellipsis;
+  border: 1px solid;
+}
+.stage-shell .canvas-viewport output:is(.layer-move-delta.canvas-crop, .selection-miss) {
   inset: 2px auto auto 4px; max-width: calc(100% - 8px); margin: 0;
   padding: 0 6px; height: 20px; line-height: 18px; font-size: 11px; white-space: nowrap;
   color: var(--warning); background: var(--raised-solid); box-shadow: none;

@@ -1,14 +1,27 @@
 import { MAX_FRAMES } from "./types";
 import type { ExportProfile, ExportTarget, PackingOptions } from "./types";
+import { resolveProjectAssetPath } from "./metadata/assetPaths";
+import { pathKey } from "./projectAssets";
 
 export const MAX_GRID_COLUMNS = MAX_FRAMES;
 
+const invalidFilenameChars = /[\u0000-\u001f\u007f-\u009f\uFFFE\uFFFF<>:"/\\|?*]/gu;
+
+function reservedBase(name: string) {
+  const device = name.split(".", 1)[0].trimEnd().toUpperCase();
+  return /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/.test(device);
+}
+
+/** Empty follows the project name. Never silently rename a user-supplied base. */
+export function validExportBase(name: string) {
+  return !name || (name.length <= 255 && !/[ .]$/.test(name) && name.search(invalidFilenameChars) < 0 && !reservedBase(name));
+}
+
 /** Match sync.rs safe_component when profile_location fills in a blank base name. */
-export function defaultExportBase(name: string) {
-  const base = name.replace(/[\u0000-\u001f\u007f-\u009f\uFFFE\uFFFF<>:"/\\|?*]/gu, "_").replace(/^[ .]+|[ .]+$/g, "");
-  if (!base) return "pixelpen";
-  const device = base.split(".", 1)[0].trimEnd().toUpperCase();
-  return /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/.test(device) ? "_" + base : base;
+export function defaultExportBase(name: string, fallback = "pixelpen") {
+  const base = name.replace(invalidFilenameChars, "_").replace(/^[ .]+|[ .]+$/g, "");
+  if (!base) return fallback;
+  return reservedBase(base) ? "_" + base : base;
 }
 
 function integerIn(value: number, min: number, max: number) {
@@ -69,4 +82,22 @@ export function cleanExportProfile(draft: ExportProfile, packingOptions: Packing
     ...draft, packingOptions, name: draft.name.trim(), outputDir: draft.outputDir.trim(), baseName: draft.baseName.trim(),
     engineOptions: ppuOk ? engineOptions : { ...engineOptions, ppu: undefined },
   };
+}
+
+/** Compare the effective preset, not temporary frame/lighting settings or legacy packing defaults. */
+export function exportProfileChanged(stored: ExportProfile | undefined, preset: ExportProfile) {
+  if (!stored) return true;
+  const original = cleanExportProfile(stored, resolveExportPacking(stored.target, stored.packingOptions).preset);
+  if (!original) return true;
+  const sameFields = <T extends object>(a: T, b: T) =>
+    (Object.keys({ ...a, ...b }) as (keyof T)[]).every(key => a[key] === b[key]);
+  const { packingOptions, engineOptions, ...fields } = original;
+  const { packingOptions: packing, engineOptions: engine, ...next } = preset;
+  return !sameFields(fields, next) || !sameFields(packingOptions, packing) || !sameFields(engineOptions, engine);
+}
+
+/** A shared base can produce overlapping files even across targets (e.g. a PNG and a Godot atlas). */
+export function exportBaseKey(profile: ExportProfile, path: string | null, defaultBase: string) {
+  const directory = resolveProjectAssetPath(profile.outputDir, path);
+  return pathKey(directory.replace(/[\\/]$/, "") + "/" + (profile.baseName || defaultBase));
 }
