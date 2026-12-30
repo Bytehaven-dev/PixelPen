@@ -7,144 +7,12 @@ html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; back
 :root:not([data-theme]) { background: transparent; }
 :root:not([data-theme]) body { visibility: hidden; background: transparent; }
 body { user-select: none; }
-::-webkit-scrollbar { width: 8px; height: 8px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb {
-  background: var(--scrollbar-thumb);
-  background-clip: content-box;
-  border: 2px solid transparent;
-  border-radius: 999px;
+/* Keep every scrollable surface usable without drawing a scrollbar or reserving a gutter. */
+*, *::before, *::after {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
-::-webkit-scrollbar-thumb:hover {
-  background: var(--scrollbar-thumb-hover);
-  background-clip: content-box;
-  border: 1.5px solid transparent;
-}
-::-webkit-scrollbar-thumb:active {
-  background: var(--scrollbar-thumb-active);
-  background-clip: content-box;
-  border: 1.5px solid transparent;
-}
-::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
-::-webkit-scrollbar-corner { background: transparent; }
-/* Keep scrollable surfaces at a stable width when content crosses the overflow threshold. */
-@supports (scrollbar-gutter: stable) {
-  :where(
-    .pp-scroll-stable,
-    .project-home,
-    .project-home-recent-list,
-    .controls.is-vertical .control-fields,
-    .inspector-content,
-    .inspector .live-card,
-    .layers-pinned .inspector-colors,
-    .layers-pinned .layers-card,
-    .inspector:not(.layers-maximized) .layers-pinned,
-    .layer-list,
-    .ref-board-error,
-    .ref-board-body,
-    .live-preview,
-    .palette-grid,
-    .popup,
-    .dialog,
-    .dialog > .confirm-message,
-    .dialog > .dialog-form:not(.pp-fixed-form),
-    .license-body,
-    .pp-release-error,
-    .confirm-path,
-    .export-dialog .dialog-scroll,
-    .export-preview-pane,
-    .export-preview-stage,
-    .sheet-slice-preview,
-    .export-sync-warning,
-    .export-summary,
-    .export-result,
-    .pp-timeline-scroll,
-    .pp-timeline-onion-settings,
-    .pp-ghost-layers,
-    .pp-select-popover,
-    .pp-stage-panel,
-    .pp-hue-ramp,
-    .pp-palette-list,
-    .pp-palette-preview,
-    .brush-slots,
-    .brush-list,
-    .dialog-art,
-    .pp-tour-copy,
-    .pp-fixed-body,
-    .pp-agent-body,
-    .pp-agent-confirm dd,
-    .pp-agent-status-error,
-    .pp-agent-interrupt,
-    .pp-agent-feedback,
-    .pp-agent-jobs,
-    .pp-agent-code,
-    .pp-bmfont-dialog .dialog-form > [role="alert"],
-    .pp-bmfont-stage,
-    .pp-pipeline-list,
-    .pp-hub-list,
-    .pp-hub-state,
-    .pp-rescue,
-    .pp-brush-review-list,
-    .pp-brush-list,
-    .ac-report,
-    .ac-stage,
-    .ac-report .ac-colors,
-    .ac-body,
-    .asset-summary,
-    .bf-body,
-    .bf-stage,
-    .bf-list,
-    .bf-codes,
-    .creation-dialog .fx-list,
-    .creation-dialog .linked-frames,
-    .folder-review-path,
-    .folder-review > .folder-review-conflict,
-    .folder-review-list,
-    .fc-content,
-    .fc-results,
-    .large-map-preview .map-preview-stage,
-    .macro-groups,
-    .macro-status,
-    .macro-confirm-line span,
-    .macro-confirm-line .mono,
-    .macro-pack-summary,
-    .pp-model,
-    .mat3d-model,
-    .mat3d-pane,
-    .mat3d-review,
-    .pp-recent,
-    .pp-lint-rules,
-    .pp-lint-results,
-    .pp-settings-error span,
-    .pp-slot-list,
-    .pp-motion-body,
-    .pp-motion-error,
-    .pp-update-layout,
-    .pp-update-main,
-    .pp-update-version-list,
-    .pp-update-notes,
-    .pp-update-error,
-    .restore-rows,
-    .restore-detail,
-    .restore-path,
-    .restore-empty small,
-    .restore-error,
-    .save-rows,
-    .save-detail,
-    .save-path,
-    .save-footer span,
-    .sl-list,
-    .sl-layout > section,
-    .status-detail-body,
-    .status-issue-message,
-    .pp-terrain-reuse .tr-body,
-    .pp-terrain-reuse .tr-body > .tr-list,
-    .tile-coverage .tc-grid,
-    .pp-preferences-scroll,
-    .pp-shortcut-list
-  ) { scrollbar-gutter: stable; }
-}
-.doc-tabs::-webkit-scrollbar, .controls.is-horizontal .control-fields::-webkit-scrollbar { display: none; }
+*::-webkit-scrollbar { width: 0; height: 0; display: none; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button {
   border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; cursor: pointer;
@@ -1311,7 +1179,7 @@ button.titlebar-version-pill.has-update:not(:disabled):hover {
 .controls.is-vertical .control-fields {
   flex-direction: column; align-items: stretch;
   flex: 0 1 auto; min-height: 0;
-  overflow: hidden auto; scrollbar-width: auto;
+  overflow: hidden auto;
   padding: var(--space-md) 0 0; border-top: 1px solid var(--rule);
 }
 .controls.is-vertical .control-fields:empty { display: none; }

@@ -136,7 +136,7 @@ export function AutoTileSandbox({ session, onLocate, mode, pixels, width, height
         onClick={() => setZoom(value === 1 ? 1 : 2)}>{value}×</button>)}
     </div>
     <div ref={viewport} style={{
-      overflow: "auto", scrollbarGutter: "stable", maxHeight: 250, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--well)",
+      overflow: "auto", maxHeight: 250, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--well)",
     }}>
       <div style={{ width: outputWidth * zoom, height: outputHeight * zoom, position: "relative" }}>
         <canvas

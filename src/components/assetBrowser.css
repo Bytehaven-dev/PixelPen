@@ -13,7 +13,7 @@
 .asset-count, .asset-footer { justify-content: space-between; flex-wrap: wrap; }
 .asset-count { font-size: var(--font-control); color: var(--muted); padding-inline: 2px; }
 .asset-count button { padding: 2px 4px; font-size: var(--font-heading); color: var(--accent-text); }
-.asset-browser .pp-hub-list { flex: 1 1 0; scrollbar-gutter: stable; gap: 4px; min-height: 0; }
+.asset-browser .pp-hub-list { flex: 1 1 0; gap: 4px; min-height: 0; }
 .asset-rows > li { display: flex; flex: none; align-items: center; padding: 3px; gap: 3px; border-radius: var(--radius-sm); }
 .asset-rows > li[data-selected] { background: var(--accent-soft); }
 .asset-rows > li:hover { box-shadow: inset 0 0 0 1px var(--border-control); }

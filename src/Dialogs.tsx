@@ -243,7 +243,7 @@ function ExportOutputList({ review, busy, back }: {
         : review.confirm?.overwrite ? label(`将覆盖 ${existing} 个已有文件，是否继续？`, `Overwrite ${existing} existing ${existing === 1 ? "file" : "files"}?`)
         : label(`新建 ${files.length - existing} · 已存在 ${existing}`, `${files.length - existing} new · ${existing} existing`)}
     </div>
-    <div style={{ maxHeight: "min(340px, 44vh)", overflow: "auto", scrollbarGutter: "stable", userSelect: "text", overflowWrap: "anywhere", fontSize: "var(--font-control)" }}>
+    <div style={{ maxHeight: "min(340px, 44vh)", overflow: "auto", userSelect: "text", overflowWrap: "anywhere", fontSize: "var(--font-control)" }}>
       {!!sync?.automatic.unverified.length && <div role="alert" style={{ color: "var(--warning)" }}>
         {label("无法核对自动同步预设", "Could not check sync profiles")} · {sync.automatic.unverified.join(", ")}
       </div>}

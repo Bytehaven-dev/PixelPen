@@ -27,7 +27,7 @@
 .png-tools .secondary + .icon-button { margin-left: auto; }
 .png-tools .icon-button, .png-playback .icon-button { width: var(--control-sm); height: var(--control-sm); }
 .png-queue {
-  overflow-y: auto; overscroll-behavior: contain; padding: 3px; scrollbar-gutter: stable;
+  overflow-y: auto; overscroll-behavior: contain; padding: 3px;
   background: var(--field-bg); border: 1px solid var(--border-control); border-radius: var(--radius-sm);
 }
 .png-entry {
