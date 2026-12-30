@@ -28,7 +28,7 @@ function intersects(a?: Rect, b?: Rect) {
 }
 
 // Desktop masks are packed relative to the selection, without padding between rows.
-function scopePixels(scope: AgentWriteMask, doc: PixelDocument) {
+export function scopePixels(scope: AgentWriteMask, doc: PixelDocument) {
   const { bounds, width, height } = scope;
   if (width !== doc.width || height !== doc.height || !validRect(bounds, doc)) {
     return protectedTarget("The approved selection no longer matches the canvas.");

@@ -16,6 +16,7 @@ import "./selectionControls.css";
 
 export type SelectionControlsProps = {
   selection: SelectionMask;
+  agentSelection?: MenuItem;
   floating: FloatingEdit | null;
   transformTitle: string;
   canTransform: boolean;
@@ -37,6 +38,7 @@ export function SelectionControls(props: Props) {
   const { tool, vertical, selection, floating, transform, shortcut, showMenu, selectionOptions: options, changeSelection } = props;
   const bounds = floating?.image.bounds ?? selection?.bounds;
   const disabled = !bounds?.w || (!floating && !props.canTransform);
+  const scopeAction = !floating && props.agentSelection;
   const canAlignOutline = !floating && options.outline && !!selection?.bounds.w;
   const align = (value: Alignment) => () => transform({ align: value });
   const alignMenu = (): MenuItem[] => [
@@ -48,7 +50,8 @@ export function SelectionControls(props: Props) {
     { text: label("垂直居中", "Center vertically"), icon: AlignVerticalJustifyCenter, action: align("centerY") },
     { text: label("底对齐", "Align bottom"), icon: AlignVerticalJustifyEnd, action: align("bottom") },
   ];
-  const more = (): MenuItem[] => [
+  const more = (): MenuItem[] => disabled && scopeAction ? [scopeAction] : [
+    ...(scopeAction ? [scopeAction, null] : []),
     ...(!floating ? [{ text: label("复制并变换", "Transform a copy"), icon: Copy, action: () => transform("copy") }, null] : []),
     { text: label("顺时针旋转 90°", "Rotate 90° clockwise"), icon: RotateCw, action: () => transform("cw") },
     { text: label("逆时针旋转 90°", "Rotate 90° counterclockwise"), icon: RotateCcw, action: () => transform("ccw") },
@@ -104,7 +107,7 @@ export function SelectionControls(props: Props) {
         <IconButton icon={RotateCw} className="wide-transform" title={label("顺时针旋转 90°", "Rotate 90° clockwise")} disabled={disabled} click={() => transform("cw")} />
         <IconButton icon={FlipHorizontal2} className="wide-transform" title={label("水平翻转", "Flip horizontally")} disabled={disabled} click={() => transform("x")} />
       </>}
-      <IconButton icon={Ellipsis} title={label("更多变换操作", "More transform actions")} disabled={disabled}
+      <IconButton icon={Ellipsis} title={label("更多变换操作", "More transform actions")} disabled={disabled && (!scopeAction || scopeAction.disabled)}
         click={(e) => showMenu(e.currentTarget, more())} />
     </div>
   </>;

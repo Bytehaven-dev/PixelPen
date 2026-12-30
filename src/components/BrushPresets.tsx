@@ -32,7 +32,8 @@ function sample({ tool, brush }: BrushPreset) {
     if (tool === "jumble") return stampJumble(source, w, h, points, options);
     if (tool === "dither") return stampDither(source, w, h, points, { brush: mask, pattern: brush.pattern, foreground: ink,
       ...(brush.dual ? { mode: "dual", background: [94, 153, 184, 255] } : { mode: "single" }) });
-    if (tool === "shade") return stampShading(source, w, h, points, { brush: mask, direction: brush.shadeDirection,
+    // The swatch has a single solid source color. Replacement always uses the target ink.
+    if (tool === "shade" && brush.shadeMode !== "replace") return stampShading(source, w, h, points, { brush: mask, direction: brush.shadeDirection,
       mode: "auto", valueStep: brush.shadeStrength / 100, hueStep: brush.shadeStrength });
     return stampBrush(source, w, h, points, tool === "eraser" ? [0, 0, 0, 0] : ink, { brush: mask });
   };

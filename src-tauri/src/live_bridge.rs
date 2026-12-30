@@ -26,6 +26,7 @@ use crate::project_io::{
 use crate::schema::Project;
 
 mod cancellation;
+mod create;
 mod runtime;
 pub(crate) use cancellation::WriteClients;
 mod delta;
@@ -208,6 +209,11 @@ struct AuditRing {
     runtime: runtime::Runtime,
     last_status_check: Option<StatusCheck>,
     entries: VecDeque<AgentAuditEntry>,
+    /// Terminal GUI confirmation receipts keyed by requestId. GUI requests do
+    /// not always carry an operationId, so the runtime receipt alone cannot
+    /// make a late duplicate confirmation idempotent.
+    confirmations: HashMap<String, Value>,
+    confirmation_order: VecDeque<String>,
     capacity: usize,
 }
 
@@ -218,6 +224,8 @@ impl AuditRing {
             entries: VecDeque::with_capacity(capacity),
             runtime: runtime::Runtime::default(),
             last_status_check: None,
+            confirmations: HashMap::new(),
+            confirmation_order: VecDeque::with_capacity(capacity),
             capacity,
         }
     }
@@ -233,11 +241,70 @@ impl AuditRing {
     fn recent(&self, limit: usize) -> Vec<AgentAuditEntry> {
         self.entries.iter().rev().take(limit).cloned().collect()
     }
+
+    /// Reserve a requestId before applying its confirmation. Reserving while
+    /// holding the pending and audit locks makes concurrent duplicate calls
+    /// observe the same in-flight terminal state instead of racing removal.
+    fn reserve_confirmation(&mut self, request_id: &str) -> bool {
+        if self.confirmations.contains_key(request_id) {
+            return false;
+        }
+        self.confirmations.insert(request_id.to_owned(), Value::Null);
+        self.confirmation_order.push_back(request_id.to_owned());
+        self.trim_confirmations();
+        true
+    }
+
+    fn complete_confirmation(&mut self, request_id: &str, reply: &Value) {
+        if self.confirmations.contains_key(request_id) {
+            self.confirmations.insert(request_id.to_owned(), json!({ "ok": true, "reply": reply }));
+        }
+    }
+
+    fn fail_confirmation(&mut self, request_id: &str, error: &str) {
+        if self.confirmations.contains_key(request_id) {
+            self.confirmations.insert(request_id.to_owned(), json!({ "ok": false, "error": error }));
+        }
+    }
+
+    /// A null marker means another caller is still applying the terminal
+    /// transition. Once it is complete, replay the same success or failure.
+    fn confirmation_result(&self, request_id: &str) -> Option<Result<(), String>> {
+        let value = self.confirmations.get(request_id)?;
+        if value.is_null() || value["ok"] == true {
+            Some(Ok(()))
+        } else {
+            Some(Err(value["error"].as_str().unwrap_or("实时请求已完成。").to_owned()))
+        }
+    }
+
+    fn trim_confirmations(&mut self) {
+        while self.confirmation_order.len() > self.capacity {
+            if let Some(id) = self.confirmation_order.pop_front() {
+                self.confirmations.remove(&id);
+            }
+        }
+    }
 }
 
 #[track_caller]
 fn live_lock<T>(lock: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, &'static str> {
-    crate::diagnostics::checked_lock(lock.lock(), "live_bridge.state_lock")
+    match lock.lock() {
+        Ok(guard) => Ok(guard),
+        Err(poisoned) => {
+            // The bridge stores live admission state, pending senders, audit
+            // receipts and watched paths in these mutexes. Returning the
+            // poison error makes the watcher and cancellation paths silently
+            // skip their work, which can strand a request or lose its receipt.
+            // Keep the value that was protected by the lock, clear the flag so
+            // recovery is logged once, and let the normal state transition
+            // enforce its own invariants.
+            crate::diagnostics::record("live_bridge.lock_poisoned");
+            let guard = poisoned.into_inner();
+            lock.clear_poison();
+            Ok(guard)
+        }
+    }
 }
 
 fn audit_record(audit: &Mutex<AuditRing>, entry: AgentAuditEntry) {
@@ -271,6 +338,8 @@ struct AgentOpRequestPayload {
     compare: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    create: Option<create::CreateArgs>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -326,6 +395,7 @@ enum LiveAction {
     Preview(PreviewOptions, Vec<AgentOp>),
     Compare(CompareArgs),
     Open,
+    Create(create::CreateArgs),
     Apply(ApplyArgs),
     Stream(stream::Args),
 }
@@ -333,8 +403,8 @@ enum LiveAction {
 fn parse_request(endpoint: &str, body: &[u8]) -> FileResult<(LiveRequest, LiveAction)> {
     let mut target: LiveRequest = serde_json::from_slice(body)?;
     if target.operation_id.is_some() || target.approval_timeout_ms.is_some() {
-        if !matches!(endpoint, "/stream" | "/apply-ops" | "/apply-ops-checked") {
-            return Err("operationId and approvalTimeoutMs are only for stream or apply requests.".into());
+        if !matches!(endpoint, "/stream" | "/apply-ops" | "/apply-ops-checked" | "/create" | "/open") {
+            return Err("operationId and approvalTimeoutMs require a live edit, creation or open request.".into());
         }
         if target.operation_id.as_deref().is_some_and(|id| !runtime::valid_id(id))
             || target.approval_timeout_ms.is_some_and(|ms| !(1..=180_000).contains(&ms))
@@ -372,6 +442,13 @@ fn parse_request(endpoint: &str, body: &[u8]) -> FileResult<(LiveRequest, LiveAc
             LiveAction::Preview(serde_json::from_value(Value::Object(args))?, ops)
         }
         "/compare" => LiveAction::Compare(serde_json::from_value(Value::Object(args))?),
+        "/create" => {
+            if target.path.is_some() || target.tab_id.is_some() || target.expected_revision.is_some() {
+                return Err("INVALID_ARGS: live_create creates an unsaved tab. Do not pass a path, tabId or revision.".into());
+            }
+            let spec: create::CreateArgs = serde_json::from_value(Value::Object(args))?;
+            LiveAction::Create(spec.validate()?)
+        }
         "/open" => {
             let path = target
                 .path
@@ -387,9 +464,16 @@ fn parse_request(endpoint: &str, body: &[u8]) -> FileResult<(LiveRequest, LiveAc
             if !path.to_ascii_lowercase().ends_with(".pxp") {
                 return Err("INVALID_ARGS: live_open 仅支持 .pxp 工程文件。".into());
             }
+            // Resolve in the desktop's working directory for both the path
+            // displayed during approval and the path handed to the editor.
             if !Path::new(&path).is_file() {
                 return Err(format!("NOT_FOUND: 找不到工程文件：{path}").into());
             }
+            let resolved = crate::project_io::project_path(Path::new(&path))?;
+            if !crate::project_io::has_extension(&resolved, crate::schema::PROJECT_EXTENSION) {
+                return Err("INVALID_ARGS: live_open requires a .pxp project.".into());
+            }
+            target.path = Some(resolved.to_str().ok_or("INVALID_ARGS: Invalid project path.")?.to_owned());
             LiveAction::Open
         }
         "/apply-ops" | "/apply-ops-checked" => {
@@ -412,6 +496,7 @@ fn parse_request(endpoint: &str, body: &[u8]) -> FileResult<(LiveRequest, LiveAc
 /// stream control messages cancel/interrupt/heartbeat) are always allowed.
 fn is_write_action(action: &LiveAction) -> bool {
     match action {
+        LiveAction::Create(_) => true,
         LiveAction::Apply(args) => !args.dry_run,
         LiveAction::Stream(args) => args.is_write(),
         LiveAction::Inspect(_)
@@ -435,6 +520,9 @@ fn read_only_violation(
     }
     if snapshot.read_only {
         return Some("READ_ONLY: 本次会话只读，Agent 不能修改工程。".into());
+    }
+    if matches!(action, LiveAction::Create(_)) {
+        return None; // A separate new tab does not edit the assigned or active tab.
     }
     let target = match request.tab_id.as_deref() {
         Some(id) => id.to_string(),
@@ -462,7 +550,7 @@ struct AuditMeta {
 }
 
 impl AuditMeta {
-    /// Only `stream` / `apply` / `open` / `compare` are audited; `/inspect` and
+    /// Only `stream` / `apply` / `open` / `create` / `compare` are audited; `/inspect` and
     /// `/preview` stay read-only and unaudited.
     fn from_action(action: &LiveAction, tab_id: Option<String>) -> Option<Self> {
         let meta = match action {
@@ -478,8 +566,8 @@ impl AuditMeta {
                 label: args.label.clone(),
                 op_count: args.ops.len(),
             },
-            LiveAction::Open => AuditMeta {
-                source: "open",
+            LiveAction::Open | LiveAction::Create(_) => AuditMeta {
+                source: if matches!(action, LiveAction::Open) { "open" } else { "create" },
                 tab_id,
                 label: None,
                 op_count: 0,
@@ -817,7 +905,7 @@ fn pin_target(target: &mut LiveRequest, snapshot: &LiveSessionSnapshot) {
 }
 
 fn client_reply_timeout_secs(endpoint: &str, body: Option<&[u8]>) -> u64 {
-    if !matches!(endpoint, "/stream" | "/apply-ops" | "/apply-ops-checked") {
+    if !matches!(endpoint, "/stream" | "/apply-ops" | "/apply-ops-checked" | "/create" | "/open") {
         return reply_timeout_secs(endpoint);
     }
     #[derive(Deserialize)]
@@ -829,7 +917,7 @@ fn client_reply_timeout_secs(endpoint: &str, body: Option<&[u8]>) -> u64 {
     let Ok(budget) = serde_json::from_slice::<Budget>(body.unwrap_or_default()) else {
         return reply_timeout_secs(endpoint);
     };
-    let review = matches!(budget.action.as_deref(), Some("begin" | "finish"));
+    let review = matches!(endpoint, "/create" | "/open") || matches!(budget.action.as_deref(), Some("begin" | "finish"));
     let edit = edit_budget_ms(endpoint, budget.approval_timeout_ms, review).div_ceil(1000);
     edit + (reply_timeout_secs(endpoint) - edit_timeout_secs(endpoint))
 }
@@ -1178,7 +1266,7 @@ fn handle_http_client(
         }
         (
             "POST",
-            "/apply-ops" | "/apply-ops-checked" | "/inspect" | "/preview" | "/compare" | "/open" | "/stream",
+            "/apply-ops" | "/apply-ops-checked" | "/inspect" | "/preview" | "/compare" | "/open" | "/create" | "/stream",
         ) => {
             let (mut parsed, action) = match parse_request(path, &body) {
                 Ok(v) => v,
@@ -1190,11 +1278,18 @@ fn handle_http_client(
             let (read_only, label, duration_ms, step) = match &action {
                 LiveAction::Apply(args) => (args.dry_run, args.label.clone(), args.duration_ms, None),
                 LiveAction::Stream(args) => (false, args.label.clone(), None, Some(args.step())),
+                // Both may publish a tab, so monitor disconnects and claim
+                // before publication. Opening alone never changes pixels.
+                LiveAction::Open | LiveAction::Create(_) => (false, None, None, None),
                 _ => (true, None, None, None),
             };
             let structural = matches!(&action, LiveAction::Stream(args) if args.has_structure());
             let compare = matches!(&action, LiveAction::Compare(_));
             let open = matches!(&action, LiveAction::Open);
+            let create = match &action {
+                LiveAction::Create(spec) => Some(spec.clone()),
+                _ => None,
+            };
             let lane = if stop_stream {
                 runtime::Lane::Stop
             } else if read_only {
@@ -1210,6 +1305,7 @@ fn handle_http_client(
                 LiveAction::Preview(..) => "preview",
                 LiveAction::Compare(_) => "compare",
                 LiveAction::Open => "open",
+                LiveAction::Create(_) => "create",
             };
             let key = state!(audit).runtime.key();
             let signature = if let Some(op) = parsed.operation_id.as_deref() {
@@ -1227,13 +1323,16 @@ fn handle_http_client(
             drop(body);
             let (review, violation) = {
                 let snap = state!(snapshot);
-                if !open {
+                if !open && create.is_none() {
                     pin_target(&mut parsed, &snap);
                 }
                 (
-                    matches!(&action, LiveAction::Stream(args)
+                    open || create.is_some() || matches!(&action, LiveAction::Stream(args)
                         if args.collaborative_begin() || (snap.review_mode && args.review_point())),
-                    read_only_violation(&action, &parsed, &snap),
+                    read_only_violation(&action, &parsed, &snap).or_else(|| {
+                        create.as_ref().is_some_and(|spec| !spec.matches(&snap)).then(||
+                            "TARGET_MISMATCH: Open tabs changed. Check live_status before choosing a target.".into())
+                    }),
                 )
             };
             let meta = AuditMeta::from_action(&action, parsed.tab_id.clone());
@@ -1241,7 +1340,7 @@ fn handle_http_client(
                 if let Some(meta) = &meta {
                     audit_record(audit, AgentAuditEntry::error(now_ms(), meta, None, None, &message));
                 }
-                write_http_json(&mut writer, 400, &crate::agent_errors::envelope(&message, "READ_ONLY"));
+                write_http_json(&mut writer, 400, &crate::agent_errors::coded(&message));
                 return;
             }
             let request_id = format!("req-{}-{}", std::process::id(), counter.fetch_add(1, Ordering::Relaxed));
@@ -1333,6 +1432,7 @@ fn handle_http_client(
                     label,
                     compare,
                     open,
+                    create,
                 },
             );
             if let Err(err) = emit_result {
@@ -2032,8 +2132,8 @@ fn complete_agent_op_request_inner(
             LiveAction::Compare(_) => {
                 return Err("INVALID_ARGS: 对比请求须使用对比通道。".into());
             }
-            LiveAction::Open => {
-                return Err("INVALID_ARGS: 打开请求由编辑器直接确认。".into());
+            LiveAction::Open | LiveAction::Create(_) => {
+                return Err("INVALID_ARGS: 工程标签请求由编辑器直接确认。".into());
             }
             LiveAction::Inspect(args) => {
                 let project = project.owned()?;
@@ -2334,7 +2434,7 @@ fn complete_agent_compare_request_inner(
     Ok(Response::new(Vec::new()))
 }
 
-/// Confirms a stream step or `/open`. The reply carries `tabId`/`revision`;
+/// Confirms a stream step, `/open` or `/create`. The reply carries `tabId`/`revision`;
 /// per-step `opCount` still comes from the request's own audit metadata (the
 /// editor's reply reports a cumulative count).
 #[cfg(test)]
@@ -2356,7 +2456,16 @@ fn confirm_stream_entry_with_cache(
 ) -> Result<(), String> {
     let entry = {
         let mut guard = live_lock(pending)?;
-        guard.remove(request_id).ok_or("实时请求已过期。")?
+        let mut ring = live_lock(audit)?;
+        if let Some(result) = ring.confirmation_result(request_id) {
+            return result;
+        }
+        let entry = guard.remove(request_id).ok_or("实时请求已过期。")?;
+        // Mark the request before releasing the pending lock. A second
+        // confirmation then sees the terminal reservation even if the first
+        // call is still applying its cache and waking the HTTP sender.
+        ring.reserve_confirmation(request_id);
+        entry
     };
     if let Some(clipped) = entry.awaiting_commit.as_ref().and_then(|v| v.get("clippedWrites")) {
         reply["clippedWrites"] = clipped.clone();
@@ -2375,6 +2484,9 @@ fn confirm_stream_entry_with_cache(
         let tab_id = reply.get("tabId").and_then(Value::as_str).map(str::to_owned);
         let revision = reply.get("revision").and_then(Value::as_u64);
         audit_record(audit, AgentAuditEntry::ok(now_ms(), meta, tab_id, revision));
+    }
+    if let Ok(mut ring) = live_lock(audit) {
+        ring.complete_confirmation(request_id, &reply);
     }
     // State was already applied, a disconnected recipient cannot undo it.
     let _ = entry.tx.send(Ok(reply));
@@ -2430,7 +2542,13 @@ fn confirm_op_entry(
 ) -> Result<(), String> {
     let entry = {
         let mut guard = live_lock(pending)?;
-        guard.remove(request_id).ok_or("实时请求已过期。")?
+        let mut ring = live_lock(audit)?;
+        if let Some(result) = ring.confirmation_result(request_id) {
+            return result;
+        }
+        let entry = guard.remove(request_id).ok_or("实时请求已过期。")?;
+        ring.reserve_confirmation(request_id);
+        entry
     };
     let committed_tab = entry
         .awaiting_commit
@@ -2441,14 +2559,18 @@ fn confirm_op_entry(
     let mut reply = match entry.awaiting_commit {
         Some(reply) => reply,
         None => {
+            let error = "没有等待确认的画布编辑。";
             if let Some(meta) = &entry.meta {
                 audit_record(
                     audit,
-                    AgentAuditEntry::error(now_ms(), meta, None, None, "ERROR: 没有等待确认的画布编辑。"),
+                    AgentAuditEntry::error(now_ms(), meta, None, None, &format!("ERROR: {error}")),
                 );
             }
-            finish_request(audit, request_id, Err("ERROR: 没有等待确认的画布编辑。"));
-            return Err("没有等待确认的画布编辑。".into());
+            finish_request(audit, request_id, Err(&format!("ERROR: {error}")));
+            if let Ok(mut ring) = live_lock(audit) {
+                ring.fail_confirmation(request_id, error);
+            }
+            return Err(error.into());
         }
     };
     reply["changed"] = json!(reply["revision"].as_u64() != Some(revision));
@@ -2458,6 +2580,9 @@ fn confirm_op_entry(
     finish_request(audit, request_id, Ok(&reply));
     if let Some(meta) = &entry.meta {
         audit_record(audit, AgentAuditEntry::ok(now_ms(), meta, committed_tab, Some(revision)));
+    }
+    if let Ok(mut ring) = live_lock(audit) {
+        ring.complete_confirmation(request_id, &reply);
     }
     let _ = entry.tx.send(Ok(reply));
     Ok(())
@@ -2611,7 +2736,9 @@ impl ClientConnection {
         // poisoned connection as usable or allow it to accept another write.
         let mut socket = self.socket.lock().unwrap_or_else(|poison| {
             crate::diagnostics::record("live_bridge.cancel_poisoned");
-            poison.into_inner()
+            let socket = poison.into_inner();
+            self.socket.clear_poison();
+            socket
         });
         if let ClientSocket::Connected(stream) = std::mem::replace(&mut *socket, ClientSocket::Cancelled) {
             let _ = stream.shutdown(Shutdown::Both);
@@ -2655,7 +2782,11 @@ pub(crate) fn client_request_live(endpoint: &str, args: &Value, connection: Opti
 /// misspelled write scope here even when an older desktop would ignore it.
 /// Keep the target of a possible write in case its acknowledgement is lost.
 fn validate_local_request(path: &str, body: Option<&[u8]>) -> FileResult<Option<LiveRequest>> {
-    if matches!(path, "/stream" | "/apply-ops" | "/apply-ops-checked") {
+    if path == "/open" {
+        // Resolve a relative file in the desktop, not the MCP process.
+        return Ok(Some(serde_json::from_slice(body.unwrap_or_default())?));
+    }
+    if matches!(path, "/stream" | "/apply-ops" | "/apply-ops-checked" | "/create") {
         let (request, action) = parse_request(path, body.unwrap_or_default())?;
         // All stream steps have receipts. Even a legacy cancel allowed on a
         // locked tab may have discarded the draft before losing its reply.
@@ -2987,6 +3118,21 @@ mod tests {
         assert_eq!(received.receipt(), Some((id, env!("CARGO_PKG_VERSION"), "dsh")));
         received.read("x-pixelpen-mcp-verification", &id.to_string());
         assert!(received.receipt().is_none());
+    }
+
+    #[test]
+    fn poisoned_client_connection_is_cancelled_and_unpoisoned() {
+        let client = ClientConnection::for_mcp("test");
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = client.socket.lock().unwrap();
+            panic!("injected client cancellation failure");
+        }));
+        assert!(panic_result.is_err());
+
+        client.cancel();
+        assert!(!client.waiting());
+        assert!(!client.connected());
+        assert!(!client.socket.is_poisoned());
     }
 
     #[test]
@@ -3347,6 +3493,65 @@ mod tests {
     }
 
     #[test]
+    fn live_create_requires_intent_valid_geometry_and_no_file_target() {
+        let base = json!({"intent":"firstDrawing","kind":"sprite","width":32,"height":16});
+        for change in [
+            json!({"intent":"verify"}), json!({"width":0}), json!({"height":1025}),
+            json!({"kind":"animation"}), json!({"kind":"animation","frames":513}),
+            json!({"kind":"animation","frames":8,"fps":0}), json!({"tileSize":16}),
+            json!({"kind":"material3d","tileSize":7}), json!({"kind":"material3d","fps":8}),
+            json!({"frames":1}), json!({"path":"x.pxp"}), json!({"outputPath":"x.pxp"}),
+            json!({"tabId":"existing"}), json!({"name":"  "}), json!({"expectedTabIds":["a"]}),
+            json!({"intent":"newProject","expectedTabIds":["a","a"]}), json!({"operationId":"a b"}),
+        ] {
+            let mut input = base.clone();
+            input.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert!(parse_request("/create", &serde_json::to_vec(&input).unwrap()).is_err(), "{input}");
+        }
+        for field in ["intent", "kind", "width", "height"] {
+            let mut input = base.clone();
+            input.as_object_mut().unwrap().remove(field);
+            assert!(parse_request("/create", &serde_json::to_vec(&input).unwrap()).is_err());
+        }
+        for body in [
+            json!({"intent":"firstDrawing","kind":"animation","width":64,"height":64,"frames":6,"fps":12}),
+            json!({"intent":"firstDrawing","kind":"material3d","width":96,"height":64,"tileSize":32}),
+            json!({"intent":"firstDrawing","kind":"material3d","width":128,"height":128}),
+        ] {
+            let (_, LiveAction::Create(spec)) = parse_for("/create", body.clone()) else { panic!() };
+            assert_eq!(serde_json::to_value(spec).unwrap()["kind"], body["kind"]);
+        }
+    }
+
+    #[test]
+    fn live_create_checks_the_workspace_not_the_active_tab() {
+        let body = json!({"intent":"firstDrawing","kind":"sprite","width":32,"height":32,"operationId":"new-1"});
+        let (req, action) = parse_for("/create", body);
+        let LiveAction::Create(spec) = &action else { panic!() };
+        let mut session = locked_snapshot();
+        assert!(!spec.matches(&session));
+        assert!(is_write_action(&action));
+        assert_eq!(AuditMeta::from_action(&action, None).unwrap().source, "create");
+        let (_, LiveAction::Create(explicit)) = parse_for("/create", json!({
+            "intent":"newProject","kind":"sprite","width":32,"height":32,
+            "expectedTabIds":["tab-free","tab-locked","tab-agent"]
+        })) else { panic!() };
+        assert!(explicit.matches(&session));
+        session.agent_tab_id = None;
+        assert!(read_only_violation(&action, &req, &session).is_none());
+        session.read_only = true;
+        assert!(read_only_violation(&action, &req, &session).is_some());
+        session.tabs.clear();
+        assert!(!spec.matches(&session));
+        session.active_tab_id = None;
+        assert!(spec.matches(&session));
+        assert!(!explicit.matches(&session));
+        for endpoint in ["/create", "/open"] {
+            assert_eq!(client_reply_timeout_secs(endpoint, Some(b"{}")), 120);
+        }
+    }
+
+    #[test]
     fn read_only_precheck_blocks_writes_to_locked_tabs() {
         let snapshot = locked_snapshot();
         let op = stream_op();
@@ -3496,6 +3701,112 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn poisoned_live_lock_preserves_the_protected_value() {
+        let state = Mutex::new(HashMap::from([(String::from("kept"), 7u8)]));
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = state.lock().unwrap();
+            guard.insert("updated".into(), 9);
+            panic!("injected live state failure");
+        }));
+        assert!(panic_result.is_err());
+
+        let guard = live_lock(&state).expect("poisoned live state is recoverable");
+        assert_eq!(guard.get("kept"), Some(&7));
+        assert_eq!(guard.get("updated"), Some(&9));
+        drop(guard);
+        assert!(!state.is_poisoned());
+    }
+
+    #[test]
+    fn poisoned_watch_registry_keeps_entries_for_the_next_scan() {
+        let path = PathBuf::from("watch-target.pxp");
+        let watched = Mutex::new(HashMap::from([(path.clone(), WatchedFile::new(&path))]));
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = watched.lock().unwrap();
+            panic!("injected watcher failure");
+        }));
+        assert!(panic_result.is_err());
+
+        let mut guard = live_lock(&watched).expect("poisoned watcher state is recoverable");
+        assert!(guard.get_mut(&path).is_some_and(|watch| watch.observe(None)));
+        drop(guard);
+        assert!(live_lock(&watched).unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn poisoned_pending_and_audit_locks_still_complete_once() {
+        let (entry, rx) = pending_entry(Some(audit_meta("stream", Some("target"), None, 1)), None);
+        let pending = Mutex::new(HashMap::from([("r".to_string(), entry)]));
+        let audit = Mutex::new(AuditRing::new(8));
+        for result in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = pending.lock().unwrap();
+                panic!("injected pending failure");
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = audit.lock().unwrap();
+                panic!("injected audit failure");
+            })),
+        ] {
+            assert!(result.is_err());
+        }
+
+        reject_gui_request(
+            &pending,
+            &audit,
+            "r",
+            "rejected after lock recovery".into(),
+            None,
+            None,
+            None,
+        )
+        .expect("poisoned pending and audit state are recoverable");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap_err(),
+            "rejected after lock recovery"
+        );
+        assert!(live_lock(&pending).unwrap().is_empty());
+        assert_eq!(live_lock(&audit).unwrap().recent(8).len(), 1);
+
+        // A frontend retry cannot create a second sender reply or audit line.
+        reject_pending_entry(&pending, &audit, "r", "retry after completion".into());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(live_lock(&audit).unwrap().recent(8).len(), 1);
+    }
+
+    #[test]
+    fn poisoned_audit_lock_still_publishes_the_operation_receipt() {
+        let mut ring = AuditRing::new(8);
+        ring.runtime
+            .admit(
+                "r",
+                runtime::Admission {
+                    operation: Some("op".into()),
+                    tab: Some("target".into()),
+                    stream: None,
+                    lane: runtime::Lane::Write,
+                    endpoint: "apply",
+                    bytes: 12,
+                    signature: 4,
+                },
+            )
+            .unwrap();
+        let audit = Mutex::new(ring);
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = audit.lock().unwrap();
+            panic!("injected audit receipt failure");
+        }));
+        assert!(panic_result.is_err());
+
+        finish_request(&audit, "r", Err("TIMEOUT: editor did not reply"));
+        let guard = live_lock(&audit).unwrap();
+        assert_eq!(guard.runtime.lookup("op")["state"], "expired");
+        drop(guard);
+        finish_request(&audit, "r", Err("CANCELLED: duplicate completion"));
+        assert_eq!(live_lock(&audit).unwrap().runtime.lookup("op")["state"], "expired");
     }
 
     #[test]
@@ -3701,6 +4012,12 @@ mod tests {
         assert_eq!(reply["changed"], true);
         assert_eq!(reply["playback"], "instant");
         assert!(pending.lock().unwrap().is_empty());
+        // A delayed frontend retry must be idempotent after the commit has
+        // already consumed the pending sender.
+        let audit_count = audit.lock().unwrap().recent(10).len();
+        confirm_op_entry(&pending, &audit, "apply-1", 6, "instant").unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(audit.lock().unwrap().recent(10).len(), audit_count);
 
         let (entry, rx) = pending_entry(
             Some(audit_meta("apply", Some("tab-meta"), Some("Strokes"), 2)),
@@ -3722,6 +4039,10 @@ mod tests {
         // Confirming without an awaiting commit removes the entry and records an error.
         let (entry, rx) = pending_entry(Some(audit_meta("apply", Some("tab-meta"), None, 1)), None);
         pending.lock().unwrap().insert("apply-3".to_string(), entry);
+        assert_eq!(
+            confirm_op_entry(&pending, &audit, "apply-3", 2, "instant").unwrap_err(),
+            "没有等待确认的画布编辑。"
+        );
         assert_eq!(
             confirm_op_entry(&pending, &audit, "apply-3", 2, "instant").unwrap_err(),
             "没有等待确认的画布编辑。"

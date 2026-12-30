@@ -9,6 +9,7 @@ import type { GuidesState } from "../guides";
 import { canvasGuides } from "../guides";
 import { getTilemapContext, locateTilePixel } from "../tiles/tilemap";
 import { tryBatchTransformCels } from "../selection/batchTransform";
+import { materialRasterChannel, rasterCelAccess } from "../selection/rasterTargets";
 import { translateRaster, visibleBounds } from "../motion/raster";
 import { idAllocator } from "./edit";
 import { isLayerEffectivelyLocked, isLayerEffectivelyVisible, layerAncestors } from "./tree";
@@ -68,6 +69,16 @@ export function hitLayers(doc: PixelDocument, point: Point, variantId?: string |
   }
   stack(null);
   return hits.reverse();
+}
+
+/** Picking for a brush must also respect locks on other references to the same pixels. */
+export function pickPaintLayer(doc: PixelDocument, point: Point, variantId?: string | null) {
+  const frameId = doc.frames[doc.activeFrame].id;
+  return hitLayers(doc, point, variantId).find(layer => {
+    if (materialRasterChannel(doc, layer.id) !== "base") return false;
+    const access = rasterCelAccess(doc, layer.id, frameId);
+    return access?.visible && !access.locked && !access.alphaLock;
+  });
 }
 
 // A cel can be shared by other frames, other layers, or a material map.

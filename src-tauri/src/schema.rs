@@ -1107,19 +1107,19 @@ impl ProjectManifest {
     /// Pick the oldest archive format that can preserve the current project.
     /// In particular a negative-Y setting matters even before the first stroke.
     pub(crate) fn archive_version(&self) -> u32 {
-        if self.material3d.is_some()
-            || self.material_maps.as_ref().is_some_and(|maps| maps.normal_invert_y)
-            || self.layers.iter().any(|layer| !layer.frame_order.is_empty())
-            || self.metadata.socket_attachments.iter().any(|item| !item.frame_order.is_empty())
-            || self.export_profiles.iter().any(|profile| {
-                let options = &profile.engine_options;
-                options.godot_canvas_specular == Some(true) || options.unity_urp_lit == Some(true)
-            })
-        {
-            EXTENDED_ARCHIVE_VERSION
-        } else {
-            PROJECT_VERSION
-        }
+        if self.v2_features().next().is_some() { EXTENDED_ARCHIVE_VERSION } else { PROJECT_VERSION }
+    }
+
+    /// Use the same predicates for the writer and the compatibility prompt.
+    pub(crate) fn v2_features(&self) -> impl Iterator<Item = &'static str> {
+        [
+            self.material3d.is_some().then_some("material3d"),
+            self.material_maps.as_ref().is_some_and(|maps| maps.normal_invert_y).then_some("normalInvertY"),
+            self.layers.iter().any(|layer| !layer.frame_order.is_empty()).then_some("layerFrameOrder"),
+            self.metadata.socket_attachments.iter().any(|item| !item.frame_order.is_empty()).then_some("socketFrameOrder"),
+            self.export_profiles.iter().any(|p| p.engine_options.godot_canvas_specular == Some(true)).then_some("godotCanvasSpecular"),
+            self.export_profiles.iter().any(|p| p.engine_options.unity_urp_lit == Some(true)).then_some("unityUrpLit"),
+        ].into_iter().flatten()
     }
 
     pub fn effective_material_maps(&self) -> Cow<'_, MaterialMapsData> {

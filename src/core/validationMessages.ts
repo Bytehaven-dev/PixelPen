@@ -43,6 +43,7 @@ export const validationMessages = {
   "tile.duplicateImage": ["工程中已存在不同内容的同 ID 瓦片。", "A different tile image already uses this ID."],
   "tile.missing": ["请选择工程中的瓦片集。", "Select an existing tileset."],
   "tile.limit": ["瓦片集已达到 65,535 格上限。", "The tileset has reached the 65,535-tile limit."],
+  "tile.variantLimit": ["默认地形瓦片之后没有可用编号，无法创建局部副本。", "No free ID after the default terrain tile. Cannot make a local copy."],
   "tile.pixels": ["瓦片图像尺寸与瓦片集不符。", "Image dimensions must match the tileset."],
   "tile.locked": ["瓦片 #{index} 被锁定图层或组引用，请先解锁再修改共享瓦片。", "Tile #{index} is used by a locked layer or group. Unlock it before changing the shared tile."],
   "tile.collision": ["碰撞矩形的宽高须大于零，坐标须为有限数值。", "Use positive collision rectangle dimensions and finite coordinates."],

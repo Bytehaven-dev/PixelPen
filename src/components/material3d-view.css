@@ -27,6 +27,12 @@
   padding: 0;
 }
 .pp-model-head .pp-select { flex: 1 1 0; min-width: 0; }
+.pp-model-head .pp-model-inspection { flex-grow: 1.45; }
+.pp-model-head .is-inspecting { color: var(--accent-text); border-color: var(--accent); }
+@container (width < 380px) {
+  .pp-model-head { flex-wrap: wrap; }
+  .pp-model-head .pp-model-inspection { flex-basis: 100%; }
+}
 .pp-model .pp-seg-xs .pp-seg-btn { padding: 0 2px; min-height: 0; gap: 3px; }
 .pp-model-stage {
   position: relative;

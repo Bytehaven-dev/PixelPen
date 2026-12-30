@@ -29,6 +29,26 @@ export function resolvePreviewLoop(frames: readonly Pick<Frame, "id">[], loop?: 
   return { from: Math.min(a, b), to: Math.max(a, b), loop: true, direction: "forward" };
 }
 
+/** Follow the full exposure when its last frame is split, including undo/redo.
+ * Ordinary inserts, moves and deletions still follow the original frame IDs. */
+export function retainPreviewLoop(before: readonly Frame[], after: readonly Frame[], loop?: PreviewLoop): PreviewLoop | undefined {
+  if (!loop) return;
+  const delta = after.length - before.length;
+  const range = Math.abs(delta) === 1 && resolvePreviewLoop(before, loop);
+  if (range) {
+    const [whole, split] = delta > 0 ? [before, after] : [after, before];
+    const index = delta > 0 ? range.to : range.to - 1;
+    const source = whole[index];
+    if (index >= range.from && source.id === split[index].id
+      && split[index].durationMs === Math.ceil(source.durationMs / 2)
+      && split[index + 1].durationMs === Math.floor(source.durationMs / 2)
+      && whole.every((frame, i) => i === index || frame === split[i > index ? i + 1 : i])) {
+      return [after[range.from].id, after[range.to + delta].id];
+    }
+  }
+  return resolvePreviewLoop(after, loop) ? loop : undefined;
+}
+
 export function nextPlaybackFrames(plan: PlaybackPlan, step: number): number[] {
   const ahead = new Set<number>();
   const count = plan.steps.length;

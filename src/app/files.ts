@@ -3,6 +3,7 @@ import type * as Bridge from "../core/bridge";
 import { recordDiagnostic } from "../core/diagnostics";
 import { AppError, toAppError, type Result } from "../core/errors";
 import { runImportQueue } from "../core/fileImportQueue";
+import { archiveUpgradeReasons, type FileChoice } from "../core/fileReview";
 import { spriteBaseView } from "../core/material3d/maps";
 import { withRebasedAttachments } from "../core/metadata/assetPaths";
 import { planSaveSync, type SaveSyncPlan } from "../core/profileSync";
@@ -15,7 +16,7 @@ export type Label = (zh: string, en: string) => string;
 export type Tab = (id: string) => DocTab | undefined;
 export type Review = { path: string; revision: number; version: string };
 export type WriteResult = Result<ProjectWriteResult> & { review?: boolean };
-type WriteState = { failed?: boolean };
+type WriteState = { failed?: boolean; upgrade?: boolean };
 export type FileJob<T = unknown> = QueuedFileJob<T> & { liveWrite?: boolean; write?: WriteState };
 export type EnqueueFile = <T>(id: string, execute: () => Promise<T>, saveAs?: SaveAsTarget,
   liveWrite?: boolean, write?: WriteState) => Promise<T>;
@@ -65,13 +66,70 @@ type FileContext = {
   drawing: (id: string) => boolean;
 };
 
-type WriteContext = FileContext & {
+type UpgradeActions = {
+  reviewUpgrade: (path: string, reasons: string[]) => Promise<FileChoice>;
+  chooseCopy: (path: string, request: SaveRequest) => Promise<Result<Bridge.SaveTarget> | undefined>;
+};
+
+type SavedProject = Bridge.SaveTarget & { doc: PixelDocument };
+type SaveContext = UpgradeActions & {
+  label: Label;
+  writingPaths: Set<string>;
+  check: (path: string) => Result<string>;
+  current: () => boolean;
+  persist: (path: string, doc: PixelDocument, version?: string, approveUpgrade?: boolean) => Promise<Result<string>>;
+  committed?: (saved: SavedProject) => void;
+};
+
+/** Only manual saves can retry an upgrade. Each approval belongs to one immutable
+ * document and disk stamp. A copy never inherits the overwrite permission. */
+export async function saveWithReview(ctx: SaveContext, request: SaveRequest, source: string | null,
+  doc: PixelDocument, path: string, version?: string): Promise<Result<SavedProject | undefined>> {
+  const cancelled = { ok: true, value: undefined } as const;
+  const changed = () => ({ ok: false, error: new AppError("REVISION_CONFLICT",
+    ctx.label("工程已变化，请重新保存。", "The project changed. Save it again.")) } as const);
+  async function attempt(target: string, stamp?: string, approveUpgrade = false): Promise<Result<SavedProject>> {
+    request.path = target;
+    const checked = ctx.check(target);
+    if (!checked.ok) return checked;
+    const rebased = withRebasedAttachments(doc, source, target);
+    ctx.writingPaths.add(checked.value);
+    try {
+      const saved = await ctx.persist(target, rebased, stamp, approveUpgrade);
+      if (!saved.ok) return saved;
+      const value = { path: target, doc: rebased, diskVersion: saved.value };
+      ctx.committed?.(value);
+      return { ok: true, value };
+    } catch (error) {
+      return { ok: false, error: toAppError(error, "IO") };
+    } finally {
+      ctx.writingPaths.delete(checked.value);
+    }
+  }
+  const first = await attempt(path, version);
+  if (first.ok) return first;
+  const reasons = archiveUpgradeReasons(first.error, ctx.label);
+  if (!reasons) return first;
+  if (!ctx.current()) return changed();
+  const choice = await ctx.reviewUpgrade(path, reasons);
+  if (choice === "overwrite") return ctx.current() ? attempt(path, version, true) : changed();
+  if (choice !== "copy") return cancelled;
+  if (!ctx.current()) return changed();
+  request.as = true;
+  const copy = await ctx.chooseCopy(path, request);
+  if (!copy) return cancelled;
+  if (!copy.ok) return copy;
+  // No stamp means create-only, even if another writer races the picker.
+  return ctx.current() ? attempt(copy.value.path) : changed();
+}
+
+type WriteContext = FileContext & UpgradeActions & {
   queue: Map<string, FileJob>;
   batchTargets?: ReadonlyMap<string, SaveAsTarget | undefined>;
   writingPaths: Set<string>;
   choose: (original: DocTab, request: SaveRequest) => Promise<Result<Bridge.SaveTarget> | undefined>;
   checkWritePath: (path: string, owner: string) => Result<string>;
-  persistProject: (id: string, path: string, doc: PixelDocument, version?: string) => Promise<Result<string>>;
+  persistProject: (id: string, path: string, doc: PixelDocument, version?: string, approveUpgrade?: boolean) => Promise<Result<string>>;
   updateWorkspace: (update: (state: WorkspaceState) => WorkspaceState) => void;
   flagConflict: (id: string, path: string) => void;
   onSaved: (snapshot: DocTab, path: string, notify: boolean) => Promise<void>;
@@ -84,6 +142,7 @@ export function createProjectWriter(ctx: WriteContext) {
   return async function write(id: string, request: SaveRequest, reviewed?: Review, batchRevision?: number,
     pending?: DocTab[]): Promise<WriteResult> {
     const prior = (batchRevision === undefined ? undefined : ctx.batchTargets?.get(id)) ?? ctx.queue.get(id)?.saveAs;
+    const priorWrite = ctx.queue.get(id)?.write;
     const initialPath = tab(id)?.path;
     request.as ||= (!initialPath && !prior) || (!!request.path && (!initialPath || pathKey(request.path) !== pathKey(initialPath)));
     const saveAs: SaveAsTarget | undefined = request.as ? {} : undefined;
@@ -94,43 +153,50 @@ export function createProjectWriter(ctx: WriteContext) {
       if (!original || (batchRevision !== undefined && (!canBatchSave(original) || original.revision !== batchRevision))) return skipped;
       // A queued Ctrl+S must never fall back to the old path after a failed Save As.
       if (!saveAs && prior && (!prior.committedPath || original.path !== prior.committedPath)) return skipped;
+      if (!saveAs && priorWrite?.upgrade && priorWrite.failed) {
+        write.upgrade = true;
+        return skipped;
+      }
       if (ctx.drawing(id)) return { ok: false, error: new AppError("BUSY", label(
         "草稿已暂存。保存工程前，请先选择「应用并结束」。", "Draft backed up. Choose Apply and finish before saving the project.")) };
       const picked = request.as ? await ctx.choose(original, request) : undefined;
       if (picked && !picked.ok) return picked;
       const target = request.as ? picked?.value : original;
       if (!target?.path) return skipped;
-      const path = target.path;
-      request.path = path;
+      const destination = target.path;
       const snapshot = tab(id);
       if (!snapshot || (batchRevision !== undefined && snapshot.revision !== batchRevision)) return skipped;
-      const checked = ctx.checkWritePath(path, id);
-      if (!checked.ok) return checked;
-      const key = checked.value;
-      const same = !!snapshot.path && pathKey(snapshot.path) === key;
-      if (reviewed && (!same || reviewed.path !== path || reviewed.revision !== snapshot.revision)) {
+      const same = !!snapshot.path && pathKey(snapshot.path) === pathKey(destination);
+      if (reviewed && (!same || reviewed.path !== destination || reviewed.revision !== snapshot.revision)) {
         return { ok: false, error: new AppError("REVISION_CONFLICT", label("工程已变化，请重新核对。", "The project changed. Review it again.")) };
       }
       if (same && snapshot.diskConflict && !reviewed) return { ok: false, review: true, error: new AppError("FILE_CHANGED", "") };
-      const doc = withRebasedAttachments(ctx.currentDoc(snapshot), snapshot.path, path);
-      ctx.writingPaths.add(key);
-      let diskVersion: string;
-      const rejected = (error: AppError) => {
-        const review = same && diskConflict(error);
-        if (review) ctx.flagConflict(id, path);
-        return { ok: false as const, error, review };
-      };
-      try {
-        const written = await ctx.persistProject(id, path, doc, same ? reviewed?.version ?? snapshot.diskVersion : target.diskVersion);
-        if (!written.ok) return rejected(written.error);
-        diskVersion = written.value;
-        ctx.updateWorkspace(state => markSaved(state, id, { doc, revision: snapshot.revision, point: snapshot.history.point, path, diskVersion }));
-        if (saveAs) saveAs.committedPath = path;
-      } catch (cause) {
-        return rejected(toAppError(cause, "IO"));
-      } finally {
-        ctx.writingPaths.delete(key);
+      const written = await saveWithReview({
+        label, writingPaths: ctx.writingPaths, chooseCopy: ctx.chooseCopy,
+        check: path => ctx.checkWritePath(path, id),
+        persist: (path, doc, stamp, approved) => ctx.persistProject(id, path, doc, stamp, approved),
+        current() {
+          const item = tab(id);
+          return !!item && item.revision === snapshot.revision && item.path === snapshot.path
+            && item.diskVersion === snapshot.diskVersion && item.diskConflict === snapshot.diskConflict && !ctx.drawing(id);
+        },
+        reviewUpgrade(path, reasons) {
+          write.upgrade = true;
+          return ctx.reviewUpgrade(path, reasons);
+        },
+        committed(saved) {
+          ctx.updateWorkspace(state => markSaved(state, id, { ...saved, revision: snapshot.revision, point: snapshot.history.point }));
+          if (saveAs) saveAs.committedPath = saved.path;
+        },
+      }, request, snapshot.path, ctx.currentDoc(snapshot), destination,
+      same ? reviewed?.version ?? snapshot.diskVersion : target.diskVersion);
+      if (!written.ok) {
+        const review = same && request.path === destination && diskConflict(written.error);
+        if (review) ctx.flagConflict(id, destination);
+        return { ...written, review };
       }
+      if (!written.value) return skipped;
+      const { doc, path, diskVersion } = written.value;
       const autoSync = doc.exportProfiles.some(profile => profile.autoSyncOnSave);
       await ctx.onSaved(snapshot, path, request.as && !autoSync);
       const saved = { ...snapshot, doc, path, diskVersion };
@@ -241,7 +307,10 @@ export function createProfileSync(ctx: SyncContext) {
   }
 
   function nativeResult(result: SyncResult) {
-    return result.success ? result : { ...result, error: ctx.errorMessage(result) };
+    // Keep the stable native cancellation marker so the summary can distinguish
+    // a preset that never started from one cancelled during execution. The UI
+    // renders both through the cancellation code and never exposes this text.
+    return result.success || result.code === "CANCELLED" ? result : { ...result, error: ctx.errorMessage(result) };
   }
 
   function failedSync(snapshot: DocTab, error: AppError, plan?: SaveSyncPlan) {

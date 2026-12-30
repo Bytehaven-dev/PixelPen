@@ -87,11 +87,11 @@ const annotationNames: Record<AnnotationMode, readonly [string, string]> = {
 };
 
 // Memoized so App re-renders from unrelated state (such as a stroke draft) skip the rail.
-export const ToolRail = memo(function ToolRail({ tool, fg, bg, modeFor, activate, select, color, swap, shortcut, showMenu, menuCommand, hasStamp }: {
+export const ToolRail = memo(function ToolRail({ tool, fg, bg, modeFor, activate, select, color, swap, shortcut, pickLayerKey, showMenu, menuCommand, hasStamp }: {
   locale: Locale; // Invalidate memoized tool labels when the status bar switches languages.
   tool: Tool; fg: string; bg: string; modeFor: (family: ToolFamily) => Tool; activate: (family: ToolFamily) => void;
   select: (tool: Tool) => void; color: (secondary: boolean) => void; swap: () => void;
-  shortcut: (id: ShortcutId) => string; showMenu: OpenMenu; menuCommand?: string; hasStamp: boolean;
+  shortcut: (id: ShortcutId) => string; pickLayerKey: string; showMenu: OpenMenu; menuCommand?: string; hasStamp: boolean;
 }) {
   function slot(name: ToolFamily) {
     const modes = familyModes(name);
@@ -103,7 +103,8 @@ export const ToolRail = memo(function ToolRail({ tool, fg, bg, modeFor, activate
     const title = toolName(current);
     const keys = shortcut(`tool.${current}`);
     const other = modes.find((mode) => mode !== current);
-    const hint = other === undefined ? undefined
+    const hint = name === "move" && pickLayerKey ? label(`按住 ${pickLayerKey} 点击像素，只选层不移动`, `Hold ${pickLayerKey} and click to pick a layer without moving it`)
+      : other === undefined ? undefined
       : other === "stamp" && !hasStamp ? label("右键准备印章笔刷", "Right-click to set up a stamp")
       : active ? label(`再点选${toolName(other)}，右键展开`, `Click again for ${toolName(other)} or right-click for options`)
         : label(`右键可选${toolName(other)}`, `Right-click for ${toolName(other)}`);
@@ -153,6 +154,7 @@ export const ToolRail = memo(function ToolRail({ tool, fg, bg, modeFor, activate
 
 type ControlsProps = SelectionControlsProps & {
   context: ToolContext;
+  fg: string; bg: string; swapColors: () => void;
   material?: MaterialControls;
   move: MoveOptions; setMove: (next: MoveOptions) => void; moveCount: number; frameCount: number;
   moveSelectedOnly: boolean; onMoveAuto: (auto: boolean) => void;
@@ -194,7 +196,7 @@ function TileFields({ tool, tiles }: { tool: Tool; tiles: TilemapPaletteView }) 
   if (tool === "picker") return <span>{label("点击地图取瓦片", "Pick a map tile")}</span>;
   if (mode === "pixel") return <>
     <span>{tool === "eraser" ? label("擦除瓦片像素", "Erase tile pixels") : label("原地改像素", "Edit tile pixels")}</span>
-    <span>{label("1 px · 同步所有副本", "1 px · All copies")}</span>
+    <span>{tiles.onlyCell ? label("1 px · 仅此格", "1 px · This cell") : label("1 px · 同步所有副本", "1 px · All copies")}</span>
   </>;
   if (mode === "terrain") return <span>{tool === "eraser" ? label("擦除地形", "Erase terrain") : label("地形刷", "Terrain brush")}</span>;
   if (tool === "eraser") return <span>{label("擦除瓦片", "Erase tiles")}</span>;
@@ -227,8 +229,9 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
   const presets = isFreehand(tool) && <BrushPresets key={tool} tool={tool} library={props.library}
     setLibrary={props.setLibrary} select={props.onTool} />;
   const fill = !tiles && (tool === "fill" || tool === "wand");
+  const replace = tool === "shade" && brush.shadeMode === "replace";
   const densityPressure = (tool === "dither" && brush.pattern.kind.startsWith("bayer")) || tool === "spray" || tool === "jumble";
-  const pressure = brush.pressure === "density" && !densityPressure ? "off" : brush.pressure;
+  const pressure = (tool === "shade" && !replace) || (brush.pressure === "density" && !densityPressure) ? "off" : brush.pressure;
   const keyTitle = (name: string, id: ShortcutId) => [name, props.shortcut(id)].filter(Boolean).join(" · ");
   const ditherPatternOptions: VisualSelectOption<BrushSettings["pattern"]["kind"]>[] = [
     { value: "bayer2", label: "Bayer 2×2", icon: <DitherGlyph kind="bayer2" /> },
@@ -355,7 +358,7 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
           change={(sprayDensity) => changeBrush({ sprayDensity })} />
         {tool === "spray" && <button type="button" onClick={props.editRamp}>{label("自定义色带", "Custom ramp")}</button>}
       </>}
-      {(tool === "pencil" || tool === "eraser" || tool === "line") &&
+      {(tool === "pencil" || tool === "eraser" || tool === "line" || replace) &&
         <SegmentedControl className="brush-shape" size="xs" fullWidth={vertical} ariaLabel={label("笔刷形状", "Brush shape")} value={brush.shape}
           options={[
             { value: "square", icon: <Square size={12} />, title: label("方形笔刷", "Square brush") },
@@ -394,14 +397,26 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
           onChange={(val) => changeBrush({ dual: val === "two" })} />
       </>}
       {tool === "shade" && <>
-        <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("明暗方向", "Shading direction")} value={brush.shadeDirection}
-          options={[{ value: "lighten", label: label("提亮", "Lighten") }, { value: "darken", label: label("压暗", "Darken") }]}
-          onChange={(shadeDirection) => changeBrush({ shadeDirection })} />
         <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("明暗模式", "Shading mode")} value={brush.shadeMode}
-          options={[{ value: "auto", label: label("色相偏移", "Hue shift") }, { value: "ramp", label: label("色阶", "Ramp") }]}
+          options={[
+            { value: "auto", label: vertical ? label("色相", "Hue") : label("色相偏移", "Hue shift"), title: label("色相偏移", "Hue shift") },
+            { value: "ramp", label: label("色阶", "Ramp") },
+            { value: "replace", label: label("替色", vertical ? "RGB" : "Replace"), title: label("局部替色", "Replace color") },
+          ]}
           onChange={(shadeMode) => changeBrush({ shadeMode })} />
+        {replace ? <button type="button" className="shade-replace-pair" onClick={props.swapColors}
+          aria-label={label("交换前背景色", "Swap colors")}
+          data-tip={[label("仅匹配相同 RGB，保留透明度", "Match RGB exactly and keep alpha"),
+            keyTitle(label("交换前背景色", "Swap colors"), "swap")].join(" · ")}>
+          <span style={{ backgroundColor: props.fg.slice(0, 7) }} />
+          {label("前景 → 背景", "FG → BG")}
+          <span style={{ backgroundColor: props.bg.slice(0, 7) }} />
+        </button> : <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("明暗方向", "Shading direction")} value={brush.shadeDirection}
+          options={[{ value: "lighten", label: label("提亮", "Lighten") }, { value: "darken", label: label("压暗", "Darken") }]}
+          onChange={(shadeDirection) => changeBrush({ shadeDirection })} />}
         {brush.shadeMode === "auto" ? <ToolNumber label={label("强度", "Str")} unit="%" value={brush.shadeStrength} min={1} max={100}
-          change={(shadeStrength) => changeBrush({ shadeStrength })} /> : <button type="button" onClick={props.editRamp}>{label("自定义色带", "Custom ramp")}</button>}
+          change={(shadeStrength) => changeBrush({ shadeStrength })} /> : brush.shadeMode === "ramp" &&
+          <button type="button" onClick={props.editRamp}>{label("自定义色带", "Custom ramp")}</button>}
       </>}
       {isFreehand(tool) && <VisualSelect size="sm" align={selectAlign} ariaLabel={label("笔迹稳定器", "Stroke stabilizer")}
         value={brush.stabilizer} options={[
@@ -410,7 +425,7 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
           { value: "medium", label: label("稳定中", "Smooth medium") },
           { value: "high", label: label("稳定高", "Smooth high") },
         ]} onChange={(stabilizer) => changeBrush({ stabilizer })} />}
-      {(tool === "pencil" || tool === "eraser" || tool === "dither" || densityPressure) &&
+      {(tool === "pencil" || tool === "eraser" || tool === "dither" || replace || densityPressure) &&
         <VisualSelect size="sm" align={selectAlign} className="brush-pressure" ariaLabel={label("数位板压感", "Pen pressure")}
           value={pressure === "off" ? pressure : pressure + brush.pressureCurve} options={pressureOptions}
           onChange={(value) => {

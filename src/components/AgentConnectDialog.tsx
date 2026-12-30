@@ -80,11 +80,15 @@ function setupHint(client: ClientTab, windows: boolean) {
 }
 
 function verificationPrompt(target?: DocTab) {
-  if (!target) return label("请只调用 pixelpen_live_status，列出实际打开的标签。没有标签或调用失败时请说明，不要修改任何内容。",
-    "Call only pixelpen_live_status and list the open tabs. Report an empty list or a failed call. Do not change anything.");
-  const request = JSON.stringify({ tabId: target.id });
-  return label(`请只读检查 PixelPen。先调用 pixelpen_live_status 核对标签，再用 ${request} 调用 pixelpen_live_inspect。回复实际读到的工程名、帧号（从 1 开始）、图层名和版本。工具不可用或找不到该标签时请停止并说明，不要改动任何内容。`,
-    `Check PixelPen in read-only mode. Call pixelpen_live_status to find the tab, then call pixelpen_live_inspect with ${request}. Report the actual project name, frame number (one-based), layer name and revision. If a tool or tab is unavailable, stop and report it. Do not change anything.`);
+  return [
+    label("请只调用一次 pixelpen_live_status 检查连接，不做任何修改。调用失败时停止并说明。",
+      "Call only pixelpen_live_status once to check connectivity. Make no changes. Stop and report any failure."),
+    target ? label(`在 session.tabs 中查找 id=${JSON.stringify(target.id)}，报告工程名、帧号（activeFrame + 1）、activeLayerId 和 revision。找不到该标签时请说明。`,
+      `Find id=${JSON.stringify(target.id)} in session.tabs. Report its project name, frame (activeFrame + 1), activeLayerId and revision, or say if the tab is missing.`)
+      : label("列出 session.tabs 中的标签，若为空请说明。", "List the tabs in session.tabs or report an empty list."),
+    label("分别报告桌面版本 version 和 MCP 版本 mcpVersion。缺失时写明未上报，版本不一致时提醒我检查启动路径。",
+      "Report desktop version (version) and MCP version (mcpVersion) separately. Mark missing fields as unknown. If they differ, flag the executable path."),
+  ].join(" ");
 }
 
 function auditStatus(code?: string | null): string | undefined {
@@ -108,6 +112,7 @@ function auditSourceName(source: bridge.AgentAuditEntry["source"]): string {
     case "stream": return label("流式作画", "stream");
     case "apply": return label("批量应用", "apply");
     case "open": return label("打开工程", "open");
+    case "create": return label("新建工程", "create");
     case "compare": return label("对比预览", "compare");
     default: return String(source);
   }
@@ -429,6 +434,10 @@ export function AgentConnectDialog({
                   </div>;
                 })}
               </div>}
+              {!tabs.length && !readOnly && <div className="pp-agent-target" style={{ whiteSpace: "normal" }}>
+                {label("告诉已连接的助手想画什么，它可以新建画布并读取内置绘画指导，无需安装技能。续画请先打开工程。",
+                  "Your connected assistant can start a canvas and read the built-in guide without installing a skill. Describe your drawing or open an existing project to continue.")}
+              </div>}
               {tabs.length > 0 && <div className="pp-agent-target-row">
                 <span>{label("作画标签", "Drawing tab")}</span>
                 <VisualSelect size="md" value={assigned ?? ""} ariaLabel={label("作画标签", "Drawing tab")}
@@ -436,8 +445,8 @@ export function AgentConnectDialog({
                   options={[{ value: "", label: label("跟随当前标签", "Follow active tab") },
                     ...tabs.map(item => ({ value: item.id, label: displayTabName(item) }))]} />
                 <button type="button" className="secondary" disabled={!target}
-                  data-tip={!target ? undefined : canDraw ? label("将上下文和修改要求一起发给助手", "Send the context and your edit request to your assistant")
-                    : label("仅复制只读评审指令", "Copies read-only review instructions")}
+                  data-tip={!target ? undefined : canDraw ? label("随作画或精修要求发给助手，提示它先读内置指导", "Send with your drawing or refinement request to use the built-in guide")
+                    : label("提示助手先读内置指导，只评图、不修改", "Ask the assistant to read the built-in guide and give feedback only")}
                   onClick={() => target && void copyText("context", agentHandoff(target, readOnly, agentLockedTabs, scope,
                     requiresScopedApproval?.(target.id) || agentConfirmWrites && scopedApproval))}>
                   {copiedKey === "context" ? <Check size={12} /> : <Copy size={12} />}
@@ -569,9 +578,7 @@ export function AgentConnectDialog({
                 {" · "}{lastCheck.mcpVersion ? `MCP v${lastCheck.mcpVersion}` : label("未上报 MCP 版本", "MCP version unknown")}
                 {mismatch && label(" · 版本不同，请核对启动路径", " · Version mismatch. Check the executable path.")}
               </span>}
-              <button type="button" className="pp-panel-btn" onClick={() => void copyText("verify", verificationPrompt(target) + " " +
-                label("请分别报告桌面版本 version 和 MCP 版本 mcpVersion。缺失时写明未上报，版本不一致时提醒我检查启动路径。",
-                  "Report desktop version (version) and MCP version (mcpVersion) separately. Mark missing fields as unknown. If they differ, flag the executable path."))}>
+              <button type="button" className="pp-panel-btn" onClick={() => void copyText("verify", verificationPrompt(target))}>
                 {copiedKey === "verify" ? <Check aria-hidden /> : <Copy aria-hidden />}
                 {copiedKey === "verify" ? label("已复制", "Copied") : label("复制只读检查", "Copy read-only check")}
               </button>

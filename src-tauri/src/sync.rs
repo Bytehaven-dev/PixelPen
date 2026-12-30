@@ -84,6 +84,28 @@ pub struct ExportResult {
     pub code: Option<&'static str>,
 }
 
+const CANCELLED_EXPORT_MESSAGE: &str =
+    "导出已取消，未执行此预设。 / Export cancelled before this profile ran.";
+
+pub(crate) fn cancelled_export_result_fields(
+    profile_id: String,
+    profile_name: String,
+) -> ExportResult {
+    ExportResult {
+        profile_id,
+        profile_name,
+        success: false,
+        elapsed_ms: 0,
+        files: Vec::new(),
+        error: Some(CANCELLED_EXPORT_MESSAGE.into()),
+        code: Some("CANCELLED"),
+    }
+}
+
+pub(crate) fn cancelled_export_result(profile: &ExportProfile) -> ExportResult {
+    cancelled_export_result_fields(profile.id.clone(), profile.name.clone())
+}
+
 pub fn run_profile<P: AsRef<[u8]>>(
     project: &Project<P>,
     profile: &ExportProfile,
@@ -146,27 +168,34 @@ fn run_checked_profiles<'p, P: AsRef<[u8]>>(
         let paths = render::output_paths(project, profile, project_path, options);
         claims.register(project_path, profile, paths);
     }
-    profiles
+    let mut results = Vec::new();
+    for (id, profile) in profiles
         .into_iter()
         .enumerate()
         .filter(|(id, _)| retry.is_none_or(|index| *id == index))
-        .take_while(|_| !crate::project_io::operation::stopped())
-        .map(|(id, profile)| {
-            if let Some(error) = claims.errors.remove(&id) {
-                return ExportResult {
-                    profile_id: profile.id.clone(),
-                    profile_name: profile.name.clone(),
-                    success: false,
-                    elapsed_ms: 0,
-                    files: vec![],
-                    code: Some(error.code()),
-                    error: Some(error.to_string()),
-                };
-            }
-            let mode = source.cloned().map_or(ExportMode::Sync, ExportMode::Guarded);
-            execute_profile(project, profile, project_path, options, mode, Some(&cache))
-        })
-        .collect()
+    {
+        // Keep one stable row for every selected preset after cancellation.
+        // The previous take_while dropped all rows after the first stop.
+        if crate::project_io::operation::stopped() {
+            results.push(cancelled_export_result(profile));
+            continue;
+        }
+        if let Some(error) = claims.errors.remove(&id) {
+            results.push(ExportResult {
+                profile_id: profile.id.clone(),
+                profile_name: profile.name.clone(),
+                success: false,
+                elapsed_ms: 0,
+                files: vec![],
+                code: Some(error.code()),
+                error: Some(error.to_string()),
+            });
+            continue;
+        }
+        let mode = source.cloned().map_or(ExportMode::Sync, ExportMode::Guarded);
+        results.push(execute_profile(project, profile, project_path, options, mode, Some(&cache)));
+    }
+    results
 }
 
 /// Compare names under the real parent, even if the leaf or a subdirectory
@@ -436,9 +465,16 @@ fn sync_workspace_jobs(
         skip: bool,
     }
     let mut entries = Vec::new();
-    let mut pending = Vec::new();
+    struct PendingAsset {
+        row: usize,
+        path: PathBuf,
+        version: String,
+        jobs: Vec<Job>,
+        /// Keep an unresolved protected-output guard local to this project.
+        missing_guard: bool,
+    }
+    let mut pending: Vec<PendingAsset> = Vec::new();
     let mut claims = OutputClaims::default();
-    let mut missing_guard = false;
     for asset in crate::workspace_scan::asset_paths(root_dir)? {
         crate::project_io::checkpoint()?;
         if asset.kind != WorkspaceAssetKind::Pxp {
@@ -461,7 +497,6 @@ fn sync_workspace_jobs(
             error: None,
             code: None,
         };
-        let protects_outputs = choice.as_ref().is_some_and(|item| !item.check_only_ids.is_empty());
         // A long-running job can outlive the original directory listing.
         if choice.as_ref().is_some_and(|item| {
             fs::metadata(&path)
@@ -480,7 +515,6 @@ fn sync_workspace_jobs(
             entry.code = Some("FILE_CHANGED".into());
             entry.error =
                 Some("Project changed after scan. Refresh and review before syncing.".into());
-            missing_guard |= protects_outputs;
             entries.push(entry);
             continue;
         }
@@ -507,7 +541,6 @@ fn sync_workspace_jobs(
         let (project, version) = match observed {
             Ok(pair) => pair,
             Err(error) => {
-                missing_guard |= protects_outputs;
                 entry.status = Failed;
                 entry.code = Some(error.code().into());
                 entry.error = Some(error.to_string());
@@ -516,6 +549,7 @@ fn sync_workspace_jobs(
             }
         };
         let mut jobs = Vec::new();
+        let mut missing_guard = false;
         let cache = RenderCache::default();
         for (index, profile) in project.manifest.export_profiles.iter().enumerate() {
             let check_only = match &choice {
@@ -534,14 +568,14 @@ fn sync_workspace_jobs(
             jobs.push(Job { index, id: profile.id.clone(), owner, skip });
         }
         if !jobs.is_empty() {
-            pending.push((entries.len(), path, version, jobs));
+            pending.push(PendingAsset { row: entries.len(), path, version, jobs, missing_guard });
         }
         entries.push(entry);
     }
 
-    missing_guard |= selection.as_ref().is_some_and(|items| items.values().any(|item| !item.check_only_ids.is_empty()));
-    for (row, path, version, jobs) in pending {
+    for asset in pending {
         crate::project_io::checkpoint()?;
+        let PendingAsset { row, path, version, jobs, missing_guard } = asset;
         let entry = &mut entries[row];
         let mut errors = Vec::new();
         let mut ready = Vec::new();
@@ -972,6 +1006,7 @@ mod tests {
     use super::{batch::OutputConflict, render::native_map};
     use std::fs::File;
     use std::io::Write;
+    use std::sync::Arc;
     use crate::exporters::test_support::project;
     use crate::project_io::{atomic_write, encode_project_packet};
     use crate::schema::{EngineOptions, ExportTarget, LayerKind, LayerSplit, PackingLayout, PackingOptions, PaletteVariant};
@@ -1055,6 +1090,30 @@ mod tests {
             assert!(row["error"].as_str().unwrap().contains("Output conflict"));
         }
         assert!(!folder.join("out").exists());
+    }
+
+    #[test]
+    fn cancelled_profile_sync_keeps_one_cancelled_result_per_selected_profile() {
+        let mut doc = project();
+        let mut first = profile("first", ExportTarget::PngSheet);
+        let mut second = profile("second", ExportTarget::PngSheet);
+        let mut third = profile("third", ExportTarget::PngSheet);
+        first.id = "first".into();
+        second.id = "second".into();
+        third.id = "third".into();
+        doc.manifest.export_profiles = vec![first, second, third];
+        let operation = Arc::new(crate::project_io::operation::Operation::default());
+        let results = operation.run(|| {
+            operation.cancel();
+            run_profiles(&doc, &doc.manifest.export_profiles, None, &Default::default())
+        });
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|result| {
+            !result.success
+                && result.code == Some("CANCELLED")
+                && result.files.is_empty()
+                && result.error.as_deref().is_some_and(|message| message.contains("未执行此预设"))
+        }));
     }
 
     #[cfg(windows)]
@@ -1167,6 +1226,7 @@ mod tests {
     #[test]
     fn fix171r2_09_sync_never_approves_foreign_assets_even_with_a_dialog_list() {
         for (target, name) in [
+            (ExportTarget::GodotSpriteframes, "hero.tres"),
             (ExportTarget::GodotSpriteframes, "hero_pbr.tscn"),
             (ExportTarget::Unity2d, "hero_pbr.prefab"),
             (ExportTarget::Unity2d, "hero_pbr.shader"),
@@ -1251,11 +1311,14 @@ mod tests {
         let saved = preview_packet(&request).unwrap();
         let image = fs::read(dir.join("hero.png")).unwrap();
         let descriptor = dir.join("hero.tres");
+        let original = fs::read(&descriptor).unwrap();
         fs::write(&descriptor, "changed independently").unwrap();
         let failed = publish_packet(&sync_packet(&doc, &path, Some(&saved))).unwrap();
         assert!(!failed.success && failed.files.is_empty());
-        assert_eq!(fs::read_to_string(descriptor).unwrap(), "changed independently");
+        assert_eq!(fs::read_to_string(&descriptor).unwrap(), "changed independently");
         assert_eq!(fs::read(dir.join("hero.png")).unwrap(), image);
+        assert!(preview_packet(&request).is_err());
+        fs::write(&descriptor, original).unwrap();
         let missing = preview_packet(&request).unwrap();
         assert!(!publish_packet(&sync_packet(&doc, &path, Some(&missing[..1]))).unwrap().success);
     }
@@ -1301,6 +1364,101 @@ mod tests {
         assert_eq!(fs::read_to_string(&prefab).unwrap(), original);
         fs::remove_file(&meta).unwrap();
         assert!(!files_fresh(&expected, SystemTime::UNIX_EPOCH));
+    }
+
+    #[test]
+    fn spriteframes_edits_block_only_the_affected_preset_until_reviewed() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("hero.pxp");
+        let dir = root.path().join("godot");
+        let frames = dir.join("hero.tres");
+        let meta = dir.join("hero.meta.json");
+        let mut doc = project();
+        let mut unity = profile("unity", ExportTarget::Unity2d);
+        unity.id = "other".into();
+        doc.manifest.export_profiles = vec![profile("godot", ExportTarget::GodotSpriteframes), unity];
+        crate::project_io::write_project(&path, &doc).unwrap();
+        let sync = || sync_workspace(root.path(), true, false).unwrap().entries.remove(0);
+        let scan = || crate::workspace_scan::scan(root.path()).unwrap().into_iter()
+            .find(|entry| entry.kind == WorkspaceAssetKind::Pxp).unwrap().sync_status;
+        assert_eq!(sync().status, BatchSyncStatus::Synced);
+        assert_eq!(scan(), WorkspaceSyncStatus::Synced);
+        assert_eq!(sync().status, BatchSyncStatus::Skipped);
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        assert!(record["pixelpenGenerated"]["hero.tres"].is_string());
+
+        // Same length and timestamp. A warm workspace scan must notice the edit.
+        let original = fs::read_to_string(&frames).unwrap();
+        let time = fs::metadata(&frames).unwrap().modified().unwrap();
+        let mut edit = original.clone();
+        let speed = edit.find("\"speed\": ").unwrap() + "\"speed\": ".len();
+        edit.replace_range(speed..speed + 1, if &original[speed..speed + 1] == "8" { "9" } else { "8" });
+        fs::write(&frames, &edit).unwrap();
+        File::options().write(true).open(&frames).unwrap().set_modified(time).unwrap();
+        assert_eq!(scan(), WorkspaceSyncStatus::Stale);
+        let previous = fs::read(&meta).unwrap();
+        let atlas = fs::read(dir.join("hero.png")).unwrap();
+        for preset in &mut doc.manifest.export_profiles { preset.packing_options.scale = 2; }
+        crate::project_io::write_project(&path, &doc).unwrap();
+        let report = sync();
+        assert_eq!(report.status, BatchSyncStatus::Failed);
+        assert_eq!(report.failed_profile_ids, ["local"]);
+        assert_eq!(report.code.as_deref(), Some("CONFLICT"));
+        assert!(report.error.unwrap().contains("hero.tres"));
+        assert_ne!(fs::read(root.path().join("unity/hero.png")).unwrap(), atlas);
+        assert_eq!(fs::read(&meta).unwrap(), previous);
+        assert_eq!(fs::read(dir.join("hero.png")).unwrap(), atlas);
+        assert_eq!(fs::read_to_string(&frames).unwrap(), edit);
+        assert!(sync().files.is_empty());
+
+        doc.manifest.export_profiles.truncate(1);
+        let files = preview_packet(&packet(&doc, &path, json!({}), None)).unwrap();
+        let result = publish_packet(&packet(&doc, &path, json!({}), Some(&files))).unwrap();
+        assert!(result.success, "{result:?}");
+        assert_ne!(fs::read_to_string(&frames).unwrap(), edit);
+        assert_eq!(scan(), WorkspaceSyncStatus::Synced);
+        assert_eq!(sync().status, BatchSyncStatus::Skipped);
+    }
+
+    #[test]
+    fn spriteframes_legacy_upgrade_requires_identical_contents_and_pins_the_group() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("hero.pxp");
+        let dir = root.path().join("out");
+        let frames = dir.join("hero.tres");
+        let meta = dir.join("hero.meta.json");
+        let mut doc = project();
+        let preset = profile("out", ExportTarget::GodotSpriteframes);
+        let options = ExportOptions::default();
+        let sync = |project: &Project| run_profile(project, &preset, Some(&path), &options);
+        assert!(sync(&doc).success);
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("pixelpenGenerated");
+        fs::write(&meta, legacy.to_string()).unwrap();
+        assert!(sync(&doc).success);
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        assert!(record["pixelpenGenerated"]["hero.tres"].is_string());
+        let original = fs::read(&frames).unwrap();
+        fs::write(&meta, legacy.to_string()).unwrap();
+        doc.manifest.frames[0].duration_ms += 10;
+        let blocked = sync(&doc);
+        assert_eq!(blocked.code, Some("CONFLICT"));
+        assert!(blocked.files.is_empty());
+        assert_eq!(fs::read(&frames).unwrap(), original);
+        assert_eq!(fs::read_to_string(&meta).unwrap(), legacy.to_string());
+        doc.manifest.frames[0].duration_ms -= 10;
+        assert!(sync(&doc).success);
+        doc.manifest.frames[0].duration_ms += 10;
+        assert!(sync(&doc).success);
+        assert_ne!(fs::read(&frames).unwrap(), original);
+        let before = fs::read(&meta).unwrap();
+        let batch = prepare_batch(&doc, &preset, Some(&path), &options, ExportMode::Sync, None).unwrap();
+        fs::write(&frames, "edited during sync").unwrap();
+        let mut files = Vec::new();
+        assert!(batch.publish(&mut files).is_err());
+        assert!(files.is_empty());
+        assert_eq!(fs::read_to_string(&frames).unwrap(), "edited during sync");
+        assert_eq!(fs::read(&meta).unwrap(), before);
     }
 
     #[test]
@@ -1672,7 +1830,13 @@ mod tests {
             output.path().to_str().unwrap(),
             ExportTarget::GodotSpriteframes,
         );
-        let result = run_profile(&project(), &preset, None, &ExportOptions::default());
+        // Review the untracked .tres so this exercises rollback at publication,
+        // after the earlier files have already been replaced.
+        let doc = project();
+        let options = ExportOptions::default();
+        let review = prepare_batch(&doc, &preset, None, &options, ExportMode::Preview, None).unwrap();
+        let result = execute_profile(&doc, &preset, None, &options,
+            ExportMode::Reviewed(Review::Confirmed(review.outputs)), None);
         assert!(!result.success);
         assert!(result
             .error
@@ -1819,6 +1983,40 @@ mod tests {
         let one = sync_workspace_jobs(root, true, false, Some(vec![choice(&a, false)])).unwrap();
         assert_eq!(one.entries[0].status, BatchSyncStatus::Synced);
         assert!(shared.exists());
+    }
+
+    #[test]
+    fn fresh_reservation_does_not_guard_an_unrelated_stale_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut reserved_doc = project();
+        reserved_doc.manifest.export_profiles = vec![profile("reserved", ExportTarget::PngSheet)];
+        let reserved = root.join("reserved.pxp");
+        crate::project_io::write_project(&reserved, &reserved_doc).unwrap();
+
+        let mut stale_doc = project();
+        stale_doc.manifest.export_profiles = vec![profile("stale-output", ExportTarget::PngSheet)];
+        let stale = root.join("stale.pxp");
+        crate::project_io::write_project(&stale, &stale_doc).unwrap();
+        let choice = |path: &Path, selected: bool| SyncChoice {
+            path: path.to_owned(),
+            modified_at_ms: crate::recovery::modified_ms(&fs::metadata(path).unwrap()).unwrap(),
+            profile_ids: if selected { HashSet::from(["local".into()]) } else { HashSet::new() },
+            check_only_ids: if selected { HashSet::new() } else { HashSet::from(["local".into()]) },
+        };
+
+        let report = sync_workspace_jobs(
+            root,
+            true,
+            false,
+            Some(vec![choice(&reserved, false), choice(&stale, true)]),
+        )
+        .unwrap();
+        let reserved_row = report.entries.iter().find(|entry| entry.path.ends_with("reserved.pxp")).unwrap();
+        let stale_row = report.entries.iter().find(|entry| entry.path.ends_with("stale.pxp")).unwrap();
+        assert_eq!(reserved_row.status, BatchSyncStatus::Skipped);
+        assert_eq!(stale_row.status, BatchSyncStatus::Synced);
+        assert!(root.join("stale-output/hero.png").is_file());
     }
 
     #[test]
@@ -2168,18 +2366,21 @@ mod tests {
             let dir = temp.path().join("assets");
             let mut doc = project();
             let mut preset = profile("assets", target);
+            if target == ExportTarget::GodotSpriteframes {
+                preset.engine_options.res_prefix = Some("res://角色/".into());
+            }
             // Keep the PXP older than every output, so changed-only CLI sync
             // must detect the asset edit independently of the source timestamp.
             doc.manifest.export_profiles = vec![preset.clone()];
             crate::project_io::write_project(&path, &doc).unwrap();
             if target == ExportTarget::Unity2d {
                 preset.engine_options.unity_urp_lit = Some(true);
-            } else {
-                preset.engine_options.res_prefix = Some("res://角色/".into());
             }
             let mut maps = doc.manifest.effective_material_maps().into_owned();
             maps.emission_enabled = true;
-            maps.normal_enabled = true;
+            // Keep the untracked legacy SpriteFrames identical when disabling
+            // emission so that only the edited scene blocks this upgrade.
+            maps.normal_enabled = target == ExportTarget::Unity2d;
             doc.manifest.set_material_maps(maps.clone());
             let export = |doc: &Project, preset: &ExportProfile| run_profile(doc, preset, Some(&path), &ExportOptions::default());
             assert!(export(&doc, &preset).success);
@@ -2208,7 +2409,8 @@ mod tests {
                     "--cli".into(), "batch-export".into(), temp.path().as_os_str().to_owned(), "--changed-only".into(),
                 ], &mut stdout, &mut Vec::new());
                 assert_eq!(code, 1, "{asset} {mode}");
-                assert!(String::from_utf8(stdout).unwrap().contains("Unknown engine asset"));
+                let stdout = String::from_utf8(stdout).unwrap();
+                assert!(stdout.contains("Unknown engine asset"), "{asset} {mode} {stdout}");
                 assert_eq!(fs::read_to_string(dir.join(asset)).unwrap(), edited);
                 assert_eq!(fs::read(&descriptor).unwrap(), before);
                 fs::write(dir.join(asset), &original).unwrap();

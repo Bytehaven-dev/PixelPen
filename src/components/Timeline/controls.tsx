@@ -6,7 +6,7 @@ import { ChevronLeft, ChevronRight, EyeOff, Film, Layers, Settings2 } from "luci
 import { t } from "../../core/i18n";
 import type { AnimationDirection, Frame, Layer, PixelDocument } from "../../core/types";
 import { ONION_PRESETS } from "../../core/timeline/onion";
-import type { OnionSettings } from "../../core/timeline/onion";
+import type { OnionSettings, OnionView } from "../../core/timeline/onion";
 import { planLayerTween, type PositionPlan, type TagDraft, type TweenEasing } from "../../core/timeline/ops";
 import { usePositionReview } from "../PositionReview";
 import { MAX_DEFAULT_FPS, MIN_FRAME_MS, normalizeDurationMs } from "../../core/timeline/playback";
@@ -282,8 +282,9 @@ export function TweenForm({ doc, layer, fromFrame, toFrame, apply, close }: {
   </TimelineDialog>;
 }
 
-export function OnionControls({ enabled, playing, settings, change, layers, activeLayerId, holdKey }: {
+export function OnionControls({ enabled, playing, settings, change, layers, activeLayerId, holdKey, frameIndex, range }: {
   layers: readonly Layer[]; activeLayerId: string; holdKey: string; playing: boolean;
+  frameIndex: number; range?: OnionView["range"];
   enabled: boolean; settings: OnionSettings; change(enabled: boolean, settings: OnionSettings): void;
 }) {
   const details = useRef<HTMLDetailsElement>(null);
@@ -323,6 +324,9 @@ export function OnionControls({ enabled, playing, settings, change, layers, acti
   const choices = layers.filter(layer => layer.kind === "raster");
   const checked = settings.layerIds ?? [];
   const hidden = enabled && playing;
+  const wrapScope = range ? uiLabel(`第 ${range.from + 1}–${range.to + 1} 帧`, `Frames ${range.from + 1}–${range.to + 1}`)
+    : uiLabel("全部帧", "All frames");
+  const outsideRange = range && (frameIndex < range.from || frameIndex > range.to);
   const hint = hidden ? uiLabel("洋葱皮在播放时暂隐，暂停后恢复", "Onion skin is hidden during playback and returns on pause") : undefined;
   return <div className="pp-timeline-onion">
     <TimelineIcon title={uiLabel("洋葱皮", "Onion skin")} hint={hint} pressed={enabled} action={() => change(!enabled, settings)}>
@@ -337,17 +341,20 @@ export function OnionControls({ enabled, playing, settings, change, layers, acti
       <summary className="icon-button" data-tip={uiLabel("洋葱皮设置", "Onion skin settings")} aria-label={uiLabel("洋葱皮设置", "Onion skin settings")}><Settings2 /></summary>
       <div className="pp-timeline-onion-settings">
         <div className="pp-ghost-title">
-          <b>{hidden ? uiLabel("洋葱皮 · 播放时暂隐", "Onion skin · Paused") : uiLabel("洋葱皮", "Onion skin")}</b>
+          <b>{hidden ? uiLabel("洋葱皮 · 播放时暂隐", "Onion skin · Hidden during playback") : uiLabel("洋葱皮", "Onion skin")}</b>
           {holdKey && <span>{uiLabel("按住切换", "Hold to toggle")} <kbd>{holdKey}</kbd></span>}
         </div>
         <div className="pp-ghost-presets">
           {(["previous", "motion", "trail"] as const).map((preset, i) =>
-            <button type="button" className="secondary" key={preset} onClick={() => change(true, { ...ONION_PRESETS[preset] })}>
+            <button type="button" className="secondary" key={preset} onClick={() => change(true, { ...ONION_PRESETS[preset], wrap: settings.wrap })}>
               {[uiLabel("默认", "Default"), uiLabel("前后对照", "Both"), uiLabel("动作拖影", "Trail")][i]}
             </button>)}
         </div>
         <ToggleSwitch label={uiLabel("跳过重复画面和空帧", "Skip holds and empty frames")}
           checked={!!settings.skipLinked} onChange={skipLinked => update({ skipLinked })} />
+        <ToggleSwitch label={uiLabel("首尾循环", "Wrap around") + " · " + wrapScope}
+          hint={settings.wrap && outsideRange ? uiLabel("当前帧在范围外，按时间轴顺序显示", "Outside this range, neighbors follow the timeline.") : undefined}
+          checked={!!settings.wrap} onChange={wrap => update({ wrap })} />
         <div className="pp-timeline-field-row">
           {(["before", "after"] as const).map((side) => <div key={side} style={{ display: "grid", gap: 3 }}>
             <span className="pp-section-caption">{side === "before" ? uiLabel("前帧", "Before") : uiLabel("后帧", "After")}</span>

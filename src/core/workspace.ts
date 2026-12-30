@@ -33,7 +33,7 @@ export type DocTab = {
   savedPoint: symbol | null;
 };
 export type WorkspaceState = { tabs: readonly DocTab[]; activeTabId: DocId | null };
-export type OpenTabOptions = { id: DocId; doc: PixelDocument; path?: string | null; diskVersion?: string; dirty?: boolean; recovery?: DocTab["recovery"] };
+export type OpenTabOptions = { id: DocId; doc: PixelDocument; path?: string | null; diskVersion?: string; dirty?: boolean; recovery?: DocTab["recovery"]; background?: boolean };
 export type SavedSnapshot = { doc?: PixelDocument; path?: string | null; revision: number; point?: symbol; diskVersion?: string };
 
 export const createWorkspace = (): WorkspaceState => ({ tabs: [], activeTabId: null });
@@ -72,8 +72,8 @@ function updateTab(state: WorkspaceState, id: DocId, update: (tab: DocTab) => Do
   return { ...state, tabs };
 }
 
-export function openTab(state: WorkspaceState, { id, doc, path = null, diskVersion, dirty = false, recovery }: OpenTabOptions): WorkspaceState {
-  if (state.tabs.some((tab) => tab.id === id)) return switchTab(state, id);
+export function openTab(state: WorkspaceState, { id, doc, path = null, diskVersion, dirty = false, recovery, background }: OpenTabOptions): WorkspaceState {
+  if (state.tabs.some((tab) => tab.id === id)) return background ? state : switchTab(state, id);
   const history = new HistoryStack();
   const tab: DocTab = {
     id, doc, path, diskVersion, recovery,
@@ -90,7 +90,7 @@ export function openTab(state: WorkspaceState, { id, doc, path = null, diskVersi
     savedRevision: dirty ? null : 0,
     savedPoint: dirty ? null : history.point,
   };
-  return { tabs: [...state.tabs, tab], activeTabId: id };
+  return { tabs: [...state.tabs, tab], activeTabId: background && state.activeTabId ? state.activeTabId : id };
 }
 
 /** Close after the caller resolves unsaved changes. Activate the right neighbor, then the left. */

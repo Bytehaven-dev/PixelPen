@@ -2,10 +2,12 @@ import { asserting, invalid, valid, type ValidationResult } from "../validation"
 import { pixelLimitIssue } from "../validationBudget";
 import { tryProjectPixelCount } from "../projectBudget";
 import { MAX_LAYERS, MAX_SIDE, MAX_UNIQUE_CEL_PIXELS, TILE_INDEX_MASK } from "../types";
-import type { AutoTileMode, CelId, JsonValue, Layer, PixelDocument, Pixels, TileEntry, Tileset } from "../types";
+import type { AutoTileMode, CelId, Color, JsonValue, Layer, PixelDocument, Pixels, TileEntry, Tileset } from "../types";
 import { normalizeAutoTileMask } from "./autotile";
+import { PixelEditor } from "../drawing/pixels";
+import { isLayerEffectivelyLocked, isLayerEffectivelyVisible } from "../layers/tree";
 import { lockedTileIssue, tryTileProtection } from "./tileProtection";
-import { tryGetTilemapGridSize, replaceTilesetTilemapCells } from "./tilemap";
+import { locateTilePixel, tryGetTilemapContext, tryGetTilemapGridSize, replaceTilesetTilemapCells } from "./tilemap";
 import type { TileGrid } from "./tilemap";
 
 export const MAX_TILE_ENTRY_INDEX = 65535;
@@ -78,10 +80,12 @@ function copyProperties(props: TileEntry["props"]): TileEntry["props"] {
   return Object.fromEntries(Object.entries(props).map(([key, value]) => [key, copyProperty(value)]));
 }
 
-function insertTile(doc: PixelDocument, tileset: Tileset, pixels?: Pixels, source?: TileEntry): ValidationResult<PixelDocument> {
+function insertTile(doc: PixelDocument, tileset: Tileset, pixels?: Pixels, source?: TileEntry,
+  minIndex = 1): ValidationResult<PixelDocument> {
   const taken = new Set(tileset.tiles.map(({ index }) => index));
-  let index = 1;
+  let index = minIndex;
   while (taken.has(index)) index++;
+  if (index > MAX_TILE_ENTRY_INDEX && minIndex > 1) return invalid("LIMIT_EXCEEDED", "tile.variantLimit", "tiles");
   if (index > MAX_TILE_ENTRY_INDEX) return invalid("LIMIT_EXCEEDED", "tile.limit", "tiles", { limit: MAX_TILE_ENTRY_INDEX });
   const celId = "tile_" + crypto.randomUUID();
   const { tileW, tileH } = tileset;
@@ -111,6 +115,82 @@ export function tryDuplicateTile(doc: PixelDocument, tilesetId: string, index: n
   const pixels = doc.tilePixelStore?.get(source.celId);
   if (!pixels || pixels.length !== tileset.tileW * tileset.tileH * 4) return invalid("CORRUPT_PROJECT", "project.tilePixels", "tilePixelStore");
   return insertTile(doc, tileset, pixels, source);
+}
+
+// A later stroke can continue an independent copy while it still belongs to one placement.
+// Always recheck ownership: stamping it elsewhere or linking a frame makes it shared again.
+const localCopies = new WeakSet<TileEntry>();
+
+function isExclusiveCopy(doc: PixelDocument, set: Tileset, tile: TileEntry) {
+  if (!localCopies.has(tile) || doc.tilesets?.some(s => s.tiles.some(t =>
+    (s !== set || t !== tile) && t.celId === tile.celId))) return false;
+  const checked = new Set<CelId>();
+  let owner: CelId | undefined;
+  for (const layer of doc.layers) {
+    if (layer.kind !== "tilemap" || layer.tilesetId !== set.id) continue;
+    for (const frame of doc.frames) {
+      if (!Object.hasOwn(frame.cels, layer.id)) continue;
+      const id = frame.cels[layer.id];
+      if (id === owner) return false;
+      if (checked.has(id)) continue;
+      checked.add(id);
+      const cells = doc.tilemapStore?.get(id);
+      if (!cells) return false;
+      for (const cell of cells) {
+        if ((cell & TILE_INDEX_MASK) !== tile.index) continue;
+        if (owner !== undefined) return false;
+        owner = id;
+      }
+    }
+  }
+  return owner !== undefined;
+}
+
+/** Fork at the first changed pixel only. An alias to this map cel (including a
+ * linked frame) keeps both the old cells and the original source image. */
+export function tryStartLocalTileEdit(doc: PixelDocument, x: number, y: number, color: Color,
+  layerId = doc.layers[doc.activeLayer]?.id, frameIndex = doc.activeFrame): ValidationResult<PixelDocument> {
+  const resolved = tryGetTilemapContext(doc, layerId, frameIndex);
+  if (!resolved.ok) return resolved;
+  const grid = resolved.value;
+  if (!grid?.celId) return valid(doc);
+  const layer = doc.layers.indexOf(grid.layer);
+  if (isLayerEffectivelyLocked(doc.layers, layer) || !isLayerEffectivelyVisible(doc.layers, layer)) return valid(doc);
+  const hit = locateTilePixel(grid, doc.width, doc.height, x, y);
+  if (!hit) return valid(doc);
+  const { tileset: set, celId } = grid;
+  const source = doc.tilePixelStore?.get(hit.tile.celId);
+  if (source?.length !== set.tileW * set.tileH * 4) return invalid("CORRUPT_PROJECT", "project.tilePixels", "tilePixelStore");
+  const editor = new PixelEditor(source, set.tileW, set.tileH);
+  editor.write(hit.y * set.tileW + hit.x, color, grid.layer.alphaLock);
+  const { pixels } = editor.finish();
+  if (pixels === source) return valid(doc);
+
+  // The brush uses the lowest ID for a mask. Filling a hole below it would
+  // quietly turn the local detail into the default on future terrain strokes.
+  const mask = hit.tile.terrainMask;
+  const primary = mask === undefined ? 0 : set.tiles.reduce((id, tile) =>
+    tile.terrainMask === mask ? Math.min(id, tile.index) : id, hit.tile.index);
+  if (primary !== hit.tile.index && isExclusiveCopy(doc, set, hit.tile)) {
+    return valid({ ...doc, tilePixelStore: new Map(doc.tilePixelStore).set(hit.tile.celId, pixels) });
+  }
+  const inserted = insertTile(doc, set, pixels, hit.tile, primary + 1);
+  if (!inserted.ok) return inserted;
+  const next = inserted.value;
+  const variant = next.tilesets!.find(s => s.id === set.id)!.tiles.at(-1)!;
+  const cells = grid.cells.slice();
+  const offset = hit.cell.y * grid.width + hit.cell.x;
+  cells[offset] = (cells[offset] & ~TILE_INDEX_MASK) | variant.index;
+  const linked = doc.frames.some((frame, i) => Object.entries(frame.cels).some(([id, cel]) =>
+    cel === celId && (i !== frameIndex || id !== layerId)));
+  const key = linked ? "tmap_" + crypto.randomUUID() : celId;
+  const frames = linked ? doc.frames.map((frame, i) => i === frameIndex
+    ? { ...frame, cels: { ...frame.cels, [layerId]: key } } : frame) : doc.frames;
+  const result = { ...next, frames, tilemapStore: new Map(doc.tilemapStore).set(key, cells) };
+  const limit = linked && pixelLimitIssue(result);
+  if (limit) return limit;
+  localCopies.add(variant);
+  return valid(result);
 }
 
 /** Remove every indexed instance of the deleted tile(s), preserving other tilesets' linked cels. */

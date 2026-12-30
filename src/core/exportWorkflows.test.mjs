@@ -3,6 +3,25 @@ import assert from "node:assert/strict";
 import { buildTilePreview, tileSources } from "./atlasPreview.ts";
 import { buildBmfontAtlas, renderBmfontSample } from "./bmfont.ts";
 import { failedSyncScope, matchesFolderPlan, planFolderMacro, planSync } from "./projectAssets.ts";
+import { localizeSyncConflicts, toUserMessage } from "./errorMessages.ts";
+import { getLocale, setLocale } from "./i18n.ts";
+
+test("SpriteFrames sync conflicts retain the profile, path and recovery action in both locales", () => {
+  const previous = getLocale();
+  const zh = "SpriteFrames 已更改或缺少生成记录，本预设未写入。请在导出预设中核对后确认覆盖";
+  const en = "SpriteFrames changed or unverified. Review the export profile to overwrite";
+  const path = "E:/Assets/角色 · walk.tres";
+  const message = zh + " / " + en + " · " + path;
+  try {
+    for (const [locale, expected] of [["en-US", en], ["zh-CN", zh]]) {
+      setLocale(locale);
+      assert.equal(toUserMessage({ code: "CONFLICT", error: message }), expected + " · " + path);
+      assert.equal(toUserMessage(message), expected + " · " + path);
+      assert.equal(localizeSyncConflicts("Walk · " + message + "\nOther · locked"),
+        "Walk · " + expected + " · " + path + "\nOther · locked");
+    }
+  } finally { setLocale(previous); }
+});
 
 function fixture(width = 48, height = 48, cell = 16) {
   const pixels = new Uint8ClampedArray(width * height * 4);

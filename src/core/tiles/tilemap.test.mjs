@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { decodeProjectPacket, encodeProjectPacket } from "../bridge.ts";
 import { compositeFrame } from "../compositor.ts";
+import { documentDiff, HistoryStack } from "../history.ts";
 import { image, rgba } from "../drawing/testSetup.mjs";
 import { defaultMetadata, defaultTileConfig } from "../types.ts";
 import { getAutoTileLayout } from "./autotile.ts";
 import { convertRasterLayerToTilemap, extractTilesetFromRaster } from "./extractTileset.ts";
 import { paintTerrainBrush } from "./terrainBrush.ts";
+import { tileEditBounds, tryMergeTileStroke, tryPaintTilePixel } from "./paintStroke.ts";
 import {
   editTilePixelInPlace, floodFillTiles, getTilemapContext, locateTilePixel, packTileCell, paintTileStamp,
   pickTileAt, rasterizeTilemap, transformTilePixels, transformTileStamp, unpackTileCell, updateTilemapCel,
@@ -37,6 +39,84 @@ test("tile cells use an unsigned u32 with the Role 0 boundary bits", () => {
   assert.equal(packTileCell(8, { flipV: true }), 0x40000008);
   assert.equal(packTileCell(8, { rot90: true }), 0x80000008);
   for (const index of [-1, 1.5, 0x1000000, NaN]) assert.throws(() => packTileCell(index), RangeError);
+});
+
+function brickMap(index = 9, mode = "blob47") {
+  const brick = { ...tile(index, mode === "none" ? undefined : 0), collision: "customRect",
+    collisionRect: { x: 0, y: 0, w: 1, h: 2 }, props: { floor: { material: "stone" } } };
+  const cells = new Uint32Array(10).fill(index);
+  cells[4] = packTileCell(index, { flipH: true, rot90: true });
+  return documentWith({ width: 20, layers: [layer("map", "tilemap", "floor")],
+    frames: [frame("f0", { map: "grid" })], tilesets: [tileset("floor", [brick], mode)],
+    tilemapStore: new Map([["grid", cells]]), tilePixelStore: new Map([[brick.celId, image(["rg", "bw"])]]) });
+}
+
+const localEdit = (doc, x = 8, y = 0, color = [9, 8, 7, 255], base = doc) =>
+  tryPaintTilePixel(doc, base, x, y, color, "map", 0, tileEditBounds({ x: 8, y: 0 }, 2, 2));
+
+test("This cell forks one transformed brick out of ten, preserves terrain defaults, and undoes as one stroke", () => {
+  for (const mode of ["none", "blob16", "blob47"]) {
+    const doc = brickMap(9, mode);
+    const before = compositeFrame(doc, 0);
+    const original = doc.tilesets[0].tiles[0];
+    assert.equal(localEdit(doc, 8, 0, [255, 255, 255, 255]).value, doc);
+    const first = localEdit(doc).value;
+    const draft = localEdit(first, 9, 0, [5, 4, 3, 255], doc).value;
+    assert.equal(localEdit(draft, 10, 0, undefined, doc).value, draft);
+    const next = tryMergeTileStroke(doc, doc, draft).value;
+    assert.equal(next.tilesets[0].tiles.length, 2);
+    const copy = next.tilesets[0].tiles[1];
+    assert.deepEqual({ ...copy, index: original.index, celId: original.celId }, original);
+    assert.notEqual(copy.props.floor, original.props.floor);
+    assert.notEqual(copy.collisionRect, original.collisionRect);
+    assert.deepEqual(next.tilePixelStore.get(original.celId), image(["rg", "bw"]));
+    assert.equal(getTilemapContext(next).cells[4], packTileCell(copy.index, { flipH: true, rot90: true }));
+    const after = compositeFrame(next, 0);
+    assert.deepEqual(rgba(after, 8), [9, 8, 7, 255]);
+    assert.deepEqual(rgba(after, 9), [5, 4, 3, 255]);
+    for (let i = 0; i < 40; i++) if (i !== 8 && i !== 9) assert.deepEqual(rgba(after, i), rgba(before, i));
+    if (mode !== "none") assert.equal(paintTerrainBrush(grid(1, 1), next.tilesets[0], 0, 0, true)[0], 9);
+    const again = localEdit(next, 8, 1).value;
+    assert.equal(again.tilesets, next.tilesets);
+    const history = new HistoryStack().record(documentDiff(doc, next));
+    const back = history.undo(next);
+    assert.deepEqual(back.doc, doc);
+    assert.deepEqual(back.history.redo(back.doc).doc, next);
+    assert.deepEqual(compositeFrame(decodeProjectPacket(encodeProjectPacket(next)).doc, 0), after);
+    assert.equal(tryMergeTileStroke({ ...doc, tilesets: [...doc.tilesets] }, doc, draft).error.code, "REVISION_CONFLICT");
+  }
+});
+
+test("local edits detach linked frames, respect locked layers, and split a re-used variant again", () => {
+  const doc = brickMap();
+  doc.layers.push({ ...layer("other", "tilemap", "floor"), locked: true });
+  doc.frames[0].cels.other = "grid";
+  doc.frames.push(frame("f1", { map: "grid" }));
+  const next = localEdit(doc).value;
+  assert.notEqual(next.frames[0].cels.map, "grid");
+  assert.equal(next.frames[0].cels.other, "grid");
+  assert.equal(next.frames[1].cels.map, "grid");
+  assert.equal(next.tilemapStore.get("grid"), doc.tilemapStore.get("grid"));
+  const variant = next.tilesets[0].tiles[1];
+  const shared = updateTilemapCel(next, g => paintTileStamp(g, 0, 0, grid(1, 1, [variant.index])));
+  const split = localEdit(shared, 8, 1).value;
+  assert.equal(split.tilesets[0].tiles.length, 3);
+  assert.equal(getTilemapContext(split).cells[0], variant.index);
+  assert.equal(split.tilePixelStore.get(variant.celId), shared.tilePixelStore.get(variant.celId));
+  doc.layers[0].locked = true;
+  assert.equal(localEdit(doc).value, doc);
+});
+
+test("no local variant is allocated for empty, alpha-locked transparent or exhausted terrain cells", () => {
+  const doc = brickMap();
+  doc.layers[0].alphaLock = true;
+  doc.tilePixelStore.set("tile_9", image(["rg", "b."]));
+  assert.equal(localEdit(doc).value, doc);
+  doc.tilemapStore.get("grid")[4] = 0;
+  assert.equal(localEdit(doc).value, doc);
+  const full = brickMap(65535);
+  assert.equal(localEdit(full).issues[0].messageKey, "tile.variantLimit");
+  assert.equal(full.tilesets[0].tiles.length, 1);
 });
 
 test("whole-stamp transforms move each cell and compose its existing orientation", () => {

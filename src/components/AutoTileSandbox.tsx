@@ -1,16 +1,19 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent } from "react";
-import { autoTileMaskAt, getAutoTileSlot, resolveAutoTileLayout } from "../core/tiles/autotile";
+import { resolveAutoTileLayout } from "../core/tiles/autotile";
+import { atlasCoverage } from "../core/tiles/coverage";
+import { TileCoverage } from "./TileCoverage";
 import type { AutoTileKind } from "../core/tiles/autotile";
 import { mapViewportBounds } from "../core/tiles/mapViewport";
-import { createSandboxIsland, paintSandboxTerrain, SANDBOX_SIDE } from "../core/tiles/sandbox";
-import type { Pixels, Point } from "../core/types";
+import { createSandboxIsland, paintSandboxTerrain, SANDBOX_SIDE, sandboxSlotAt } from "../core/tiles/sandbox";
+import type { Pixels, Point, Rect } from "../core/types";
 import { label } from "../ui";
 
 export type SandboxSession = { current: { terrain: boolean[]; zoom: 1 | 2 } | null };
 
 export type AutoTileSandboxProps = {
   session?: SandboxSession;
+  onLocate?: (rect: Rect) => void;
   mode: AutoTileKind;
   pixels: Pixels;
   width: number;
@@ -32,7 +35,7 @@ function pointerCell(event: PointerEvent<HTMLCanvasElement>): Point | null {
   return x >= 0 && x < side && y >= 0 && y < side ? { x, y } : null;
 }
 
-export function AutoTileSandbox({ session, mode, pixels, width, height, tileWidth, tileHeight }: AutoTileSandboxProps) {
+export function AutoTileSandbox({ session, onLocate, mode, pixels, width, height, tileWidth, tileHeight }: AutoTileSandboxProps) {
   const [terrain, setTerrain] = useState(() => session?.current?.terrain ?? Array<boolean>(cellCount).fill(false));
   const [zoom, setZoom] = useState<1 | 2>(() => session?.current?.zoom ?? 1);
   useLayoutEffect(() => {
@@ -43,6 +46,8 @@ export function AutoTileSandbox({ session, mode, pixels, width, height, tileWidt
   const stroke = useRef<Stroke | null>(null);
   const layout = pixels.length === width * height * 4
     ? resolveAutoTileLayout(mode, width, height, tileWidth, tileHeight) : undefined;
+  const coverage = useMemo(() => layout && atlasCoverage(layout, pixels, tileWidth, tileHeight),
+    [layout, pixels, tileWidth, tileHeight]);
   const outputWidth = tileWidth * side;
   const outputHeight = tileHeight * side;
 
@@ -68,9 +73,8 @@ export function AutoTileSandbox({ session, mode, pixels, width, height, tileWidt
       context.fillStyle = "#384844";
       for (let y = Math.floor(view.y / tileHeight); y * tileHeight < view.y + view.h; y++) {
         for (let x = Math.floor(view.x / tileWidth); x * tileWidth < view.x + view.w; x++) {
-          const mask = autoTileMaskAt(mode, terrain, side, side, x, y);
-          if (mask === null) continue;
-          const slot = getAutoTileSlot(layout, mask);
+          const slot = sandboxSlotAt(layout, terrain, x, y);
+          if (!slot) continue;
           const dx = x * tileWidth - view.x, dy = y * tileHeight - view.y;
           const sx = slot.x * tileWidth, sy = slot.y * tileHeight;
           context.putImageData(atlas, dx - sx, dy - sy, sx, sy, tileWidth, tileHeight);
@@ -121,6 +125,8 @@ export function AutoTileSandbox({ session, mode, pixels, width, height, tileWidt
   }
 
   return <div style={{ display: "grid", gap: 7, minWidth: 0 }}>
+    {coverage && <TileCoverage key={mode} report={coverage} atlas locate={({ slot }) =>
+      onLocate?.({ x: slot.x * tileWidth, y: slot.y * tileHeight, w: tileWidth, h: tileHeight })} />}
     <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
       <button type="button" className="pp-panel-btn" onClick={() => setTerrain(Array<boolean>(cellCount).fill(true))}>{label("填满", "Fill")}</button>
       <button type="button" className="pp-panel-btn" onClick={() => setTerrain(Array<boolean>(cellCount).fill(false))}>{label("清空", "Clear")}</button>
@@ -130,7 +136,7 @@ export function AutoTileSandbox({ session, mode, pixels, width, height, tileWidt
         onClick={() => setZoom(value === 1 ? 1 : 2)}>{value}×</button>)}
     </div>
     <div ref={viewport} style={{
-      overflow: "auto", maxHeight: 250, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--well)",
+      overflow: "auto", scrollbarGutter: "stable", maxHeight: 250, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--well)",
     }}>
       <div style={{ width: outputWidth * zoom, height: outputHeight * zoom, position: "relative" }}>
         <canvas

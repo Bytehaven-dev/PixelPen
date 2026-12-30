@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, FolderOpen, Images, Play, XCircle } from "lucide-react";
+import { CheckCircle2, FolderOpen, Images, Play, RefreshCw, XCircle } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import * as bridge from "../core/bridge";
-import type { AssetOutput, StylePipelineOptions, StylePipelineReport } from "../core/bridge";
+import type { AssetOutput, StylePipelineOptions, StylePipelineProgress } from "../core/bridge";
+import { retryStyleBatch, type StyleBatch } from "../core/stylePipeline";
 import type { OutlineMode, PixelDocument } from "../core/types";
 import { Dialog, label } from "../ui";
 import { ColorChipInput, ScrubNumber, SegmentedControl, ToggleSwitch } from "./ui/Controls";
@@ -29,21 +30,26 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
   const [outlineColor, setOutlineColor] = useState("#181425");
   const [autoTrim, setAutoTrim] = useState(false);
   const [exportPng, setExportPng] = useState(true);
-  const [working, setWorking] = useState<"preview" | "run">();
+  const [working, setWorking] = useState<"preview" | "run" | "retry">();
+  const [progress, setProgress] = useState<StylePipelineProgress>();
   const running = Boolean(working);
   const [plan, setPlan] = useState<AssetOutput[]>();
   const newFiles = (plan?.length ?? 0) * (exportPng ? 2 : 1);
-  const [report, setReport] = useState<StylePipelineReport | null>(null);
+  const [batch, setBatch] = useState<StyleBatch>();
+  const report = batch?.report;
   const [error, setError] = useState<string | null>(null);
   const resultRef = useRef<HTMLDivElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setPlan(undefined);
-    setReport(null);
     setError(null);
   }, [inputPath, outputDir, exportPng]);
+  // Editing options invalidates a preview when its output list changes, but
+  // the last attempt can still be retried with its original settings.
+  useEffect(() => { setBatch(undefined); }, [inputPath, outputDir]);
   useEffect(() => {
-    if (plan || report || error) resultRef.current?.scrollIntoView({ block: "nearest" });
+    (error ? errorRef : resultRef).current?.scrollIntoView({ block: "nearest" });
   }, [plan, report, error]);
 
   async function pickPath(directory: boolean, setter: (v: string) => void) {
@@ -62,11 +68,12 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
     }
   }
 
-  async function handleRun(preview = false) {
+  async function handleRun(mode: "preview" | "run" | "retry" = "run") {
     if (running) return;
+    const previous = mode === "retry" ? batch : undefined;
+    if (mode === "retry" && !previous?.report.retry?.length) return;
     setError(null);
-    setReport(null);
-    if (preview) setPlan(undefined);
+    if (mode === "preview") setPlan(undefined);
     if (!runtime) {
       setError(label("请在桌面端批量整理素材。", "Open the desktop app to batch process assets."));
       return;
@@ -75,9 +82,9 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
       setError(label("请选择输入路径和输出目录。", "Choose an input file or folder and an output folder."));
       return;
     }
-    setWorking(preview ? "preview" : "run");
+    setWorking(mode);
     try {
-      const options: StylePipelineOptions = {
+      const options: StylePipelineOptions = previous?.options ?? {
         inputPath: inputPath.trim(),
         outputDir: outputDir.trim(),
         targetSide: useTargetSize ? targetSide : null,
@@ -90,13 +97,15 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
         autoTrimMargin: autoTrim ? 1 : null,
         exportPng,
       };
-      if (preview) {
+      if (mode === "preview") {
         setPlan(await bridge.previewStylePipeline(options));
+        setBatch(undefined);
         return;
       }
-      const res = await bridge.runStylePipeline(options, plan);
+      const res = previous ? await retryStyleBatch(previous, setProgress)
+        : await bridge.runStylePipeline(options, plan, undefined, setProgress);
       setPlan(undefined);
-      setReport(res);
+      setBatch({ options, report: res });
       onDone?.(label(
         `批量整理素材 · ${res.succeeded} 成功 · ${res.failed} 失败`,
         `Batch process assets · ${res.succeeded} succeeded · ${res.failed} failed`,
@@ -105,6 +114,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setWorking(undefined);
+      setProgress(undefined);
     }
   }
 
@@ -255,9 +265,9 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
           </div>
         </div>
 
-        {error && <div ref={resultRef} className="field-error" role="alert" style={{ overflowWrap: "anywhere" }}>{error}</div>}
+        {error && <div ref={errorRef} className="field-error" role="alert" style={{ overflowWrap: "anywhere" }}>{error}</div>}
 
-        {plan && (
+        {plan && !running && (
           <div ref={resultRef} className="pp-pipeline-report">
             <strong className="pp-pipeline-report-head" role="status">
               {label(`${plan.length} 个素材 · 新建 ${newFiles} 个文件`,
@@ -272,11 +282,17 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
             </div>
           </div>
         )}
-        {report && (
+        {report && !running && (
           <div ref={resultRef} className="pp-pipeline-report">
-            <strong className="pp-pipeline-report-head" role="status">
-              {label(`${report.succeeded} 成功 · ${report.failed} 失败`, `${report.succeeded} succeeded · ${report.failed} failed`)}
-            </strong>
+            <div className="pp-pipeline-opt-row">
+              <strong className="pp-pipeline-report-head" role="status">
+                {label(`${report.succeeded} 成功 · ${report.failed} 失败`, `${report.succeeded} succeeded · ${report.failed} failed`)}
+              </strong>
+              {!!report.retry?.length && <button type="button" className="pp-panel-btn" onClick={() => void handleRun("retry")}
+                data-tip={label("沿用上次设置和色板，保留成功项", "Reuse original settings and palette. Keep successful files.")}>
+                <RefreshCw size={13} aria-hidden="true" />{label("仅重试失败项", "Retry failed only")}
+              </button>}
+            </div>
             <div className="pp-pipeline-list">
               {report.entries.map((entry, idx) => (
                 <div key={idx} className={"pp-pipeline-entry" + (entry.success ? "" : " is-err")}>
@@ -294,12 +310,17 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
         </div>
 
         <div className="dialog-footer">
+          {progress && <div className="pp-pipeline-progress" role="status">
+            <strong>{label("已处理", "Processed")} {progress.completed} / {progress.total}</strong>
+            <span title={progress.file ?? undefined}>{progress.file}</span>
+            <progress aria-label={label("处理进度", "Batch progress")} value={progress.completed} max={progress.total} />
+          </div>}
           <button type="button" className="secondary" disabled={running} onClick={onClose}>{label("关闭", "Close")}</button>
-          <button type="button" className="secondary" disabled={running} onClick={() => void handleRun(true)}>
+          <button type="button" className="secondary" disabled={running} onClick={() => void handleRun("preview")}>
             {working === "preview" ? label("正在检查…", "Checking…") : label("输出清单", "Output files")}</button>
           <button type="submit" className="primary" disabled={running}>
             <Play size={13} aria-hidden="true" />
-            <span>{working === "run" ? label("正在处理…", "Processing…") : label("开始整理", "Process assets")}</span>
+            <span>{working === "retry" ? label("正在重试…", "Retrying…") : working === "run" ? label("正在处理…", "Processing…") : label("开始整理", "Process assets")}</span>
           </button>
         </div>
       </form>

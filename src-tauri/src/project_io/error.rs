@@ -227,18 +227,33 @@ impl From<AppError> for String {
     fn from(error: AppError) -> Self { error.message }
 }
 
-// Only expose numeric diagnostics. Raw causes can include paths, project
-// contents and platform-dependent messages and stay on this side of IPC.
+#[derive(Debug)]
+pub(super) struct ArchiveUpgrade(pub Vec<&'static str>);
+
+impl fmt::Display for ArchiveUpgrade {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PXP v1 requires explicit approval to upgrade to v2")
+    }
+}
+
+impl Error for ArchiveUpgrade {}
+
+// Only expose numeric diagnostics and fixed schema identifiers. Raw causes
+// can include paths and project contents and stay on this side of IPC.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum CommandDetail {
     Json { line: usize, column: usize },
     System { #[serde(rename = "osError")] os_error: i32 },
+    Upgrade { #[serde(rename = "archiveUpgrade")] features: Vec<&'static str> },
 }
 
 fn command_detail(error: &AppError) -> Option<CommandDetail> {
     let mut cause = error.source()?;
     loop {
+        if let Some(upgrade) = cause.downcast_ref::<ArchiveUpgrade>() {
+            return Some(CommandDetail::Upgrade { features: upgrade.0.clone() });
+        }
         if let Some(json) = cause.downcast_ref::<serde_json::Error>() {
             if json.line() > 0 {
                 return Some(CommandDetail::Json { line: json.line(), column: json.column() });

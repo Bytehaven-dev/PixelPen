@@ -13,16 +13,18 @@ const doc = {
 };
 
 test("layer changes recover the matching brush, including orientation and multi-cell holes", () => {
-  const first = { ...tilePaletteForDocument(doc), mode: "pixel", stamp: stamp(7, 0, packTileCell(8, { rot90: true })) };
+  const first = { ...tilePaletteForDocument(doc), mode: "pixel", onlyCell: true, stamp: stamp(7, 0, packTileCell(8, { rot90: true })) };
   assert.equal(selectTileset(first, floor), first);
   const other = tilePaletteForDocument({ ...doc, activeLayer: 1 }, first);
   assert.equal(other.tilesetId, "wall");
   assert.deepEqual(other.stamp, stamp(1));
   assert.equal(other.mode, "stamp");
+  assert.equal(other.onlyCell, undefined);
   assert.equal(tilePaletteForDocument(doc, other, false), other);
   assert.equal(tilePaletteForDocument({ ...doc, activeLayer: 2 }, other), other);
   const back = tilePaletteForDocument(doc, { ...other, stamp: stamp(2) });
   assert.equal(back.mode, "pixel");
+  assert.equal(back.onlyCell, true);
   assert.deepEqual(back.stamp, first.stamp);
   assert.deepEqual(selectTileset(back, wall).stamp, stamp(2));
 });

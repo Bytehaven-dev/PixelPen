@@ -309,7 +309,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const P1_TOOL_NAMES: [&str; 21] = [
+const P1_TOOL_NAMES: [&str; 22] = [
     "pixelpen_art_guide",
     "pixelpen_schema",
     "pixelpen_create_project",
@@ -326,6 +326,7 @@ const P1_TOOL_NAMES: [&str; 21] = [
     "pixelpen_live_status",
     "pixelpen_live_inspect",
     "pixelpen_live_preview",
+    "pixelpen_live_create",
     "pixelpen_live_open",
     "pixelpen_live_compare",
     "pixelpen_live_stream",
@@ -585,6 +586,10 @@ fn mcp_protocol_version_negotiates_2025_06_18_and_advertises_new_capabilities() 
         "pixelpen://guide/{topic}",
         "pixelpen://guide-en/{topic}",
         // P1 drawing / live bridge guidance stays intact
+        "pixelpen_live_create",
+        "firstDrawing",
+        "newProject",
+        "expectedTabIds",
         "pixelpen_live_stream",
         "pixelpen_live_inspect",
         "pixelpen_live_compare",
@@ -643,6 +648,8 @@ fn mcp_tools_list_annotates_every_tool_and_keeps_p1_catalog() {
     let status = &by_name("pixelpen_live_status")["inputSchema"];
     assert!(status.get("required").is_none());
     assert_eq!(status["properties"]["verificationId"]["type"], "string");
+    assert_eq!(status["properties"]["lang"]["enum"], json!(["zh", "en"]));
+    assert_eq!(status["properties"]["lang"]["default"], "zh");
     for name in [
         "pixelpen_art_guide",
         "pixelpen_schema",
@@ -679,6 +686,19 @@ fn mcp_tools_list_annotates_every_tool_and_keeps_p1_catalog() {
         assert_eq!(annotations["readOnlyHint"], false, "{name}");
         assert_eq!(annotations["destructiveHint"], true, "{name}");
         assert_eq!(annotations["idempotentHint"], false, "{name}");
+    }
+    let create = by_name("pixelpen_live_create");
+    assert_eq!(create["annotations"]["readOnlyHint"], false);
+    assert_eq!(create["annotations"]["destructiveHint"], false);
+    assert_eq!(create["annotations"]["idempotentHint"], false);
+    assert_eq!(create["inputSchema"]["required"], json!(["intent","kind","width","height"]));
+    let props = &create["inputSchema"]["properties"];
+    assert!(props.get("outputPath").is_none() && props.get("path").is_none());
+    assert_eq!(props["kind"]["enum"], json!(["sprite","animation","material3d"]));
+    for name in ["pixelpen_live_create", "pixelpen_live_open"] {
+        assert!(pool::Lane::classify(name, &json!({})) == pool::Lane::LiveWrite);
+        assert_eq!(by_name(name)["inputSchema"]["properties"]["operationId"]["type"], "string");
+        assert_eq!(by_name(name)["inputSchema"]["properties"]["approvalTimeoutMs"]["maximum"], 180000);
     }
     let live_open = &by_name("pixelpen_live_open")["annotations"];
     assert_eq!(live_open["readOnlyHint"], false);
@@ -843,6 +863,126 @@ fn structured_content_matches_text_for_success_images_and_errors() {
 }
 
 #[test]
+fn art_guide_discovery_exposes_exclusive_topic_choices_and_opt_in_cache() {
+    let reply = handle_jsonrpc_message(&json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/list"
+    })).unwrap();
+    let tool = reply["result"]["tools"].as_array().unwrap().iter()
+        .find(|t| t["name"] == "pixelpen_art_guide").unwrap();
+    let description = tool["description"].as_str().unwrap();
+    for hint in ["built-in", "no installation", "status.artGuide.guide", "includeOverview=false"] {
+        assert!(description.contains(hint), "missing {hint} in {description}");
+    }
+    let schema = &tool["inputSchema"];
+    assert!(schema.get("required").is_none());
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["not"]["required"], json!(["topic", "topics"]));
+    assert_eq!(schema["if"]["required"], json!(["includeOverview"]));
+    assert_eq!(schema["then"]["required"], json!(["topics"]));
+    let fields = &schema["properties"];
+    let keys: Vec<_> = art_guide::TOPICS.iter().map(|(key, _)| *key).collect();
+    assert_eq!(fields["topic"]["enum"], json!(keys));
+    assert!(fields["topic"].get("default").is_none());
+    assert_eq!(fields["topics"]["items"]["enum"], json!(&keys[1..]));
+    assert_eq!(fields["topics"]["minItems"], 1);
+    assert_eq!(fields["topics"]["maxItems"], 3);
+    assert_eq!(fields["topics"]["uniqueItems"], true);
+    assert_eq!(fields["includeOverview"]["type"], "boolean");
+    assert!(fields["includeOverview"].get("default").is_none());
+    assert_eq!(fields["lang"]["enum"], json!(["zh", "en"]));
+    assert_eq!(fields["lang"]["default"], "zh");
+    assert_eq!(fields["knownCacheKey"]["type"], "string");
+    assert!(fields["knownCacheKey"].get("default").is_none());
+}
+
+fn art_guide_body(arguments: Value) -> Value {
+    let reply = handle_jsonrpc_message(&json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"pixelpen_art_guide", "arguments":arguments}
+    })).unwrap();
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false, "{reply}");
+    let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["structuredContent"], text);
+    text
+}
+
+#[test]
+fn art_guide_legacy_calls_keep_their_text_until_an_explicit_cache_hit() {
+    let omitted = handle_jsonrpc_message(&json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"pixelpen_art_guide"}
+    })).unwrap();
+    let overview = art_guide_body(json!({}));
+    assert_eq!(omitted["result"]["structuredContent"], overview);
+    assert_eq!(overview, art_guide_body(json!({"topic":"overview", "lang":"zh"})));
+    assert_eq!(overview["guide"], art_guide::SKILL);
+    assert_eq!(art_guide_body(json!({"lang":"en"}))["guide"], art_guide::EN_SKILL);
+    let single = art_guide_body(json!({"topic":"light"}));
+    let hit = art_guide_body(json!({"topic":"light", "knownCacheKey":single["cacheKey"]}));
+    assert_eq!(hit["notModified"], true);
+    assert_eq!(hit["cacheKey"], single["cacheKey"]);
+    assert!(hit.get("guide").is_none());
+    assert_eq!(art_guide_body(json!({"topic":"light"})), single);
+}
+
+#[test]
+fn art_guide_topics_can_skip_an_already_available_overview() {
+    let topics = ["light", "character", "style"];
+    let bundle = art_guide_body(json!({"topics":topics, "lang":"en"}));
+    let expected: Vec<_> = topics.iter().map(|key| {
+        let single = art_guide_body(json!({"topic":key, "lang":"en"}));
+        json!({"topic":key, "guide":single["guide"]})
+    }).collect();
+    assert_eq!(bundle["guide"], art_guide::EN_SKILL);
+    assert_eq!(bundle["topics"], json!(expected));
+    assert_eq!(bundle, art_guide_body(json!({"topics":topics, "lang":"en", "includeOverview":true})));
+    let mut args = json!({
+        "topics":topics, "lang":"en", "includeOverview":false, "knownCacheKey":bundle["cacheKey"]
+    });
+    let references = art_guide_body(args.clone());
+    assert!(references.get("guide").is_none() && references.get("topic").is_none());
+    assert_eq!(references["topics"], bundle["topics"]);
+    assert_ne!(references["cacheKey"], bundle["cacheKey"]);
+    args["knownCacheKey"] = references["cacheKey"].clone();
+    let hit = art_guide_body(args);
+    assert_eq!(hit["notModified"], true);
+    assert_eq!(hit["requestedTopics"], json!(topics));
+    assert!(hit.get("guide").is_none() && hit.get("topics").is_none());
+}
+
+#[test]
+fn art_guide_cache_misses_return_text_for_the_new_language_or_selection() {
+    let previous = art_guide_body(json!({"topics":["light"]}));
+    for mut args in [json!({"topics":["light"], "lang":"en"}), json!({"topics":["style"]})] {
+        let expected = art_guide_body(args.clone());
+        args["knownCacheKey"] = previous["cacheKey"].clone();
+        let actual = art_guide_body(args);
+        assert_eq!(actual, expected);
+        assert_eq!(actual["guideVersion"], previous["guideVersion"]);
+        assert_ne!(actual["cacheKey"], previous["cacheKey"]);
+        assert!(actual["topics"][0]["guide"].is_string());
+    }
+}
+
+#[test]
+fn art_guide_invalid_selectors_return_structured_errors_even_with_a_cache_key() {
+    let previous = art_guide_body(json!({}));
+    for mut args in [
+        json!({"topic":["style"]}), json!({"lang":null}), json!({"topics":"light"}),
+        json!({"topics":[]}), json!({"topics":["character","style","light","motion"]}),
+        json!({"topics":["overview"]}), json!({"topics":["style","style"]}),
+        json!({"topics":["missing"]}), json!({"topic":"overview","topics":["light"]}),
+        json!({"includeOverview":true}), json!({"topic":"style","includeOverview":false}),
+        json!({"topics":["light"],"includeOverview":"false"}),
+        json!({"unexpected":true}), json!({"knownGuideVersion":previous["guideVersion"]}),
+    ] {
+        args["knownCacheKey"] = previous["cacheKey"].clone();
+        let result = dispatch_tool("pixelpen_art_guide", args, None);
+        assert_eq!(error_body(&result)["code"], "INVALID_ARGS");
+    }
+}
+
+#[test]
 fn resources_templates_and_topic_reads_use_art_guide_lookup() {
     let list = handle_jsonrpc_message(&json!({
         "jsonrpc": "2.0", "id": 1, "method": "resources/list"
@@ -867,25 +1007,30 @@ fn resources_templates_and_topic_reads_use_art_guide_lookup() {
         assert_eq!(template["mimeType"], "text/markdown");
     }
 
-    for (uri, lang, topic) in [
-        ("pixelpen://guide/style", art_guide::GuideLang::Zh, "style"),
-        ("pixelpen://guide/overview", art_guide::GuideLang::Zh, "overview"),
-        ("pixelpen://guide/character", art_guide::GuideLang::Zh, "character"),
-        ("pixelpen://guide-en/character", art_guide::GuideLang::En, "character"),
-        ("pixelpen://guide-en/overview", art_guide::GuideLang::En, "overview"),
+    for (base, lang, catalog) in [
+        ("pixelpen://guide", "zh", art_guide::TOPICS),
+        ("pixelpen://guide-en", "en", art_guide::EN_TOPICS),
     ] {
-        let reply = handle_jsonrpc_message(&json!({
-            "jsonrpc": "2.0", "id": 3, "method": "resources/read",
-            "params": { "uri": uri }
-        }))
-        .unwrap();
-        assert!(reply.get("error").is_none(), "{uri}: {reply}");
-        let contents = reply["result"]["contents"].as_array().unwrap();
-        assert_eq!(contents.len(), 1);
-        assert_eq!(contents[0]["uri"], uri);
-        assert_eq!(contents[0]["mimeType"], "text/markdown");
-        let (_, expected) = art_guide::lookup(Some(topic), lang).unwrap();
-        assert_eq!(contents[0]["text"], expected, "{uri}");
+        for &(topic, expected) in catalog {
+            let uri = format!("{base}/{topic}");
+            let reply = handle_jsonrpc_message(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "resources/read",
+                "params": { "uri": uri }
+            })).unwrap();
+            assert!(reply.get("error").is_none(), "{uri}: {reply}");
+            let contents = reply["result"]["contents"].as_array().unwrap();
+            assert_eq!(contents.len(), 1);
+            assert_eq!(contents[0]["uri"], uri);
+            assert_eq!(contents[0]["mimeType"], "text/markdown");
+            assert_eq!(contents[0]["text"], expected, "{uri}");
+            let single = art_guide_body(json!({"lang":lang, "topic":topic}));
+            assert_eq!(single["guide"], contents[0]["text"], "{uri}");
+            assert_eq!(single["topic"], topic);
+            assert_eq!(single["lang"], lang);
+            assert_eq!(single["guideVersion"], art_guide::guide_version());
+            assert!(single["cacheKey"].as_str().is_some_and(|key| !key.is_empty()));
+            assert!(single.get("topics").is_none());
+        }
     }
 
     for uri in [

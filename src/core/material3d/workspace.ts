@@ -9,6 +9,7 @@ import { MAX_SIDE } from "../types";
 import { idAllocator } from "../layers/edit";
 import { isLayerEffectivelyVisible, isLayerProtected } from "../layers/tree";
 import { tryProjectBudget } from "../projectBudget";
+import type { ActiveSelection } from "../selection/mask";
 import { countCelReferences } from "../timeline/ops";
 import { tryMakeHeightNormal, tryReadMaterial3DCel, selectMaterial3DChannel, trySelectMaterial3DChannel } from "./maps";
 import type { Material3DChannel, Material3DMaps, Material3DSettings } from "./types";
@@ -66,16 +67,16 @@ export function trySetMaterialNormalSource(doc: PixelDocument, source: Material3
   return { ok: true, value: source === settings.normalSource ? doc : { ...doc, material3d: { ...settings, normalSource: source } } };
 }
 
-/** Replace only this frame's painted normal and select it for further edits.
- * The caller confirms any overwrite and records the result as one document diff. */
-export function copyHeightToPaintedNormal(doc: PixelDocument): PixelDocument {
+/** A selection refresh preserves the project-wide normal source. Only a full
+ * conversion switches to paint. The caller records the entire edit as one diff. */
+export function copyHeightToPaintedNormal(doc: PixelDocument, selection?: ActiveSelection): PixelDocument {
   if (!doc.material3d) return doc;
-  const result = tryCopyHeightToPaintedNormal(doc);
+  const result = tryCopyHeightToPaintedNormal(doc, selection);
   if (!result.ok) throw asRangeError(result.error);
   return result.value;
 }
 
-export function tryCopyHeightToPaintedNormal(doc: PixelDocument): Result<PixelDocument> {
+export function tryCopyHeightToPaintedNormal(doc: PixelDocument, selection?: ActiveSelection): Result<PixelDocument> {
   const settings = doc.material3d;
   if (!settings) return { ok: false, error: projectError("INVALID_INPUT", "请先选择 3D 材质工程。", "Select a 3D material project first.") };
   const selected = trySelectMaterial3DChannel(doc, settings, "normal");
@@ -96,11 +97,13 @@ export function tryCopyHeightToPaintedNormal(doc: PixelDocument): Result<PixelDo
   }
   const read = tryReadMaterial3DCel(doc, layer.id);
   if (!read.ok) return read;
-  const baked = tryMakeHeightNormal(doc, settings);
+  const previous = read.value;
+  const patch = selection === undefined ? undefined : { selection, previous: previous?.pixels };
+  const baked = tryMakeHeightNormal(doc, settings, patch);
   if (!baked.ok) return baked;
-  const switched = trySetMaterialNormalSource(selected.value, "paint");
+  const switched = patch ? selected : trySetMaterialNormalSource(selected.value, "paint");
   if (!switched.ok) return switched;
-  const previous = read.value, pixels = baked.value;
+  const pixels = baked.value;
   let next = switched.value;
   // Even an identical linked cel must be detached before the first brush stroke.
   let id = previous?.id;

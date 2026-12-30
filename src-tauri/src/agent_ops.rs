@@ -3373,6 +3373,7 @@ pub fn schema_json() -> Value {
         "mcpEntrypoint": "PixelPen --mcp",
         "mcp": {
             "protocolVersion": "2025-06-18",
+            "artGuide": "pixelpen_live_status returns the complete artGuide.guide overview (lang zh or en). Fetch optional sections via pixelpen_art_guide with topic, or topics and includeOverview=false for 1-3 sections. Offline, use {} for the overview. No local skill required.",
             "toolsList": "Every tool exposes title, annotations (title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint=false) and outputSchema {type:'object'}.",
             "structuredContent": "Object results repeat content[0].text JSON in structuredContent; tool errors expose {ok:false, code, error}.",
             "progress": "tools/call params._meta.progressToken receives notifications/progress with progress 0/1 at start and 1/1 at end.",
@@ -3384,7 +3385,7 @@ pub fn schema_json() -> Value {
             "tabs": "Each tab in update_live_session_state/live_status accepts agentLocked. Non-read-only writes to a locked tab return READ_ONLY; inspect, preview, compare and dry-run remain available.",
             "writeScope": "When present on a tab or inspect reply, use only the seven drawing ops. Specify the allowed zero-based frame and layer ID from writeScope on each single-brush op or on each collaborative brush spec. Omit both fields from batched ops. Request inspect.region to read regionMask (1 = selected). Pixels outside the mask are clipped. Other targets and structural ops return WRITE_SCOPE without committing the step. Stop on valid=false. Scope is set only in the desktop Agent hub.",
             "discovery": "One PixelPen desktop instance writes live-session.json (Unix 0600, Windows ACL restricted to the current user). Use tabId to address any number of open tabs in that window; clients read this single discovery file and connect over the authenticated localhost bridge.",
-            "audit": "LiveBridge keeps the most recent 200 Agent stream/apply/open/compare operations in memory. The desktop Tauri command agent_audit_log and /status recentAudit expose atMs, tabId, label, source, opCount, result, revision and errorCode.",
+            "audit": "LiveBridge keeps the most recent 200 Agent stream/apply/create/open/compare operations in memory. The desktop Tauri command agent_audit_log and /status recentAudit expose atMs, tabId, label, source, opCount, result, revision and errorCode.",
             "stream": {
                 "tool": "pixelpen_live_stream",
                 "begin": "Use tabId, expectedRevision, optional label and operations. Optional setup ops (addLayer, updateLayer, addFrame, updateFrame, setTags, setPalette) must come before strokes. Returns tabId, streamId and nextSeq.",
@@ -3407,7 +3408,8 @@ pub fn schema_json() -> Value {
             "inspect": {"tabId?":"string","streamId?":"string","expectedRevision?":"integer","deep?":"boolean","asciiFrame?":"index","region?":"{x,y,w,h,frame?,layer?}, 1..4096 pixels, omit layer for composite"},
             "preview": {"tabId?":"string","streamId?":"string","expectedRevision?":"integer","ops?":"AgentOp[] simulated only","view?":"color (default) | grayscale | silhouette","options":"frame, contactSheet, scale, grid, overlays, checker, columns, region, onionSkin"},
             "compare": {"tabId?":"string","streamId?":"string","expectedRevision?":"integer","baselinePath?":"string (.pxp file)","options":"frame, view, scale, grid, overlays, checker, region","report":"report.visualDiff carries changedPixels, changedRatio, bbox, regions[], regionCount, colorChanges[], uniqueColorsBefore/After; baseline is the previous committed Agent revision, the pre-stream document with streamId, or baselinePath"},
-            "open": {"tool":"pixelpen_live_open","args":"path (.pxp)","returns":"tabId, path, revision, created","notes":"Opens a disk project as a desktop tab; may activate it. Existing tabs for the same path are reused without switching."},
+            "create": {"tool":"pixelpen_live_create","args":"intent (firstDrawing | newProject), kind (sprite | animation | material3d), width, height, expectedTabIds? (all session.tabs[].id, default []), name?, frames (animation only), fps? (2D), tileSize? (material atlas), operationId?, approvalTimeoutMs?","returns":"tabId, revision, created","notes":"Creates an unsaved tab for a clear first drawing on an empty workspace or a specifically requested new project. Never create for connection checks or critique. Recheck status and inspect the returned tabId. First save requires a path chosen by the user."},
+            "open": {"tool":"pixelpen_live_open","args":"path (.pxp), operationId?, approvalTimeoutMs?","returns":"tabId, revision, created","notes":"Only open a requested disk project. Approval shows the path. Existing tabs for the same path are reused without switching."},
             "apply": {"tabId?":"string","expectedRevision?":"integer","ops":"AgentOp[]","dryRun?":"boolean","label?":"string","durationMs?":"0..12000, 0 for instant, omit for desktop speed"},
             "errorCodes": crate::agent_errors::ERROR_CODES,
             "errorShape": "{ok:false, code, error} in tool error text and live bridge HTTP bodies; error keeps the original message."

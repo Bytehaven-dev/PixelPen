@@ -53,6 +53,23 @@ export function captureAgentScope(tab: DocTab, selected: readonly string[], laye
     bounds: { x, y, w, h }, bits: btoa(binary) } };
 }
 
+/** The same bounding box and pixel count can hide entirely different holes. */
+function sameAgentScope(a: AgentWriteScope, b: AgentWriteScope) {
+  const x = a.mask, y = b.mask;
+  const frames = new Set(y.frameIds);
+  return x.width === y.width && x.height === y.height && x.layerId === y.layerId
+    && x.bounds.x === y.bounds.x && x.bounds.y === y.bounds.y && x.bounds.w === y.bounds.w && x.bounds.h === y.bounds.h
+    && x.bits === y.bits && x.frameIds.length === frames.size && x.frameIds.every(id => frames.has(id));
+}
+
+export function selectedAgentScope(tab: DocTab, frames: readonly string[], previous?: AgentWriteScope) {
+  const layer = tab.doc.layers[tab.activeLayer];
+  const scope = layer && captureAgentScope(tab, frames, layer.id);
+  if (!scope) return null;
+  const replace = !!previous && !sameAgentScope(previous, scope);
+  return { scope: previous && !replace ? previous : scope, replace };
+}
+
 /** Public status uses current zero-based indices. Detached targets stay blocked. */
 export function agentScopeInfo(doc: PixelDocument, scope?: AgentWriteScope): AgentScopeInfo | undefined {
   if (!scope) return;

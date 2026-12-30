@@ -43,7 +43,7 @@ impl Lane {
                 Self::Control
             }
             "pixelpen_live_apply_ops" if args["dryRun"] == true => Self::LiveRead,
-            "pixelpen_live_stream" | "pixelpen_live_apply_ops" | "pixelpen_live_open" => {
+            "pixelpen_live_stream" | "pixelpen_live_apply_ops" | "pixelpen_live_open" | "pixelpen_live_create" => {
                 Self::LiveWrite
             }
             "pixelpen_live_inspect" | "pixelpen_live_compare" | "pixelpen_live_preview" => {

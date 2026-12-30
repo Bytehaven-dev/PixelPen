@@ -49,6 +49,8 @@ Select a sample on the home screen to open an editable copy. If recent projects 
 
 On first launch, try **Forest Courier** to change the scarf, play the animation and export a single transparent PNG. To try it later, open **Help → Interactive feature tour** on the home screen and go to the sample projects step.
 
+To start with a blank canvas, choose **Help → Practice · Draw your first heart**. Follow the reference to outline and fill an 11×11 heart, then export it.
+
 Open Tidewatch and choose **View → Artwork inspection and color usage**. Switch to grayscale to see how the lighthouse stands out against the distant hills. Pick a color and choose **Locate on canvas** to find it. After the Starlight Potion demo, open **View → Compare and set baseline → Compare Agent edits** and drag the divider to compare the two images.
 
 Samples and previews © 2026 PixelPen contributors, [CC BY 4.0](examples/LICENSE.md). The [drawing data](examples/live-drawing.json) is also available. Your own original artwork is free to use commercially.
@@ -57,16 +59,20 @@ Samples and previews © 2026 PixelPen contributors, [CC BY 4.0](examples/LICENSE
 
 ## Check animation and export
 
-- **Import artwork.** Use **File → Open or import** for PNG, GIF, Aseprite and PXP files. Choose **Import sprite sheet** to preview individual frames in grid or smart mode.
+- Use **File → Open or import** for PNG, GIF, Aseprite and PXP files. If an Aseprite file has visible pixels outside the canvas, review the affected layers and frames before cropping or cancelling. Choose **Import sprite sheet** to preview individual frames in grid or smart mode.
 - **Adjust timing.** Click the default FPS on the timeline to set the duration of new frames. To retime existing animation, choose **Selected** or **All frames**. Use preview speed to review the animation faster or slower.
 - **Sample a color while using skins.** Try switching scarves in the fox sample. The eyedropper defaults to **Source** so new palette pixels change with the skin. Choose **Display** to sample the visible color directly.
-- **Export one PNG.** Select a frame. Choose **File → Export current frame as PNG** or press `Ctrl+K` and search for PNG. Check the frame, skin and dimensions, then choose the output folder. This produces one PNG at the original size with transparency.
+- **Find a layer and recolor it.** Hold `C` and click the canvas to pick a layer. Release to return to your previous tool. In **Replace** mode the shading tool swaps foreground pixels to the background color while preserving alpha. Right-click to reverse the swap.
+- **Export one PNG.** Select a frame. Choose **File → Export current frame as PNG** or press `Ctrl+K` and search for PNG. Check the frame, skin and folder. Choose Original, 4× or 8× for a transparent PNG. Preview zoom is independent of the export size.
+- **Check animation loops.** Turn on **Wrap around** in onion skin settings to compare the first and last frames. A preview loop takes precedence over the current tag, then the whole animation. Right-click a single frame header and choose **Split frame** to edit the halves independently while keeping the same total duration. Events stay on the original frame.
 - **Edit a sequence.** In the matrix, **Clear selected cels** and `Delete` clear the selected editable cells. Deleting frames affects all layers. Pause a preview loop to create a tag from that range.
 - **Export an animation clip.** Press `Ctrl+E` and select GIF, APNG or WebP with merged layers. Use the timeline playback range, or select **Frame range → By tag** to preserve direction and loop settings. Scrub through the output order before exporting. The range applies only to the current export.
 - **Check for foot sliding.** Set up sockets at the soles of the feet in the Engine inspector. In **Animation → Foot slide check**, choose a socket for one or both feet. Click the first contact frame and Shift-click the last to mark at least two consecutive frames. Enter horizontal speed in source pixels per second, positive to the right. Click a result to jump to the frame. Contact marks last until you close the tab.
 - **Compare edits.** Choose **View → Compare and set baseline → Capture frame as visual diff baseline**. Open **Compare artwork** to switch between your pinned frame, the last save and the latest Agent edit. Use the slider, blend or difference view to inspect changes.
 - **Resume work.** If you postpone recovery, return to **Pending recovery** on Home. When closing the latest recovered copy, choose **Close and keep snapshot** to resume later. Permanently discarding the group removes its recovery versions and leaves the saved project intact.
-- **Review files.** Press `Ctrl+E`, select a target and frame range, then choose **Output files** to check paths, dimensions and conflicts before exporting. For batch asset processing, rename inputs that share a base name. Choose a different folder if files already exist.
+- Press `Ctrl+E`, select a target and frame range, then choose **Output files** to check paths, dimensions and conflicts before exporting.
+- **Batch process assets** shows the current file and progress. After repairing the source files, choose **Retry failed only** to reuse the original settings and skip successful files. Resolve duplicate names or choose a different output folder if needed.
+- In **Artwork inspection**, choose **Translucent** or **Off palette**, then **Next issue frame**. After the scan, step through matches or pick a frame from the list.
 
 <a id="highlights"></a>
 ## Highlights
@@ -99,7 +105,7 @@ Samples and previews © 2026 PixelPen contributors, [CC BY 4.0](examples/LICENSE
     <td width="50%" valign="top">
       <h3>Tilemaps &amp; 2D PBR Lighting</h3>
       <ul>
-        <li><b>Seamless Tiles</b>: Tiled wrap preview &amp; painting (<code>T</code>), pixel &amp; tile grids (<code>K</code> / <code>Shift+K</code>), Tilemap layers with rotate/flip brush, tileset extraction, and an interactive auto-tile sandbox.</li>
+        <li><b>Seamless Tiles</b> include wrap preview and painting (<code>T</code>), pixel and tile grids (<code>K</code> / <code>Shift+K</code>), brush rotation and flipping, tileset extraction and an interactive auto-tile sandbox. Check a 16- or 47-tile atlas for missing combinations and fully transparent tiles. Choose <b>This cell</b> to edit pixels on the map without affecting other copies.</li>
         <li><b>2D Material Maps</b>: Normal-ball picker and automatic normal generation alongside Normal (<code>_n</code>), Specular/Smoothness (<code>_s</code>), and Emission (<code>_e</code>) channels.</li>
         <li><b>Live Multi-Light Preview</b>: Real-time 2D multi-light PBR and emission bloom preview right inside the editor.</li>
       </ul>
@@ -168,7 +174,7 @@ flowchart LR
 
 | Format / Source | Details |
 | --- | --- |
-| **PixelPen Project (`.pxp`)** | Native v1 and v2 projects supporting up to `1024×1024` canvas, 64 layers, and 512 frames, with OS file association |
+| **PixelPen Project (`.pxp`)** | Native `.pxp` project format supporting up to `1024×1024` canvas, 64 layers, and 512 frames, with OS file association |
 | **PNG & Sprite Sheets** | Single transparent PNGs, uniform grid slicing, and **auto-detected Smart Slice** |
 | **Aseprite (`.ase` / `.aseprite`)** | Direct import of layers, frames, tags, and palettes, plus CLI batch conversion to `.pxp` |
 | **Animated GIF (`.gif`)** | Automatic frame extraction with timing preservation and cel deduplication |
@@ -176,7 +182,7 @@ flowchart LR
 
 Select or drop several same-size PNGs and import them as one animation. Reorder frames, keep empty transparent frames and edit individual durations before import. You can also open them in separate tabs.
 
-**Sharing projects with older versions**  PixelPen 1.7.1 opens v1 and v2 files. Ordinary projects still save as v1. Saving automatically uses v2 for 3D materials, −Y normals, per-frame draw order, or export presets with Godot specular packing or Unity URP 2D lit prefabs enabled. Version 1.7.0 cannot open v2 files. Use Save As to keep a copy that still opens in the older editor.
+Project saves record the material, draw-order and engine preset data used by the current project. Before replacing an existing file, PixelPen lists any required format changes and offers **Save a copy**.
 
 ### Paint materials for 3D models
 
@@ -184,9 +190,10 @@ In **Layers**, expand the base color row marked **PBR** to edit its six subchann
 
 1. Press `Ctrl+N` and choose **3D material** for one repeating surface or **3D atlas** for a fixed grid. The tile size must divide both canvas dimensions.
 2. Paint base color and height in the **Material** sidebar. Adjust **Relief**. To touch up an edge, choose **Refine from height** and paint on the canvas or model. This copies the current frame into the painted normal layer and sets the project’s **Normal source** to **Painted**. Switch back to **From height** at any time. Both maps are retained. Browsing channels leaves the output source unchanged.
-3. Drag to orbit or Shift-drag to move the light. Pick a point to locate its texel or paint directly on visible faces. For an atlas, pick a tile and apply it to a face. Check which faces share a texel before painting.
-4. Save the material layers to `.pxp` with `Ctrl+S`. Use the model view's download button to save a GLB copy with UV edits. Imports support uncompressed static GLB with UV0 up to 64 MB and 100,000 triangles. The copy bakes transforms into geometry and uses the current material.
-5. In the desktop app press `Ctrl+E` to export a Godot 4 `ORMMaterial3D` resource, a Unity URP Lit `.mat` inside Assets, or four PNG maps. Re-export updates textures while preserving recognized material files and their hand-tuned properties.
+3. To refresh one brick, select it and choose **Update selection**. This preserves other painted normals and the current normal source. Choose **Painted** as the source to include your edits in exports.
+4. Drag to orbit or Shift-drag to move the light. Use **Inspect channels** to view individual maps, disable normals or hold roughness at 0.5 while tracking down seams. Return to **Full material** to check the result. Pick a point to locate its texel or paint directly on visible faces. For an atlas, pick a tile and apply it to a face. Check which faces share a texel before painting.
+5. Save the material layers to `.pxp` with `Ctrl+S`. Use the model view's download button to save a GLB copy with UV edits. Imports support uncompressed static GLB with UV0 up to 64 MB and 100,000 triangles. The copy bakes transforms into geometry and uses the current material.
+6. In the desktop app press `Ctrl+E` to export a Godot 4 `ORMMaterial3D` resource, a Unity URP Lit `.mat` inside Assets, or four PNG maps. Re-export updates textures while preserving recognized material files and their hand-tuned properties.
 
 Switch to **2D sprite lighting** in the same project to work on sprites. Normal generation, sprite exports and synced image presets use the base color and visible artwork. Browsing 3D data maps leaves that image intact. Turning off the 2D normal track brings back the original image. Select **Normals** or **Overlay** in the display menu to inspect existing strokes without enabling the track.
 
@@ -245,6 +252,10 @@ Godot SpriteFrames and Unity 2D expand finite repeats into frame indices that re
 <a id="plugins"></a>
 ## Official Engine Plugins
 
+If you change playback speed or frame order in Godot's SpriteFrames resource, automatic sync keeps the affected preset's files intact and can still update independent presets. Review the output list in the export window to replace your edits. Older outputs without a record of the generated content also require review if the contents differ.
+
+Unity preserves manually edited animation events on reimport. Check the timing of footsteps and attacks after changing a clip's duration. To restore the exported events, select the generated clip and choose **Assets → PixelPen → Use Manifest Events**.
+
 The Godot and Unity plugins are MIT-licensed and can be used in proprietary commercial games. Keep the included copyright and permission notices when distributing either plugin or substantial portions of it.
 
 | Engine | Location | Compatibility | Capabilities |
@@ -259,7 +270,13 @@ The Godot and Unity plugins are MIT-licensed and can be used in proprietary comm
 
 Open **Agent → Client setup** to configure MCP for local Codex, Antigravity, or supported versions of DeepSeek Harness. Select Desktop or Web for DSH. After an upgrade, review and confirm any path changes. Reconnect, send the verification prompt to the assistant, and keep issuing drawing requests in your preferred client.
 
-Right-click a project tab and choose “Assign tab to Agent”. Send drawing instructions as they are generated with `pixelpen_live_stream`, or pipe model text deltas directly into `pixelpen --cli live-stream`. Progress stays on that tab while you work in another project. Choose **Agent → Client setup → Copy read-only check**. Ask your assistant to report the project, frame, layer and revision. For a locked tab, copied instructions request a read-only review. Agents can inspect unsaved art, simulate edits on a copy and submit undoable edits with a revision check. Use `pixelpen_art_guide` for [pixel art direction](plugins/agent-skill/SKILL.md), including character proportions, expression, joint placement and lighting. The `style` topic covers pixel rendering, costume, cape and hem silhouettes, and shoe scale. Check selective outlines in silhouette, grayscale and native-size color.
+With no projects open, ask the assistant to draw a 64×64 chest with a six-frame opening animation. It can use `pixelpen_live_create` to start an unsaved tab in this window. Choose a path when you first save. With projects open, specify the target tab or explicitly ask for a new project. Connecting and checking status leave the workspace unchanged.
+
+For a local revision, choose a layer and frames, select the area and choose **Edit → Limit Agent to selection and copy instructions**. In a multi-brush review, you can choose which brushes to keep. A single `Ctrl+Z` undoes the applied changes together.
+
+Right-click a project tab and choose “Assign tab to Agent”. Send drawing instructions as they are generated with `pixelpen_live_stream`, or pipe model text deltas directly into `pixelpen --cli live-stream`. Progress stays on that tab while you work in another project. Choose **Agent → Client setup → Copy read-only check**. Ask your assistant to report the project, frame, layer and revision. For a locked tab, copied instructions request a read-only review. Agents can inspect unsaved art, simulate edits on a copy and submit undoable edits with a revision check.
+
+**Built-in art guidance**  Starting with 1.7.2, a successful `pixelpen_live_status` call includes the entire [art overview](plugins/agent-skill/en/SKILL.md) in `artGuide.guide`. Use `{"lang":"en"}` for English. No local skill installation is required. For figure refinement, the assistant can call `pixelpen_art_guide` with `{"lang":"en","topics":["character","style","light"],"includeOverview":false}` to get the three references without repeating the overview. See the [Agent integration guide](docs/ai-agent-integration.md).
 
 Choose **Export skill ZIP** in the hub to take the art guide, eight topic references and [installation instructions](plugins/agent-skill/INSTALL.md) offline. Extract the `pixelpen-studio` folder and install it in a client that supports skills.
 
@@ -442,7 +459,7 @@ PixelPen/
 ├── public/                 # Static frontend assets & app icon
 ├── BRANDING.md             # PixelPen name and logo guidelines
 ├── LICENSES/               # Creative Commons terms and third-party notices
-├── NOTICE                  # Component licenses and historical MIT notice
+├── NOTICE                  # Component and module license notices
 └── LICENSE                 # GNU GPL version 3 for the application
 ```
 
@@ -464,4 +481,4 @@ Creating or exporting work with the editor, CLI or an Agent does not by itself p
 
 For example, using the guide to draw an original character with an Agent or applying an outline preset to your own sprite requires no PixelPen credit. If you ship a recolored Forest Courier animation, include attribution, links and a description of your changes in the credits or accompanying documentation.
 
-Find the corresponding source for official builds on the [release pages](https://github.com/Bytehaven-dev/PixelPen/releases). Earlier releases through v1.6.1 remain available under their original MIT license. See the [copyright and historical license notice](NOTICE) and [PixelPen brand guidelines](BRANDING.md).
+Find the corresponding source for official builds on the [release pages](https://github.com/Bytehaven-dev/PixelPen/releases). See the [component and module license notices](NOTICE) and [PixelPen brand guidelines](BRANDING.md).

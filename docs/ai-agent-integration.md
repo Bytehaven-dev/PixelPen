@@ -22,7 +22,7 @@
 
 PixelPen 在单二进制底层内置了面向 AI Agent 的三层能力，无需额外安装 Python/Node 桥接依赖：
 
-1. **嵌入式 stdio MCP Server（`pixelpen --mcp`）**：基于 MCP 2025-06-18 的 stdio 服务，直接接入 Antigravity、Claude Code、Cursor、Codex 等支持 MCP 的客户端。内置 21 个工具、4 个固定资源和 2 个资源模板，支持工具注解、`structuredContent`、进度通知、请求取消与并发工具调用；`pixelpen_render_preview` 原生返回 `image/png` 让多模态模型实时看图校验。
+1. **嵌入式 stdio MCP Server（`pixelpen --mcp`）** 基于 MCP 2025-06-18，直接接入 Antigravity、Claude Code、Cursor、Codex 等支持 MCP 的客户端。内置 22 个工具、4 个固定资源和 2 个资源模板，支持工具注解、`structuredContent`、进度通知、请求取消与并发工具调用。`pixelpen_render_preview` 原生返回 `image/png` 供多模态模型实时看图校验。
 2. **机器优先的无头 CLI（`pixelpen --cli`）**：支持创建、导入（含智能切图）、原子批量绘制与元数据编辑、高清预览渲染、深度诊断、自修复 Lint、宏执行、单工程/工作区批量导出与 `schema` 自描述。
 3. **本地鉴权实时协同（Live Bridge）与外部变更安全热重载**：
    - 桌面端启动时在 `127.0.0.1` 随机端口开启本地桥接，生成带 256-bit 随机 Bearer Token 的会话文件 `live-session.json`（Unix 0600；Windows 用 `icacls` 收紧到当前用户），拒绝任何带 `Origin` 头的浏览器跨站请求。
@@ -54,7 +54,7 @@ PixelPen 在单二进制底层内置了面向 AI Agent 的三层能力，无需�
 
 | 工具名 | 能力说明 |
 |---|---|
-| `pixelpen_art_guide` | 按题材取用像素美术工坊指导，无需打开工程，不改变画布。默认中文，`lang: "en"` 返回精简英文版 |
+| `pixelpen_art_guide` | 按需补读 1–3 篇绘画专题。桌面未启动时也能独立读取总览和专题，默认中文 |
 | `pixelpen_schema` | 返回完整 JSON Schema（30+ `AgentOp`、Lint 规则、宏步骤、导出目标） |
 | `pixelpen_create_project` | 创建新 `.pxp` 工程（画布尺寸、FPS、帧数、图层、调色板） |
 | `pixelpen_import_asset` | 导入 PNG、网格/智能切图精灵表（`smart-slice`）、GIF、Aseprite |
@@ -71,7 +71,8 @@ PixelPen 在单二进制底层内置了面向 AI Agent 的三层能力，无需�
 | `pixelpen_live_preview` | 返回当前画布的 PNG，传入 `ops` 可在副本上模拟绘制；支持 `region` 局部放大、`onionSkin` 洋葱皮和三种 `view` |
 | `pixelpen_live_compare` | 返回前后对比 PNG（左为基准、右为当前）与 `visualDiff` 报告，基准为上一提交版本、流开始前文档或 `baselinePath` |
 | `pixelpen_live_open` | 将磁盘 `.pxp` 在桌面端打开为标签页并返回 `tabId`（已打开的同路径标签直接复用） |
-| `pixelpen_live_status` | 查询运行中 PixelPen 桌面窗口的打开标签、当前帧与脏状态 |
+| `pixelpen_live_create` | 在当前窗口新建未保存的像素画、动画或 3D 材质标签，返回 `tabId` 和 `revision` |
+| `pixelpen_live_status` | 实时任务先调用此工具。查询桌面标签、当前帧与未保存状态，成功时在 `artGuide.guide` 中附上完整绘画总览 |
 | `pixelpen_live_stream` | 单笔或同画布多笔协作。逐段保存分层草稿，支持单独停笔、心跳保活、中断恢复和整次撤销 |
 | `pixelpen_live_control` | 通过 `operationId` 查询结果或撤回一个请求，通过 `tabId` 与 `streamId` 停止整段作画并保留已接收的草稿 |
 | `pixelpen_live_apply_ops` | 直接向运行中桌面画布注入 `AgentOp[]`（实时渲染 + 支持 `Ctrl+Z` 撤销） |
@@ -106,7 +107,28 @@ PixelPen 在单二进制底层内置了面向 AI Agent 的三层能力，无需�
 
 ### 像素美术工坊
 
-连接中心复制或导出的 SKILL.md 和 `pixelpen://guide` 提供同一份绘画指导。只支持工具调用的客户端可以用 `pixelpen_art_guide` 按需读取专题。默认 `overview` 返回主指导。传入 `lang: "en"`（或读取资源 `pixelpen://guide-en`）返回 `plugins/agent-skill/en/` 下的精简英文版，专题键与中文版一致。
+**实时作画无需安装本地 Skill。** 从 1.7.2 起，调用一次 `pixelpen_live_status`，成功后即可从 `artGuide.guide` 读取完整总览。它与连接中心导出的同语言 `SKILL.md` 一致。总览由 MCP 进程附加，桌面桥接 `/status` 和 CLI `live-status` 不附加总览。
+
+- **只验证连接**时查完状态即停止。仅按连接中心的验证指令传入 `verificationId`，无需再查专题、检查画布或新建工程。
+- **绘制、精修或评图**时先读总览。总览够用就直接调用 `pixelpen_live_inspect` 检查目标标签。需要补充时，在检查前调用 `pixelpen_art_guide` 读取相关专题。
+- **准备落笔**时，确认检查结果中的写入权限、帧和图层。随后立即调用 `pixelpen_live_stream` 的 `begin`，沿用同一 `tabId`，将检查返回的 `revision` 传给 `expectedRevision`。只评图时查看现有画面，不启动绘图。
+
+**只支持工具的客户端**可通过 `tools/list` 发现工具，调用 `tools/call` 后将 `result.content[0].text` 解析为 JSON，无需读取本地文件、MCP 资源、初始化说明或 `structuredContent`。若客户端只显示名称或短说明，按工具名加载参数定义。客户端可能另需请求确认，能否自动选择工具取决于客户端和模型。
+
+`pixelpen_live_status` 和 `pixelpen_art_guide` 均默认中文。需要精简英文版时，在每次调用的参数中加入 `"lang":"en"`。两种语言共用下方的专题键。
+
+| `pixelpen_art_guide` 参数示例 | 返回的正文 |
+| --- | --- |
+| `{}` | 离线或状态缺少总览时，从 `guide` 读取总览 |
+| `{"topic":"light"}` | `guide` 只含光影专题 |
+| `{"topics":["motion","projection"]}` | `guide` 为总览，`topics[]` 按请求顺序给出每篇的 `topic` 和 `guide` |
+| `{"topics":["character","style","light"],"includeOverview":false}` | 人物精修时只补读三篇专题，从 `topics[]` 读取，避免重复总览 |
+
+`topic` 与 `topics` 二选一，也可都省略。`topics` 接受 1–3 个不同的专题键，不含 `overview`。`includeOverview` 只能与 `topics` 一起使用，默认值为 `true`。
+
+**复用指导**时，只有当前对话仍保留相同请求的正文，才把上次的 `cacheKey` 原样传给 `knownCacheKey`。命中时返回 `notModified: true`，省略正文。需要重新取正文时省略 `knownCacheKey`。`guideVersion` 标识整套指导的版本，不能代替 `cacheKey`。
+
+**兼容 1.7.1** 时以 `tools/list` 的 `inputSchema.properties` 为准。旧版 `pixelpen_live_status` 不传 `lang`。若状态缺少总览且任务需要绘画指导，先用 `pixelpen_art_guide` 取总览，再用 `topic` 逐篇读取，只传旧版支持的 `topic` 和 `lang`。升级后若仍看到旧参数，核对 `mcpVersion` 和启动路径，重连后刷新工具列表。
 
 主指导和专题文档采用 [CC BY-SA 4.0](../plugins/agent-skill/LICENSE.md)，内置试画《星糖药水》采用 [CC BY 4.0](../examples/LICENSE.md)。使用指导创作的原创作品可自由商用。分享指导文档本身或使用示例原画时，请按各自的许可保留署名和来源。
 
@@ -150,6 +172,19 @@ PixelPen 在单二进制底层内置了面向 AI Agent 的三层能力，无需�
 
 `pixelpen_live_open`（实时桥接 `/open`，命令行 `live-open`）用 `{"path":"..."}` 打开磁盘 `.pxp` 为桌面标签页，返回 `tabId`、`path`、`revision` 和 `created`；已打开的同路径标签直接复用，不切换焦点；不支持 `tabId`、`expectedRevision` 和 `.pxp` 以外的文件。
 
+### 从欢迎页开始第一张画
+
+先调用 `pixelpen_live_status`。连接验证、询问用法或评图时不要新建。用户明确要求作画且 `session.tabs` 为空时，调用 `pixelpen_live_create`。例如要在空窗口画一段 64×64、6 帧的动画，可以传入以下参数。
+
+```json
+{"intent":"firstDrawing","kind":"animation","name":"宝箱","width":64,"height":64,"frames":6,"fps":8}
+```
+
+- 用户明确指定的尺寸、类型和帧数优先。其余参数可根据任务选择，影响成品但无法确定的细节先询问用户。
+- 单帧像素画使用 `kind: "sprite"`。3D 材质使用 `kind: "material3d"`，单张平铺材质省略 `tileSize`，图集传入能整除宽高的格边长。仅动画传入 `frames`。
+- 有已开的工程时优先使用用户指定的目标。只有用户明确要求另建工程时才传 `intent: "newProject"` 和刚查到的全部 `expectedTabIds`，取自 `session.tabs[].id`。如果目标集合变化或调用结果不确定，重新核对标签，避免重复新建。
+- 用新标签的 `tabId` 调用 `pixelpen_live_inspect`，确认可写状态、帧和图层，再用该标签的最新 `revision` 开始作画。新标签使用编辑器的恢复机制，首次保存由用户选择路径。仅在用户要求直接生成磁盘工程时使用 `pixelpen_create_project`。
+
 ### 边生成边画
 
 先右键工程标签，选择「指定为 Agent 作画标签」和「复制此标签的作画指令」。将指令与作画要求一起交给已连接的 Agent。已使用旧版的客户端需要将 MCP 启动路径改为本版程序，重启对应的 MCP 连接，确认工具列表包含 `pixelpen_live_stream`。
@@ -184,6 +219,12 @@ PixelPen 在单二进制底层内置了面向 AI Agent 的三层能力，无需�
 - 模型思考较久时，可发送 `{"action":"heartbeat","tabId":"T","streamId":"S"}` 刷新 3 分钟闲置计时。心跳不改变草稿、不消耗 `seq`，返回的 `nextSeq` 保持不变，`autosave.kind` 为 `none`。
 - 实时桥接与 MCP 工具的错误结果为 `{"ok":false,"code":"...","error":"..."}`。`code` 取自[错误码目录](error-codes.md)（如 `REVISION_CONFLICT`、`OUT_OF_ORDER`、`CANCELLED`、`DRAFT_SAVE_FAILED`、`READ_ONLY`、`BUSY`、`EXPIRED`、`TARGET_MISMATCH`、`TAB_NOT_FOUND`、`NO_BASELINE`、`NOT_FOUND`）。CLI 的 `live-stream` 执行失败时退出码为 1，顶层 `code` 为 `workflow_failed`，请从 `error` 中读取具体原因。
 
+**只修改选区**
+
+在桌面端选好图层和帧，圈出要修改的区域，点「编辑 → 限定此选区并复制指令」。将指令交给助手。这个范围持续限制该标签的写入，替换已有范围前会请求确认。
+
+助手应在 `writeScope.frames` 和 `writeScope.layerId` 内明确指定帧和图层，只提交像素笔画。向 `pixelpen_live_inspect` 提供 `region` 可读取 `regionMask`，其中 1 表示可画。选区外和孔洞内的落笔会被裁掉，`clippedWrites` 记录本步裁掉的次数。即使整步都被裁掉，只要 `append` 成功，下一步仍使用返回的 `nextSeq`。用 `pixelpen_live_preview` 携带 `tabId` 和 `streamId` 检查草稿。遇到 `valid=false`、`WRITE_SCOPE` 或 `CANCELLED` 即停止。
+
 **同一画布多支画笔**
 
 在 `begin` 中按分工给每支笔起一个简短的 `name`，如「角色轮廓」「地砖阴影」。同一范围内换任务时，把新 `name` 和第一组新笔触一起放进对应的 `batches[]`。整步接受后名称才更新。省略字段沿用当前名称，未命名时界面显示图层或材质通道，同层用帧号或区域起点区分。换名不会改变 `brushId`、颜色、编号或写入范围。
@@ -196,7 +237,8 @@ PixelPen 在单二进制底层内置了面向 AI Agent 的三层能力，无需�
 2. 检查目标版本、图层 ID 和锁定情况。协作流用空的 `begin` 登记 2–8 支笔，不能同时传入 `ops`。每支笔固定到一个已存在的帧和光栅图层。帧号从 0 起，`layer` 必须为精确图层 ID，`id` 用 1–32 位英文字母、数字、下划线或连字符。可选的 `name` 最多 32 个字符。省略 `bounds` 时占用整帧的这一图层。同帧同层采用互不相交的整数像素矩形，可以共边。用户限定的选区和写入权限始终有效。
 3. 每生成一小段就发送 `batches`。一次可提交 1 支到所有在用画笔，每支在本次只出现一次。每组 `ops` 非空，总计最多 256 条，不再填写 `frame` 或 `layer`。按数组顺序执行，整步成功才归档并推进一次序号。越过画笔范围的笔画或镜像会拒绝整步，填充在分区内扩展。发生错误时先查询状态，核对上一个有效序号。
 4. 用户在画布上方或连接中心管理单支笔。协调者也可用 `stopBrush`，保留已接受的内容，停止后不得再为这支笔发送指令。该调用不传 `seq`，也不消耗序号。读取回执的 `brushes` 或状态中的 `drawing.brushes` 核对每支笔的 `stopped`、`opCount` 和最近有效落点。
-5. 全部停笔仍可结束。协作流 `finish` 时统一审阅，可切换整图和分工查看差异，选择应用、保留草稿或丢弃。应用有净变化时合为一步撤销。只有符合条件、用户另行勾选写回且回执为 `autosave.kind=project` 时才可报告原文件已更新。空闲超时保留已有草稿，重新连接续作需重新授权并登记画笔。
+5. 全部停笔仍可结束。协作流 `finish` 时统一审阅，可切换整图和分工查看差异，逐支选择是否采用。选择「保留草稿」会保留所有笔迹，包括当前取消采用的画笔。应用有净变化时合为一步撤销。
+6. 从最终回执的 `brushes[].applied` 读取每支画笔是否采用。`opCount` 统计全部已接收指令，包含未采用画笔的指令。只有符合条件、用户另行勾选写回且回执为 `autosave.kind=project` 时才可报告原文件已更新。空闲超时保留已有草稿，重新连接续作需重新授权并登记画笔。
 
 以下示例假设 32×32 工程的图层 ID 为 `ink`，用每次回执中的真实标识和序号替换示例值。
 
@@ -305,7 +347,7 @@ def draw(executable, tab_id, revision, deltas):
 }
 ```
 
-请替换示例的目标 ID、版本和图层。坐标和帧号从 0 开始。切换帧和图层不会递增文档版本，因此每个绘制操作都应明确指定 `frame` 和 `layer`。若返回 `REVISION_CONFLICT`、`TARGET_CHANGED` 或超时，先重新读取画布再决定如何修改。旧客户端仍可省略版本检查。
+请替换示例的目标 ID、版本和图层。坐标和帧号从 0 开始。切换帧和图层不会递增文档版本，因此每个绘制操作都应明确指定 `frame` 和 `layer`。若返回 `REVISION_CONFLICT`、`TARGET_MISMATCH` 或超时，先重新读取画布再决定如何修改。旧客户端仍可省略版本检查。
 
 **局部像素**  在 `project.region` 中读取 `rows` 和 `legend`，可直接配合 `x`、`y` 重用到 `drawGrid`。指定光栅层 ID 时读取原始 RGBA，省略时读取合成图。矩形须在画布内，最多 4096 像素。`#00000000` 会清除像素，`null` 会跳过该位置。磁盘工具 `pixelpen_inspect` 也支持 `region`，`pixelpen_render_preview` 支持模拟 `ops`。
 
@@ -313,7 +355,7 @@ def draw(executable, tab_id, revision, deltas):
 
 「作画设置」中的「写入前确认」默认关闭。开启后可选「逐步确认」或「仅本次范围内允许」。逐步模式按每次写请求确认。范围模式先核对标签、版本、图层、帧与像素选区，未框选时需明确允许整帧。授权仅限本次作画，锁定、范围或版本变化后停止。浏览其他标签不会扩大授权。结束时对照原图、草稿和差异，选择「应用并结束」「保留草稿」或二次确认丢弃。两种确认模式都不会在空闲时自动提交。心跳和读取不弹窗。用户拒绝返回 `CANCELLED`，到期返回 `EXPIRED` 或 `TIMEOUT`，已接受的草稿可以恢复。
 
-**操作审计**  实时桥接在 Rust 内存中保留最近 200 条 Agent `stream` / `apply` / `open` / `compare` 操作，每条包含 `atMs`、`tabId`、`label`、`source`、`opCount`、`result`（`ok`/`error`）、`revision` 与 `errorCode`。桌面命令 `agent_audit_log` 返回最新在前的全部记录；`/status` 的 `recentAudit` 附带最新 10 条摘要。Agent 连接中心展示最近记录，核心字段也便于自动化工具读取。只读的 `status`、`inspect`、`preview` 不写入审计。
+**操作审计**  实时桥接在 Rust 内存中保留最近 200 条 Agent `stream` / `apply` / `open` / `create` / `compare` 操作，每条包含 `atMs`、`tabId`、`label`、`source`、`opCount`、`result`（`ok`/`error`）、`revision` 与 `errorCode`。桌面命令 `agent_audit_log` 返回最新在前的全部记录。`/status` 的 `recentAudit` 附带最新 10 条摘要。Agent 连接中心展示最近记录，核心字段也便于自动化工具读取。只读的 `status`、`inspect`、`preview` 不写入审计。
 
 **CLI 等价用法**  将上面的 JSON 保存为 UTF-8 的 `edit.json`，也可用 `--request -` 从标准输入传入相同的 MCP 参数对象。以下示例适用于已配置 PATH 的终端。
 

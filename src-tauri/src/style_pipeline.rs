@@ -108,9 +108,24 @@ pub(crate) struct AssetOutput {
     output_png: Option<PathBuf>,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct PipelineOutcome {
+    #[serde(flatten)]
+    report: StylePipelineReport,
+    // The desktop keeps only failed destinations for the next attempt.
+    retry: Vec<AssetOutput>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct PipelineProgress {
+    completed: usize,
+    total: usize,
+    file: Option<String>,
+}
+
 /// Resolve and check the entire batch before creating even the output directory.
 /// GUI, CLI and MCP all use this same plan for publication.
-fn plan_pipeline(options: &StylePipelineOptions) -> FileResult<Vec<AssetOutput>> {
+fn plan_pipeline(options: &StylePipelineOptions, retry: Option<&[AssetOutput]>) -> FileResult<Vec<AssetOutput>> {
     if let Some(side) = options.target_side {
         if !(4..=MAX_SIDE).contains(&side) {
             return Err(format!("目标像素尺寸须在 4 到 {MAX_SIDE} 之间。").into());
@@ -120,7 +135,16 @@ fn plan_pipeline(options: &StylePipelineOptions) -> FileResult<Vec<AssetOutput>>
     if options.output_dir.as_os_str().is_empty() {
         return Err("请选择输出目录。".into());
     }
-    let inputs = collect_inputs(&options.input_path)?;
+    let mut inputs = collect_inputs(&options.input_path)?;
+    if let Some(previous) = retry {
+        // Never take arbitrary paths from the UI. Match the failed subset against
+        // the original input folder, ignoring successful items and later additions.
+        let selected: HashSet<_> = previous.iter().map(|item| item.input.as_path()).collect();
+        inputs.retain(|path| selected.contains(path.as_path()));
+        if inputs.is_empty() || inputs.len() != previous.len() {
+            return Err("重试素材已移走或范围无效，请核对原文件。 / Missing or invalid retry inputs. Check the original files.".into());
+        }
+    }
     if inputs.is_empty() {
         return Err("输入路径中没有找到可处理的 PNG / GIF / Aseprite / PXP 素材。".into());
     }
@@ -161,31 +185,48 @@ fn plan_pipeline(options: &StylePipelineOptions) -> FileResult<Vec<AssetOutput>>
                 Ok(_) => Err(format!("目标已存在，请更换输出目录：{}", path.display()).into()),
             }
         };
-        plan.push(AssetOutput {
+        let item = AssetOutput {
             output_pxp: output("pxp")?,
             output_png: options.export_png.then(|| output("png")).transpose()?,
             input_key: fs::canonicalize(&input)?,
             input_version: disk_version(&input)?,
             directory_key: directory_key.clone(),
             input,
-        });
+        };
+        if let Some(previous) = retry {
+            // A repaired file can have a new version. Its canonical source and
+            // destinations must still match, and check_asset guards this new version.
+            let old = &previous[plan.len()];
+            if old.input != item.input || old.input_key != item.input_key || old.directory_key != item.directory_key
+                || old.output_pxp != item.output_pxp || old.output_png != item.output_png
+            {
+                return Err("重试路径已变化，请重新核对。 / Retry paths changed. Review the batch again.".into());
+            }
+        }
+        plan.push(item);
     }
     Ok(plan)
 }
 
 pub fn run_pipeline(options: &StylePipelineOptions) -> FileResult<StylePipelineReport> {
-    run_reviewed_pipeline(options, None)
+    Ok(run_reviewed_pipeline(options, None, None, |_, _, _| {})?.report)
 }
 
-fn run_reviewed_pipeline(options: &StylePipelineOptions, approved: Option<&[AssetOutput]>) -> FileResult<StylePipelineReport> {
-    let plan = plan_pipeline(options)?;
+fn run_reviewed_pipeline(
+    options: &StylePipelineOptions, approved: Option<&[AssetOutput]>, retry: Option<&[AssetOutput]>,
+    mut progress: impl FnMut(usize, usize, Option<&Path>),
+) -> FileResult<PipelineOutcome> {
+    let plan = plan_pipeline(options, retry)?;
     if approved.is_some_and(|reviewed| reviewed != plan) {
         return Err("素材或输出范围已变化，请重新预览。 / Inputs or outputs changed. Review again.".into());
     }
     let master_palette = resolve_master_palette(options)?;
-    let mut entries = Vec::with_capacity(plan.len());
+    let total = plan.len();
+    let mut entries = Vec::with_capacity(total);
+    let mut failed = Vec::new();
     for item in plan {
         crate::project_io::operation::checkpoint()?;
+        progress(entries.len(), total, Some(&item.input));
         let entry = process_single(&item, options, &master_palette).unwrap_or_else(|err| {
             StylePipelineEntry {
                 input: item.input.display().to_string(),
@@ -199,15 +240,16 @@ fn run_reviewed_pipeline(options: &StylePipelineOptions, approved: Option<&[Asse
                 code: crate::project_io::error::classify(&err),
             }
         });
+        if !entry.success { failed.push(item); }
         entries.push(entry);
     }
-    let succeeded = entries.iter().filter(|entry| entry.success).count();
-    Ok(StylePipelineReport {
-        processed: entries.len(),
-        succeeded,
-        failed: entries.len() - succeeded,
-        palette_size: master_palette.len(),
-        entries,
+    progress(entries.len(), total, None);
+    Ok(PipelineOutcome {
+        report: StylePipelineReport {
+            processed: total, succeeded: total - failed.len(), failed: failed.len(),
+            palette_size: master_palette.len(), entries,
+        },
+        retry: failed,
     })
 }
 
@@ -601,15 +643,22 @@ fn snap_project_alpha(project: &mut Project) -> FileResult<()> {
 pub(crate) async fn preview_style_pipeline(
     options: StylePipelineOptions,
 ) -> Result<Vec<AssetOutput>, String> {
-    run_file(move || plan_pipeline(&options)).await
+    run_file(move || plan_pipeline(&options, None)).await
 }
 
 #[tauri::command]
 pub(crate) async fn run_style_pipeline(
     options: StylePipelineOptions,
     approved: Option<Vec<AssetOutput>>,
-) -> Result<StylePipelineReport, String> {
-    run_file(move || run_reviewed_pipeline(&options, approved.as_deref())).await
+    retry: Option<Vec<AssetOutput>>,
+    on_progress: tauri::ipc::Channel<PipelineProgress>,
+) -> Result<PipelineOutcome, String> {
+    run_file(move || run_reviewed_pipeline(&options, approved.as_deref(), retry.as_deref(), |completed, total, path| {
+        // Losing a progress listener must not interrupt publication of the batch.
+        let _ = on_progress.send(PipelineProgress {
+            completed, total, file: path.and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()),
+        });
+    })).await
 }
 
 #[cfg(test)]
@@ -625,6 +674,74 @@ mod tests {
 
     fn sample(path: &Path) {
         RgbaImage::from_pixel(4, 4, Rgba([40, 80, 240, 255])).save(path).unwrap();
+    }
+
+    #[test]
+    fn progress_tracks_real_publication_and_retries_only_remaining_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("in");
+        let output = temp.path().join("out");
+        fs::create_dir(&input).unwrap();
+        sample(&input.join("a.png"));
+        for file in ["b.png", "c.png"] { fs::write(input.join(file), b"bad").unwrap(); }
+        let request = options(&input, &output);
+        let plan = plan_pipeline(&request, None).unwrap();
+        let mut events = Vec::new();
+        let first = run_reviewed_pipeline(&request, Some(&plan), None, |completed, total, path| {
+            assert_eq!(total, 3);
+            assert_eq!(output.join("a.png").exists(), completed > 0);
+            events.push((completed, path.map(|p| p.to_owned())));
+        }).unwrap();
+        assert_eq!(events, [
+            (0, Some(input.join("a.png"))), (1, Some(input.join("b.png"))),
+            (2, Some(input.join("c.png"))), (3, None),
+        ]);
+        assert_eq!(first.retry, plan[1..]);
+        assert_eq!(first.report.failed, 2);
+        let payload = serde_json::to_value(&first).unwrap();
+        assert_eq!(payload["processed"], 3);
+        let retry: Vec<AssetOutput> = serde_json::from_value(payload["retry"].clone()).unwrap();
+        // A repaired asset, a new neighbor, and a missing successful output.
+        // The previous success must not be regenerated even when its name is free.
+        sample(&input.join("b.png"));
+        sample(&input.join("extra.png"));
+        fs::remove_file(output.join("a.pxp")).unwrap();
+        fs::remove_file(output.join("a.png")).unwrap();
+        let second = run_reviewed_pipeline(&request, None, Some(&retry), |_, total, _| assert_eq!(total, 2)).unwrap();
+        assert_eq!((second.report.succeeded, second.report.failed), (1, 1));
+        assert_eq!(second.retry, plan[2..]);
+        sample(&input.join("c.png"));
+        let last = run_reviewed_pipeline(&request, None, Some(&second.retry), |_, total, _| assert_eq!(total, 1)).unwrap();
+        assert_eq!(last.report.succeeded, 1);
+        assert!(last.retry.is_empty());
+        assert!(output.join("b.pxp").exists() && output.join("c.png").exists());
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn retry_rechecks_the_entire_subset_before_writing_any_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("in");
+        let output = temp.path().join("out");
+        fs::create_dir(&input).unwrap();
+        for file in ["a.png", "z.png"] { fs::write(input.join(file), b"bad").unwrap(); }
+        let request = options(&input, &output);
+        let first = run_reviewed_pipeline(&request, None, None, |_, _, _| {}).unwrap();
+        let run = |retry: &[AssetOutput]| run_reviewed_pipeline(&request, None, Some(retry),
+            |_, _, _| panic!("conflicts must stop the batch during preflight"));
+        assert!(run(&[]).is_err());
+        sample(&input.join("a.png"));
+        fs::remove_file(input.join("z.png")).unwrap();
+        assert!(run(&first.retry).is_err());
+        sample(&input.join("z.png"));
+        assert!(run_reviewed_pipeline(&request, Some(&first.retry), None, |_, _, _| {}).is_err());
+        assert!(plan_pipeline(&options(&input, &temp.path().join("elsewhere")), Some(&first.retry)).is_err());
+        assert!(!output.exists());
+        fs::create_dir(&output).unwrap();
+        fs::write(output.join("z.png"), b"keep me").unwrap();
+        assert!(run(&first.retry).is_err());
+        assert_eq!(fs::read(output.join("z.png")).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
     }
 
     #[test]
@@ -731,7 +848,7 @@ mod tests {
         sample(&input.join("a.png"));
 
         let request = options(&input, &output);
-        assert!(plan_pipeline(&request).is_err());
+        assert!(plan_pipeline(&request, None).is_err());
         assert!(run_pipeline(&request).is_err());
         let mut stdout = Vec::new();
         let code = crate::cli::run(
@@ -777,7 +894,7 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"keep me");
         assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
         request.export_png = false;
-        let plan = plan_pipeline(&request).unwrap();
+        let plan = plan_pipeline(&request, None).unwrap();
         assert_eq!(plan.len(), 2);
         assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
         let result = run_pipeline(&request).unwrap();
@@ -800,7 +917,7 @@ mod tests {
         }
         assert!(!temp.path().join("missing").exists());
         let request = options(&input, &output);
-        let plan = plan_pipeline(&request).unwrap();
+        let plan = plan_pipeline(&request, None).unwrap();
         let alias = output.join("item.png");
         fs::hard_link(&input, &alias).unwrap();
         assert!(run_pipeline(&request).is_err());

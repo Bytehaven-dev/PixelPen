@@ -294,8 +294,14 @@ export function syncDescription(results: SyncResult[]) {
   const errors = results.filter(({ success }) => !success);
   const total = results.reduce((elapsed, result) => elapsed + result.elapsedMs, 0);
   if (errors.length) {
-    const names = errors.map(result => result.profileName + " · " +
-      (result.error || result.code ? errorMessage(result) : label("同步失败", "Sync failed"))).join(" / ");
+    const names = errors.map(result => {
+      const skippedCancellation = result.code === "CANCELLED"
+        && (result.error?.includes("未执行此预设") || result.error?.includes("before this profile ran"));
+      const reason = result.code === "CANCELLED"
+        ? skippedCancellation ? label("已取消（未执行）", "Cancelled before running") : label("已取消", "Cancelled")
+        : result.error || result.code ? errorMessage(result) : label("同步失败", "Sync failed");
+      return result.profileName + " · " + reason;
+    }).join(" / ");
     return (results.length - errors.length) + "/" + results.length + label(" 个预设完成 · ", " profiles synced · ") + names;
   }
   const names = results.map(({ profileName }) => profileName).join(label("、", ", "));

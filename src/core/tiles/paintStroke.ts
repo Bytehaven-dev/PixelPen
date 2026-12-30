@@ -2,7 +2,9 @@ import { mod, rasterLine } from "../drawing/geometry";
 import { resolveAxis } from "../drawing/symmetry";
 import { AppError, type Result } from "../errors";
 import { getLocale } from "../i18n";
-import type { PixelDocument, Point } from "../types";
+import type { Color, PixelDocument, Point, Rect } from "../types";
+import { tryStartLocalTileEdit } from "./tilesetOps";
+import { tryEditTilePixelInPlace } from "./tilemap";
 
 /** Keep each repeated copy in its own grid until after interpolation. A partial
  * final cell belongs to that copy, so pixel and cell periods can differ. */
@@ -22,7 +24,23 @@ export function* tileStrokePoints(
   }
 }
 
-/** Publish only the stores and cel links changed by this stroke. Keyboard edits
+export function tileEditBounds(point: Point, tileW: number, tileH: number): Rect {
+  return { x: Math.floor(point.x / tileW) * tileW, y: Math.floor(point.y / tileH) * tileH, w: tileW, h: tileH };
+}
+
+/** The pointer-down cell remains the boundary, including drags over a wrap copy. */
+export function tryPaintTilePixel(doc: PixelDocument, base: PixelDocument, x: number, y: number, color: Color,
+  layerId: string, frame: number, cell?: Rect) {
+  if (cell) {
+    if (x < cell.x || x >= cell.x + cell.w || y < cell.y || y >= cell.y + cell.h) {
+      return { ok: true, value: doc } as const;
+    }
+    if (doc === base) return tryStartLocalTileEdit(doc, x, y, color, layerId, frame);
+  }
+  return tryEditTilePixelInPlace(doc, x, y, color, layerId, frame);
+}
+
+/** Publish the stores, new tile variants and cel links changed by this stroke. Keyboard edits
  * such as grid and wrap toggles have independent history entries. */
 export function tryMergeTileStroke(current: PixelDocument, base: PixelDocument, draft: PixelDocument): Result<PixelDocument> {
   if (draft === base) return { ok: true, value: current };
@@ -32,7 +50,8 @@ export function tryMergeTileStroke(current: PixelDocument, base: PixelDocument, 
     return { ok: false, error: new AppError("REVISION_CONFLICT", getLocale() === "en-US"
       ? "The tilemap changed. Retry this stroke." : "瓦片地图已变化，本次笔画未提交，请重新绘制。") };
   }
-  return { ok: true, value: { ...current, frames: draft.frames, tilemapStore: draft.tilemapStore, tilePixelStore: draft.tilePixelStore } };
+  return { ok: true, value: { ...current, frames: draft.frames, tilesets: draft.tilesets,
+    tilemapStore: draft.tilemapStore, tilePixelStore: draft.tilePixelStore } };
 }
 
 /** Existing direct callers assert on stale drafts. The editor handles the conflict before recording. */

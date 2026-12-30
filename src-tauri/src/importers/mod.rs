@@ -143,7 +143,11 @@ fn color_string([r, g, b, a]: [u8; 4]) -> String {
 
 #[tauri::command]
 pub async fn import_aseprite(path: PathBuf) -> Result<Response, CommandError> {
-    run_file(move || project_response(&aseprite::import(&path)?)).await
+    run_file(move || {
+        let decoded = aseprite::import_for_review(&path)?;
+        let bytes = crate::project_io::encode_packet(&decoded.project, None, None, decoded.clipped_frames)?;
+        Ok(Response::new(bytes))
+    }).await
 }
 
 #[tauri::command]

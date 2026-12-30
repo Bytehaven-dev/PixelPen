@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { AlertTriangle, ArrowLeft, CheckCircle2, FileOutput, RefreshCw, Upload } from "lucide-react";
 import type { BatchSyncReport, SyncChoice, WorkspaceAsset, WorkspaceProfile } from "../core/bridge";
+import { localizeSyncConflicts } from "../core/errorMessages";
 import { failedSyncScope, planSync, profileKey, summarizeSync, type RetryScope } from "../core/projectAssets";
 import { ToggleChip } from "./ui/Controls";
 
@@ -84,7 +85,7 @@ export function SyncReview({ assets, paths, dirty, english, busy, onBack, onSync
             <strong>{relative.get(entry.path) ?? entry.path}</strong>
             <span>{entry.status === "failed" ? t("失败", "Failed") : entry.status === "synced" ? t("成功", "Synced") : t("跳过", "Skipped")}</span>
           </div>
-          {entry.error && <p className="field-error">{entry.error}</p>}
+          {entry.error && <p className="field-error">{localizeSyncConflicts(entry.error)}</p>}
           {!!entry.files.length && <details>
             <summary>{t(`输出文件 · ${entry.files.length}`, `Output files · ${entry.files.length}`)}</summary>
             {entry.files.map((file, i) => <p key={i}>{file}</p>)}

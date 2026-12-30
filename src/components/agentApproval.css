@@ -6,11 +6,19 @@
 }
 .pp-approval-tabs button { flex: none; max-width: 80%; }
 .pp-approval-tabs bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pp-approval-tab-stage { color: var(--muted); font-size: var(--font-caption); white-space: nowrap; }
 .pp-approval-tabs [aria-selected="true"] {
   color: var(--accent-text);
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
 }
+.pp-approval-phase {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 8px;
+  padding: 7px 8px; border: 1px solid var(--rule); border-radius: var(--radius-xs);
+  background: var(--well); color: var(--muted); font-size: var(--font-control);
+  overflow-wrap: anywhere;
+}
+.pp-approval-phase strong { color: var(--text); font-weight: var(--weight-heading); }
 .pp-approval-time { flex: none; font-variant-numeric: tabular-nums; }
 .doc-tab .doc-agent-status.pp-approval-badge {
   border: 0; border-radius: var(--radius-xs);
@@ -103,6 +111,8 @@
 .pp-brush-review-name { display: flex; align-items: center; gap: 7px; min-width: 0; max-width: 100%; }
 .pp-brush-review-name .pp-brush-number { flex: none; width: 20px; }
 .pp-brush-review-pixels { min-width: 5em; text-align: end; }
+.pp-brush-review-list [data-excluded] .pp-brush-review-name bdi { text-decoration: line-through; }
+.pp-approval-frame .pp-brush-choice { margin-inline-start: auto; }
 .pp-approval-review .pp-button[aria-pressed="true"] {
   color: var(--accent-text);
   background: var(--accent-soft);

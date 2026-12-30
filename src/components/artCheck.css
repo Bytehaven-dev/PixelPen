@@ -42,6 +42,10 @@
 .ac-meter i { background: var(--accent); }
 .ac-meter i.over, .ac-colors em { background: #ef9953; }
 .ac-checks { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
+.ac-scan { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+.ac-scan span { color: var(--muted); font-size: var(--font-control); font-variant-numeric: tabular-nums; }
+.ac-scan select, .ac-scan button { min-width: 0; height: var(--control-md); font-size: var(--font-control); }
+.ac-scan select { width: 100%; }
 .ac-checks button, .ac-colors button {
   display: flex; background: var(--well); border: 1px solid var(--border-subtle);
   align-items: center; border-radius: var(--radius-sm); gap: 6px; box-shadow: none;

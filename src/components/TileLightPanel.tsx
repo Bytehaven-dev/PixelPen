@@ -28,7 +28,7 @@ import { tryAddTilesetAsset } from "../core/tiles/tilesetOps";
 import { selectTileset } from "../core/tiles/palette";
 import type { TileGridPlacement } from "../core/tiles/wrap";
 import { getMaterialMaps, MAX_SIDE, MAX_TILEMAP_SIDE } from "../core/types";
-import type { PixelDocument, Pixels, TileConfig } from "../core/types";
+import type { PixelDocument, Pixels, Rect, TileConfig } from "../core/types";
 import { label as uiLabel } from "../ui";
 import { AutoTileSandbox } from "./AutoTileSandbox";
 import type { SandboxSession } from "./AutoTileSandbox";
@@ -41,6 +41,7 @@ import type { VisualSelectOption } from "./ui/Controls";
 /** Transient settings kept by the host per document tab. */
 export type TileLightView = {
   sandbox?: SandboxSession;
+  locateTile?: Rect;
   wrapOpacity: number;
   gridPlacement: TileGridPlacement;
   showGuide: boolean;
@@ -238,6 +239,7 @@ export function TileWorkshopPanel({
           {nativeTiles && atlasLayout && <button type="button" className="pp-panel-btn" onClick={importTerrainAtlas}>{uiLabel("导入为地形瓦片集", "Import as terrain tileset")}</button>}
         </div>
         <AutoTileSandbox session={view.sandbox} mode={mode} pixels={pixels} width={width} height={height}
+          onLocate={locateTile => updateView({ locateTile })}
           tileWidth={tileConfig.gridW} tileHeight={tileConfig.gridH} />
       </>}
     </Card>

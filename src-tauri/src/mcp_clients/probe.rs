@@ -54,10 +54,30 @@ fn exchange(mut input: impl Write, output: impl Read) -> Option<()> {
     input.flush().ok()?;
     let list = reply(2)?;
     let tools = list["tools"].as_array()?;
-    ["pixelpen_live_status", "pixelpen_live_stream"]
+    ["pixelpen_live_status", "pixelpen_live_create", "pixelpen_live_open", "pixelpen_live_stream", "pixelpen_art_guide"]
         .iter()
         .all(|name| tools.iter().any(|tool| tool["name"] == *name))
         .then_some(())
+}
+
+#[test]
+fn live_create_and_art_guide_are_discovered_without_calling_tools() {
+    let init = json!({"jsonrpc":"2.0","id":1,"result":{
+        "protocolVersion":PROTOCOL,"serverInfo":{"name":"pixelpen","version":VERSION}
+    }});
+    let mut tools = vec![json!({"name":"pixelpen_live_status"}), json!({"name":"pixelpen_live_open"}),
+        json!({"name":"pixelpen_live_stream"})];
+    for next in [None, Some("pixelpen_live_create"), Some("pixelpen_art_guide")] {
+        if let Some(name) = next {
+            tools.push(json!({"name":name}));
+        }
+        let list = json!({"jsonrpc":"2.0","id":2,"result":{"tools":tools}});
+        let mut input = Vec::new();
+        assert_eq!(exchange(&mut input, format!("{init}\n{list}\n").as_bytes()).is_some(), next == Some("pixelpen_art_guide"));
+        let requests = String::from_utf8(input).unwrap();
+        assert!(requests.contains("tools/list"));
+        assert!(!requests.contains("tools/call"));
+    }
 }
 
 pub(super) fn check() -> bool {

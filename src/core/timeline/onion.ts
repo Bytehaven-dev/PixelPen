@@ -5,7 +5,7 @@ import type { FrameCache } from "../frameCache";
 import { frameOrderKey } from "../layers/frameOrder";
 import { isLayerEffectivelyVisible } from "../layers/tree";
 import { projectError } from "../projectErrors";
-import type { LayerId, PixelDocument, Pixels } from "../types";
+import type { AnimationTag, LayerId, PixelDocument, Pixels } from "../types";
 
 export type OnionSettings = {
   before: number;
@@ -15,10 +15,14 @@ export type OnionSettings = {
   layers: "active" | "visible" | "custom";
   layerIds?: readonly LayerId[];
   skipLinked?: boolean;
+  wrap?: boolean;
   placement: "below" | "above";
   beforeTint?: string;
   afterTint?: string;
 };
+
+/** Resolve the current playback range at render time, never store it in a preset. */
+export type OnionView = OnionSettings & { range?: Pick<AnimationTag, "from" | "to"> };
 
 export type OnionFrame = {
   frameIndex: number;
@@ -111,11 +115,11 @@ function sameFlatImage(doc: PixelDocument, ids: readonly LayerId[], a: number, b
 }
 
 /** Returns farthest ghosts first so nearer ghosts remain legible when composited. */
-export function getOnionFrames(doc: OnionSource, currentFrame: number, settings: OnionSettings): OnionFrame[] {
+export function getOnionFrames(doc: OnionSource, currentFrame: number, settings: OnionView): OnionFrame[] {
   return selectOnionFrames(doc, currentFrame, settings, frame => frame);
 }
 
-export function onionArt(doc: PixelDocument, index: number, settings: OnionSettings, options: CompositeFrameOptions,
+export function onionArt(doc: PixelDocument, index: number, settings: OnionView, options: CompositeFrameOptions,
   cache?: Pick<FrameCache, "pixels"> | null) {
   return selectOnionFrames(doc, index, settings, (frame, read) => ({ ...frame, pixels: read() }), options, cache);
 }
@@ -123,7 +127,7 @@ export function onionArt(doc: PixelDocument, index: number, settings: OnionSetti
 function selectOnionFrames<T extends OnionFrame>(
   doc: OnionSource,
   currentFrame: number,
-  settings: OnionSettings,
+  settings: OnionView,
   accept: (frame: OnionFrame, read: () => Pixels) => T,
   options: CompositeFrameOptions = {},
   cache?: Pick<FrameCache, "pixels"> | null,
@@ -153,6 +157,11 @@ function selectOnionFrames<T extends OnionFrame>(
   const ghosts: T[] = [];
   const before = Math.floor(clamp(settings.before, 3));
   const after = Math.floor(clamp(settings.after, 3));
+  const from = settings.range?.from ?? 0, to = settings.range?.to ?? doc.frames.length - 1;
+  // Scrubbing outside a paused range still shows the ordinary linear neighbors.
+  const wrap = settings.wrap && Number.isInteger(from) && Number.isInteger(to)
+    && from >= 0 && from <= currentFrame && currentFrame <= to && to < doc.frames.length;
+  let remaining = wrap ? to - from : doc.frames.length - 1;
   const ordered = settings.skipLinked && layers.length > 1 ? doc.layers.filter(layer => layer.frameOrder) : [];
   const flat = settings.skipLinked && options.variantId == null && !options.draft && options.rootLayerId === undefined
     && layers.every(layer => layer.kind === "raster" && layer.parentId === null && !layer.clippingMask
@@ -172,38 +181,58 @@ function selectOnionFrames<T extends OnionFrame>(
       return p && q ? samePixels(p, q) : !hasInk(p ?? q);
     });
   }
-  let center: Pixels | undefined;
-  function collect(side: OnionFrame["side"], count: number, direction: number, tint: string) {
-    let previous = currentFrame, distance = 0;
-    let lastPixels: Pixels | undefined;
-    for (let i = currentFrame + direction; i >= 0 && i < doc.frames.length && distance < count; i += direction) {
+  // Retain only the center and accepted ghosts, never a whole run of skipped cels.
+  const accepted = new Map<number, Pixels | undefined>([[currentFrame, undefined]]);
+  function* collect(side: OnionFrame["side"], count: number, direction: number, tint: string) {
+    let previous = currentFrame, distance = 0, i = currentFrame;
+    search: while (remaining > 0 && distance < count) {
       const opacity = clamp(settings.opacity, 1) * Math.max(0, 1 - clamp(settings.falloff, 1) * distance);
       if (!opacity) break;
+      const adjacent = i;
+      i += direction;
+      if (wrap) {
+        if (i < from) i = to;
+        else if (i > to) i = from;
+      } else if (i < 0 || i >= doc.frames.length) break;
+      remaining--;
       let pixels: Pixels | undefined;
       if (settings.skipLinked) {
         // A hold of a rejected neighbor is still empty or identical to the last accepted frame.
-        if (sameInputs(i, i - direction) || (previous !== i - direction && sameInputs(i, previous))) continue;
+        if (sameInputs(i, adjacent)) continue;
         const cels = doc.frames[i].cels;
         if (!options.draft && !layers.some(({ id, kind }) => Object.hasOwn(cels, id)
           && (kind === "tilemap" || !doc.celStore || hasInk(doc.celStore.get(cels[id]))))) continue;
-        // Share any composite with the canvas and both search directions.
-        const same = flat && full ? sameFlatImage(full, layerIds, i, previous) : undefined;
-        if (same) continue;
-        if (full && same === undefined) {
-          pixels = read(i);
-          if (!hasInk(pixels)) continue;
-          lastPixels ??= previous === currentFrame ? (center ??= read(currentFrame)) : read(previous);
-          if (samePixels(pixels, lastPixels)) continue;
+        // Across a loop the same pose can be reached from opposite directions,
+        // including visually identical frames with different occluded layers.
+        for (const [index, cached] of accepted) {
+          if (!wrap && index !== previous) continue;
+          if (index !== adjacent && sameInputs(i, index)) continue search;
+          const same = flat && full ? sameFlatImage(full, layerIds, i, index) : undefined;
+          if (same) continue search;
+          if (full && same === undefined) {
+            pixels ??= read(i);
+            if (!hasInk(pixels)) continue search;
+            const other = cached ?? read(index);
+            if (!cached) accepted.set(index, other);
+            if (samePixels(pixels, other)) continue search;
+          }
         }
       }
       previous = i;
       distance++;
       ghosts.push(accept({ frameIndex: i, distance, side, tint, opacity, layerIds, placement: settings.placement },
         () => pixels ??= read(i)));
-      lastPixels = pixels;
+      if (settings.skipLinked) accepted.set(i, pixels);
+      yield;
     }
   }
-  collect("before", before, -1, settings.beforeTint ?? "#ec6090");
-  collect("after", after, 1, settings.afterTint ?? "#5bc5e8");
+  // Take one visible neighbor per side before going farther. Both walks share a
+  // single lap, so a short loop keeps the nearest tints without drawing twice.
+  const prior = collect("before", before, -1, settings.beforeTint ?? "#ec6090");
+  const next = collect("after", after, 1, settings.afterTint ?? "#5bc5e8");
+  for (let distance = 0; distance < Math.max(before, after); distance++) {
+    prior.next();
+    next.next();
+  }
   return ghosts.sort((a, b) => b.distance - a.distance);
 }

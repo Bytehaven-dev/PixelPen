@@ -216,7 +216,9 @@ export function useAgentDrawings(activeId: string | null, tabs: readonly DocTab[
     }
     const step = prepareStep(item, name, previous, candidate, count, tip, brushes, writeScope, approval);
     const { job, pending } = step;
-    if (count) {
+    // An edited final review replaces the archive without adding a stroke or
+    // advancing nextSeq. A heartbeat or a single stop keeps the same preview.
+    if (count || (previous && candidate !== previous.strokes.preview)) {
       let rejected: AgentFailure | undefined;
       let digest: string | void;
       // A recovery archive can outlive its source tab and all session metadata.
@@ -363,36 +365,51 @@ export function agentHandoff(item: DocTab, readOnly: boolean, lockedTabs: Readon
     tabId: item.id, expectedRevision: item.revision, frame: item.activeFrame, layer: item.doc.layers[item.activeLayer]?.id,
     writeScope,
   });
+  const lang = label("zh", "en");
+  const status = `pixelpen_live_status(${JSON.stringify({ lang })})`;
+  const light = JSON.stringify({ lang, topic: "light" });
+  const figure = JSON.stringify({ lang, topics: ["character", "style", "light"], includeOverview: false });
+  const guidance = [
+    label(`先用 ${status} 核对权限，读 artGuide.guide 完整总览，无需再取。全程绑定此 tabId，不切换焦点。目标不符即停。`,
+      `First call ${status} to check permissions and read the full overview in artGuide.guide. Keep this tabId and focus unchanged. Stop on a target mismatch.`),
+    label(`只在需要专题时调用 pixelpen_art_guide。光影用 ${light}，人物用 ${figure}。可复用本会话同服务、同 guideVersion、同语言已读的对应专题。`,
+      `Call pixelpen_art_guide only as needed. Use ${light} for shading or ${figure} for figures. Reuse matching topics from this chat for the same server, guideVersion and language.`),
+    label("旧版先查 tools/list，不支持 lang 就省略。状态缺总览时，指导工具用 {} 或单个 topic。",
+      'On older servers check tools/list. If status lacks the overview, request {"lang":"en"} or one topic. Omit unsupported lang and use {} for the default overview.'),
+  ];
+  const inspect = label("再用 pixelpen_live_inspect 核对此 tabId 的 revision、帧（从 0 开始）和图层。",
+    "Then use pixelpen_live_inspect with this tabId to check the revision, zero-based frame and layer.");
   if (agentWriteRejection(item.id, readOnly, lockedTabs) || writeScope?.valid === false) {
     return [
       label("PixelPen 只读评审", "PixelPen read-only review") + " " + JSON.stringify(tabTitle(item)) + " " + context,
       readOnly ? label("本次会话只读。", "This session is read-only.")
         : writeScope?.valid === false ? label("写入范围失效，请先重新设置。", "The write scope needs to be set again.")
         : label("此标签已锁定 Agent 写入。", "Agent writes are locked for this tab."),
-      label("用 pixelpen_live_status 核对指定标签，再用 pixelpen_live_inspect 检查此 tabId 的版本、帧和图层。帧号从 0 开始。目标不符时请停止并说明。",
-        "Check the specified tab with pixelpen_live_status, then inspect its revision, frame and layer with pixelpen_live_inspect using this tabId. Frames are zero-based. Stop and report any mismatch."),
-      label("可用 pixelpen_live_preview 查看画面，按需查阅 pixelpen_art_guide。只给出评审意见，不改动画布或文件。",
-        "Use pixelpen_live_preview to view the artwork and pixelpen_art_guide as needed. Give feedback only. Do not change the canvas or any files."),
+      ...guidance, inspect,
+      label("用 pixelpen_live_preview 查看原画，只给评审意见，不新建或修改任何内容。",
+        "View the original with pixelpen_live_preview and give feedback only. No writes or new tabs."),
     ].join("\n");
   }
   return [
     label("PixelPen 指定作画标签", "PixelPen drawing target") + " " + JSON.stringify(tabTitle(item)) + " " + context,
-    label("先用 pixelpen_live_status 核对可写状态和目标，再用 pixelpen_live_inspect 获取版本。全程绑定此 tabId，帧号从 0 开始。",
-      "Check the target and write access via pixelpen_live_status, then get the revision via pixelpen_live_inspect. Keep this tabId. Frames are zero-based."),
-    label("按需选读 pixelpen_art_guide。用户指定的画风、色板和范围优先。仅评图时不启动绘画。参照同屏资产，精修保护其他区域、帧和图层。整帧默认 32 色以内，保留必要外线与遮挡线。人物按需查 character、style、light，核对同向素体、比例、锚点、承重脚、肩肘腕和髋膝踝。手势看掌心朝向和接触，步态看地面脚位如何投到画面，装备转向时重看可见面。道具只对成对结构查对称，再按光向受光。用剪影、灰度、原色原大和实际背景复查。",
-      "Choose relevant pixelpen_art_guide topics. Follow the requested style, palette and scope. For critique only, do not start drawing. Match comparable assets and protect other areas, layers and frames. Default to at most 32 visible colors per composite frame. Keep useful outlines and overlap lines. For figures consult character, style and light as needed. Check same-view pose, proportions, pivot, support and joints. Read gestures from palm orientation and contact. Project foot placement from the ground plane. Check which faces of turning gear are visible. Check symmetry only for paired parts of props, then shade by light direction. Review silhouette, grayscale and native-size color on actual backgrounds."),
-    label("查看 pixelpen_live_status 中该标签的 brushPolicy，参考 suggestedBrushes，不超过 maxBrushes。简单任务或没有 brushPolicy 时用单笔。",
-      "Check this tab’s brushPolicy in pixelpen_live_status. Use suggestedBrushes as a guide and stay within maxBrushes. Use one brush for simple work or when brushPolicy is absent."),
-    label("按分工给画笔填写简短的 name。换任务时，用 {brushId,name,ops} 一起发送新名称和第一组笔触，沿用原 ID 和范围。",
-      "Name brushes by task. When the task changes, send {brushId,name,ops} with the first new strokes, keeping the same ID and scope."),
-    label("单笔用 pixelpen_live_stream。", "For one brush, use pixelpen_live_stream. ") + (scopedApproval ? label("用 tabId 和 expectedRevision 发空 begin，等待本次范围授权。用返回的 tabId 和 streamId 再 inspect 核对 writeScope，按已授权帧、图层和选区逐段 append 像素笔画，seq=nextSeq。对比后 finish 等待审阅，只有 autosave.kind 为 project 才代表原文件已写入。取消或范围改变就停止。",
-      "Send an empty begin with tabId and expectedRevision for scoped approval. Inspect again with the returned tabId and streamId to verify writeScope. Append only authorized raster strokes with seq=nextSeq. Compare, finish and wait for review. Only autosave.kind=project means the original was saved. Stop on cancellation or scope changes.")
-    : writeScope ? label("只在 writeScope.frames 和 layerId 内用像素笔画，逐笔明确指定 frame、layer。用 pixelpen_live_inspect 的 region 查看 regionMask，1 为选中。选区外自动裁掉，禁止结构修改和直接覆盖工程。用 tabId 和 expectedRevision 发 begin，逐段 append，沿用 tabId、streamId 和 seq=nextSeq。预览对比后 finish，仅 autosave.kind 为 project 表示桌面已写回原工程。遇到 CANCELLED 或 WRITE_SCOPE 就停止。",
-      "Use only raster strokes with explicit frame and layer from writeScope.frames and layerId. Inspect a region for regionMask (1 selected). Ink is clipped. No structural edits or direct file overwrite. Begin with tabId and expectedRevision. Append as generated with tabId, streamId and seq=nextSeq. Compare before finish. Only autosave.kind=project means the desktop saved the original. Stop on CANCELLED or WRITE_SCOPE.")
-    : label("立即用 tabId 和 expectedRevision 发 begin（可在笔画前先带 addLayer、addFrame、setTags 等结构准备），每画好一小段就 append，始终使用返回的 tabId、streamId 和 seq=nextSeq。思考较久时可发 heartbeat 保活，不改变草稿和序号。用 pixelpen_live_preview 携带两个 ID 查看草稿，可用 region 裁剪放大局部，可用 pixelpen_live_compare 看前后对比，完成后 finish。仅在 autosave.kind 为 project 时报告已写回原工程。遇到 CANCELLED 就停止。",
-      "Begin immediately with tabId and expectedRevision. Optional setup ops such as addLayer, addFrame or setTags come before strokes in begin. Append small groups as generated with tabId, streamId and seq=nextSeq. Use heartbeat while thinking. Check the draft with pixelpen_live_preview and both IDs. Use region for close-ups and pixelpen_live_compare before finish. Only report a project file save when autosave.kind is project. Stop on CANCELLED.")),
-    label("多笔由一个协调者顺序写同一条 pixelpen_live_stream。begin 带 tabId、expectedRevision 和 brushes 数组，不带 ops。每笔指定 id、frame、layer，同帧同层用互不相交的 bounds={x,y,w,h}。在授权范围内逐段 append，沿用 tabId、streamId 和 seq=nextSeq，发 batches=[{brushId,ops}]，组内像素操作省略 frame、layer。跳过 stopped 的笔，保留已画内容。对比后用下一序号 finish，等待整组审阅。",
-      "For multiple brushes, one coordinator writes one pixelpen_live_stream in order. Begin with tabId, expectedRevision and a brushes array, omitting ops. Give each brush an id, frame and layer. Use disjoint bounds={x,y,w,h} on the same frame and layer. Stay in scope. Append batches=[{brushId,ops}] with tabId, streamId and seq=nextSeq. Omit frame and layer from raster ops. Skip stopped brushes and keep their work. Compare, finish with the next sequence and wait for group review."),
+    ...guidance,
+    label("遵循指定画风、色板和范围，保护其他区域、帧和图层。评图只给意见，不写入。",
+      "Respect the requested style, palette and scope. Protect other areas, frames and layers. Critique is read-only."),
+    label("作画时参考该标签 brushPolicy 的 suggestedBrushes，不超过 maxBrushes。简单任务或没有 brushPolicy 时用单笔。",
+      "For drawing, check this tab’s brushPolicy. Use suggestedBrushes up to maxBrushes. Use one brush for simple work or when brushPolicy is absent."),
+    inspect + (writeScope ? label("用 region 查看 regionMask，1 为选中。", " Request a region to check regionMask (1 selected).") : ""),
+    label("作画或精修且可写时，立即发 pixelpen_live_stream begin，带 tabId，expectedRevision 用刚读的 revision。",
+      "To draw or refine with write access, immediately send pixelpen_live_stream begin with tabId and the inspected revision as expectedRevision."),
+    scopedApproval ? label("单笔发空 begin 等待授权。用返回的 tabId、streamId 再 inspect 核对 writeScope，仅在授权帧、图层和选区画像素。范围变化即停，finish 后等待审阅。",
+      "For one brush, send an empty begin for approval. Inspect again with tabId and streamId to verify writeScope. Use only authorized raster strokes. Stop on scope changes. Await review after finish.")
+    : writeScope ? label("单笔仅画像素，每笔从 writeScope.frames 和 layerId 指定 frame、layer。选区外自动裁掉，禁止结构修改和直接覆盖工程。",
+      "For one brush, specify frame and layer from writeScope.frames and layerId on every raster stroke. Ink is clipped. No structural edits or direct file overwrite.")
+    : label("单笔可在 begin 中先带 addLayer、addFrame、setTags 等结构准备。",
+      "For one brush, optional setup ops such as addLayer, addFrame or setTags precede strokes in begin."),
+    label("逐段生成即 append，沿用 tabId、streamId 和 seq=nextSeq。用 heartbeat 保活，带两个 ID 用 pixelpen_live_preview 看草稿（region 看局部），pixelpen_live_compare 对比后 finish。仅 autosave.kind=project 表示已写回原工程。遇 CANCELLED 或 WRITE_SCOPE 即停。",
+      "Append as generated with tabId, streamId and seq=nextSeq. Use heartbeat during pauses. Check pixelpen_live_preview with both IDs (region for details) and pixelpen_live_compare before finish. Only autosave.kind=project confirms a file save. Stop on CANCELLED or WRITE_SCOPE."),
+    label("多笔由一个协调者顺序写同一条流。begin 加 brushes 数组，不带 ops。每笔指定 id、简短任务名 name、frame、layer，同帧同层用不相交的 bounds={x,y,w,h}。范围内发 batches=[{brushId,ops}]，组内像素操作省略 frame、layer。换任务首组发 {brushId,name,ops}，保持 ID 和范围。跳过 stopped 的笔，保留已画内容。用下一序号 finish，等待整组审阅。按 brushes[].applied 核对采用结果，opCount 只计已接收指令，未采用的笔不要自动重画。",
+      "For multiple brushes, one coordinator writes a single stream in order. Add brushes to begin without ops. Give each an id, short task name, frame and layer. Use disjoint bounds={x,y,w,h} on the same frame and layer. Send batches=[{brushId,ops}] within scope. Omit frame and layer from raster ops. For a new task send {brushId,name,ops} with its first strokes, keeping ID and scope. Skip stopped brushes and keep their work. Finish with the next sequence and await group review. Check brushes[].applied. opCount counts received operations. Never automatically redraw excluded brushes."),
   ].join("\n");
 }
 
@@ -472,11 +489,18 @@ function DrawingProgress({ job }: { job: Extract<AgentDrawing, { kind: "playback
   </span>;
 }
 
-export type DrawingAction = { text: string; icon: LucideIcon; action: () => void; disabled?: boolean };
+export type DrawingAction = {
+  text: string; icon: LucideIcon; action: () => void; disabled?: boolean;
+  button?: { kind: "finish" | "stop" | "discard"; caption: string };
+};
 
 export function DrawingActions({ actions }: { actions: DrawingAction[] }) {
-  return <div className="doc-agent-actions">
-    {actions.map(({ text, icon, action, disabled }) =>
-      <IconButton key={icon.displayName ?? text} icon={icon} title={text} click={action} disabled={disabled} />)}
+  return <div className="doc-agent-actions" role="group" aria-label={label("Agent 作画操作", "Agent drawing actions")}
+    data-draft={actions.some(item => item.button) || undefined}>
+    {actions.map(({ text, icon, action, disabled, button }) =>
+      <IconButton key={button?.kind ?? icon.displayName ?? text} icon={icon} title={text} click={action} disabled={disabled}
+        className={button && "draft-" + button.kind}>
+        {button && <span>{button.caption}</span>}
+      </IconButton>)}
   </div>;
 }

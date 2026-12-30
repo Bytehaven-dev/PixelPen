@@ -12,8 +12,8 @@ use tauri::{
 
 use crate::{
     project_io::{
-        FileResult, atomic_write, copy_request_body, decode_project_packet, project_response,
-        read_project, run_file, write_project_archive,
+        CommandError, FileResult, atomic_write, copy_request_body, decode_project_packet,
+        project_response, read_project, run_file, write_project_archive,
     },
     recovery::{directory, modified_ms},
     schema::{Project, valid_storage_id},
@@ -43,7 +43,7 @@ pub(crate) struct RestorePoint {
     info: PointInfo,
 }
 
-fn folder(app: &AppHandle) -> Result<PathBuf, String> {
+fn folder(app: &AppHandle) -> FileResult<PathBuf> {
     Ok(directory(app)?.join("points"))
 }
 
@@ -175,20 +175,20 @@ fn remove(root: &Path, id: &str) -> FileResult<()> {
 pub(crate) async fn create_restore_point(
     app: AppHandle,
     request: Request<'_>,
-) -> Result<RestorePoint, String> {
+) -> Result<RestorePoint, CommandError> {
     let root = folder(&app)?;
     let bytes = copy_request_body(request)?;
     run_file(move || create(&root, &bytes)).await
 }
 
 #[tauri::command]
-pub(crate) async fn list_restore_points(app: AppHandle) -> Result<Vec<RestorePoint>, String> {
+pub(crate) async fn list_restore_points(app: AppHandle) -> Result<Vec<RestorePoint>, CommandError> {
     let root = folder(&app)?;
     run_file(move || list(&root)).await
 }
 
 #[tauri::command]
-pub(crate) async fn load_restore_point(app: AppHandle, id: String) -> Result<Response, String> {
+pub(crate) async fn load_restore_point(app: AppHandle, id: String) -> Result<Response, CommandError> {
     let root = folder(&app)?;
     run_file(move || project_response(&load(&root, &id)?)).await
 }
@@ -198,13 +198,13 @@ pub(crate) async fn rename_restore_point(
     app: AppHandle,
     id: String,
     label: String,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
     let root = folder(&app)?;
     run_file(move || rename(&root, &id, label)).await
 }
 
 #[tauri::command]
-pub(crate) async fn delete_restore_point(app: AppHandle, id: String) -> Result<(), String> {
+pub(crate) async fn delete_restore_point(app: AppHandle, id: String) -> Result<(), CommandError> {
     let root = folder(&app)?;
     run_file(move || remove(&root, &id)).await
 }
@@ -272,5 +272,19 @@ mod tests {
         remove(root, &point.id).unwrap();
         assert!(dir.join("keep.txt").is_file());
         assert!(list(root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn command_boundary_preserves_invalid_id_and_missing_archive_codes() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let invalid: CommandError = point_dir(root, "invalid").unwrap_err().into();
+        assert_eq!(invalid.code, "INVALID_INPUT");
+
+        let (_, bytes) = packet();
+        let point = create(root, &bytes).unwrap();
+        fs::remove_file(root.join(&point.id).join(ARCHIVE)).unwrap();
+        let missing: CommandError = load(root, &point.id).unwrap_err().into();
+        assert_eq!(missing.code, "FILE_MISSING");
     }
 }

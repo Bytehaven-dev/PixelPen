@@ -1,13 +1,16 @@
 import { recordDiagnostic } from "../core/diagnostics";
 import type { Result } from "../core/errors";
-import { useLayoutEffect, useRef, useState } from "react";
+import { memo, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, Check, FileImage, Sparkles, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, FileImage, PaintBucket, Pencil, Sparkles, Undo2, X } from "lucide-react";
+import { HEART_INK, HEART_ROWS, HEART_SIDE } from "../core/heartPractice";
+import type { HeartProgress } from "../core/heartPractice";
 import { computeSpotlightRect, computeTourPopoverPosition, FIRST_RUN, HOME_TOUR_STEPS, ONBOARDING_STEPS } from "../core/onboarding";
 import type { TourRect, TourStep } from "../core/onboarding";
 import type { Locale } from "../core/settings";
 import { activeBindings, shortcutLabel } from "../shortcuts";
+import type { Tool } from "../shortcuts";
 import fox from "../../docs/samples/fox.png";
 import "./foxPractice.css";
 
@@ -17,14 +20,73 @@ export type OnboardingTourProps = {
   locale: Locale;
   onComplete: () => void;
   onPractice: (signal: AbortSignal) => Promise<Result<void>>;
+  onHeart: () => void;
+};
+
+type HeartControls = {
+  progress: HeartProgress;
+  tool: Tool;
+  choose: (tool: keyof typeof HEART_INK) => void;
+  undo?: () => void;
 };
 
 type PracticeProps = {
-  practice: "scarf" | "play" | "export";
+  practice: "scarf" | "play" | "export" | "heart";
+  heart?: HeartControls;
   locale: Locale;
   onComplete: () => void;
   onExport: () => void;
 };
+
+const HeartReference = memo(function HeartReference({ filled, en }: { filled: boolean; en: boolean }) {
+  return <svg className="pp-heart-reference" role="img" viewBox={`0 0 ${HEART_SIDE} ${HEART_SIDE}`} shapeRendering="crispEdges"
+    aria-label={en ? "11 by 11 pixel heart reference" : "11×11 像素心形参考"}>
+    {HEART_ROWS.map((row, y) => <g key={y}>
+      {[...row].map((cell, x) => <rect key={x} x={x} y={y} width={1} height={1}
+        fill={cell === "#" ? HEART_INK.pencil : cell === "+" && filled ? HEART_INK.fill : "#FFF2EB"} />)}
+    </g>)}
+    <path d={HEART_ROWS.map((_, i) => `M${i} 0v${HEART_SIDE}M0 ${i}h${HEART_SIDE}`).join("")}
+      stroke={HEART_INK.pencil} strokeOpacity=".18" strokeWidth=".13" />
+  </svg>;
+});
+
+function HeartPractice({ heart, locale, onComplete, onExport }: PracticeProps & { heart: HeartControls }) {
+  const en = locale === "en-US";
+  const { progress, tool, choose, undo } = heart;
+  const ready = progress.state === "closed";
+  const spill = progress.state === "spill";
+  const done = progress.state === "filled" || progress.state === "custom";
+  const filling = ready && tool === "fill";
+  const step = done ? 3 : filling || spill ? 2 : 1;
+  const exit = en ? "Exit practice and keep drawing" : "退出跟练，保留画稿";
+  const hint = progress.state === "custom" ? (en ? "Canvas resized. Export when ready." : "画布尺寸已调整。画好后可导出。")
+    : done ? (en ? "Export your heart as a PNG. Try 8× for sharing." : "导出一张 PNG，分享时可以试试 8×。")
+    : spill ? (en ? "Color outside the heart? Undo, then click inside." : "颜色填到外面了？撤销后再点轮廓内。")
+    : filling ? (en ? "Click inside with the bucket. Pick another color if you like." : "用油漆桶点轮廓内的空白格，也可以先换个颜色。")
+    : ready ? (en ? "Outline closed. Switch to the bucket to fill it." : "轮廓闭合了，换油漆桶填色。")
+    : progress.state === "open" ? (en ? "Follow the grid. Join the ends to keep the fill inside." : "照着小图逐格勾边，首尾相接，填色才不会漏出去。")
+    : (en ? "Use the pencil to outline a heart, one square at a time." : "照着小图，用铅笔逐格画出心形轮廓。");
+  return <section className="pp-practice-strip pp-heart-practice" data-step={done ? "export" : filling || spill ? "fill" : "outline"}
+    aria-label={en ? "Draw your first heart" : "画第一颗心"}>
+    <HeartReference en={en} filled={step !== 1} />
+    <div className="pp-practice-guide" role="status" aria-atomic="true">
+      <strong className="pp-tour-badge">{en ? "Practice" : "跟练"} {step} / 3</strong>
+      <span>{hint}</span>
+    </div>
+    {done ? <button type="button" className="primary pp-tour-btn" onClick={onExport}>
+      <FileImage size={14} aria-hidden />{en ? "Export PNG" : "导出 PNG"}
+    </button> : spill && undo ? <button type="button" className="secondary pp-tour-btn" onClick={undo}>
+      <Undo2 size={14} aria-hidden />{en ? "Undo" : "撤销"}
+    </button> : filling || (!ready && tool !== "pencil") ? <button type="button" className="secondary pp-tour-btn" onClick={() => choose("pencil")}>
+      <Pencil size={14} aria-hidden />{en ? "Pencil" : "用铅笔"}
+    </button> : <button type="button" className="primary pp-tour-btn" disabled={!ready} onClick={() => choose("fill")}>
+      <PaintBucket size={14} aria-hidden />{en ? "Use bucket" : "用油漆桶"}
+    </button>}
+    <button type="button" className="icon-button pp-tour-close" aria-label={exit} data-tip={exit} onClick={onComplete}>
+      <X aria-hidden />
+    </button>
+  </section>;
+}
 
 // The practice strip stays outside the canvas. The real palette and timeline
 // remain interactive, including keyboard navigation and their popovers.
@@ -44,7 +106,7 @@ function FoxPractice({ practice, locale, onComplete, onExport }: PracticeProps) 
     reveal();
     return () => observer.disconnect();
   }, [practice]);
-  return <section className="pp-fox-practice" data-step={practice} aria-label={en ? "Forest Courier practice" : "林间邮差跟练"}>
+  return <section className="pp-practice-strip pp-fox-practice" data-step={practice} aria-label={en ? "Forest Courier practice" : "林间邮差跟练"}>
     <div className="pp-practice-guide" role="status" aria-atomic="true">
       <strong className="pp-tour-badge">{en ? "Practice" : "跟练"} {step} / 3</strong>
       {practice === "scarf" ? <span>{en ? "Open Default skin in the palette and choose a scarf color." : "点调色板里的「默认皮肤」，选择围巾颜色。"}</span>
@@ -86,10 +148,11 @@ function spotlight(step: TourStep, reveal = false) {
 }
 
 export function OnboardingTour(props: OnboardingTourProps | PracticeProps) {
-  return "practice" in props ? <FoxPractice {...props} /> : <TourDialog {...props} />;
+  if (!("practice" in props)) return <TourDialog {...props} />;
+  return props.heart ? <HeartPractice {...props} heart={props.heart} /> : <FoxPractice {...props} />;
 }
 
-function TourDialog({ home, firstRun, locale, onComplete, onPractice }: OnboardingTourProps) {
+function TourDialog({ home, firstRun, locale, onComplete, onPractice, onHeart }: OnboardingTourProps) {
   const english = locale === "en-US";
   const [steps, setSteps] = useState<readonly TourStep[]>([]);
   const [selected, setSelected] = useState("");
@@ -162,7 +225,7 @@ function TourDialog({ home, firstRun, locale, onComplete, onPractice }: Onboardi
       const rect = spotlight(step, true);
       const room = rect && availableSpace(rect);
       const side = room && room.width >= 352 && (room.height < 230 || step.placement === "right" || step.placement === "left");
-      const compactPractice = step.id === "samples" && !!room && !side && room.height < 230;
+      const compactPractice = (step.id === "samples" || step.id === "quick") && !!room && !side && room.height < 230;
       card.toggleAttribute("data-compact-practice", compactPractice);
       card.style.maxWidth = room && side ? room.width + "px" : "";
       card.style.maxHeight = room && !side ? Math.max(compactPractice ? 128 : 170, room.height) + "px" : "";
@@ -264,6 +327,10 @@ function TourDialog({ home, firstRun, locale, onComplete, onPractice }: Onboardi
               </li>;
             })}
           </ul>}
+          {(firstRun || step.id === "quick") &&
+            <button type="button" className="secondary pp-tour-heart" disabled={busy} onClick={onHeart}>
+              <Pencil size={14} aria-hidden />{english ? "Draw your first heart" : "画第一颗心"}
+            </button>}
           {step.id === "samples" &&
             <button type="button" className="secondary pp-tour-practice" disabled={busy} onClick={() => void practice()}>
               {busy ? (english ? "Opening…" : "正在打开…") : (english ? "Start practice" : "开始跟练")}

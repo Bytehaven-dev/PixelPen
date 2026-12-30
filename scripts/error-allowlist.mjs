@@ -8,7 +8,7 @@ export const fallbacks = [
     "An arbitrary rejection may throw on property access. Skip that field to avoid recursive diagnostics."],
   ["src/core/diagnostics.ts", "recordDiagnostic", "emptyCatch", ["e7b455cd5191a5bf"],
     "The redacted entry is already in the ring buffer when a detached webview console fails."],
-  ["src/core/session.ts", "readSession", "emptyCatch", ["17078a20dcfb36f9"],
+  ["src/core/session.ts", "readSession", "emptyCatch", ["ef6a82eaad4611f7"],
     "Discard malformed tab and viewport preferences. Recovery archives remain independently discoverable."],
   ["src/core/sheetSlicer.ts", "sheetAnimation", "emptyCatch", ["3880975b0c793394"],
     "Optional frame detection via ImageDecoder or PNG/WebP headers must not block an already decoded sheet. Keep the GIF signature fallback."],

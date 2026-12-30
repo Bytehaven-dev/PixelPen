@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "../drawing/testSetup.mjs";
 
-const { defaultMetadata, defaultTileConfig } = await import("../types.ts");
-const { createPlaybackPlan, getPlaybackPosition, startPlayback } = await import("./playback.ts");
-const { DEFAULT_ONION_SETTINGS, getOnionFrames } = await import("./onion.ts");
+const { defaultMetadata, defaultTileConfig, MAX_FRAMES, withMaterialMaps } = await import("../types.ts");
+const { documentDiff, HistoryStack } = await import("../history.ts");
+const { createPlaybackPlan, getPlaybackPosition, resolvePreviewLoop, retainPreviewLoop, startPlayback } = await import("./playback.ts");
+const { DEFAULT_ONION_SETTINGS, getOnionFrames, onionArt } = await import("./onion.ts");
 const {
   canPasteCels, clearCels, copyCels, deleteFrame, duplicateFrame, getCelId, insertFrame, linkCels,
-  moveCels, pasteCels, reorderFrames, reverseFrames, setFrameDurations, unlinkCel,
+  moveCels, pasteCels, planFrameSplit, reorderFrames, reverseFrames, setFrameDurations, splitFrame, unlinkCel,
 } = await import("./ops.ts");
 const {
   addBox, addFrameEvent, addSocket, getBoxesAtFrame, getSocketAtFrame, getSocketsAtFrame, removeBox,
@@ -140,6 +141,122 @@ test("duplication copies duration, events, normal buffers and explicit keys, inc
   assert.deepEqual(duplicateKey.metadata.sockets[0].keyframes, { 1: pose(1), 3: pose(3), 4: pose(3) });
 });
 
+test("splitting preserves the attack timing, events, original links and all pose metadata in one edit", () => {
+  const doc = linkCels(fixture(), "art", [2, 5]);
+  doc.frames[2] = { ...doc.frames[2], marker: "plant" };
+  doc.frames[3] = { ...doc.frames[3], events: [{ name: "hit" }] };
+  doc.tags = [{ ...tag, to: 2 }, { ...tag, id: "next", from: 3, to: 5 }];
+  doc.metadata.tagPlays = { tag: 3 };
+  doc.metadata.boxes = [{ ...box, fromFrame: 2, toFrame: 2 }];
+  doc.metadata.framePivots = { 2: { x: 0, y: 1, normalized: false } };
+  doc.metadata.socketAttachments = [{ socketId: "hand", frameOrder: { 2: "back", 4: "front" } }];
+  doc.layers.push({ ...raster, id: "slot", kind: "group", groupMode: "slot", frameOrder: { 2: "front", 3: "back" } });
+  const before = structuredClone(doc);
+  const next = splitFrame(doc);
+  assert.deepEqual(structuredClone(doc), before);
+  assert.equal(next.activeFrame, 3);
+  const [first, second] = next.frames.slice(2, 4);
+  assert.deepEqual(first, { ...doc.frames[2], durationMs: 63 });
+  assert.equal(second.durationMs, 62);
+  assert.equal(second.marker, undefined);
+  assert.deepEqual(next.frames.flatMap(f => f.events), doc.frames.flatMap(f => f.events));
+  assert.deepEqual(second.events, []);
+  assert.equal(next.frames[4], doc.frames[3]);
+  assert.equal(createPlaybackPlan(next.frames).steps[3].endMs, createPlaybackPlan(doc.frames).steps[2].endMs);
+  assert.equal(createPlaybackPlan(next.frames).totalMs, createPlaybackPlan(doc.frames).totalMs);
+  assert.deepEqual(next.tags, [{ ...doc.tags[0], to: 3 }, { ...doc.tags[1], from: 4, to: 6 }]);
+  assert.deepEqual(next.metadata.tagPlays, { tag: 3 });
+  assert.deepEqual(next.metadata.boxes, [{ ...box, fromFrame: 2, toFrame: 3 }]);
+  assert.deepEqual(next.metadata.framePivots, { 2: doc.metadata.framePivots[2], 3: doc.metadata.framePivots[2] });
+  assert.deepEqual(next.metadata.sockets[0].keyframes, { 1: pose(1), 4: pose(3) });
+  assert.deepEqual(getSocketAtFrame(next.metadata.sockets[0], 3), pose(1));
+  assert.deepEqual(next.layers[1].frameOrder, { 2: "front", 3: "front", 4: "back" });
+  assert.deepEqual(next.metadata.socketAttachments[0].frameOrder, { 2: "back", 3: "back", 5: "front" });
+  assert.equal(first.cels.art, next.frames[6].cels.art);
+  assert.notEqual(first.cels.art, second.cels.art);
+  assert.deepEqual(next.celStore.get(first.cels.art), next.celStore.get(second.cels.art));
+  assert.notEqual(next.celStore.get(first.cels.art), next.celStore.get(second.cels.art));
+  const history = new HistoryStack().record(documentDiff(doc, next));
+  assert.equal(history.undoDepth, 1);
+  const restored = history.undo(next);
+  assert.deepEqual(restored.doc, doc);
+  assert.deepEqual(restored.history.redo(restored.doc).doc, next);
+});
+
+test("a split copies explicit socket keys, hidden pixels, material channels and tile grids independently", () => {
+  const doc = withMaterialMaps(fixture(), {
+    normalEnabled: true, emissionEnabled: true, specularEnabled: true,
+    cels: { normal: { f2: "n2" }, emission: { f3: "glow" }, specular: { f3: "shine" } },
+  });
+  doc.layers.push({ ...raster, id: "hidden", visible: false }, { ...raster, id: "map", kind: "tilemap", tilesetId: "set" });
+  doc.tilesets = [{ id: "set", tileW: 1, tileH: 1, tiles: [{ index: 1, celId: "tile" }] }];
+  doc.tilemapStore = new Map([["grid", Uint32Array.of(1)]]);
+  doc.frames[3].cels = { ...doc.frames[3].cels, hidden: "cloak", map: "grid" };
+  for (const id of ["glow", "shine", "cloak"]) doc.celStore.set(id, Uint8ClampedArray.of(20, 40, 80, 255));
+  const next = splitFrame(doc, 3);
+  const copy = next.frames[4];
+  assert.deepEqual(next.metadata.sockets[0].keyframes, { 1: pose(1), 3: pose(3), 4: pose(3) });
+  for (const [store, source, clone] of [
+    [next.tilemapStore, "grid", copy.cels.map], [next.celStore, "cloak", copy.cels.hidden],
+    [next.celStore, "glow", next.materialMaps.cels.emission[copy.id]],
+    [next.celStore, "shine", next.materialMaps.cels.specular[copy.id]],
+  ]) {
+    assert.deepEqual(store.get(clone), store.get(source));
+    assert.notEqual(store.get(clone), store.get(source));
+  }
+  const normal = splitFrame(doc, 2);
+  const id = normal.normalMap.cels[normal.frames[3].id];
+  assert.notEqual(id, "n2");
+  assert.deepEqual(normal.celStore.get(id), doc.celStore.get("n2"));
+});
+
+test("splits reject sub-minimum halves, invalid targets and full projects without shortening the source", () => {
+  const doc = fixture();
+  const tooShort = setFrameDurations(doc, [2], 19);
+  assert.equal(splitFrame(tooShort), tooShort);
+  assert.equal(splitFrame(doc, -1), doc);
+  assert.equal(splitFrame(doc, doc.frames.length), doc);
+  const minimum = splitFrame(setFrameDurations(doc, [5], 20), 5);
+  assert.deepEqual(minimum.frames.slice(-2).map(f => f.durationMs), [10, 10]);
+  const full = { ...doc, frames: Array.from({ length: MAX_FRAMES }, (_, i) => ({ ...doc.frames[0], id: "f" + i })) };
+  assert.equal(splitFrame(full), full);
+  const atBudget = { ...doc, width: 1024, height: 1024, normalMap: { enabled: false, cels: {} },
+    frames: Array.from({ length: 64 }, (_, i) => ({ ...doc.frames[0], id: "f" + i, cels: { art: "c" + i } })) };
+  assert.equal(splitFrame(atBudget), atBudget);
+});
+
+test("the temporary preview loop includes both halves at its end, also after undo and redo", () => {
+  const doc = fixture(), loop = ["f1", "f3"];
+  const next = splitFrame(doc, 3);
+  const extended = retainPreviewLoop(doc.frames, next.frames, loop);
+  assert.deepEqual(extended, ["f1", next.frames[4].id]);
+  const ms = (d, range) => createPlaybackPlan(d.frames, resolvePreviewLoop(d.frames, range)).totalMs;
+  assert.equal(ms(doc, loop), ms(next, extended));
+  const undo = new HistoryStack().record(documentDiff(doc, next)).undo(next);
+  assert.deepEqual(retainPreviewLoop(next.frames, undo.doc.frames, extended), loop);
+  const redo = undo.history.redo(undo.doc);
+  assert.deepEqual(retainPreviewLoop(undo.doc.frames, redo.doc.frames, loop), extended);
+  assert.equal(retainPreviewLoop(doc.frames, duplicateFrame(doc, 3).frames, loop), loop);
+  assert.equal(retainPreviewLoop(doc.frames, splitFrame(doc, 1).frames, loop), loop);
+  assert.equal(retainPreviewLoop(next.frames, deleteFrame(next, 4).frames, extended), undefined);
+});
+
+test("only ping-pong turns that would change the tag's playback time block a split", () => {
+  for (const loop of [true, false]) for (const plays of [1, 3, undefined]) {
+    for (const to of [1, 3]) for (const i of [1, 2, 3]) {
+      const doc = fixture();
+      doc.tags = [{ ...tag, to, direction: "pingpong", loop }];
+      doc.metadata.tagPlays = { tag: plays };
+      const ms = d => createPlaybackPlan(d.frames, d.tags[0], plays).totalMs;
+      const expected = setFrameDurations(setFrameDurations(duplicateFrame(doc, i), [i], 63), [i + 1], 62);
+      const next = splitFrame(doc, i);
+      assert.equal(planFrameSplit(doc, i) === "turn", ms(expected) !== ms(doc));
+      assert.equal(next !== doc, ms(expected) === ms(doc));
+      assert.equal(ms(next), ms(doc));
+    }
+  }
+});
+
 test("reordered Tags cover their members, Boxes split on gaps, and sockets follow frame identities", () => {
   const doc = fixture();
   const reordered = reorderFrames(doc, [1, 0, 2, 4, 3, 5]);
@@ -231,6 +348,60 @@ test("a nested group lock keeps cel references and pixels intact, including both
   assert.equal(getCelId(moved.frames[0], "free"), null);
   assert.equal(moved.frames[2].cels.art, id);
   assert.deepEqual(moved.celStore.get(id), initial.celStore.get("c0"));
+});
+
+test("wrapped onions stay inside the live range at either seam and use the right cached artwork", () => {
+  const doc = fixture();
+  const settings = { ...DEFAULT_ONION_SETTINGS, after: 1, wrap: true, range: tag };
+  const indices = (i, extra = {}) => getOnionFrames(doc, i, { ...settings, ...extra }).map(f => f.frameIndex);
+  assert.deepEqual(indices(1), [3, 2]);
+  assert.deepEqual(indices(3), [2, 1]);
+  assert.deepEqual(indices(1, { wrap: false }), [0, 2]);
+  assert.deepEqual(indices(4), [3, 5]);
+  assert.deepEqual(indices(0, { range: undefined }), [5, 1]);
+  const loop = resolvePreviewLoop(doc.frames, ["f2", "f5"]);
+  const reads = [];
+  const ghosts = onionArt(doc, 2, { ...settings, range: loop }, {}, {
+    pixels(index) { reads.push(index); return doc.celStore.get(doc.frames[index].cels.art); },
+  });
+  assert.deepEqual(reads, [5, 3]);
+  assert.deepEqual(ghosts.map(f => [f.side, f.pixels[0]]), [["before", 5], ["after", 3]]);
+});
+
+test("short wrapped onions visit each frame at most once and keep the nearest side's tint", () => {
+  const doc = fixture();
+  const settings = { ...DEFAULT_ONION_SETTINGS, before: 3, after: 3, wrap: true };
+  const ghosts = to => getOnionFrames(doc, 1, { ...settings, range: { from: 1, to } });
+  assert.deepEqual(ghosts(1), []);
+  assert.deepEqual(ghosts(2).map(f => f.frameIndex), [2]);
+  assert.deepEqual(ghosts(3).map(f => [f.frameIndex, f.side, f.distance]), [[3, "before", 1], [2, "after", 1]]);
+  assert.deepEqual(ghosts(4).map(f => f.frameIndex), [3, 4, 2]);
+  assert.deepEqual(ghosts(5).map(f => f.frameIndex), [4, 3, 5, 2]);
+  const trail = getOnionFrames(doc, 1, { ...settings, after: 0, range: tag });
+  assert.deepEqual(trail.map(f => f.frameIndex), [2, 3]);
+  assert.ok(trail[0].opacity < trail[1].opacity);
+});
+
+test("wrapped hold skipping compares across the seam and terminates on empty and linked cycles", () => {
+  const doc = fixture();
+  const settings = { ...DEFAULT_ONION_SETTINGS, before: 3, after: 3, wrap: true, skipLinked: true, range: { from: 1, to: 5 } };
+  doc.frames[5].cels.art = "c1";
+  doc.frames[4].cels = {};
+  doc.celStore.set("c3", doc.celStore.get("c2").slice());
+  const ghosts = getOnionFrames(doc, 1, settings);
+  assert.deepEqual(ghosts.map(f => [f.frameIndex, f.side, f.distance]), [[3, "before", 1]]);
+  doc.frames[2].cels.art = doc.frames[3].cels.art = "c1";
+  assert.deepEqual(getOnionFrames(doc, 1, settings), []);
+});
+
+test("wrapped onions skip identical composites reached from opposite sides of a short loop", () => {
+  const doc = fixture();
+  doc.layers.push({ ...raster, id: "cover" });
+  doc.frames[1].cels.cover = doc.frames[3].cels.cover = "c4";
+  const settings = { ...DEFAULT_ONION_SETTINGS, after: 1, wrap: true, skipLinked: true, range: tag };
+  assert.deepEqual(getOnionFrames(doc, 2, settings).map(f => f.frameIndex), [1]);
+  doc.layers[1].opacity = 50;
+  assert.deepEqual(getOnionFrames(doc, 2, settings).map(f => f.frameIndex), [1, 3]);
 });
 
 test("onion frames are bounded, tinted, attenuated and respect group visibility", () => {

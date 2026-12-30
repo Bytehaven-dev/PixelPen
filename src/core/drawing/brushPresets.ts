@@ -11,7 +11,7 @@ import type { PressureCurve } from "./pressure";
 export type Stabilizer = "off" | "low" | "medium" | "high";
 export type BrushSettings = {
   width: number; shape: BrushShape; perfect: boolean; cleanup: boolean; stabilizer: Stabilizer;
-  pattern: DitherPattern; dual: boolean; shadeMode: "auto" | "ramp"; shadeStrength: number;
+  pattern: DitherPattern; dual: boolean; shadeMode: "auto" | "ramp" | "replace"; shadeStrength: number;
   shadeDirection: "lighten" | "darken"; ramp: string;
   tolerance: number; contiguous: boolean; sampleMerged: boolean; diagonal: boolean; closeGap: number; regionOffset: number;
   shapeMode: "stroke" | "fill" | "strokeAndFill"; polygon: boolean; rotation: RotationMethod; isoLock: boolean;
@@ -104,7 +104,7 @@ function validPattern(value: unknown) {
 const validators: Record<keyof BrushSettings, (v: unknown) => boolean> = {
   width: integer(1, 32), shape: choice("square", "circle"), perfect: bool, cleanup: bool,
   stabilizer: choice("off", "low", "medium", "high"), pattern: validPattern, dual: bool,
-  shadeMode: choice("auto", "ramp"), shadeDirection: choice("lighten", "darken"),
+  shadeMode: choice("auto", "ramp", "replace"), shadeDirection: choice("lighten", "darken"),
   shadeStrength: integer(1, 100), ramp: (v) => typeof v === "string" && v.length <= 8192,
   diagonal: bool, closeGap: integer(0, 3), regionOffset: integer(-4, 4),
   tolerance: integer(0, 255), contiguous: bool, sampleMerged: bool, shapeMode: choice("stroke", "fill", "strokeAndFill"),

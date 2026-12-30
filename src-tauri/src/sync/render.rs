@@ -117,6 +117,7 @@ fn render_batch<'a, P: AsRef<[u8]>>(
     }
 
     let mut batch = ExportBatch::plan(output_dir, mode, range)?;
+    batch.pin_versions = target == ExportTarget::GodotSpriteframes;
     // Older split packets select one material track per part. Multi-skin
     // packets add the skin ID to that key, with None for the main palette.
     let mut branches = BTreeMap::new();
@@ -442,7 +443,7 @@ fn stage_descriptor<'a>(
     batch: &mut ExportBatch, name: &str, mut descriptor: serde_json::Value,
     companions: impl Iterator<Item = (&'a str, &'a [u8])>,
 ) -> FileResult<Option<AssetFingerprints>> {
-    let assets: AssetFingerprints = companions
+    let mut assets: AssetFingerprints = companions
         .map(|(name, bytes)| (name.to_owned(), fingerprint(bytes))).collect();
     let previous = if assets.is_empty() {
         // Removing an already retired companion does not invalidate the
@@ -455,8 +456,20 @@ fn stage_descriptor<'a>(
         }
         None
     } else {
+        let previous = previous_assets(&batch.directory.join(name));
+        // A retired Godot scene can disappear independently of the still
+        // required SpriteFrames. Compare the descriptor with its old scene
+        // marker, but always validate the freshly rendered .tres fingerprint.
+        if matches!(batch.mode, ExportMode::Verify(_))
+            && let Some(base) = name.strip_suffix(".meta.json")
+            && assets.len() == 1 && assets.contains_key(&format!("{base}.tres"))
+            && let scene = format!("{base}{}", godot::EMISSION_SCENE_SUFFIX)
+            && let Some(stored) = previous.as_ref().and_then(|map| map.get(&scene))
+        {
+            assets.insert(scene, stored.clone());
+        }
         descriptor["pixelpenGenerated"] = serde_json::json!(assets);
-        previous_assets(&batch.directory.join(name))
+        previous
     };
     batch.bytes(name, &crate::exporters::json_bytes(&descriptor)?)?;
     Ok(previous)
@@ -475,7 +488,7 @@ fn stage_companion(
     {
         return Ok(());
     }
-    check_companion(&output.path, base, name, previous)
+    check_companion(&output.path, base, name, previous, Some(data))
 }
 
 // A one-off LUT export can be newer than the saved diffuse preset. Its pixels
@@ -516,7 +529,7 @@ pub(super) fn engine_outputs_fresh(files: &[PathBuf]) -> bool {
             }
         }
         let previous = record.pixelpen_generated.as_ref();
-        let check = |name: &str| check_companion(&path.with_file_name(name), base, name, previous).is_ok();
+        let check = |name: &str| check_companion(&path.with_file_name(name), base, name, previous, None).is_ok();
         match target {
             ExportTarget::Unity2d => {
                 if names.contains(format!("{base}_pbr.prefab").as_str())
@@ -529,6 +542,10 @@ pub(super) fn engine_outputs_fresh(files: &[PathBuf]) -> bool {
                 ) { return false; }
             }
             ExportTarget::GodotSpriteframes => {
+                let frames = format!("{base}.tres");
+                // Legacy outputs have no baseline. Expected::render compares
+                // those with the full newly rendered SpriteFrames resource.
+                if previous.is_some_and(|assets| assets.contains_key(&frames)) && !check(&frames) { return false; }
                 let scene = format!("{base}{}", godot::EMISSION_SCENE_SUFFIX);
                 if names.contains(scene.as_str()) && !check(&scene) { return false; }
             }
@@ -540,6 +557,7 @@ pub(super) fn engine_outputs_fresh(files: &[PathBuf]) -> bool {
 
 fn check_companion(
     path: &Path, base: &str, name: &str, previous: Option<&AssetFingerprints>,
+    rendered: Option<&[u8]>,
 ) -> FileResult<()> {
     // Long animations can exceed 64 KiB. Never infer ownership from a prefix.
     const LIMIT: u64 = 16 * 1024 * 1024;
@@ -554,6 +572,19 @@ fn check_companion(
         .map_err(|e| AppError::from(e).at_path(path))?;
     let generated = if bytes.len() as u64 > LIMIT {
         false
+    } else if name.ends_with(".tres") {
+        // Pre-1.7.2 descriptors may already track the scene, but not the
+        // SpriteFrames. Only adopt an untracked file if nothing would change.
+        match previous.and_then(|assets| assets.get(name)) {
+            Some(stored) => *stored == fingerprint(&bytes),
+            None => rendered.is_some_and(|data| data == bytes.as_slice()),
+        }
+    } else if name.ends_with(godot::EMISSION_SCENE_SUFFIX)
+        && previous.is_some_and(|assets| assets.len() == 1 && assets.contains_key(&format!("{base}.tres")))
+    {
+        // A SpriteFrames-only export has never recorded this scene. As with
+        // pre-fingerprint exports, require a complete match to our generator.
+        std::str::from_utf8(&bytes).is_ok_and(|text| godot::generated_scene(base, text))
     } else if let Some(assets) = previous {
         assets.get(name).is_some_and(|stored| *stored == fingerprint(&bytes))
     } else if let Ok(text) = std::str::from_utf8(&bytes) {
@@ -566,6 +597,12 @@ fn check_companion(
         false
     };
     if !generated {
+        if name.ends_with(".tres") {
+            return Err(Kind::Conflict.error(format!(
+                "SpriteFrames 已更改或缺少生成记录，本预设未写入。请在导出预设中核对后确认覆盖 / SpriteFrames changed or unverified. Review the export profile to overwrite · {}",
+                path.display()
+            )));
+        }
         return Err(Kind::Conflict.error(format!("输出冲突，无法确认是 PixelPen 生成的资源，已保留原文件 / Unknown engine asset: {}", path.display())));
     }
     Ok(())
@@ -608,11 +645,13 @@ fn stage_atlas(
             } else {
                 None
             };
+            let frames = format!("{base}.tres");
             let previous = stage_descriptor(
                 batch, &format!("{base}.meta.json"), godot::sprite_descriptor(export)?,
-                scene.iter().map(|bytes| (name.as_str(), bytes.as_slice())),
+                std::iter::once((frames.as_str(), resource.as_slice()))
+                    .chain(scene.iter().map(|bytes| (name.as_str(), bytes.as_slice()))),
             )?;
-            batch.bytes(&format!("{base}.tres"), &resource)?;
+            stage_companion(batch, base, &frames, &resource, true, previous.as_ref())?;
             if let Some(scene) = scene {
                 stage_companion(batch, base, &name, &scene, emission, previous.as_ref())?;
             }

@@ -13,7 +13,8 @@ import type { AnimationTag, CelId, LayerId, PixelDocument, Pixels } from "../../
 import type { OnionSettings } from "../../core/timeline/onion";
 import {
   applyPositionPlan, canPasteCels, clearCels, copyCels, countCelReferences, createFrameLockCheck, cutPixelsUnchanged, deleteFrame, deleteFrames, duplicateFrame, duplicateFrames, getCelId, insertFrame, linkSelectedCels,
-  moveCels, moveFrame, pasteCels, planFrameAlignment, positionLayerAccess, removeTag, reverseFrameSelection, saveTag, scaleFrameDurations, setFrameMarker, setFrameDurations, setTimelineFps, unlinkSelectedCels, writableCelLayers,
+  moveCels, moveFrame, pasteCels, planFrameAlignment, positionLayerAccess, removeTag, reverseFrameSelection, saveTag, scaleFrameDurations, setFrameMarker, setFrameDurations, setTimelineFps,
+  planFrameSplit, splitFrame, unlinkSelectedCels, writableCelLayers,
 } from "../../core/timeline/ops";
 import type { CelAddress, CelClipboard, TagDraft } from "../../core/timeline/ops";
 import { isContiguousFrames, selectFrameIndices, sortedSelectedFrames } from "../../core/timeline/selection";
@@ -635,6 +636,28 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
     edit(base => applyPositionPlan(base, plan), uiLabel("对齐帧", "Align frames"));
   }
 
+  function splitFrameItem(index: number): MenuItem {
+    const frame = doc.frames[index];
+    const halves = planFrameSplit(doc, index);
+    const title = uiLabel("等时拆帧", "Split frame");
+    const detail = halves === "full" ? uiLabel("已达帧数上限", "Frame limit reached")
+      : halves === "short" ? uiLabel(`至少 ${2 * MIN_FRAME_MS} ms`, `Min. ${2 * MIN_FRAME_MS} ms`)
+      : halves === "turn" ? uiLabel("会延长往返播放", "Would extend ping-pong playback")
+      : `${halves[0]} + ${halves[1]} ms`;
+    return { label: `${title} · ${detail}`, disabled: typeof halves === "string", run: () => {
+      edit(base => {
+        const current = base.frames[index];
+        if (current?.id !== frame.id || current.durationMs !== frame.durationMs || typeof planFrameSplit(base, index) === "string") {
+          setFeedback(uiLabel("帧已变动，请重新选择", "Frame changed. Select it again."));
+          return base;
+        }
+        const next = splitFrame(base, index);
+        if (next === base) setFeedback(uiLabel("已达到工程容量上限", "Project capacity limit reached"));
+        return next;
+      }, title);
+    } };
+  }
+
   function openFrameMenu(event: MouseEvent<HTMLElement>, index: number) {
     const indices = sortedSelectedFrames(selectedFrameSet, index, total);
     const from = indices[0];
@@ -649,6 +672,7 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
       { label: uiLabel("循环预览所选帧", "Loop selected frames"), disabled: !multi || !contiguous, run: () => previewRange(from, to) },
       newTagItem(indices),
       { label: multi ? uiLabel(`批量修改 ${indices.length} 帧时长…`, `Edit duration (${indices.length} frames)…`) : uiLabel("修改帧时长…", "Edit frame duration…"), run: () => setDurationEditor(indices) },
+      ...(!multi ? [splitFrameItem(index)] : []),
       { label: uiLabel("速度加倍 (×0.5 时长)", "Double speed (×0.5 duration)"), run: () => edit((base) => scaleFrameDurations(base, indices, 0.5), uiLabel("批量加速帧时长", "Speed up frames")) },
       { label: uiLabel("速度减半 (×2 时长)", "Half speed (×2 duration)"), run: () => edit((base) => scaleFrameDurations(base, indices, 2), uiLabel("批量减速帧时长", "Slow down frames")) },
       { label: fpsLabel, run: () => openFps(indices) },
@@ -1086,7 +1110,8 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
               action={() => showMarker(frameIndex)}><Flag /></TimelineIcon>
             <TimelineIcon title={createTag.label} action={createTag.run}><Tags /></TimelineIcon>
           </div>
-          <OnionControls layers={doc.layers} activeLayerId={activeLayerId} holdKey={props.onionHoldKey} playing={playing} enabled={props.onionEnabled} settings={props.onionSettings} change={props.onOnionChange} />
+          <OnionControls layers={doc.layers} activeLayerId={activeLayerId} holdKey={props.onionHoldKey} playing={playing}
+            frameIndex={frameIndex} range={props.loop ?? selectedTag} enabled={props.onionEnabled} settings={props.onionSettings} change={props.onOnionChange} />
           <TimelineIcon audioToggle title={uiLabel("音频轨", "Audio track")} pressed={audioOpen} action={() => setAudioOpen(!audioOpen)}><AudioLines /></TimelineIcon>
           <button type="button" className="pp-timeline-number mono" data-tip={fpsLabel} aria-haspopup="dialog"
             onClick={() => openFps(tagIndices)}>{uiLabel("默认", "Default")} {doc.fps} fps</button>

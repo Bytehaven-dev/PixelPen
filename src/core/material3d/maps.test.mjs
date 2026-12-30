@@ -12,7 +12,9 @@ import { generateNormalMap } from "../normal/generator.ts";
 import { prepareExportMaps } from "../pbr/exportMaterials.ts";
 import { generateAllFramesNormal, generateFrameNormal, readMaterialFrame } from "../pbr/materialOps.ts";
 import { assertProjectBudget } from "../projectBudget.ts";
+import { createSelectionMask, emptySelection, rectangleSelection } from "../selection/mask.ts";
 import { writeRasterCels } from "../timeline/ops.ts";
+import { tryCopyHeightToPaintedNormal, tryHasPaintedNormal } from "./workspace.ts";
 
 const flat = [128, 128, 255, 255];
 const neutral = [255, 192, 0, 255];
@@ -130,6 +132,80 @@ test("each atlas tile wraps independently, including one-pixel tiles and sharp d
   }
   const tiny = createMaterial3D("Pins", 12, 8, 1).doc;
   assert.deepEqual(maps(write(tiny, { height: sample })).normal, plane(12, 8, () => flat));
+});
+
+test("height refresh samples the full surface or tile but writes just the selected texels in one undo", () => {
+  for (const tile of [0, 4]) for (const source of ["paint", "height"]) {
+    const w = 8, h = 4;
+    const { doc } = createMaterial3D("Brick", w, h, tile);
+    const { normal, height } = doc.material3d.layers;
+    doc.material3d.normalSource = source;
+    const painted = plane(w, h, (x, y) => [101 + x, 111 + y, 235, x === 2 ? 0 : 119]);
+    doc.celStore.get(doc.frames[0].cels[normal]).set(painted);
+    doc.celStore.get(doc.frames[0].cels[height]).set(plane(w, h, (x, y) => gray(20 * x + y * 25)));
+    doc.frames.push({ ...doc.frames[0], id: "linked", cels: { ...doc.frames[0].cels } });
+    doc.activeFrame = 1;
+    // Both horizontal edges of the first tile. Include a hole, disjoint
+    // islands, a non-zero mask origin and unselected transparent RGB bytes.
+    const clip = createSelectionMask({ x: 0, y: 1, w: 4, h: 3 },
+      Uint8Array.of(1,1,1,1, 1,0,0,1, 1,1,1,1));
+    const snapshot = structuredClone(doc);
+    const reference = makeMaterial3DMaps(doc, { ...doc.material3d, normalSource: "height" }).normal;
+    const expected = painted.slice(), exported = maps(doc).normal;
+    for (const i of [8,9,10,11,16,19,24,25,26,27]) {
+      expected.set(rgba(reference, i), 4*i);
+      exported.set(rgba(reference, i), 4*i);
+    }
+    assert.equal(tryHasPaintedNormal(doc, clip).value, true);
+    const result = tryCopyHeightToPaintedNormal(doc, clip);
+    assert.equal(result.ok, true);
+    const next = result.value;
+    assert.deepEqual(doc, snapshot);
+    assert.equal(next.material3d, doc.material3d);
+    assert.equal(next.layers[next.activeLayer].id, normal);
+    assert.equal(next.frames[0], doc.frames[0]);
+    assert.equal(next.frames[1].cels[height], doc.frames[1].cels[height]);
+    const oldId = doc.frames[0].cels[normal], newId = next.frames[1].cels[normal];
+    assert.notEqual(newId, oldId);
+    assert.equal(next.celStore.get(oldId), doc.celStore.get(oldId));
+    assert.deepEqual(next.celStore.get(newId), expected);
+    assert.deepEqual(maps(next).normal, exported);
+    assert.deepEqual(maps({ ...next, activeFrame: 0 }), maps({ ...doc, activeFrame: 0 }));
+    const history = new HistoryStack().record(documentDiff(doc, next));
+    assert.equal(history.undoDepth, 1);
+    const undo = history.undo(next);
+    assert.deepEqual(undo.doc, doc);
+    assert.deepEqual(undo.history.redo(undo.doc).doc, next);
+  }
+});
+
+test("local normal overwrite checks the mask, protects locks and never treats an empty selection as the whole frame", () => {
+  const { doc, settings } = createMaterial3D("Wall", 5, 3);
+  const layer = doc.layers.find(l => l.id === settings.layers.normal);
+  const clip = createSelectionMask({ x: 1, y: 1, w: 3, h: 1 }, Uint8Array.of(1,0,1));
+  const frame = doc.frames[0], id = frame.cels[layer.id], pixels = doc.celStore.get(id);
+  pixels.set([1,2,3,1], 0);
+  pixels.set([1,2,3,1], 7*4); // hole
+  assert.equal(tryHasPaintedNormal(doc, clip).value, false);
+  pixels.set([1,2,3,1], 8*4);
+  assert.equal(tryHasPaintedNormal(doc, clip).value, true);
+  const snapshot = structuredClone(doc);
+  for (const mask of [null, emptySelection(), { ...clip, mask: new Uint8Array(3) },
+    rectangleSelection({ x: 6, y: 1, w: 1, h: 1 }, 8, 3)]) {
+    assert.equal(tryCopyHeightToPaintedNormal(doc, mask).ok, false);
+  }
+  for (const change of [{ locked: true }, { alphaLock: true }, { opacity: 50 }]) {
+    const locked = { ...doc, layers: doc.layers.map(l => l === layer ? { ...l, ...change } : l) };
+    assert.equal(tryCopyHeightToPaintedNormal(locked, clip).ok, false);
+  }
+  assert.deepEqual(doc, snapshot);
+  delete frame.cels[layer.id];
+  doc.celStore.delete(id);
+  const { value: next } = tryCopyHeightToPaintedNormal(doc, clip);
+  const created = next.celStore.get(next.frames[0].cels[layer.id]);
+  const expected = new Uint8ClampedArray(5*3*4);
+  expected.set(flat, 6*4); expected.set(flat, 8*4);
+  assert.deepEqual(created, expected);
 });
 
 test("localized layer labels and rejection of malformed material sizes, sources and strengths", () => {

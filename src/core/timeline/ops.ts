@@ -8,7 +8,7 @@ import { isLayerEffectivelyLocked, isLayerEffectivelyVisible, isLayerProtected }
 import { getEffectivePivot, getPivotInPixels } from "../metadata/index";
 import { projectPixelCount } from "../projectBudget";
 import { materialRasterChannel } from "../selection/rasterTargets";
-import { MAX_DEFAULT_FPS, normalizeDurationMs } from "./playback";
+import { MAX_DEFAULT_FPS, MIN_FRAME_MS, normalizeDurationMs } from "./playback";
 
 type IndexRange = [from: number, to: number];
 type FrameOrigins = readonly (number | null)[];
@@ -250,6 +250,37 @@ export function duplicateFrame(doc: PixelDocument, frameIndex = doc.activeFrame)
   frames.splice(frameIndex + 1, 0, copy);
   origins.splice(frameIndex + 1, 0, frameIndex);
   return replaceFrameOrder(doc, frames, origins, frameIndex + 1, materials, additions, tilemaps);
+}
+
+export function planFrameSplit(doc: PixelDocument, index: number): readonly [number, number] | "full" | "short" | "turn" {
+  if (doc.frames.length >= MAX_FRAMES) return "full";
+  const ms = doc.frames[index]?.durationMs;
+  if (!Number.isInteger(ms) || ms < 2 * MIN_FRAME_MS) return "short";
+  // Splitting a turnaround would play one half again on the return leg. A
+  // one-shot already repeats the start, and a one-frame loop has no return leg.
+  for (const tag of doc.tags) {
+    if (tag.direction !== "pingpong") continue;
+    const loop = tag.loop && doc.metadata.tagPlays?.[tag.id] !== 1;
+    if (loop && tag.from === tag.to) continue;
+    if (index === tag.to || (loop && index === tag.from)) return "turn";
+  }
+  return [Math.ceil(ms / 2), Math.floor(ms / 2)];
+}
+
+/** Keep the original cel links, marker and events at the start of the exposure.
+ * The second half inherits the pose but has independent editable buffers. */
+export function splitFrame(doc: PixelDocument, frameIndex = doc.activeFrame): PixelDocument {
+  if (!validFrame(doc, frameIndex)) return doc;
+  const source = doc.frames[frameIndex];
+  const durations = planFrameSplit(doc, frameIndex);
+  if (typeof durations === "string") return doc;
+  const next = duplicateFrame(doc, frameIndex);
+  if (next === doc) return doc;
+  const frames = next.frames.slice();
+  const { id, cels } = frames[frameIndex + 1];
+  frames[frameIndex] = { ...source, durationMs: durations[0] };
+  frames[frameIndex + 1] = { id, cels, durationMs: durations[1], events: [] };
+  return { ...next, frames };
 }
 
 /** A protected layer blocks deleting only the frames where it owns a cel. */

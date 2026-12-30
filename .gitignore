@@ -60,6 +60,9 @@ __pycache__/
 .claude/
 .cursor/
 
+# Local product planning drafts stay private
+/docs/product-planning/
+
 # Temporary & backup files
 *.tmp
 *.temp

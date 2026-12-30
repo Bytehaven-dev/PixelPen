@@ -662,6 +662,10 @@ fn mcp_live_tools_cover_compare_open_status_and_stable_error_codes_via_desktop()
                 )
             }
         }
+        ("POST", "/create") => (
+            200,
+            json!({"ok":true,"tabId":"first-drawing","revision":0,"path":null,"created":true}),
+        ),
         ("POST", "/open") => {
             let path = body["path"].as_str().unwrap_or_default();
             if path.contains("missing") {
@@ -700,6 +704,13 @@ fn mcp_live_tools_cover_compare_open_status_and_stable_error_codes_via_desktop()
     }));
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let instructions = init["result"]["instructions"].as_str().unwrap();
+    let first_status = instructions.find("pixelpen_live_status").unwrap();
+    let first_overview = instructions.find("artGuide.guide").unwrap();
+    let first_guide = instructions.find("pixelpen_art_guide").unwrap();
+    assert!(first_status < first_overview && first_overview < first_guide);
+    assert!(first_guide < instructions.find("pixelpen_live_inspect").unwrap());
+    assert!(first_overview < 160, "the first lines must work with partial tool discovery");
+    assert!(instructions.contains("includeOverview=false"));
     assert!(instructions.contains("structuredContent"));
     assert!(instructions.contains("progressToken"));
     assert!(instructions.contains("notifications/cancelled"));
@@ -803,6 +814,55 @@ fn mcp_live_tools_cover_compare_open_status_and_stable_error_codes_via_desktop()
     let status_json: Value = serde_json::from_str(status_text).unwrap();
     assert_eq!(status_json, status["result"]["structuredContent"]);
     assert_eq!(status_json["pid"], 4242);
+    assert_eq!(status_json["version"], "test-1.0");
+    assert_eq!(status_json["mcpVersion"], env!("CARGO_PKG_VERSION"));
+    let hint = &status_json["artGuide"];
+    assert_eq!(hint["tool"], "pixelpen_art_guide");
+    assert_eq!(hint["topic"], "overview");
+    assert_eq!(hint["lang"], "zh");
+    assert_eq!(hint["guide"], include_str!("../../plugins/agent-skill/SKILL.md"));
+    assert!(hint.get("topics").is_none());
+    assert!(hint["instruction"].as_str().unwrap().contains("includeOverview=false"));
+    assert!(hint["guideVersion"].is_string());
+    assert!(status_json.get("artDirection").is_none());
+
+    // A tools-only client already has the overview. Fetch just the required references.
+    let guide_tool = hint["tool"].as_str().unwrap();
+    let requests_before = desktop.requests().len();
+    let bundled = mcp.call(13, guide_tool, json!({
+        "topics":["character","style","light"], "includeOverview":false
+    }));
+    let text = bundled["result"]["content"][0]["text"].as_str().unwrap();
+    let guide: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(guide, bundled["result"]["structuredContent"]);
+    assert_eq!(guide["guideVersion"], hint["guideVersion"]);
+    assert!(guide.get("guide").is_none() && !text.contains("name: pixelpen-studio"));
+    assert_eq!(guide["topics"][0]["topic"], "character");
+    assert_eq!(guide["topics"][1]["topic"], "style");
+    assert_eq!(guide["topics"][2]["topic"], "light");
+    assert!(text.len() <= 64 * 1024);
+    let unchanged = mcp.call(14, guide_tool, json!({
+        "topics":["character","style","light"], "includeOverview":false, "knownCacheKey":guide["cacheKey"]
+    }));
+    let cached = &unchanged["result"]["structuredContent"];
+    assert_eq!(cached["notModified"], true);
+    assert!(cached.get("guide").is_none() && cached.get("topics").is_none());
+    assert_eq!(desktop.requests().len(), requests_before, "guide lookup must never contact the canvas");
+    let again = mcp.call(15, "pixelpen_live_status", json!({}));
+    assert_eq!(again["result"]["structuredContent"]["artGuide"], *hint);
+    let english = mcp.call(16, "pixelpen_live_status", json!({"lang":"en"}));
+    let en = &english["result"]["structuredContent"]["artGuide"];
+    assert_eq!(en["lang"], "en");
+    assert_eq!(en["guideVersion"], hint["guideVersion"]);
+    assert_eq!(en["guide"], include_str!("../../plugins/agent-skill/en/SKILL.md"));
+    let count = desktop.requests().len();
+    let invalid_lang = mcp.call(17, "pixelpen_live_status", json!({"lang":"fr"}));
+    assert_eq!(invalid_lang["result"]["structuredContent"]["code"], "INVALID_ARGS");
+    for id in [18, 19] {
+        let invalid_id = mcp.call(id, guide_tool, json!({"operationId":"local.guide"}));
+        assert_eq!(invalid_id["result"]["structuredContent"]["code"], "INVALID_ARGS");
+    }
+    assert_eq!(desktop.requests().len(), count);
     assert!(
         status_json.get("instances").is_none(),
         "single-instance status must not expose an instance list"
@@ -871,10 +931,29 @@ fn mcp_live_tools_cover_compare_open_status_and_stable_error_codes_via_desktop()
         serde_json::from_str(missing["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(missing_error["code"], "NOT_FOUND");
     assert_eq!(missing_error, missing["result"]["structuredContent"]);
+    let spec = json!({
+        "operationId":"create-test-1","intent":"firstDrawing","kind":"animation",
+        "width":32,"height":24,"frames":6,"fps":12
+    });
+    let created = mcp.call(11, "pixelpen_live_create", spec.clone());
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let receipt = &created["result"]["structuredContent"];
+    assert_eq!(receipt["tabId"], "first-drawing");
+    assert_eq!(receipt["revision"], 0);
+    assert_eq!(receipt["created"], true);
+    assert!(receipt["path"].is_null());
+    let mut invalid = spec.clone();
+    invalid["outputPath"] = json!("unwanted.pxp");
+    let denied = mcp.call(12, "pixelpen_live_create", invalid);
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert_eq!(denied["result"]["structuredContent"]["code"], "INVALID_ARGS");
     mcp.close();
 
     let requests = desktop.requests();
     assert!(requests.iter().any(|request| request.method == "GET" && request.path == "/status"));
+    let creates: Vec<_> = requests.iter().filter(|request| request.path == "/create").collect();
+    assert_eq!(creates.len(), 1);
+    assert_eq!(creates[0].body, spec);
     let compare_request = requests
         .iter()
         .find(|request| request.path == "/compare" && request.body["tabId"] == "tab-1" && request.body.get("baselinePath").is_none())

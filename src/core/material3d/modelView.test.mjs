@@ -4,7 +4,7 @@ import { ClampToEdgeWrapping, Mesh, NearestFilter, Raycaster, RepeatWrapping, SR
 import { modelPrimitive, setModelUV, editModelFace, applyModelEdit, modelRepeats, gridCell } from "./modelGeometry.ts";
 import { geometryGLB, loadModelGLB } from "./modelGlb.ts";
 import { modelPicker, modelPixel, modelPixelFaces, modelStroke } from "./modelPaint.ts";
-import { atlasMipmaps, modelMaterial } from "./modelRenderer.ts";
+import { atlasMipmaps, modelMaterial, modelPreview } from "./modelRenderer.ts";
 
 const grid = { width: 64, height: 64, tileSize: 32, atlas: true };
 const box = () => {
@@ -161,6 +161,42 @@ test("GLB: instanced mirrored portions sharing one UV highlight both faces, incl
   assert.equal(find({x:0, y:63}).size, 2);
   assert.equal(find({x:1, y:63}).size, 0);
   assert.equal(find({x:10, y:10}).size, 2);
+});
+
+test("inspection reuses raw data, isolates lit overrides and never changes the original export maps", () => {
+  const plane = rgba => new Uint8ClampedArray(Array(8).fill(rgba).flat());
+  const maps = { width: 4, height: 2, base: plane([23,32,41,123]), normal: plane([133,105,253,255]),
+    orm: plane([15,27,81,255]), emission: plane([66,80,92,255]) };
+  const original = structuredClone(maps);
+  const view = modelPreview(maps, 2, "mipmap");
+  const lit = view.inspect("lit"), normal = lit.normalMap, orm = lit.roughnessMap;
+  const raw = view.inspect("normal");
+  assert.equal(raw.isShaderMaterial, true);
+  assert.equal(raw.uniforms.channelMap.value, normal);
+  assert.equal(raw.uniforms.component.value, -1);
+  assert.equal(normal.mipmaps.length, 2);
+  for (const [index, key] of ["ao", "roughness", "metallic"].entries()) {
+    assert.equal(view.inspect(key), raw);
+    assert.equal(raw.uniforms.channelMap.value, orm);
+    assert.equal(raw.uniforms.component.value, index);
+  }
+  assert.equal(view.inspect("noNormal").normalMap, null);
+  assert.equal(lit.roughnessMap, orm);
+  assert.equal(view.inspect("fixedRoughness").normalMap, normal);
+  assert.equal(lit.roughnessMap, null);
+  assert.equal(lit.roughness, 0.5);
+  assert.equal(lit.metalnessMap, orm);
+  assert.equal(lit.aoMap, orm);
+  const output = modelMaterial(maps, 2, "mipmap");
+  assert.equal(output.material.roughness, 1);
+  assert.equal(output.material.transparent, true);
+  assert.deepEqual([...output.material.roughnessMap.image.data], [...original.orm]);
+  assert.deepEqual([...output.material.normalMap.image.data], [...original.normal]);
+  assert.equal(view.inspect("lit").roughnessMap, orm);
+  assert.equal(lit.roughness, 1);
+  assert.equal(lit.normalMap, normal);
+  assert.deepEqual(maps, original);
+  view.dispose(); output.dispose();
 });
 
 test("render: cell-safe mipmaps stop at one texel per cell, PBR maps preserve channel and colour-space contracts", () => {

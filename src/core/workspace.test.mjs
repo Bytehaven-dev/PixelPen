@@ -65,6 +65,27 @@ test("session stores navigation only, drops malformed data and clamps stale indi
   assert.equal(tab.activeLayer, 0);
 });
 
+test("session normalizes damaged viewport navigation without losing the tab", () => {
+  const saved = sessionTabs(step(start()))[0];
+  const normal = { ...saved, viewport: { zoom: 2, pan: { x: 17, y: -23 } } };
+  assert.deepEqual(readSession(JSON.stringify([normal]))[0].viewport, normal.viewport);
+
+  const fit = { ...saved, viewport: { zoom: null, pan: { x: 999999, y: -999999 } } };
+  assert.deepEqual(readSession(JSON.stringify([fit]))[0].viewport, { zoom: null, pan: { x: 0, y: 0 } });
+
+  const damagedZoom = { ...saved, viewport: { zoom: 257, pan: { x: 10, y: 20 } } };
+  assert.deepEqual(readSession(JSON.stringify([damagedZoom]))[0].viewport, { zoom: null, pan: { x: 0, y: 0 } });
+
+  const damagedPan = { ...saved, viewport: { zoom: 2, pan: { x: 1e308, y: -1e308 } } };
+  assert.deepEqual(readSession(JSON.stringify([damagedPan]))[0].viewport, { zoom: 2, pan: { x: 0, y: 0 } });
+
+  const tab = { ...active(start()), doc: { ...initial, width: 32, height: 32 } };
+  const restored = restoreView(tab, damagedPan);
+  assert.deepEqual(restored.viewport, { zoom: 2, pan: { x: 0, y: 0 } });
+  const offscreen = restoreView(tab, { ...saved, viewport: { zoom: 2, pan: { x: 5000, y: -5000 } } });
+  assert.deepEqual(offscreen.viewport, { zoom: 2, pan: { x: 0, y: 0 } });
+});
+
 test("history evicts oversized patch series without losing the retained base point", () => {
   // Distinct patch references make the byte accounting independent of JS heap statistics.
   const pixels = new Uint8ClampedArray(1024 * 1024);

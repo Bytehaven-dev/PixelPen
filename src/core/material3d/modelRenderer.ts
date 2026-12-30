@@ -2,7 +2,7 @@ import {
   BufferAttribute, BufferGeometry, ClampToEdgeWrapping, DataTexture, DirectionalLight, DoubleSide,
   EdgesGeometry, HemisphereLight, LineBasicMaterial, LineSegments, LinearFilter, LinearMipmapLinearFilter,
   Matrix4, Mesh, MeshBasicMaterial, MeshStandardMaterial, NearestFilter, NearestMipmapLinearFilter, PerspectiveCamera,
-  PMREMGenerator, Raycaster, RepeatWrapping, Scene, SRGBColorSpace, Vector2, Vector3, WebGLRenderer,
+  PMREMGenerator, Raycaster, RepeatWrapping, Scene, ShaderMaterial, SRGBColorSpace, Vector2, Vector3, WebGLRenderer,
 } from "three";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import type { Material3DMaps } from "./types";
@@ -11,6 +11,8 @@ import type { ModelHit } from "./modelPaint";
 import { modelPicker, modelPixel } from "./modelPaint";
 
 export type ModelFilter = "nearest" | "mipmap" | "smooth";
+const components = { normal: -1, ao: 0, roughness: 1, metallic: 2 } as const;
+export type ModelInspection = "lit" | "noNormal" | "fixedRoughness" | keyof typeof components;
 
 /** Stop before adjacent atlas cells mix. For odd-sized cells the last safe
  * level is the last one with an integral number of texels per cell. */
@@ -82,6 +84,50 @@ export function modelMaterial(maps: Material3DMaps, atlasSize: number, filter: M
     for (const tex of [map, normalMap, orm, emissiveMap]) tex.dispose();
     material.dispose();
   } };
+}
+
+/** Reuse the preview textures (including atlas-safe mip levels) across comparisons.
+ * GLB export always builds its own unmodified standard material. */
+export function modelPreview(maps: Material3DMaps, atlasSize: number, filter: ModelFilter) {
+  const { material, dispose } = modelMaterial(maps, atlasSize, filter, true);
+  const normal = material.normalMap, orm = material.roughnessMap;
+  // Data textures hold the actual +Y normal bytes and linear ORM values. Display
+  // them directly, without lighting, tone mapping or linear-to-sRGB conversion.
+  const raw = new ShaderMaterial({
+    uniforms: { channelMap: { value: normal }, component: { value: -1 } },
+    vertexShader: `
+      varying vec2 texCoord;
+      void main() {
+        texCoord = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `
+      varying vec2 texCoord;
+      uniform sampler2D channelMap;
+      uniform int component;
+      void main() {
+        vec3 data = texture2D(channelMap, texCoord).rgb;
+        if (component >= 0) data = vec3(data[component]);
+        gl_FragColor = vec4(data, 1.0);
+      }`,
+  });
+  function inspect(mode: ModelInspection) {
+    if (mode !== "lit" && mode !== "noNormal" && mode !== "fixedRoughness") {
+      raw.uniforms.channelMap.value = mode === "normal" ? normal : orm;
+      raw.uniforms.component.value = components[mode];
+      return raw;
+    }
+    const normalMap = mode === "noNormal" ? null : normal;
+    const roughnessMap = mode === "fixedRoughness" ? null : orm;
+    if (material.normalMap !== normalMap || material.roughnessMap !== roughnessMap) {
+      material.normalMap = normalMap;
+      material.roughnessMap = roughnessMap;
+      material.roughness = roughnessMap ? 1 : 0.5;
+      material.needsUpdate = true;
+    }
+    return material;
+  }
+  return { inspect, map: material.map, dispose() { raw.dispose(); dispose(); } };
 }
 
 function highlight(color: number) {
@@ -165,8 +211,8 @@ export function createModelRenderer(canvas: HTMLCanvasElement) {
   const selected = highlight(0x55b8ff), shared = highlight(0xffa343);
   const ray = new Raycaster(), ndc = new Vector2(), focus = new Vector3(), focusDirection = new Vector3(), inverse = new Matrix4();
   let pick: ReturnType<typeof modelPicker>;
-  let model: ModelSurface | undefined, mesh: Mesh<BufferGeometry, MeshStandardMaterial> | undefined;
-  let paint: ReturnType<typeof modelMaterial> | undefined;
+  let model: ModelSurface | undefined, mesh: Mesh<BufferGeometry, MeshStandardMaterial | ShaderMaterial> | undefined;
+  let paint: ReturnType<typeof modelPreview> | undefined, inspection: ModelInspection = "lit";
   let preview: ReturnType<typeof previewGeometry> | undefined, nearest: ModelGrid | null = null;
   let yaw = 0, pitch = 0, distance = 1, lightX = -0.65, lightY = 0.65, frame = 0;
   const clamp = (value: number, bound: number) => Math.max(-bound, Math.min(bound, value));
@@ -222,7 +268,7 @@ export function createModelRenderer(canvas: HTMLCanvasElement) {
     if (!model || !paint) return;
     if (mesh) { scene.remove(mesh); mesh.geometry.dispose(); }
     preview = model.shape === "glb" ? previewGeometry(model.geometry) : undefined;
-    mesh = new Mesh(preview?.geometry ?? model.geometry, paint.material);
+    mesh = new Mesh(preview?.geometry ?? model.geometry, paint.inspect(inspection));
     const sphere = model.geometry.boundingSphere!;
     mesh.scale.setScalar(1 / sphere.radius);
     mesh.position.copy(sphere.center).multiplyScalar(-1/sphere.radius);
@@ -243,11 +289,17 @@ export function createModelRenderer(canvas: HTMLCanvasElement) {
     },
     textures(maps: Material3DMaps, atlasSize: number, filter: ModelFilter) {
       paint?.dispose();
-      paint = modelMaterial(maps, atlasSize, filter, true);
-      nearest = paint.material.map?.magFilter === NearestFilter
+      paint = modelPreview(maps, atlasSize, filter);
+      nearest = paint.map?.magFilter === NearestFilter
         ? { width: maps.width, height: maps.height, atlas: !!atlasSize, tileSize: atlasSize } : null;
-      if (mesh) { mesh.material = paint.material; update(); }
+      if (mesh) { mesh.material = paint.inspect(inspection); update(); }
       else replaceMesh();
+    },
+    inspect(mode: ModelInspection) {
+      inspection = mode;
+      // Keep the face outlines for picking, but never tint raw channel values.
+      selected.surface.material.visible = shared.surface.material.visible = !(mode in components);
+      if (mesh && paint) { mesh.material = paint.inspect(mode); update(); }
     },
     mark(face: number | null, others: number[]) {
       if (!model) return;

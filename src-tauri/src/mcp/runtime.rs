@@ -374,7 +374,8 @@ impl Session {
         let lane = Lane::classify(&name, &args);
         let operation = Arc::new(Operation::with_diagnostics(record));
         let mut replay = None;
-        let local_id = if !lane.live() {
+        // Leave all guide fields intact for validation. A receipt must never replace the text.
+        let local_id = if !lane.live() && name != "pixelpen_art_guide" {
             match self.registry.reserve(&name, &mut args, &operation) {
                 Ok(id) => id,
                 Err(result) if result["structuredContent"]["scope"] == "local" => {

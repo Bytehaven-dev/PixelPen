@@ -2,6 +2,7 @@ import { agentFailure, canSaveAgentProject, isAgentInterruption, needsAgentWrite
 import type { AgentFailure, StreamDrawing, StreamSave } from "../core/agentDrawing";
 import { authorizationBoundary, prepareAuthorization, prepareBrushAuthorization, reviewTargetValid, verifyAuthorization } from "../core/agentAuthorization";
 import { validateBrushStep, type AgentBrush, type BrushSpec } from "../core/agentBrushes";
+import { reviewedBrushes, reviewBrushSelection } from "../core/agentBrushReview";
 import { sanitizeBrushLimit } from "../core/agentBrushPolicy";
 import type { AgentAuthorization } from "../core/agentAuthorization";
 import { agentScopeInfo, type AgentWriteScope } from "../core/agentWriteScope";
@@ -9,9 +10,11 @@ import type { AgentReview } from "../core/agentCompare";
 import type { AgentPhase } from "../core/agentRuntime";
 import { forgetAgentArchive } from "../core/agentRecovery";
 import { AppError, toAppError, type Result } from "../core/errors";
+import { archiveUpgradeReasons } from "../core/fileReview";
 import { recordDiagnostic } from "../core/diagnostics";
 import { isTabDirty, markSaved, type DocTab, type WorkspaceState } from "../core/workspace";
 import type { AgentRequest } from "../core/bridge";
+import { buildAgentProject, creationLabel, matchesCreationTarget } from "../core/agentProjects";
 import type { PixelDocument } from "../core/types";
 import type { NoticeOptions } from "../core/statusBar";
 import type { AgentDecision, AgentWritePrompt } from "../components/AgentApproval";
@@ -19,7 +22,7 @@ import type { useAgentDrawings } from "../components/AgentDrawing";
 import type { CloseState } from "./model";
 
 type Ref<T> = { readonly current: T };
-type Finished = { revision: number; autosave: StreamSave };
+type Finished = { revision: number; autosave: StreamSave; brushes?: ReturnType<typeof reviewedBrushes> };
 type AgentTransport = Pick<typeof import("../core/bridge"), "confirmAgentRequest" | "completeAgentCompareRequest"
   | "tryCompleteAgentOpRequest" | "checkAgentWrite" | "confirmAgentStream" | "confirmAgentOpRequest"
   | "rejectAgentOpRequest" | "markSelfSavedPath" | "tryClearRecoverySnapshot">;
@@ -48,7 +51,12 @@ type AgentBridgeContext = {
   tabTitle(tab: DocTab): string;
   manualEditPending(id: string): boolean;
   setPlaying(value: boolean): void;
-  openFile(path: string, relocatedFrom?: string, options?: { stillWanted: () => boolean }): Promise<Result<string | undefined>>;
+  freshDocument: typeof import("./model").freshDocument;
+  openFile(path: string): Promise<Result<{ doc: PixelDocument; destination?: string; diskVersion?: string }>>;
+  addAgentTab(doc: PixelDocument, path: string | null, diskVersion?: string): Promise<Result<string>>;
+  /** Remove a tab that this request published and that the user has not touched. */
+  removeAgentTab?(id: string, revision: number): Promise<boolean> | boolean;
+  agentWorkspaceEpoch: Ref<number>;
   enqueueFile<T>(id: string, task: () => Promise<T>, target?: undefined, liveWrite?: boolean): Promise<T>;
   agentPhase(requestId: string, stage: AgentPhase, tabId?: string): void;
   askAgentWriteConfirmation(detail: Omit<AgentWritePrompt, "id" | "resolve" | "deadline">,
@@ -72,24 +80,47 @@ type AgentBridgeContext = {
 export type AgentRequestOutcome =
   | { status: "ok" }
   | { status: "answeredByNative" }
+  | { status: "pending"; code: "PENDING"; severity: "info"; error: AppError; delivery: "undelivered" }
   | { status: "cancelled" | "rejected"; code: string; severity: AppError["severity"]; error: AppError;
       delivery: "delivered" | "undelivered" };
 
-// The edit and any save have already finished. Rust consumes the sender
-// once per requestId, so only the captured confirmation may be sent again.
-async function confirmCommitted(tabId: string, send: () => Promise<unknown>): Promise<AgentFailure | undefined> {
+// The edit and any save have already finished. Keep one confirmation in flight
+// and let the native request remain authoritative when the IPC reply is late.
+// A timeout here must never trigger a second confirmation or a rejection, since
+// the original call may still commit the already-published edit.
+async function confirmCommitted(
+  tabId: string,
+  send: () => Promise<unknown>,
+  lateFailure?: (cause: unknown) => void | Promise<void>,
+): Promise<AgentFailure | "pendingNative" | undefined> {
   let failure: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
+    let settled = false;
+    const confirmation = Promise.resolve().then(send).then(
+      value => { settled = true; return value; },
+      cause => { settled = true; throw cause; },
+    );
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        send(),
+        confirmation,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new AppError("TIMEOUT", "Agent commit confirmation timed out.")), 500);
         }),
       ]);
       return;
     } catch (cause) {
+      if (!settled && cause instanceof AppError && cause.code === "TIMEOUT") {
+        recordDiagnostic("agent.confirm.pending", cause, tabId);
+        // Keep observing the original call so a late transport failure remains
+        // visible in diagnostics without creating an unhandled rejection.
+        void confirmation.catch(late => {
+          recordDiagnostic("agent.confirm.late", late, tabId);
+          try { void lateFailure?.(late); }
+          catch (failure) { recordDiagnostic("agent.confirm.late_reject", failure, tabId); }
+        });
+        return "pendingNative";
+      }
       failure = cause;
       if (!attempt) recordDiagnostic("agent.confirm.retry", cause, tabId);
     } finally {
@@ -155,6 +186,12 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
       } catch (error) {
         problem = toAppError(error, "IO");
       }
+      const upgrade = archiveUpgradeReasons(problem, label);
+      if (upgrade) {
+        problem = new AppError("CONFLICT", label(
+          `需升级至 PXP v2（${upgrade.join("、")}）。已保留 v1 原件，请手动保存。`,
+          `PXP v2 required (${upgrade.join(", ")}). The v1 file was kept. Save manually to review.`));
+      }
       recordDiagnostic("agent.save.project", problem, id);
       if (problem.code === "FILE_CHANGED" || problem.code === "FILE_MISSING") ctx.flagConflict(id, path);
     }
@@ -179,7 +216,8 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
     }
   }
 
-  async function finishAgentStream(snapshot: DocTab, job: StreamDrawing, idle = false, saveApproved = false): Promise<Result<Finished>> {
+  async function finishAgentStream(snapshot: DocTab, job: StreamDrawing, idle = false, decision: AgentDecision = true,
+    expired?: () => AgentFailure | undefined): Promise<Result<Finished>> {
     const { id, path, diskVersion } = snapshot;
     if (!job.info.opCount) {
       job.retire();
@@ -194,6 +232,35 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
       return agentFailure("WRITE_SCOPE", "Drawing scope changed. Draft retained.");
     }
     const grant = job.target.authorization;
+    let brushes: Finished["brushes"];
+    if (typeof decision === "object") {
+      const excluded = decision.excludedBrushIds;
+      if (!grant?.group || !job.info.brushes || !excluded.length || excluded.length >= grant.group.brushes.length) {
+        return agentFailure("WRITE_SCOPE", "Choose at least one brush in the final review.");
+      }
+      const result = reviewBrushSelection(grant, job.strokes.preview, excluded);
+      if (!result.ok) return result;
+      brushes = reviewedBrushes(job.info.brushes, result.value, excluded);
+      const epoch = ctx.agentPolicyEpoch.current.get(id);
+      const recheck = () => {
+        const current = tab(id);
+        if (!current || closing(id) || agent.current(id) !== job || ctx.manualEditPending(id)
+          || ctx.agentReadOnlyRef.current || ctx.agentLockedRef.current.has(id)
+          || ctx.agentPolicyEpoch.current.get(id) !== epoch || job.target.writeScope !== scope(id)) {
+          return agentFailure("CANCELLED", "The review target or permissions changed.");
+        }
+        return expired?.() ?? verifyAuthorization(grant, current, grant.callerId);
+      };
+      // Replace the recovery fallback before any project write. Use the normal
+      // staged publication, never the renderer cache of the unfiltered draft.
+      const accepted = await agent.acceptStep(snapshot, job.info.label, job, result.value, 0, recheck,
+        undefined, undefined, undefined, undefined, undefined, undefined, brushes);
+      if (!accepted.ok) return accepted;
+      job = accepted.value;
+      const invalid = recheck();
+      if (invalid) { job.interrupt(); return invalid; }
+    }
+    const saveApproved = decision === "save" || (typeof decision === "object" && decision.save);
     const writeProject = canSaveAgentProject(snapshot, idle)
       && (!grant || (grant.canSave && saveApproved && grant.path === path && grant.diskVersion === diskVersion));
     let commit: Result<number>;
@@ -268,7 +335,7 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
         : autosave.kind === "project" ? ctx.shortcutTitle(label("Agent 作画已保存，可撤销", "Drawing saved. Undo"), "undo")
           : ctx.shortcutTitle(label("已暂存恢复副本，保存工程", "Recovery copy retained. Save project"), "save"), false, { tabId: id });
     }
-    return { ok: true, value: { revision, autosave } };
+    return { ok: true, value: { revision, autosave, brushes } };
   }
 
   function keepAgentStream(expected: StreamDrawing, idle = false) {
@@ -304,6 +371,7 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
       const answer = await ctx.askAgentWriteConfirmation({
         tabId: id, tabName: ctx.tabTitle(item), source: "stream", action: "finish", streamId: job.streamId, path: item.path,
         label: job.info.label, count: job.info.opCount, revision: item.revision, grant, brushPlan: job.info.brushes,
+        phase: "reviewing",
         review: { after: job.strokes.preview, canSave: grant.canSave && canSaveAgentProject(item, false) },
       }, deadline);
       const latest = tab(id);
@@ -315,15 +383,17 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
         return;
       }
       if (answer === "discard") { await job.cancel(); return; }
-      return finishAgentStream(latest, job, false, answer === "save");
+      return finishAgentStream(latest, job, false, answer, () => now() >= deadline
+        ? agentFailure("EXPIRED", "The review timed out.") : undefined);
     }).then(result => {
       if (result && !result.ok) reportFailure(result.error);
     }, reportFailure);
   }
 
-  async function dispatch(payload: AgentRequest, signal?: AbortSignal): Promise<AgentFailure | "answeredByNative" | undefined> {
+  async function dispatch(payload: AgentRequest, signal?: AbortSignal): Promise<AgentFailure | "answeredByNative" | "pendingNative" | undefined> {
     const { requestId, path, tabId, expectedRevision, readOnly, step, streamId } = payload;
-    const target = resolveAgentTarget(workspace.current.tabs, workspace.current.activeTabId, agent.assigned, payload, pathKey);
+    const target = payload.open || payload.create ? undefined
+      : resolveAgentTarget(workspace.current.tabs, workspace.current.activeTabId, agent.assigned, payload, pathKey);
     const phase = (stage: AgentPhase) => ctx.agentPhase(requestId, stage, target?.id);
     const deadline = payload.expiresAtMs - 250;
     const checkDeadline = (job?: StreamDrawing) => {
@@ -367,26 +437,109 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
       await bridge.checkAgentWrite(requestId, commit);
       return { ok: true, value: undefined };
     }, job);
-    if (payload.open) {
-      const blocked = checkDeadline();
-      if (blocked) return blocked;
-      const file = path?.trim();
-      if (!file) return agentFailure("INVALID_ARGS", "缺少要打开的 path。");
-      const key = pathKey(file);
-      const existing = workspace.current.tabs.find(item => item.path && pathKey(item.path) === key);
-      if (existing) {
-        await bridge.confirmAgentRequest(requestId, { tabId: existing.id, path: existing.path, revision: existing.revision, created: false });
-        return;
+    if (payload.create || payload.open) {
+      const spec = payload.create;
+      const file = path ?? null;
+      if (spec ? payload.open || file !== null : !file?.trim()) {
+        return agentFailure("INVALID_ARGS", "Use create for an unsaved tab or open for a .pxp path.");
       }
-      const result = await ctx.openFile(file, undefined, { stillWanted: () => !signal?.aborted && now() < deadline });
-      if (!result.ok) return result;
-      const expired = checkDeadline();
-      if (expired) return expired;
-      const id = result.value;
-      if (!id) return agentFailure("BUSY", "工程需要大地图预览确认，请手动打开。");
-      const opened = tab(id);
-      await bridge.confirmAgentRequest(requestId, { tabId: id, path: opened?.path ?? file, revision: opened?.revision ?? 0, created: true });
-      return;
+      const source = spec ? "create" : "open";
+      const key = file && pathKey(file);
+      const existing = () => key ? workspace.current.tabs.find(item => item.path && pathKey(item.path) === key) : undefined;
+      const reply = (item: DocTab, created: boolean) => {
+        const receipt = { tabId: item.id, path: item.path, revision: item.revision, created };
+        return confirmCommitted(item.id, () => bridge.confirmAgentRequest(requestId, receipt), async cause => {
+          await sendRejection(bridge, requestId, toAppError(cause), item.id);
+        });
+      };
+      const epoch = ctx.agentWorkspaceEpoch.current;
+      const confirm = ctx.agentConfirmWritesRef.current;
+      const check = () => {
+        const expired = checkDeadline();
+        if (expired) return expired;
+        if (closeState.current.quitting || closeState.current.finalizing || closeState.current.closing) {
+          return agentFailure("BUSY", "The workspace is closing.");
+        }
+        if (spec && ctx.agentReadOnlyRef.current) return agentFailure("READ_ONLY", "Live creation is disabled.");
+        if (ctx.agentWorkspaceEpoch.current !== epoch || (!confirm && ctx.agentConfirmWritesRef.current)) {
+          return agentFailure("CANCELLED", "Workspace permissions changed.");
+        }
+        if (spec && (!matchesCreationTarget(spec, workspace.current.tabs)
+          || (spec.intent === "firstDrawing" && (workspace.current.activeTabId || agent.assigned)))) {
+          return agentFailure("TARGET_MISMATCH", "Open tabs changed. Check live_status before choosing a target.");
+        }
+      };
+      const blocked = check();
+      if (blocked) return blocked;
+      const open = existing();
+      if (open) return reply(open, false);
+      const name = spec?.name || (file ? file.split(/[\\/]/).at(-1) : null) || label("未命名", "Untitled");
+      if (confirm) {
+        const ready = await checkNativeWrite(false);
+        if (!ready.ok) return ready;
+        const changed = check();
+        if (changed) return changed;
+        const nowOpen = existing();
+        if (nowOpen) return reply(nowOpen, false);
+        phase("confirming");
+        const answer = await ctx.askAgentWriteConfirmation({
+          source, action: source, tabId: null, tabName: name, path: file, revision: null, count: null,
+          label: spec ? creationLabel(spec, label) : null, phase: "confirming",
+        }, deadline, signal);
+        const stopped = check();
+        if (stopped) return stopped;
+        if (answer !== true) return agentFailure("CANCELLED", "User declined the tab request.");
+      }
+      const reused = existing();
+      if (reused) return reply(reused, false);
+      phase("executing");
+      let doc: PixelDocument;
+      let diskVersion: string | undefined;
+      if (spec) {
+        const built = buildAgentProject(spec, name, ctx.freshDocument);
+        if (!built.ok) return built;
+        doc = built.value;
+      } else {
+        const read = await beforeCommit(() => ctx.openFile(file!));
+        if (!read.ok) return read;
+        if (read.value.destination && pathKey(read.value.destination) !== key) {
+          return agentFailure("TARGET_MISMATCH", "The selected file changed. Check its path before opening.");
+        }
+        ({ doc, diskVersion } = read.value);
+      }
+      // Claim only after approval and loading. Recheck the actual workspace
+      // after the last await. No tab is published by an expired or late read.
+      const ready = check();
+      if (ready) return ready;
+      const claim = await checkNativeWrite(true);
+      if (!claim.ok) return claim;
+      const stale = check();
+      if (stale) return stale;
+      const raced = existing();
+      if (raced) return reply(raced, false);
+      const added = await ctx.addAgentTab(doc, file, diskVersion);
+      if (!added.ok) return added;
+      const opened = tab(added.value);
+      if (!opened) return agentFailure("UNKNOWN", "Check live_status for the new tab before retrying.");
+      // Publication itself can cross the request deadline. Remove only the
+      // untouched tab created by this request, so a user edit is never rolled
+      // back by a late response.
+      const publishedExpired = checkDeadline();
+      const publishedClosed = closeState.current.quitting || closeState.current.finalizing || !!closeState.current.closing;
+      const publishedChanged = ctx.agentWorkspaceEpoch.current !== epoch
+        || (!confirm && ctx.agentConfirmWritesRef.current)
+        || (spec && ctx.agentReadOnlyRef.current);
+      const publishedStale = publishedExpired
+        ?? (publishedClosed ? agentFailure("BUSY", "The workspace is closing.") : undefined)
+        ?? (publishedChanged ? agentFailure("CANCELLED", "Workspace permissions changed.") : undefined);
+      if (publishedStale) {
+        const removed = await ctx.removeAgentTab?.(opened.id, opened.revision);
+        if (removed === false) {
+          recordDiagnostic("agent.create.late_tab", publishedStale.error, opened.id);
+        }
+        return publishedStale;
+      }
+      return reply(opened, true);
     }
     const mismatch = () => agentFailure("TARGET_MISMATCH", "Verify the tabId and path in live_status.");
     if (!target) return tabId && path ? mismatch() : agentFailure("TAB_NOT_FOUND", "Check live_status for open documents.");
@@ -602,6 +755,7 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
           tabName: ctx.tabTitle(item), path: item.path, label: payload.label?.trim() || previous?.info.label || null,
           count: step?.action === "finish" ? previous?.info.opCount ?? 0 : step ? step.count : null,
           revision: approvedRevision, grant, review, brushPlan: brushPlan ?? brushes,
+          phase: review ? "reviewing" : "confirming",
         }, deadline, signal);
       }
       const expired = checkDeadline(confirmWrite ? previous : undefined);
@@ -654,6 +808,7 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
         const closingStep = action === "cancel" || action === "finish" || action === "interrupt";
         let revision = snapshot.revision;
         let autosave: StreamSave = { kind: "none" };
+        let reviewed: Finished["brushes"];
         let job = previous;
         if (!count && claim) {
           const blocked = (await claim()) ?? checkSnapshot();
@@ -662,9 +817,9 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
         if (closingStep) {
           if (!job) return agentFailure("CANCELLED", "No matching stream.");
           if (action === "finish" && decision !== "keep" && decision !== "discard") {
-            const finished = await finishAgentStream(snapshot, job, false, decision === "save");
+            const finished = await finishAgentStream(snapshot, job, false, decision, () => checkDeadline());
             if (!finished.ok) return finished;
-            ({ revision, autosave } = finished.value);
+            ({ revision, autosave, brushes: reviewed } = finished.value);
           } else if (decision !== "discard" && (action === "interrupt" || confirmWrite || grant)) {
             job.interrupt();
             if (job.info.opCount) autosave = { kind: "draft", recoveryId: job.recoveryId };
@@ -705,12 +860,20 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
             autosave = { kind: "draft", recoveryId: job.recoveryId };
           }
         }
+        // The native operation ledger also retains the brushes array. A lost
+        // finish reply must not turn rejected work into an apparent full apply.
+        if (action === "finish" && job.info.brushes && !reviewed) {
+          const applied = decision !== "keep" && decision !== "discard";
+          reviewed = reviewedBrushes(job.info.brushes, job.strokes.preview, applied ? [] : job.info.brushes.map(b => b.id));
+        }
         const reply: Parameters<AgentTransport["confirmAgentStream"]>[1] = {
           action, streamId: job.streamId, tabId: id, nextSeq: closingStep ? null : job.nextSeq,
-          ...(job.info.brushes && { brushes: job.info.brushes }),
+          ...(job.info.brushes && { brushes: reviewed ?? job.info.brushes }),
           opCount: job.info.opCount, previousRevision: snapshot.revision, revision, changed: revision !== snapshot.revision, autosave,
         };
-        if (action === "finish") return confirmCommitted(id, () => bridge.confirmAgentStream(requestId, reply));
+        if (action === "finish") return confirmCommitted(id, () => bridge.confirmAgentStream(requestId, reply), async cause => {
+          await sendRejection(bridge, requestId, toAppError(cause), id);
+        });
         const receipt = await bridge.confirmAgentStream(requestId, reply);
         if (grant && count && grant.clippedWrites !== null) {
           grant.clippedWrites = receipt?.clippedWrites == null ? null : grant.clippedWrites + receipt.clippedWrites;
@@ -739,12 +902,14 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
       if (revision !== snapshotRevision && workspace.current.activeTabId === id) {
         report(ctx.shortcutTitle(label("Agent 作画完成，可撤销", "Agent finished drawing. Undo"), "undo"), false, { tabId: id });
       }
-      return confirmCommitted(id, () => bridge.confirmAgentOpRequest(requestId, revision, playback));
+      return confirmCommitted(id, () => bridge.confirmAgentOpRequest(requestId, revision, playback), async cause => {
+        await sendRejection(bridge, requestId, toAppError(cause), id);
+      });
     }, undefined, true);
   }
 
   async function handleAgentOpRequest(payload: AgentRequest, signal?: AbortSignal): Promise<AgentRequestOutcome> {
-    let failure: AgentFailure | "answeredByNative" | undefined;
+    let failure: AgentFailure | "answeredByNative" | "pendingNative" | undefined;
     try {
       failure = await dispatch(payload, signal);
     } catch (cause) {
@@ -753,6 +918,10 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
     }
     if (!failure) return { status: "ok" };
     if (failure === "answeredByNative") return { status: failure };
+    if (failure === "pendingNative") {
+      const error = new AppError("PENDING", "Agent commit is still being confirmed by PixelPen.", { retryable: true });
+      return { status: "pending", code: "PENDING", severity: "info", error, delivery: "undelivered" };
+    }
     const { error } = failure;
     const severity = isAgentInterruption(error) ? "info" : error.severity;
     if (severity !== "info") recordDiagnostic("agent.request", error, payload.tabId ?? null);

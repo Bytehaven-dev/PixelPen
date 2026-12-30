@@ -39,7 +39,7 @@ import { agentFailure, isAgentInterruption } from "./core/agentDrawing";
 import { AppError, toAppError, type Result } from "./core/errors";
 import { reuseMacroResult } from "./core/macroResult";
 import type { AgentDrawing, StreamDrawing } from "./core/agentDrawing";
-import { agentScopeInfo } from "./core/agentWriteScope";
+import { agentFrameList, agentScopeInfo, selectedAgentScope } from "./core/agentWriteScope";
 import { agentPhase } from "./core/agentRuntime";
 import { forgetAgentArchive, tryVerifyResumeCopy } from "./core/agentRecovery";
 import type { ResumeTarget } from "./core/agentRecovery";
@@ -54,13 +54,15 @@ import { Drawing, usePbrPixels } from "./Drawing";
 import { useNormalTrial } from "./app/useNormalTrial";
 import type { FloatingEdit, PaintTarget, PointerAction, StrokeDraft, ViewActions } from "./Drawing";
 import { changeToolBrush, initialBrush, readBrushLibrary } from "./core/drawing/brushPresets";
+import { HEART_INK, HEART_SIDE, heartProgress } from "./core/heartPractice";
+import { usePracticeInk } from "./app/usePracticeInk";
 import type { BrushSettings } from "./core/drawing/brushPresets";
 import { toolContext } from "./core/drawing/toolContext";
 import { tryApplyLayerAction, layerOrder, pickLayers } from "./core/layers/multi";
 import type { LayerAction, LayerSelection } from "./core/layers/multi";
 import { layerCommandState, layerListView, unlistedLayerCount } from "./core/layers/layerList";
 import type { LayerCommand, LayerListState } from "./core/layers/layerList";
-import { defaultMove, hitLayers, movableLayers, tryMovePixels } from "./core/layers/move";
+import { defaultMove, hitLayers, movableLayers, pickPaintLayer, tryMovePixels } from "./core/layers/move";
 import type { MoveOptions } from "./core/layers/move";
 import { Inspector, ToolControls, toolIcons, ToolRail } from "./Panels";
 import { layoutMenu, useWorkspaceLayout } from "./components/WorkspaceLayout";
@@ -106,11 +108,14 @@ import type { TemporaryAudio } from "./components/Timeline/AudioTrack";
 import { selectTileset, tilePaletteForDocument } from "./core/tiles/palette";
 import type { TilemapPaletteView } from "./core/tiles/palette";
 import * as bridge from "./core/bridge";
-import { createDiskReader, createProfileSync, createProjectWriter, diskConflict, importFiles, queueFile,
+import { createDiskReader, createProfileSync, createProjectWriter, diskConflict, importFiles, queueFile, saveWithReview,
   type FileJob, type Review, type WriteResult } from "./app/files";
+import { FileReviewDialog, type FilePrompt } from "./components/FileReviewDialog";
+import type { FileChoice, FileReview } from "./core/fileReview";
 import { createCloseFlow, createRecovery, createRestore, recoverySession, type CloseApproval } from "./app/recovery";
 import { pngSequencePaths } from "./core/pngSequence";
 import { sampleNames } from "./core/sampleNames";
+import { createRequestSequence } from "./core/requestSequence";
 import type { InstallInfo, RecoverySnapshot, SampleKind } from "./core/bridge";
 import { adjacentTab, cleanNeighbors, createWorkspace, openTab, closeTab, switchTab, reorderTab, uniqueDocumentName, markDirty, markSaved, isTabDirty, setTabSnapshot, setTabView } from "./core/workspace";
 import type { DocTab, SplitView, WorkspaceState } from "./core/workspace";
@@ -141,7 +146,7 @@ import type { NoticeOptions, OpenRequest, SaveRequest, StatusIssue, StatusNotice
 import { StatusBar } from "./components/StatusBar";
 import type { ShowCursor, StatusAction } from "./components/StatusBar";
 import type { PreviewLoop } from "./core/timeline/playback";
-import { createPlaybackPlan, MAX_DEFAULT_FPS, nextPlaybackFrames, normalizeDurationMs, resolvePreviewLoop, startPlayback } from "./core/timeline/playback";
+import { createPlaybackPlan, MAX_DEFAULT_FPS, nextPlaybackFrames, normalizeDurationMs, resolvePreviewLoop, retainPreviewLoop, startPlayback } from "./core/timeline/playback";
 import { applyPositionPlan, insertFrame, writeRasterCels } from "./core/timeline/ops";
 import { getSocketAtFrame, setSlice9 } from "./core/metadata";
 import type { MetadataTransform } from "./core/metadata";
@@ -258,9 +263,11 @@ export function App() {
   const [views, setViews] = useState<Record<string, EditorView>>(() =>
     Object.fromEntries(state.tabs.map(({ id, doc }) => [id, initialView(doc)])),
   );
-  const [tool, setTool] = useState<Tool>("pencil");
+  const [practice, setPractice] = useState<{
+    tabId: string; playedSkin?: string; sidebarOpen?: boolean; heart?: { fillSeed?: number };
+  } | null>(null);
+  const heart = practice && practice.tabId === state.activeTabId ? practice.heart : undefined;
   const toolChoiceId = useRef(0);
-  const [rememberedTools, setRememberedTools] = useState<Partial<Record<ToolFamily, Tool>>>({});
   // The tool is global. Only the document that started this annotation task follows it.
   const [annotationOwner, setAnnotationOwner] = useState<string | null>(null);
   const [move, setMove] = useState<MoveOptions>(defaultMove);
@@ -268,28 +275,32 @@ export function App() {
   const [moveSelectedOnly, setMoveSelectedOnly] = useState(false);
   const [selectionOptions, setSelectionOptions] = useState(defaultSelectionOptions);
   const [frameRange, setFrameRange] = useState<string[]>([]);
+  const currentAgentFrames = useRef(frameRange);
+  useLayoutEffect(() => { currentAgentFrames.current = frameRange; }, [frameRange]);
   const updateFrameRange = useCallback((ids: string[]) => {
     setFrameRange(ids);
     if (ids.length < 2) setMove((old) => old.scope === "selected" ? { ...old, scope: "current" } : old);
   }, []);
-  const [brushLibrary, setBrushLibrary] = useState(() => {
+  const [regularLibrary, setRegularLibrary] = useState(() => {
     try { return readBrushLibrary(localStorage.getItem(brushKey)); }
     catch (error) { recordDiagnostic("brush.libraryRead", error, null); return readBrushLibrary(null); }
   });
-  const savedLibrary = useRef(brushLibrary);
+  const savedLibrary = useRef(regularLibrary);
   useEffect(() => {
-    if (savedLibrary.current === brushLibrary) return;
+    if (savedLibrary.current === regularLibrary) return;
     try {
-      localStorage.setItem(brushKey, JSON.stringify(brushLibrary));
-      savedLibrary.current = brushLibrary;
+      localStorage.setItem(brushKey, JSON.stringify(regularLibrary));
+      savedLibrary.current = regularLibrary;
     } catch { tell(label("笔刷设置无法写入本机，关闭后会丢失。", "Brush settings could not be saved on this device."), true); }
-  }, [brushLibrary]);
+  }, [regularLibrary]);
+  const { tool, setTool, fg, setFg, bg, setBg, rememberedTools, setRememberedTools, brushLibrary, setBrushLibrary, beginHeart } =
+    usePracticeInk(!!heart, regularLibrary, setRegularLibrary);
   const brush = useMemo(() => ({ ...(brushLibrary.tools[tool] ?? initialBrush),
     rotation: brushLibrary.tools.select?.rotation ?? initialBrush.rotation }), [brushLibrary.tools, tool]);
-  const [fg, setFg] = useState("#26232F");
-  const [bg, setBg] = useState("#F4E5C7");
   const [zoom, setZoom] = useState(1);
   const [space, setSpace] = useState(false);
+  // null is idle. While the key is held, show the last hit without changing the active tool.
+  const [layerPick, setLayerPick] = useState<string | null>(null);
   const [focus, setFocus] = useState(false);
   // Keep the canvas usable on small windows without rewriting the user's saved layout.
   const [sidebarVisible, setSidebarVisible] = useState(() => !window.matchMedia("(max-width: 680px)").matches);
@@ -342,7 +353,6 @@ export function App() {
   const [finderPending, setFinderPending] = useState(false);
   const [finderOpening, setFinderOpening] = useState(false);
   const [tour, setTour] = useState<{ tabId: string; firstRun: boolean } | null>(null);
-  const [practice, setPractice] = useState<{ tabId: string; playedSkin?: string; sidebarOpen?: boolean } | null>(null);
   const autoTourCheckedRef = useRef(false);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [hubOpen, setHubOpen] = useState(false);
@@ -386,6 +396,7 @@ export function App() {
   const [paintReady, setPaintReady] = useState(false);
   const [nativeDialog, setNativeDialog] = useState(false);
   const nativeDialogRef = useRef(false);
+  const [filePrompt, setFilePrompt] = useState<FilePrompt>();
   const noticeTimer = useRef(0);
   useEffect(() => () => window.clearTimeout(noticeTimer.current), []);
   const view = useRef<ViewActions>(null);
@@ -432,8 +443,8 @@ export function App() {
     if (!practiceTabId) regularLayout.current = { layout, preset, followInspector };
   }, [practiceTabId, layout, preset, followInspector]);
   const tourOpen = tour?.tabId === tabId;
-  const sampleRequest = useRef(0);
-  useLayoutEffect(() => () => { sampleRequest.current++; }, [preset, hubOpen, tourOpen, nativeDialog, pendingModal]);
+  const sampleRequest = useRef(createRequestSequence());
+  useLayoutEffect(() => () => { sampleRequest.current.invalidate(); }, [preset, hubOpen, tourOpen, nativeDialog, pendingModal]);
   const owner = pendingModal?.owner;
   // Never render an old form with the newly opened document's callbacks.
   const modal = owner && (owner.id !== tabId || (owner.target && !matchesEditTarget(active, owner.target)))
@@ -499,7 +510,7 @@ export function App() {
     [doc, layerList, picked.ids, primaryId]);
   const variant = doc?.paletteVariants.some(({ id }) => id === editor?.variant) ? editor.variant : null;
   const practiceStep = practice?.tabId !== tabId ? undefined
-    : !variant ? "scarf" : practice.playedSkin === variant ? "export" : "play";
+    : heart ? "heart" : !variant ? "scarf" : practice.playedSkin === variant ? "export" : "play";
   const sidebarOpen = practiceStep ? practice?.sidebarOpen ?? (sidebarVisible || practiceStep === "scarf") : sidebarVisible;
   function setSidebarOpen(open: boolean) {
     if (!practiceStep) setSidebarVisible(open);
@@ -685,7 +696,7 @@ export function App() {
     const next = update(workspace.current);
     // A visit to another tab invalidates a pending sample even if we return
     // to the same tab or the empty home screen before the read finishes.
-    if (next.activeTabId !== workspace.current.activeTabId) sampleRequest.current++;
+    if (next.activeTabId !== workspace.current.activeTabId) sampleRequest.current.invalidate();
     workspace.current = next;
     setState(next);
   }
@@ -734,7 +745,7 @@ export function App() {
       setViews(previous => {
         const view = previous[id];
         if (!view) return previous;
-        const previewLoop = view.previewLoop && resolvePreviewLoop(next.frames, view.previewLoop) ? view.previewLoop : undefined;
+        const previewLoop = retainPreviewLoop(old.doc.frames, next.frames, view.previewLoop);
         const footCheck = view.footCheck && validateFootCheck(next, view.footCheck);
         if (previewLoop === view.previewLoop && footCheck === view.footCheck) return previous;
         return { ...previous, [id]: { ...view, previewLoop, footCheck } };
@@ -974,6 +985,21 @@ export function App() {
     if (ok && changed) patchEditor({ layerSelection: changed });
   }
 
+  function pickLayerAt(point: Point) {
+    if (!spriteDoc || workspace.current.activeTabId !== tabId) return;
+    if (floatRef.current || view.current?.pendingInput?.()) {
+      setLayerPick(label("请先完成当前操作", "Finish the current edit first"));
+      return;
+    }
+    if (editChannel !== "diffuse" || normalTrial.active) {
+      setLayerPick(label("请切回基础色", "Switch to base color first"));
+      return;
+    }
+    const hit = pickPaintLayer(spriteDoc, point, variant);
+    setLayerPick(hit ? hit.name : label("此处没有可选图层", "No selectable layer here"));
+    if (hit) selectLayer(hit.id);
+  }
+
   function beginLayerMove(point: Point, menu: Point | null, toggle: boolean) {
     if (!doc) return;
     if (layerCommands.outside && !menu && !toggle) {
@@ -1104,6 +1130,7 @@ export function App() {
     setComparingSlot(null);
     setDialogPixels(null);
     setSpace(false);
+    setLayerPick(null);
     committedStroke.current = null;
     precedingPreview.current = null;
     return true;
@@ -1114,12 +1141,13 @@ export function App() {
     updateWorkspace((previous) => switchTab(previous, id));
     return true;
   }
-  function addDocument(doc: PixelDocument, path: string | null, dirty: boolean, requestedId?: string, diskVersion?: string, restored?: RecoverySnapshot): Result<string> {
+  function addDocument(doc: PixelDocument, path: string | null, dirty: boolean, requestedId?: string, diskVersion?: string,
+    restored?: RecoverySnapshot, background = false): Result<string> {
     const size = checkEditorSize(doc);
     if (!size.ok) return size;
-    if (!resetActiveTools()) return { ok: false, error: new AppError("EDIT_REJECTED",
+    if (!background && !resetActiveTools()) return { ok: false, error: new AppError("EDIT_REJECTED",
       label("请先处理未提交的浮动选区。", "Resolve the floating selection before opening a project.")) };
-    dismissHome();
+    if (!background) dismissHome();
     // The leased archive keeps its own ID. Saving this copy must never let a later
     // edit, ordinary close or recovery cleanup reuse the archive's storage key.
     const id = !restored && requestedId ? requestedId : crypto.randomUUID();
@@ -1130,7 +1158,7 @@ export function App() {
     const uniqueName = path ? doc.name : uniqueDocumentName(doc.name, existingNames);
     const finalDoc = uniqueName === doc.name ? doc : { ...doc, name: uniqueName };
     setViews((previous) => ({ ...previous, [id]: initialView(finalDoc) }));
-    updateWorkspace((previous) => openTab(previous, { id, doc: finalDoc, path, diskVersion, dirty, recovery }));
+    updateWorkspace((previous) => openTab(previous, { id, doc: finalDoc, path, diskVersion, dirty, recovery, background }));
     if (recovery?.archive) recoveryWrites.current.set(id, 0); // Opening alone must not rotate away an older version.
     return { ok: true, value: id };
   }
@@ -1218,7 +1246,13 @@ export function App() {
     // Even reselecting the same tool supersedes a held eraser shortcut.
     const choiceId = ++toolChoiceId.current;
     setTool(next);
-    if (settingsLoaded && settingsRef.current.lastTool !== next) {
+    // A keyboard shortcut or the tool rail can also start the fill step.
+    if (heart && next === "fill" && heartGuide?.state === "closed") {
+      const fillSeed = heartGuide.inside;
+      setPractice(current => current?.tabId === tabId ? { ...current, heart: { fillSeed } } : current);
+      if (fg === HEART_INK.pencil) setFg(HEART_INK.fill);
+    }
+    if (!heart && settingsLoaded && settingsRef.current.lastTool !== next) {
       changeSettings({ ...settingsRef.current, lastTool: next });
     }
     if (options?.focus !== false) {
@@ -1421,28 +1455,40 @@ export function App() {
       label("切换法线来源", "Change normal source"));
   }
 
-  async function copyHeightNormals() {
+  async function copyHeightNormals(scope: "frame" | "selection") {
     if (!doc?.material3d || !active || !settle()) return;
     setPlaying(false);
     const owner = tab();
     if (!owner || owner.id !== tabId || agent.current(tabId)) return;
-    const painted = tryHasPaintedNormal(currentDoc(owner));
+    const before = currentDoc(owner), clip = scope === "selection" ? owner.selection : undefined;
+    if (scope === "selection" && !clip?.bounds.w) {
+      tell(label("请先选中要更新的像素。", "Select pixels to update first.")); return;
+    }
+    const prepared = tryCopyHeightToPaintedNormal(before, clip ?? undefined);
+    if (!prepared.ok) { fail(prepared.error); return; }
+    const painted = tryHasPaintedNormal(before, clip ?? undefined);
     if (!painted.ok) { fail(painted.error); return; }
-    if (painted.value) {
-      const message = label("用高度生成的法线替换当前帧的手绘法线？",
-        "Replace the current frame’s painted normals with normals from height?");
+    const switchSource = !clip && before.material3d?.normalSource === "height";
+    if (painted.value || (switchSource && before.frames.length > 1)) {
+      const message = clip ? label("用高度图重建选区内的手绘法线？只替换本帧，法线来源不变。",
+        "Replace the selected painted normals using the height map? Only this frame changes. The normal source stays the same.")
+        : switchSource ? label("用高度图重建本帧的手绘法线，并将所有帧的输出切换为手绘？",
+          "Replace this frame’s painted normals using the height map and use painted normals for all frames?")
+        : label("用高度生成的法线替换当前帧的手绘法线？",
+          "Replace the current frame’s painted normals with normals from height?");
       const approved = runtime ? await confirmDialog(message, { kind: "warning",
-        okLabel: label("替换本帧", "Replace frame"), cancelLabel: label("取消", "Cancel") }) : window.confirm(message);
+        okLabel: clip ? label("替换选区", "Replace selection") : label("替换本帧", "Replace frame"),
+        cancelLabel: label("取消", "Cancel") }) : window.confirm(message);
       if (!approved) return;
     }
-    if (!matchesEditTarget(tab(), owner) || manualEditPending(tabId) || agent.current(tabId)) {
+    if (tab()?.doc !== owner.doc || !matchesEditTarget(tab(), owner) || manualEditPending(tabId) || agent.current(tabId)) {
       tell(label("编辑目标已变化，请重试。", "The edit target changed. Try again."), false, { tabId });
       return;
     }
     // Switching the layer, copying pixels and choosing the export source share one undo step.
-    if (editDocument(tryCopyHeightToPaintedNormal,
-      tabId, label("从高度生成手绘法线", "Copy height normals to the painted layer"))) {
-      patchEditor({ layerSelection: undefined, solo: null, normalBrush: "direction", surfaceDisplay: "channel",
+    if (editDocument(() => prepared.value, tabId, clip ? label("更新选区法线", "Update selected normals")
+      : label("从高度生成手绘法线", "Copy height normals to the painted layer"))) {
+      patchEditor({ layerSelection: undefined, foldedAt: null, solo: null, normalBrush: "direction", surfaceDisplay: "channel",
         pbr: lightView && { ...lightView, channel: "diffuse", previewLighting: false } });
       pickTool("pencil");
     }
@@ -1671,7 +1717,21 @@ export function App() {
     return { ok: true, value: key };
   }
 
-  function chooseProjectTarget(name: string, title: string, previous: string | null, request: SaveRequest, owner?: string) {
+  // Keep Save Manager, close confirmation and multi-file import in their current flow.
+  async function reviewFile(review: FileReview): Promise<FileChoice> {
+    return await choose(() => new Promise<FileChoice>(resolve => {
+      setFilePrompt({ review, answer(choice) {
+        setFilePrompt(undefined);
+        resolve(choice);
+      } });
+    })) ?? "cancel";
+  }
+
+  function chooseUpgradeCopy(path: string, request: SaveRequest, owner?: string) {
+    return chooseProjectTarget(stem(path) + "-v2", label("另存 PXP v2 副本", "Save a PXP v2 copy"), path, request, owner, true);
+  }
+
+  function chooseProjectTarget(name: string, title: string, previous: string | null, request: SaveRequest, owner?: string, newOnly = false) {
     return choose<Result<bridge.SaveTarget> | undefined>(async () => {
       const choice = await chooseSave(name, PROJECT_EXTENSION, title, previous);
       if (!choice.ok) return choice;
@@ -1684,6 +1744,10 @@ export function App() {
       const checked = checkWritePath(target.path, owner);
       if (!checked.ok) return checked;
       const key = checked.value;
+      if (newOnly && target.diskVersion !== bridge.FILE_MISSING) {
+        return { ok: false, error: new AppError("INVALID_INPUT",
+          label("请为副本选择新文件名，保留原件。", "Choose a new filename for the copy to keep the original.")) };
+      }
       const origin = owner && tab(owner)?.recovery?.sourcePath;
       if (origin && (pathKey(origin) === key || pathKey(origin) === pathKey(selected))) {
         return { ok: false, error: new AppError("INVALID_INPUT",
@@ -1712,17 +1776,14 @@ export function App() {
       item.path ?? lastPath.current, request);
     if (!target) return { ok: true, value: false };
     if (!target.ok) return target;
-    const { path, diskVersion } = target.value;
-    request.path = path;
-    const checked = checkWritePath(path);
-    if (!checked.ok) return checked;
-    const key = checked.value;
-    writingPaths.current.add(key);
-    try {
-      const copy = await bridge.saveProject(path, withRebasedAttachments(pointCopy(visible, "", item.path), null, path), diskVersion);
-      if (!copy.ok) return copy;
-    }
-    finally { writingPaths.current.delete(key); }
+    const copy = await saveWithReview({
+      label, writingPaths: writingPaths.current, check: checkWritePath, current: () => !closeState.current.finalizing,
+      persist: bridge.saveProject, reviewUpgrade: (path, reasons) => reviewFile({ kind: "upgrade", path, reasons }),
+      chooseCopy: (path, request) => chooseUpgradeCopy(path, request),
+    }, request, null, pointCopy(visible, "", item.path), target.value.path, target.value.diskVersion);
+    if (!copy.ok) return copy;
+    if (!copy.value) return { ok: true, value: false };
+    const { path } = copy.value;
     rememberPath(path);
     tell(label("已保存作画进度副本 · ", "Saved a copy of drawing progress · ") + basename(path), false, { tabId: item.id });
     return { ok: true, value: true };
@@ -1763,10 +1824,10 @@ export function App() {
   }
 
   // File operations for a tab are serialized. Only show "Saving" while a project write is in flight.
-  async function persistProject(id: string, path: string, doc: PixelDocument, version?: string) {
+  async function persistProject(id: string, path: string, doc: PixelDocument, version?: string, approveUpgrade = false) {
     setSaving(previous => new Set(previous).add(id));
     try {
-      const saved = await bridge.saveProject(path, doc, version);
+      const saved = await bridge.saveProject(path, doc, version, approveUpgrade);
       if (saved.ok) resolveIssues(id, "save", "reload");
       return saved;
     } finally {
@@ -1784,6 +1845,8 @@ export function App() {
     if (id === workspace.current.activeTabId && !settle()) return { ok: true, value: { saved: false } };
     const write = createProjectWriter({
       tab, enqueueFile, label, currentDoc, checkWritePath, persistProject, updateWorkspace, flagConflict,
+      reviewUpgrade: (path, reasons) => reviewFile({ kind: "upgrade", path, reasons }),
+      chooseCopy: (path, request) => chooseUpgradeCopy(path, request, id),
       queue: fileQueues.current, batchTargets, writingPaths: writingPaths.current,
       syncDocument: profiles.syncDocument, failedSync: profiles.failedSync,
       drawing(id) {
@@ -1822,6 +1885,35 @@ export function App() {
     return result;
   }
 
+  function rememberOpenedFile(path: string, relocatedFrom?: string) {
+    const paths = relocatedFrom ? [path, relocatedFrom] : [path];
+    const keys = paths.map(pathKey);
+    setIssues(old => clearOpenIssues(old, ...paths));
+    setClosedTabs(old => old.filter(item => !item.path || !keys.includes(pathKey(item.path))));
+    rememberPath(path, relocatedFrom);
+  }
+
+  async function addAgentTab(doc: PixelDocument, path: string | null, diskVersion?: string): Promise<Result<string>> {
+    if (path) {
+      const allowed = checkWritePath(path);
+      if (!allowed.ok) return allowed;
+      if (needsMapViewport(doc)) return { ok: false, error: new AppError("BUSY",
+        label("请手动打开大地图预览。", "Open this large map manually to preview it.")) };
+    }
+    // Only the first canvas replaces the welcome screen. Keep any active
+    // editing tools and the assigned drawing target on their original tabs.
+    const background = !!workspace.current.activeTabId;
+    // Flush the normal session publisher before acknowledging the new tab,
+    // so a client can immediately check live_status and inspect this ID.
+    const result = flushSync(() => addDocument(doc, path, !path, undefined, diskVersion, undefined, background));
+    if (result.ok && path) {
+      if (!background) lastPath.current = path;
+      rememberOpenedFile(path);
+    }
+    if (result.ok) await sessionPublication.current;
+    return result;
+  }
+
   async function openFile(path: string, relocatedFrom?: string, { stillWanted, allowPreview = true, closed }: {
     stillWanted?: () => boolean; allowPreview?: boolean; closed?: SessionTab;
   } = {}): Promise<Result<string | undefined>> {
@@ -1829,13 +1921,7 @@ export function App() {
     // preferences write, which could prompt after recovery cleanup has started.
     const skipped = { ok: true, value: undefined } as const;
     if (closeState.current.finalizing) return skipped;
-    const remember = () => {
-      const paths = relocatedFrom ? [path, relocatedFrom] : [path];
-      const keys = paths.map(pathKey);
-      setIssues(old => clearOpenIssues(old, ...paths));
-      setClosedTabs(old => old.filter(item => !item.path || !keys.includes(pathKey(item.path))));
-      rememberPath(path, relocatedFrom);
-    };
+    const remember = () => rememberOpenedFile(path, relocatedFrom);
     const isOpen = () => workspace.current.tabs.find(item => item.path && pathKey(item.path) === pathKey(path));
     const useOpenTab = (id: string): Result<string> => {
       if (!switchDocument(id)) return { ok: false, error: new AppError("EDIT_REJECTED",
@@ -1850,9 +1936,12 @@ export function App() {
     const aseprite = /\.ase(?:prite)?$/i.test(path);
     const gif = /\.gif$/i.test(path);
     const { doc, diskVersion, destination } = aseprite || gif
-      ? { doc: await (aseprite ? bridge.importAseprite(path) : bridge.importGif(path)), diskVersion: undefined, destination: undefined }
+      ? { doc: await (aseprite ? bridge.importAseprite(path, async layers =>
+          !closeState.current.finalizing && (!stillWanted || stillWanted())
+          && await reviewFile({ kind: "clip", path, layers }) === "clip") : bridge.importGif(path)),
+        diskVersion: undefined, destination: undefined }
       : await bridge.openProjectFile(path);
-    if (closeState.current.finalizing || (stillWanted && !stillWanted())) return skipped;
+    if (!doc || closeState.current.finalizing || (stillWanted && !stillWanted())) return skipped;
     if (destination && destination !== path) {
       relocatedFrom ??= path;
       path = destination;
@@ -2035,6 +2124,28 @@ export function App() {
     } else if (recoveryWrites.current.has(id)) void clearRecovery(id);
   }
 
+  // A late Agent create/open must be rolled back quietly. It is not a user
+  // close, so do not add the untouched tab to the closed-tab history or show a
+  // recovery prompt. The revision guard keeps a manual edit from being lost.
+  function removeAgentTab(id: string, revision: number) {
+    const item = tab(id);
+    if (!item || item.revision !== revision) return false;
+    if (workspace.current.activeTabId === id && !resetActiveTools()) return false;
+    resolveIssues(id);
+    agent.forget(id);
+    agentReviews.current.delete(id);
+    setPractice(current => current?.tabId === id ? null : current);
+    updateWorkspace(previous => closeTab(previous, id));
+    setViews(previous => {
+      const next = { ...previous }; delete next[id]; return next;
+    });
+    setSync(previous => {
+      const next = { ...previous }; delete next[id]; return next;
+    });
+    if (recoveryWrites.current.has(id)) void clearRecovery(id);
+    return !tab(id);
+  }
+
   async function reopenClosed() {
     const saved = closedTabs[0];
     if (!saved?.path) return;
@@ -2154,13 +2265,20 @@ export function App() {
       { text: label("取消本次作画，保留原图", "Cancel drawing and keep original"), icon: X, action: () => agent.cancel(id, job) },
     ];
     const empty = !job.info.opCount;
+    const group = !!job.info.brushes;
+    const review = group || !!job.target.authorization;
+    const stop = group ? label("全部停止", "Stop all") : label("停止作画", "Stop drawing");
     return [
-      { text: job.info.brushes ? label("审阅整张草稿", "Review group draft") : label("应用并结束", "Apply and finish"),
-        icon: Check, disabled: empty, action: () => keepAgentStream(job) },
-      { text: job.info.brushes ? (empty ? label("全部停止", "Stop all") : label("全部停止并保留草稿", "Stop all and keep draft"))
-        : empty ? label("停止作画", "Stop drawing") : label("停止并保留草稿", "Stop and keep draft"),
+      { text: group ? label("审阅整张草稿", "Review group draft")
+          : review ? label("审阅草稿", "Review draft") : label("应用并结束", "Apply and finish"),
+        button: { kind: "finish", caption: review ? label("审阅", "Review") : label("应用", "Apply") },
+        icon: review ? Eye : Check, disabled: empty, action: () => keepAgentStream(job) },
+      { text: empty ? stop : group ? label("全部停止并保留草稿", "Stop all and keep draft") : label("停止并保留草稿", "Stop and keep draft"),
+        button: { kind: "stop", caption: empty ? stop : label("停笔留稿", "Stop & keep") },
         icon: Square, action: () => agent.interrupt(id, job) },
-      { text: label("丢弃草稿，保留原图", "Discard draft and keep original"), icon: Trash2, disabled: empty, action: () => requestDraftDiscard(id, job) },
+      { text: label("丢弃草稿，保留原图", "Discard draft and keep original"),
+        button: { kind: "discard", caption: label("丢弃", "Discard") },
+        icon: Trash2, disabled: empty, action: () => requestDraftDiscard(id, job) },
     ];
   }
   function tabMenu(item: DocTab): MenuItem[] {
@@ -2459,6 +2577,39 @@ export function App() {
     setAgentScopes(next);
     invalidateAgentApprovals(id);
   }
+  async function copyAgentSelection() {
+    if (!active || !checkPixelCommand()) return;
+    const previous = agentScopesRef.current.get(tabId);
+    const valid = () => matchesEditTarget(tab(), active) && currentChannel.current === "diffuse"
+      && currentAgentFrames.current === frameRange && agentScopesRef.current.get(tabId) === previous
+      && !agentReadOnlyRef.current && !agentLockedRef.current.has(tabId) && !agent.current(tabId)
+      && !manualEditPending(tabId) && !closeState.current.quitting && !closeState.current.finalizing && closeState.current.closing !== tabId;
+    const stale = () => tell(label("请核对选区、帧和可写图层后重试。", "Check the selection, frames and writable layer, then retry."));
+    const next = valid() && selectedAgentScope(active, frameRange, previous);
+    if (!next) { stale(); return; }
+    const describe = (scope: AgentWriteScope) => {
+      const info = agentScopeInfo(active.doc, scope)!;
+      const layer = active.doc.layers.find(item => item.id === info.layerId)?.name ?? info.layerId;
+      const frames = agentFrameList(info.frames) || "—";
+      return [layer, label("第 " + frames + " 帧", "Frames " + frames), `(${info.bounds.x}, ${info.bounds.y})`,
+        scope.pixels + label(" 像素/帧", " px/frame")].join(" · ");
+    };
+    const detail = describe(next.scope);
+    if (next.replace && previous) {
+      const message = label("用当前选区（含孔洞）替换此标签原有的 Agent 写入范围？",
+        "Replace the Agent write limit on this tab with the current selection, including its holes?")
+        + "\n" + label("原范围　", "Previous  ") + describe(previous) + "\n" + label("新选区　", "Selection  ") + detail;
+      const confirmed = await choose(() => confirmDialog(message, { kind: "warning",
+        okLabel: label("替换并复制", "Replace and copy"), cancelLabel: label("取消", "Cancel") }));
+      if (!confirmed) return;
+      if (!valid()) { stale(); return; }
+    }
+    if (next.scope !== previous) setAgentWriteScope(tabId, next.scope);
+    if (agentScopesRef.current.get(tabId) !== next.scope) { stale(); return; }
+    const text = agentHandoff(active, agentReadOnlyRef.current, agentLockedRef.current, next.scope,
+      resumeTargets.current.has(tabId) || agentConfirmWritesRef.current && scopedApprovalRef.current);
+    if (await copyAgentText(text)) tell(label("已限定并复制 · ", "Limited and copied · ") + detail, false, { tabId });
+  }
   const agentConfirmKey = "pixelpen.agentConfirmWrites";
   const [agentConfirmWrites, setAgentConfirmWrites] = useState(() => {
     try { return localStorage.getItem(agentConfirmKey) === "1"; }
@@ -2501,8 +2652,10 @@ export function App() {
   const [approvalsHidden, setApprovalsHidden] = useState(false);
   const agentWriteQueue = useRef<{ current: AgentWritePrompt | null; waiting: AgentWritePrompt[] }>({ current: null, waiting: [] });
   const agentWriteAlive = useRef(true);
+  const agentWorkspaceEpoch = useRef(0);
   useEffect(() => {
     for (const entry of agentWriteChoices) {
+      if (entry.tabId === null) continue; // Opening or creating a tab has no document owner yet.
       const item = tab(entry.tabId);
       const owner = entry.streamId && agent.current(entry.tabId);
       if (!item || item.revision !== entry.revision || item.path !== entry.path ||
@@ -2552,7 +2705,7 @@ export function App() {
   }
   function changeAgentConfirmWrites(value: boolean) {
     if (value && !agentConfirmWritesRef.current) {
-      for (const item of workspace.current.tabs) invalidateAgentApprovals(item.id);
+      invalidateAgentApprovals(null);
       agent.interruptAll();
     }
     agentConfirmWritesRef.current = value;
@@ -2575,6 +2728,7 @@ export function App() {
   }
   function invalidateAgentApprovals(id: string | null) {
     // A preflight can return after the user has already cancelled closing.
+    if (id === null) agentWorkspaceEpoch.current++;
     const ids = id === null ? workspace.current.tabs.map(item => item.id) : [id];
     for (const tabId of ids) {
       agentPolicyEpoch.current.set(tabId, (agentPolicyEpoch.current.get(tabId) ?? 0) + 1);
@@ -2591,10 +2745,13 @@ export function App() {
   }
   async function askAgentWriteConfirmation(detail: Omit<AgentWritePrompt, "id" | "resolve" | "deadline">, deadline: number, signal?: AbortSignal): Promise<AgentDecision> {
     const { closing, quitting, finalizing } = closeState.current;
-    if (!agentWriteAlive.current || signal?.aborted || quitting || finalizing || closing === detail.tabId || !tab(detail.tabId)) return false;
+    if (!agentWriteAlive.current || signal?.aborted || quitting || finalizing) return false;
+    if (detail.tabId === null ? closing || (detail.source !== "open" && detail.source !== "create")
+      : closing === detail.tabId || !tab(detail.tabId)) return false;
     return new Promise<AgentDecision>((resolve) => {
       const queue = agentWriteQueue.current;
-      const entry: AgentWritePrompt = { ...detail, deadline, id: crypto.randomUUID(), resolve: accepted => {
+      const entry: AgentWritePrompt = { ...detail, phase: detail.phase ?? (detail.review ? "reviewing" : "confirming"), deadline,
+        id: crypto.randomUUID(), resolve: accepted => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", dismiss);
         resolve(accepted);
@@ -2621,6 +2778,7 @@ export function App() {
   }
   function publishAgentApprovals() {
     const { current, waiting } = agentWriteQueue.current;
+    if (current?.tabId === null || waiting.some(entry => entry.tabId === null)) setApprovalsHidden(false);
     setAgentWritePrompt(current);
     setAgentWriteChoices(current ? [current, ...waiting] : []);
   }
@@ -2723,7 +2881,14 @@ export function App() {
     bridge, agent, workspace, closeState, fileQueues, agentReadOnlyRef, agentConfirmWritesRef, brushLimitRef,
     agentLockedRef, agentScopesRef, agentPolicyEpoch, scopedApprovalRef, resumeTargets,
     agentReviews, draftsDuringScan, waitingForDemoInk, frameRange, tab, pathKey, currentDoc,
-    tabTitle, manualEditPending, setPlaying, openFile, enqueueFile, agentPhase, askAgentWriteConfirmation,
+    tabTitle, manualEditPending, setPlaying, freshDocument, addAgentTab, agentWorkspaceEpoch, enqueueFile, agentPhase, askAgentWriteConfirmation,
+    removeAgentTab,
+    async openFile(path) {
+      const allowed = checkWritePath(path);
+      if (!allowed.ok) return allowed;
+      try { return { ok: true, value: await bridge.openProjectFile(path) }; }
+      catch (error) { return { ok: false, error: toAppError(error, "IO") }; }
+    },
     commitAgentDrawing, persistProject, flagConflict, updateWorkspace, patchTab, clearRecovery, saveTabRecovery,
     retainAgentDraft, resolveIssues, label, shortcutTitle, tell, errorMessage, now: Date.now,
   });
@@ -2954,6 +3119,7 @@ export function App() {
   }, [finderPending, finderOpening, settingsLoaded, recoveryReady, splashOpen, tourOpen, nativeDialog, finalizing, pendingModal]);
 
   const publishedSession = useRef("");
+  const sessionPublication = useRef<Promise<void> | null>(null);
   const watchedPaths = useRef("");
   useEffect(() => {
     if (!runtime) return;
@@ -2981,7 +3147,7 @@ export function App() {
     const summaryKey = JSON.stringify([state.activeTabId, agent.assigned, summaries, agentReadOnly, reviewMode]);
     if (summaryKey !== publishedSession.current) {
       publishedSession.current = summaryKey;
-      void bridge.updateLiveSessionState(state.activeTabId, agent.assigned, summaries, agentReadOnly, reviewMode).catch(error => {
+      sessionPublication.current = bridge.updateLiveSessionState(state.activeTabId, agent.assigned, summaries, agentReadOnly, reviewMode).catch(error => {
         if (publishedSession.current === summaryKey) publishedSession.current = "";
         recordDiagnostic("agent.session.publish", error, state.activeTabId);
       });
@@ -3206,6 +3372,9 @@ export function App() {
   const basePixels = useMemo(() => preparedStroke?.diffuse.base.pixels ?? (rawDoc && hasFrameCels
     ? frameCache?.pixels(frame) ?? compositeFrame(rawDoc, frame, { variantId: variant, forExport: true }) : blank),
   [preparedStroke, rawDoc, frame, variant, blank, hasFrameCels, frameCache]);
+  const heartGuide = useMemo(() => heart && doc && heartProgress(basePixels, doc.width, doc.height, heart.fillSeed),
+    [heart, basePixels, doc]);
+  const practiceExport = practiceStep === "export" || heartGuide?.state === "filled" || heartGuide?.state === "custom";
   const baseVisual = useMemo(() => preparedStroke?.visual?.base.pixels ?? (rawDoc && refImages?.size
     ? compositeFrame(rawDoc, frame, { variantId: variant, referenceImages: refImages }) : basePixels),
   [preparedStroke, rawDoc, frame, variant, refImages, basePixels]);
@@ -3353,6 +3522,10 @@ export function App() {
     : dataChannel === "normal" ? editor?.materialNormal ?? "#8080FF" : fg;
   const motionTarget = doc && editor?.motion.visible ? validateMotionTracking(doc, editor.motion).target : null;
   const motionRange = previewLoop ?? doc?.tags.find(({ id }) => id === editor?.timelineTag);
+  const canvasOnion = useMemo(() => {
+    if (!editor || editor.onionEnabled === onionHeld) return null;
+    return editor.onion.wrap && motionRange ? { ...editor.onion, range: motionRange } : editor.onion;
+  }, [editor?.onion, editor?.onionEnabled, onionHeld, motionRange]);
   const readMotion = useMemo(() => rawDoc && motionTarget ? createMotionPathReader(rawDoc, motionTarget) : null,
     [rawDoc, motionTarget]);
   const motionNodes = useMemo(() => readMotion?.(frame, editor?.motion.radius, motionRange) ?? [],
@@ -4246,8 +4419,28 @@ export function App() {
     view.current?.focus();
   }
 
+  function startHeartPractice() {
+    if (modalRef.current || closeState.current.closing || closeState.current.quitting || closeState.current.finalizing) return;
+    const canvas = freshDocument(label("第一颗心", "My first heart"), HEART_SIDE, HEART_SIDE, settings.defaultCanvas.fps);
+    const id = addNewCanvas({ ...canvas, palette: [HEART_INK.pencil, HEART_INK.fill, ...canvas.palette] });
+    if (!id) return;
+    patchEditor({ grid: true, dark: false, timelineMode: "collapsed" }, id);
+    beginHeart();
+    setPractice({ tabId: id, heart: {} });
+    setHubOpen(false);
+    setFocus(false);
+    finishTour();
+  }
+
+  function chooseHeartInk(next: keyof typeof HEART_INK) {
+    if (!heart || !heartGuide || tabId !== workspace.current.activeTabId || !pickTool(next)) return;
+    setFg(HEART_INK[next]);
+    setBg(HEART_INK[next === "fill" ? "pencil" : "fill"]);
+    setBrushLibrary(old => changeToolBrush(old, next, initialBrush));
+  }
+
   async function openSample(kind: SampleKind, practiceSignal?: AbortSignal): Promise<Result<void>> {
-    const request = ++sampleRequest.current;
+    const request = sampleRequest.current.start();
     const origin = modalRef.current;
     const sample = runtime
       ? { ok: true as const, value: await bridge.exampleProject(kind) }
@@ -4258,7 +4451,7 @@ export function App() {
     if (practiceSignal && (workspace.current.activeTabId || modalRef.current || quitting || closing || finalizing)) {
       return { ok: false, error: new AppError("CONFLICT", label("工作区已变化，请重新开始跟练。", "The workspace changed. Start practice again.")) };
     }
-    if (!practiceSignal && (request !== sampleRequest.current || origin !== modalRef.current
+    if (!practiceSignal && (!sampleRequest.current.isCurrent(request) || origin !== modalRef.current
       || nativeDialogRef.current || quitting || closing || finalizing)) {
       return { ok: false, error: new AppError("CANCELLED", label("已取消打开示例。", "Opening the sample was cancelled.")) };
     }
@@ -4274,6 +4467,9 @@ export function App() {
   }
 
   function createTemplate(kind: TemplateKind, customName?: string) {
+    // A quick-create click is the user's latest home-page choice. Invalidate a
+    // sample request before its asynchronous read can commit a new tab.
+    sampleRequest.current.invalidate();
     const name = customName ?? templateOptions().find(([id]) => id === kind)![1];
     const [width, height] = TEMPLATE_SIZE[kind];
     const template = kind === "autotile" ? tryCreateAutoTileTemplate("blob47", 16) : undefined;
@@ -4410,7 +4606,7 @@ export function App() {
   const keys: ShortcutActions = {
     blocked: () => Boolean(menu || modal || macro || historyAnchor || paletteOpen || nativeDialogRef.current || closeState.current.finalizing || splashOpen || tourOpen),
     available: (id) => hubOpen ? id === "projectHub"
-      : id.startsWith("tool.") ? !!doc
+      : id.startsWith("tool.") || id === "holdLayerPick" ? !!doc
       : id === "merge" ? layerCommands.merge : id === "clipping" ? layerCommands.clip
       : id === "groupLayers" ? layerCommands.group : id === "ungroupLayers" ? layerCommands.ungroup
       : id === "duplicateLayers" ? layerCommands.duplicate
@@ -4423,6 +4619,7 @@ export function App() {
     },
     selectTool: (next) => pickTool(toolForShortcut(next)),
     pan: setSpace, holdOnion: setOnionHeld,
+    holdLayerPick: held => setLayerPick(held ? "" : null),
     nudge: (x, y) => {
       if (view.current?.nudgePointer?.(x, y)) return;
       const edit = floatRef.current;
@@ -4532,6 +4729,13 @@ export function App() {
     text: label("导出与引擎预设", "Export and engine profiles"), commandId: "export", icon: Download,
     action: keys.export, keys: shortcut("export"), disabled: noDoc,
   };
+  const agentSelection: MenuItem = runtime ? {
+    text: label("限定此选区并复制指令", "Limit Agent to selection and copy instructions"),
+    icon: Copy, keywords: "Agent 局部精修 选区写入范围 selection scope",
+    disabled: !selection?.bounds.w || !!floating || !target || paintChannel !== "diffuse" || !!drawing
+      || agentReadOnly || agentLockedTabs.has(tabId),
+    action: () => { void copyAgentSelection().catch(error => tell(error, true, { tabId, source: "agent" })); },
+  } : null;
   const comparisonMenu: MenuItem[] = [
     { text: label("画面对比…", "Compare artwork…"), icon: Columns2, keywords: "卷帘视觉对比 快照 wipe visual diff comparison",
       action: () => showModal({ kind: "compare" }), disabled: noDoc },
@@ -4583,6 +4787,7 @@ export function App() {
       { text: label("全选", "Select all"), icon: Scan, action: keys.selectAll, keys: shortcut("selectAll"), disabled: noDoc },
       { text: label("取消选区", "Deselect"), icon: X, action: keys.deselect, keys: shortcut("deselect"), disabled: !selection && !floating },
       { text: label("反选", "Invert selection"), icon: Contrast, action: keys.invert, keys: shortcut("invert"), disabled: noDoc },
+      ...(agentSelection ? [agentSelection] : []),
       { text: transformTitle, icon: Move, action: keys.transform, keys: shortcut("transform"), disabled: !!transformBlocked },
       { text: label("像素错切变形…", "Pixel shear / skew…"), icon: SlidersHorizontal, action: () => op("shear"), disabled: rasterUnavailable },
       ...([["expand", label("扩展选区…", "Expand selection…")], ["contract", label("收缩选区…", "Contract selection…")],
@@ -4683,6 +4888,7 @@ export function App() {
       null,
       { text: label("AI Agent 与 MCP 连接中心…", "AI Agent & MCP Hub…"), icon: Cpu, action: () => showModal({ kind: "agentConnect" }) },
       { text: label("新手引导与功能导览", "Interactive feature tour"), icon: Sparkles, action: openTour },
+      { text: label("跟练 · 画第一颗心", "Practice · Draw your first heart"), icon: toolIcons.pencil, action: startHeartPractice },
       null,
       { text: label("作品商用与开源协议", "Artwork and licensing"), icon: FileText, action: () => showModal({ kind: "license" }) },
       {
@@ -5051,7 +5257,7 @@ export function App() {
       return outcome;
     }
     const result = outcome.value;
-    if (practiceStep === "export" && profile.target === "png-sheet" && options.frame === frame && result.files.length === 1) {
+    if (practiceExport && profile.target === "png-sheet" && options.frame === frame && result.files.length === 1) {
       setPractice(current => current?.tabId === active.id ? null : current);
     }
     const message = syncDescription([result]);
@@ -5226,6 +5432,8 @@ export function App() {
       const cancelSample = cancel(label("取消取色", "Cancel sampling"));
       return { title: release, hints: [cancelSample], detail: [toolName("picker"), cancelSample, release].join(" · ") };
     }
+    if (layerPick !== null) return { title: label("临时选层", "Pick layer"),
+      hints: [layerPick || label("点击像素选层", "Click a pixel"), label("松开返回原工具", "Release to resume")] };
     const cancel = drawing || floating || (selection && !selection.bounds.w) ? shortcut("cancel") : "";
     const cancelHint = [cancel, t("common.cancel")].filter(Boolean).join(" ");
     if (drawing) {
@@ -5268,7 +5476,7 @@ export function App() {
       if (tool === "picker") return { title: label("取瓦片", "Pick tile"), hints: [label("点击地图取样", "Click map to sample")] };
       if (mode === "pixel") {
         const pixel = tool === "eraser" ? label("擦除瓦片像素", "Erase tile pixels") : label("原地改像素", "Edit tile pixels");
-        return { title: pixel, hints: [label("同一瓦片同步更新", "Edits all copies"),
+        return { title: pixel, hints: [tiles.onlyCell ? label("仅修改落笔格", "Only the starting cell") : label("同一瓦片同步更新", "Edits all copies"),
           right === "picker" ? pick : right === "eraser" ? label("右键擦除", "Right erase") : label("右键背景色", "Right background"),
           label("Alt 取色", "Alt sample color")] };
       }
@@ -5280,7 +5488,7 @@ export function App() {
       return { title, hints: [right === "picker" ? pick : fill ? label("右键清空连片", "Right clear region") : label("右键擦除", "Right erase"), sample] };
     }
     const normalBrush = editChannel === "normal" ? editor?.normalBrush ?? "direction" : undefined;
-    return toolActivity(tool, shortcut, right, brush.shadeDirection, eraserBrush.width, normalBrush);
+    return toolActivity(tool, shortcut, right, brush.shadeMode === "replace" ? "replace" : brush.shadeDirection, eraserBrush.width, normalBrush);
   }
   // Stable identities for callbacks handed to memoized panels. App re-renders on every
   // stroke draft frame; these wrappers keep those panels' props unchanged and forward to
@@ -5462,13 +5670,14 @@ export function App() {
         agentCount={agent.drawings.size} agentReadOnly={agentReadOnly}
         onOpenAgent={() => showModal({ kind: "agentConnect" })}
         onSync={requestSync}
-        onExport={practiceStep === "export" ? exportCurrentPng : keys.export}
+        onExport={practiceExport ? exportCurrentPng : keys.export}
         onMinimize={handleWindowMinimize}
         onToggleMaximize={handleWindowToggleMaximize}
         onClose={handleWindowClose}
       />
       {practiceStep && !focus && <OverlayBoundary close={() => setPractice(null)}>
         <LazyOnboardingTour practice={practiceStep} locale={settings.locale} onComplete={() => setPractice(null)}
+          heart={heartGuide ? { progress: heartGuide, tool, choose: chooseHeartInk, undo: canUndo ? keys.undo : undefined } : undefined}
           onExport={exportCurrentPng} />
       </OverlayBoundary>}
       <div className={"workspace" + (noDoc ? " home-mode" : focus || !sidebarOpen ? " focus-mode" : "")}>
@@ -5511,7 +5720,7 @@ export function App() {
         </div>}
         {!noDoc && <ToolRail locale={settings.locale} tool={tool} fg={brushFg} bg={bg} hasStamp={Boolean(stamp)} modeFor={actions.modeFor}
           activate={actions.activate} select={actions.selectTool} menuCommand={menu?.items[0]?.commandId}
-          swap={actions.swapColors} shortcut={actions.toolShortcut} showMenu={actions.showMenu}
+          swap={actions.swapColors} shortcut={actions.toolShortcut} pickLayerKey={shortcut("holdLayerPick")} showMenu={actions.showMenu}
           color={actions.railColor} />}
         <main className={"editor" + (noDoc ? " editor-empty" : focus ? " editor-focus" : "")}>
           {!noDoc && <div className="docbar" data-dragging-tab={tabGhost ? "true" : undefined}
@@ -5648,13 +5857,14 @@ export function App() {
                 onTolerance={(tolerance, source) => patchBrush({ tolerance }, source)}
                 onBrushSize={(size, tool) => patchBrush(tool === "spray" || tool === "jumble" ? { sprayRadius: size } : { width: size }, tool)}
                 grid={editor.grid} checker={canvasChecker} space={space}
+                onPickLayer={layerPick !== null ? pickLayerAt : undefined}
                 symmetry={editor.symmetry} onSymmetry={(symmetry) => patchEditor({ symmetry })}
                 guides={editor.guides} onGuides={(guides) => patchEditor({ guides })}
                 context={context}
                 controlBarDock={active.splitView.enabled || showMaterial3D ? undefined : canvasLayout.dock} fitShortcut={shortcut("fit")}
                 deselectShortcut={shortcut("deselect")}
                 frameDiff={frameDiffData?.overlay ?? null}
-                tile={editor.tile} frameCache={frameCache} onion={editor.onionEnabled !== onionHeld ? editor.onion : null}
+                tile={editor.tile} frameCache={frameCache} onion={canvasOnion}
                 playing={playing} selection={selection} floating={floating} onPause={() => setPlaying(false)}
                 move={move} onBeginMove={beginLayerMove} onMove={commitLayerMove} onMoveError={fail}
                 onColor={pickColor} onHover={updateHover} onPointerActionChange={setPointerAction} onSelect={setSelection} onDraft={setDraft}
@@ -5713,11 +5923,12 @@ export function App() {
               </PanelBoundary>
               </div>
               <ToolControls tool={tool} material={materialControls} context={context} library={brushLibrary} setLibrary={setBrushLibrary}
+                fg={brushFg} bg={bg} swapColors={actions.swapColors}
                 picker={colorPrefs.picker} skinPicker={!!variant && paintChannel === "diffuse"} changePicker={actions.changePicker}
                 move={move} setMove={setMove} moveSelectedOnly={moveSelectedOnly} onMoveAuto={actions.onMoveAuto}
                 moveCount={picked.ids.length} frameCount={frameRange.length} brush={brush} changeBrush={actions.changeBrush} customPattern={actions.customPattern}
                 editRamp={actions.editRamp} selection={selection} floating={floating} transform={actions.transform}
-                transformTitle={transformTitle} canTransform={!transformBlocked}
+                transformTitle={transformTitle} canTransform={!transformBlocked} agentSelection={agentSelection}
                 selectionOptions={selectionOptions} changeSelection={actions.changeSelection}
                 onTool={actions.selectTool} onManageBrushes={actions.manageBrushes} onCaptureBrush={actions.captureBrush}
                 onText={actions.pixelText} hasStamp={Boolean(stamp)} shortcut={shortcut}
@@ -5826,7 +6037,8 @@ export function App() {
             {editing3D ? <MaterialInspector doc={doc} controls={materialControls} normal={editor.materialNormal ?? FLAT_NORMAL_COLOR}
               setNormal={materialNormal => patchEditor({ materialNormal, normalBrush: "direction" })}
               scalar={scalarValue} setScalar={n => setFg(formatColor(packRgba(n, n, n, 255)))}
-              setSource={setNormalSource} copyHeight={() => { void copyHeightNormals().catch(fail); }}
+              setSource={setNormalSource} hasSelection={!!selection?.bounds.w}
+              copyHeight={scope => { void copyHeightNormals(scope).catch(fail); }}
               setStrength={strength => editDocument(prev => prev.material3d
                 ? { ...prev, material3d: { ...prev.material3d, strength } } : prev, tabId, label("法线起伏", "Normal strength"))} />
             : lightView && <LazyPbr doc={spriteDoc ?? doc} controls={materialControls} pixels={lit ?? materialFrame?.diffuse ?? rendered.diffuse}
@@ -5898,7 +6110,7 @@ export function App() {
     {tourOpen && (
       <OverlayBoundary close={() => setTour(null)}>
         <LazyOnboardingTour key={noDoc ? "home" : "editor"} home={noDoc} firstRun={tour.firstRun} locale={settings.locale}
-          onComplete={finishTour} onPractice={signal => openSample("fox", signal)} />
+          onComplete={finishTour} onPractice={signal => openSample("fox", signal)} onHeart={startHeartPractice} />
       </OverlayBoundary>
     )}
     {showConflicts && conflicts.length > 0 && !modal && !macro && (
@@ -6041,7 +6253,7 @@ export function App() {
           agentReadOnlyRef.current = value;
           setAgentReadOnly(value);
           if (value) {
-            for (const item of workspace.current.tabs) invalidateAgentApprovals(item.id);
+            invalidateAgentApprovals(null);
             agent.interruptAll();
           }
         }}
@@ -6314,11 +6526,12 @@ export function App() {
     {agentWritePrompt && !approvalsHidden && <AgentApproval key={agentWritePrompt.id}
       prompt={agentWritePrompt} choices={agentWriteChoices} select={viewAgentApproval}
       hide={() => setApprovalsHidden(true)} answer={answerAgentWriteConfirmation} />}
+    {filePrompt && <FileReviewDialog key={filePrompt.review.path} {...filePrompt} />}
   </>;
 }
 
 function toolActivity(tool: Tool, shortcut: (id: ShortcutId) => string,
-  rightClickAction: RightClickAction, shade: BrushSettings["shadeDirection"], eraserWidth: number,
+  rightClickAction: RightClickAction, shade: BrushSettings["shadeDirection"] | "replace", eraserWidth: number,
   normalBrush?: NormalBrushMode): StatusAction {
   const title = toolName(tool);
   const cancel = () => [shortcut("cancel"), t("common.cancel")].filter(Boolean).join(" ");
@@ -6345,6 +6558,8 @@ function toolActivity(tool: Tool, shortcut: (id: ShortcutId) => string,
     }
     case "picker": return { title, hints: [label("拖动预览，松开取色", "Drag to preview"), label("左键前景 · 右键背景", "Left foreground · Right background"), cancel()] };
     case "shade": {
+      if (shade === "replace") return { title: label("局部替色", "Replace color"),
+        hints: [label("前景 → 背景", "FG → BG"), quick ?? label("右键反向替色", "Right-click to reverse"), label("保留透明度", "Keep alpha")] };
       const left = shade === "darken" ? label("左键压暗", "Left darken") : label("左键提亮", "Left lighten");
       const inverse = shade === "darken" ? label("右键提亮", "Right lighten") : label("右键压暗", "Right darken");
       return { title, hints: quick ? [quick, left] : [left, inverse] };

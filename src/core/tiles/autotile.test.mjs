@@ -5,10 +5,63 @@ import {
   getAutoTileLayout, getAutoTileSlot, getAutoTileSlotAt, normalizeAutoTileMask, resolveAutoTileLayout,
 } from "./autotile.ts";
 import { getTileGridLines, getTileWrapCopies } from "./wrap.ts";
-import { createSandboxIsland, SANDBOX_SIDE } from "./sandbox.ts";
+import { createSandboxIsland, SANDBOX_SIDE, sandboxNeighborhood } from "./sandbox.ts";
+import { atlasCoverage, tilesetCoverage, coverageNeighborhood } from "./coverage.ts";
+import { extractTerrainTilesetFromAtlas } from "./extractTileset.ts";
 import { compositeFrame } from "../compositor.ts";
 
 const around = [1, 2, 5, 8, 7, 6, 3, 0];
+
+test("coverage scans alpha in both 47-slot atlases and Blob16, ignores the spare and previews every legal mask", () => {
+  for (const layout of [getAutoTileLayout("blob16"), getAutoTileLayout("blob47"), getAutoTileLayout("blob47", true)]) {
+    const w = 3, h = 2, stride = layout.columns * w;
+    const pixels = new Uint8ClampedArray(4 * stride * layout.rows * h);
+    for (const slot of layout.slots) {
+      const end = ((slot.y * h + h - 1) * stride + (slot.x + 1) * w - 1) * 4;
+      pixels.set([7, 5, 4, slot.index === 2 ? 0 : 1], end);
+    }
+    const report = atlasCoverage(layout, pixels, w, h);
+    assert.deepEqual([report.missing, report.empty, report.painted], [0, 1, layout.slots.length - 1]);
+    assert.equal(report.rows[2].sources[0].empty, true);
+    for (const row of report.rows) {
+      const { slot } = row;
+      const preview = coverageNeighborhood(report, row, 0);
+      assert.equal(preview[4].slot, slot);
+      assert.equal(preview[4].source, row.sources[0]);
+      assert.deepEqual([preview[4].source.x, preview[4].source.y], [slot.x * w, slot.y * h]);
+      assert.deepEqual(preview.map(Boolean), sandboxNeighborhood(slot));
+      assert.deepEqual(around.map(i => Number(!!preview[i])), slot.wangId);
+    }
+  }
+});
+
+test("indexed coverage keeps unassigned, missing masks, transparent images and valid variants distinct", () => {
+  for (const mode of ["blob16", "blob47"]) {
+    const layout = getAutoTileLayout(mode);
+    const pixels = new Uint8ClampedArray(layout.columns * layout.rows * 4).fill(255);
+    pixels[7] = 0;
+    const { tileset, tilePixelStore } = extractTerrainTilesetFromAtlas(pixels, layout.columns, layout.rows, 1, 1, mode);
+    const [first, blank, third] = tileset.tiles;
+    delete first.terrainMask;
+    const alt = { ...third, index: 93, celId: "alt" };
+    tileset.tiles.unshift(alt);
+    tilePixelStore.set(alt.celId, Uint8ClampedArray.of(0, 0, 0, 5));
+    const report = tilesetCoverage(tileset, tilePixelStore);
+    assert.deepEqual(report.unassigned, [first.index]);
+    assert.deepEqual([report.missing, report.empty, report.variants, report.painted], [1, 1, 1, layout.slots.length - 2]);
+    assert.equal(coverageNeighborhood(report, report.rows[0], 0)[4].source, undefined);
+    assert.equal(report.rows[1].sources[0].empty, true);
+    assert.deepEqual(report.rows[2].sources.map(s => s.index), [third.index, 93]);
+    assert.equal(coverageNeighborhood(report, report.rows[2], 1)[4].source.index, 93);
+    // A blank alternate never makes a painted mask missing or invalid.
+    tilePixelStore.set(alt.celId, new Uint8ClampedArray(4));
+    tilePixelStore.set(blank.celId, Uint8ClampedArray.of(0, 0, 0, 1));
+    first.terrainMask = 0;
+    const fixed = tilesetCoverage(tileset, tilePixelStore);
+    assert.deepEqual([fixed.missing, fixed.empty, fixed.painted], [0, 1, layout.slots.length]);
+    assert.equal(fixed.rows[2].sources[1].empty, true);
+  }
+});
 
 function rawNeighborhood(mask) {
   const terrain = Array(9).fill(false);

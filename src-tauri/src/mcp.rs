@@ -187,7 +187,12 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "instructions": concat!(
-                    "Follow the requested style, palette and scope. Choose relevant pixelpen_art_guide topics as needed. ",
+                    "Start live work with pixelpen_live_status (lang: zh or en). For art, read its complete artGuide.guide overview. ",
+                    "No local skill or extra overview call required. Use pixelpen_art_guide only for relevant topics before ",
+                    "pixelpen_live_inspect, e.g. topics [character, style, light] with includeOverview=false for figures. ",
+                    "Reuse matching topics for the same server, guideVersion and language in this conversation. ",
+                    "For connection checks stop after status. ",
+                    "Follow the requested style, palette and scope. ",
                     "For critique only, inspect existing art without starting a drawing or changing the project. ",
                     "Match comparable assets at display size. Preserve intentional features and protect unrelated areas, layers and frames. ",
                     "Default to at most 32 visible colors per composite frame unless the brief or palette dictates otherwise. ",
@@ -195,9 +200,12 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
                     "shoulder-elbow-wrist and hip-knee-ankle. Read gestures from palm orientation and contact. Project foot placement ",
                     "from the ground plane and check which faces of gear are visible as it turns. ",
                     "For props check symmetry of paired parts and light each side separately. ",
-                    "For open or unsaved art check pixelpen_live_status and pixelpen_live_inspect. Respect readOnly. Errors carry a stable code field alongside the message. ",
-                    "Pin the requested tabId, else session.agentTabId, else the original active tab. Never change focus. ",
-                    "When asked to draw or refine, start pixelpen_live_stream immediately with tabId and expectedRevision. Begin may first add layers, frames, tags or palette setup before strokes. ",
+                    "Respect readOnly and locked tabs. Never create or open a project just to connect, verify or critique. Errors carry a stable code field alongside the message. ",
+                    "Pin the requested tabId, else session.agentTabId, else the original active tab. Never change focus. Do not substitute another target if the requested one is unavailable. ",
+                    "For a clear drawing request with no target and no open tabs use pixelpen_live_create with intent firstDrawing. If tabs exist, only create another when the user explicitly requests a new project (intent newProject, expectedTabIds from session.tabs). ",
+                    "Use the user's project type, size, animation timing and atlas settings first. Choose suitable missing values when clear, otherwise ask. Never invent a disk path. Only use pixelpen_live_open for a requested existing .pxp. ",
+                    "After create or open, check pixelpen_live_status and pixelpen_live_inspect with the returned tabId. Verify write access, frame, layer and revision before drawing. ",
+                    "When asked to draw or refine, immediately after inspection begin pixelpen_live_stream with tabId and expectedRevision. Begin may first add layers, frames, tags or palette setup before strokes. ",
                     "Use a single brush for simple work. For collaboration check tab.brushPolicy, begin with brushes and no ops, then have one coordinator append ordered batches in a shared stream. Respect stopped brushes. ",
                     "Append strokes as generated, never replay a precomputed drawing. Send heartbeat while thinking so the stream does not expire. Inspect drafts via pixelpen_live_preview with tabId and streamId, ",
                     "using view silhouette for pose, grayscale for values and color at scale 1 before finish. Use pixelpen_live_compare for a before/after image and change regions. ",
@@ -432,7 +440,7 @@ fn valid_control(args: &Value) -> bool {
 }
 
 fn dispatch_call(name: &str, args: Value, cancelled: Option<&AtomicBool>, connection: Option<&live_bridge::ClientConnection>) -> Value {
-    if matches!(name, "pixelpen_live_stream" | "pixelpen_live_apply_ops") {
+    if matches!(name, "pixelpen_live_stream" | "pixelpen_live_apply_ops" | "pixelpen_live_create" | "pixelpen_live_open") {
         if args.get("operationId").is_some_and(|v| !v.as_str().is_some_and(|id|
             local::valid_id(id) && !id.starts_with(local::PREFIX))) {
             return tool_err("INVALID_ARGS: Use a unique 1-96 character ASCII operationId containing letters, digits, dots, underscores or hyphens. The local. prefix is reserved.");
@@ -444,22 +452,10 @@ fn dispatch_call(name: &str, args: Value, cancelled: Option<&AtomicBool>, connec
     }
     let outcome: FileResult<Value> = match name {
         "pixelpen_schema" => Ok(tool_ok_json(&agent_ops::schema_json())),
-        "pixelpen_art_guide" => {
-            let topic = args.get("topic").map_or(Some("overview"), Value::as_str);
-            let lang = match args.get("lang").and_then(Value::as_str).unwrap_or("zh") {
-                "zh" => art_guide::GuideLang::Zh,
-                "en" => art_guide::GuideLang::En,
-                other => {
-                    return tool_err(format!(
-                        "INVALID_ARGS: Unsupported lang {other:?}. Use zh or en."
-                    ));
-                }
-            };
-            let Some((name, text)) = art_guide::lookup(topic, lang) else {
-                return tool_err("INVALID_ARGS: Unknown art topic. Choose one of the advertised topic values.");
-            };
-            Ok(tool_ok_json(&json!({"topic":name, "lang": lang.code(), "guide":text})))
-        }
+        "pixelpen_art_guide" => match art_guide::tool_response(&args) {
+            Ok(guide) => Ok(tool_ok_json(&guide)),
+            Err(message) => return tool_err(message),
+        },
         "pixelpen_create_project" => handle_create_project(args),
         "pixelpen_import_asset" => handle_import_asset(args),
         "pixelpen_inspect" => handle_inspect(args),
@@ -477,12 +473,28 @@ fn dispatch_call(name: &str, args: Value, cancelled: Option<&AtomicBool>, connec
             }
             live_bridge::client_request_live("/control", &args, connection).map(|v| tool_ok_json(&v))
         }
-        "pixelpen_live_status" => live_bridge::client_request_live("/status", &args, connection).map(|mut v| {
-            if let Some(status) = v.as_object_mut() {
-                status.insert("mcpVersion".into(), json!(env!("CARGO_PKG_VERSION")));
-            }
-            tool_ok_json(&v)
-        }),
+        "pixelpen_live_status" => {
+            let lang = match art_guide::GuideLang::from_tool_args(&args) {
+                Ok(lang) => lang,
+                Err(message) => return tool_err(message),
+            };
+            // Enrich only the MCP result. The desktop's internal /status polling stays lightweight.
+            live_bridge::client_request_live("/status", &args, connection).map(|mut status| {
+                status["mcpVersion"] = json!(env!("CARGO_PKG_VERSION"));
+                status["artGuide"] = json!({
+                    "topic": "overview",
+                    "lang": lang.code(),
+                    "guideVersion": art_guide::guide_version(),
+                    "guide": lang.overview(),
+                    "tool": "pixelpen_art_guide",
+                    "instruction": match lang {
+                        art_guide::GuideLang::Zh => "作画前阅读此总览。需要专题时，在 pixelpen_live_inspect 前用 topic 读单篇，或用 topics 配合 includeOverview=false 读 1 至 3 篇。仅验连时到此为止。",
+                        art_guide::GuideLang::En => "Read this overview for drawing. If needed before pixelpen_live_inspect, use topic for one section or topics with includeOverview=false for 1–3 sections. Stop here for connection checks.",
+                    }
+                });
+                tool_ok_json(&status)
+            })
+        }
         "pixelpen_live_inspect" => live_bridge::client_request_live("/inspect", &args, connection).map(|v| tool_ok_json(&v)),
         "pixelpen_live_stream" => live_bridge::client_request_live("/stream", &args, connection).map(|mut reply| {
             if args["action"] == "begin" && reply["streamId"].is_string() {
@@ -493,6 +505,7 @@ fn dispatch_call(name: &str, args: Value, cancelled: Option<&AtomicBool>, connec
         "pixelpen_live_apply_ops" => live_bridge::client_request_live("/apply-ops", &args, connection).map(|v| tool_ok_json(&v)),
         "pixelpen_live_preview" => live_bridge::client_request_live("/preview", &args, connection)
             .and_then(|reply| live_image_result(reply, "Missing live preview PNG")),
+        "pixelpen_live_create" => live_bridge::client_request_live("/create", &args, connection).map(|v| tool_ok_json(&v)),
         "pixelpen_live_open" => live_bridge::client_request_live("/open", &args, connection).map(|v| tool_ok_json(&v)),
         "pixelpen_live_compare" => live_bridge::client_request_live("/compare", &args, connection)
             .and_then(|reply| live_image_result(reply, "Missing live compare PNG")),
@@ -1027,13 +1040,32 @@ fn tool_definitions() -> Value {
     let mut tools = json!([
         {
             "name": "pixelpen_art_guide",
-            "description": "Read art guidance offline without a canvas. Choose overview for critique and scope, character for pose, gestures, stance, proportions and expression, style for matching references, costume and footwear, light for color budgets, shading and pixel edges, motion for timing, contacts and turns, materials for props and icons, nature for water and effects, projection for perspective, foot placement and grids, or scenes for tiles, composition and UI.",
-            "inputSchema": { "type":"object", "additionalProperties": false, "properties": {
-                "topic": { "type":"string", "default":"overview",
-                    "enum": art_guide::TOPICS.iter().map(|(key, _)| *key).collect::<Vec<_>>() },
-                "lang": { "type":"string", "enum":["zh","en"], "default":"zh",
-                    "description":"zh returns the full guide; en returns the condensed English edition." }
-            }}
+            "description": concat!(
+                "PixelPen's built-in art skill requires no installation. ",
+                "For live drawing, refinement or critique, read status.artGuide.guide from pixelpen_live_status before pixelpen_live_inspect or pixelpen_live_stream begin. ",
+                "Fetch extra references only as needed. Use topic for one or topics with includeOverview=false for several. ",
+                "Offline or if the overview is missing, use {} for the overview or topics to include references in one call. ",
+                "Choose character for poses and gestures, style for references and costume, light for color and shading, motion for timing and turns, materials for props and icons, nature for effects, projection for perspective and foot placement, or scenes for tiles and UI."
+            ),
+            "inputSchema": {
+                "type":"object", "additionalProperties":false, "not":{"required":["topic","topics"]},
+                "if":{"required":["includeOverview"]}, "then":{"required":["topics"]},
+                "properties": {
+                    // Keep selector defaults server-side. Clients may inject them into incompatible calls.
+                    "topic": { "type":"string",
+                        "enum": art_guide::TOPICS.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+                        "description":"Read one topic only. Omitting both topic and topics returns the overview." },
+                    "topics": { "type":"array", "minItems":1, "maxItems":3, "uniqueItems":true,
+                        "items": { "type":"string", "enum": art_guide::TOPICS.iter().skip(1).map(|(key, _)| *key).collect::<Vec<_>>() },
+                        "description":"Read 1 to 3 distinct references in order. Omit topic and leave overview out of this list." },
+                    "includeOverview": { "type":"boolean",
+                        "description":"Only with topics. Defaults to true. Use false to fetch just the references when status.artGuide.guide already supplies the overview." },
+                    "lang": { "type":"string", "enum":["zh","en"], "default":"zh",
+                        "description":"Use zh for the full Chinese edition or en for the condensed English edition." },
+                    "knownCacheKey": { "type":"string", "minLength":1, "not":{"pattern":r"[\s\u0000-\u001f\u007f-\u009f]"},
+                        "description":"Only pass a previous cacheKey if you still have the corresponding text in this chat. A match returns notModified=true without text. guideVersion identifies the whole catalog." }
+                }
+            }
         },
         {
             "name": "pixelpen_schema",
@@ -1042,7 +1074,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pixelpen_create_project",
-            "description": "Create a new lossless .pxp pixel-art project with explicit dimensions, FPS, initial frame count, layers, and optional hex palette.",
+            "description": "Write a .pxp project to a requested disk path. For a new unsaved desktop drawing use pixelpen_live_create instead.",
             "inputSchema": {
                 "type": "object",
                 "required": ["outputPath", "width", "height"],
@@ -1222,10 +1254,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pixelpen_live_status",
-            "description": "Query the running PixelPen desktop GUI (active tab, open paths, assigned agentTabId, drawing progress, frame/layer, dirty flags). Check tab.brushPolicy.maxBrushes and suggestedBrushes before planning. Check tab.drawing.brushes for stopped brushes. Optional tab.writeScope limits writes to selected pixels, zero-based frames and one layerId. Use only raster strokes there. Never edit a scoped project via disk tools.",
+            "description": "Start live work here. Includes the full built-in overview in artGuide.guide. Call pixelpen_art_guide only for relevant topics. Query the running desktop GUI (active tab, open paths, assigned agentTabId, drawing progress, frame/layer, dirty flags). Check tab.brushPolicy.maxBrushes and suggestedBrushes before planning. Check tab.drawing.brushes for stopped brushes. Optional tab.writeScope limits writes to selected pixels, zero-based frames and one layerId. Use only raster strokes there. Never edit a scoped project via disk tools.",
             "inputSchema": {
                 "type": "object", "additionalProperties": false,
                 "properties": {
+                    "lang": {
+                        "type": "string", "enum": ["zh", "en"], "default": "zh",
+                        "description": "Language of the embedded art guide overview. Use en for the English edition."
+                    },
                     "verificationId": {
                         "type": "string",
                         "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
@@ -1236,7 +1272,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pixelpen_live_inspect",
-            "description": "Read an open tab including unsaved edits. Returns tabId, revision, project structure and optional exact pixels. Use project.activeLayerId and explicit frame for edits unless writeScope restricts the target. Then use writeScope.layerId and frames, request region for regionMask (1=selected), and stop on valid=false or WRITE_SCOPE. For draft color counts supply tabId, streamId and deep=true. Read project.frameDiagnostics[].uniqueColors (distinct visible RGBA values after compositing).",
+            "description": "Inspect an open tab including unsaved edits. For art read pixelpen_live_status.artGuide.guide first, then use pixelpen_art_guide for topics as needed. Returns tabId, revision, project structure and optional exact pixels. Use project.activeLayerId and explicit frame for edits unless writeScope restricts the target. Then use writeScope.layerId and frames, request region for regionMask (1=selected), and stop on valid=false or WRITE_SCOPE. For draft color counts supply tabId, streamId and deep=true. Read project.frameDiagnostics[].uniqueColors (distinct visible RGBA values after compositing).",
             "inputSchema": live(with_draft(inspect), &[])
         },
         {
@@ -1245,8 +1281,31 @@ fn tool_definitions() -> Value {
             "inputSchema": live(with_draft(preview), &[])
         },
         {
+            "name": "pixelpen_live_create",
+            "description": "Create one unsaved desktop tab, without a file path. Check pixelpen_live_status first. Only for a clear drawing request on an empty welcome screen or an explicit new project. Never for connection checks or critique. Prefer the user's settings, choose suitable missing values or ask if uncertain. On TARGET_MISMATCH check the tabs again, never automatically create another. Inspect the returned tabId and revision before drawing. The user chooses the path on first save.",
+            "inputSchema": {
+                "type":"object","additionalProperties":false,"required":["intent","kind","width","height"],
+                "properties": {
+                    "intent":{"type":"string","enum":["firstDrawing","newProject"],"description":"firstDrawing only with no tabs. newProject only if the user explicitly requested a new project."},
+                    "expectedTabIds":{"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"uniqueItems":true,"default":[],"description":"All session.tabs[].id from live_status. Omit only when empty. Any change cancels creation."},
+                    "kind":{"type":"string","enum":["sprite","animation","material3d"]},
+                    "name":{"type":"string","minLength":1,"maxLength":128,"description":"Short display name, without a file path."},
+                    "width":{"type":"integer","minimum":1,"maximum":crate::schema::MAX_SIDE},
+                    "height":{"type":"integer","minimum":1,"maximum":crate::schema::MAX_SIDE},
+                    "frames":{"type":"integer","minimum":1,"maximum":crate::schema::MAX_FRAMES,"description":"Required for animation only."},
+                    "fps":{"type":"integer","minimum":1,"maximum":agent_ops::MAX_DEFAULT_FPS,"default":8,"description":"2D projects only."},
+                    "tileSize":{"type":"integer","minimum":0,"maximum":crate::schema::MAX_SIDE,"description":"material3d only. Omit or use 0 for a seamless tile. For an atlas choose a square cell size dividing both dimensions."}
+                },
+                "allOf":[
+                    {"if":{"properties":{"intent":{"const":"firstDrawing"}}},"then":{"properties":{"expectedTabIds":{"maxItems":0}}}},
+                    {"if":{"properties":{"kind":{"const":"animation"}}},"then":{"required":["frames"]},"else":{"properties":{"frames":false}}},
+                    {"if":{"properties":{"kind":{"const":"material3d"}}},"then":{"properties":{"fps":false}},"else":{"properties":{"tileSize":false}}}
+                ]
+            }
+        },
+        {
             "name": "pixelpen_live_open",
-            "description": "Open a .pxp project from disk in the desktop app as a tab without changing its pixels. Returns tabId, path, revision and created (false when that path was already open and its tab is reused). Use the returned tabId with live_inspect, live_preview or live_stream.",
+            "description": "Open a requested existing .pxp in the desktop app. May require approval of the path. Already open tabs are reused without switching or reloading. Returns tabId, revision and created (false for reuse). Inspect this tabId before any edit. Never guess a path or open a project just to connect.",
             "inputSchema": {
                 "type": "object", "additionalProperties": false, "required": ["path"],
                 "properties": { "path": { "type": "string", "description": "Absolute or desktop-resolvable path of a .pxp file on disk." } }
@@ -1269,7 +1328,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pixelpen_live_stream",
-            "description": "Default for drawing and refinement. Follow the brief and pixelpen_art_guide. Begin with tabId and expectedRevision. Append small groups as generated, preserving tabId, streamId and seq=nextSeq. Use ops for single-brush work. For collaboration check tab.brushPolicy, begin with brushes and no ops, then append batches through one coordinator. stopBrush keeps accepted strokes and nextSeq. Multi-brush finish always requests whole-draft review, even after all brushes stop. The user chooses whether to apply changes and whether to save to an eligible original. Heartbeat keeps the draft active. Inspect the draft using both IDs. Respect step confirmations, scoped approval and final review. Never widen scope or resume a revoked grant. Accepted strokes save a separate recovery draft. Applied changes form one undo step. Check autosave.kind (project, recovery, draft, none, discarded) and autosave.error. Only project confirms original-file saving. Use live_control stopStream to retain the accepted draft. Legacy cancel may discard it. Stop on CANCELLED. Query an uncertain operationId with live_control before taking any further action. Never automatically replay an unknown outcome.",
+            "description": "Draw or refine live. First read pixelpen_live_status.artGuide.guide, request optional pixelpen_art_guide topics, then pixelpen_live_inspect. Follow the brief. Begin with tabId and expectedRevision. Append small groups as generated, preserving tabId, streamId and seq=nextSeq. Use ops for single-brush work. For collaboration check tab.brushPolicy, begin with brushes and no ops, then append batches through one coordinator. stopBrush keeps accepted strokes and nextSeq. Multi-brush finish always requests whole-draft review, even after all brushes stop. The user chooses whether to apply changes and whether to save to an eligible original. Heartbeat keeps the draft active. Inspect the draft using both IDs. Respect step confirmations, scoped approval and final review. Never widen scope or resume a revoked grant. Accepted strokes save a separate recovery draft. Applied changes form one undo step. Check autosave.kind (project, recovery, draft, none, discarded) and autosave.error. Only project confirms original-file saving. Use live_control stopStream to retain the accepted draft. Legacy cancel may discard it. Stop on CANCELLED. Query an uncertain operationId with live_control before taking any further action. Never automatically replay an unknown outcome.",
             "inputSchema": live(json!({
                 "action": { "type":"string", "enum":["begin","append","finish","cancel","heartbeat","stopBrush"] },
                 "brushes": brushes,
@@ -1313,7 +1372,7 @@ fn tool_definitions() -> Value {
     ]);
     for tool in tools.as_array_mut().expect("MCP catalog") {
         let name = tool["name"].as_str().unwrap_or_default();
-        if matches!(name, "pixelpen_live_apply_ops" | "pixelpen_live_stream") {
+        if matches!(name, "pixelpen_live_apply_ops" | "pixelpen_live_stream" | "pixelpen_live_create" | "pixelpen_live_open") {
             let props = &mut tool["inputSchema"]["properties"];
             props["operationId"] = operation_id.clone();
             props["operationId"]["not"] = json!({"pattern":"^local[.]"});
@@ -1368,6 +1427,7 @@ const TOOL_ANNOTATIONS: &[ToolAnnotation] = &[
     ToolAnnotation { name: "pixelpen_live_status", title: "PixelPen Live Status", read_only: true, destructive: false, idempotent: true },
     ToolAnnotation { name: "pixelpen_live_inspect", title: "Inspect Live PixelPen Tab", read_only: true, destructive: false, idempotent: true },
     ToolAnnotation { name: "pixelpen_live_preview", title: "Preview Live PixelPen Tab", read_only: true, destructive: false, idempotent: true },
+    ToolAnnotation { name: "pixelpen_live_create", title: "Create Unsaved PixelPen Tab", read_only: false, destructive: false, idempotent: false },
     ToolAnnotation { name: "pixelpen_live_open", title: "Open Project in PixelPen", read_only: false, destructive: false, idempotent: true },
     ToolAnnotation { name: "pixelpen_live_compare", title: "Compare Live PixelPen Tab", read_only: true, destructive: false, idempotent: true },
     ToolAnnotation { name: "pixelpen_live_stream", title: "Stream Live PixelPen Drawing", read_only: false, destructive: true, idempotent: false },

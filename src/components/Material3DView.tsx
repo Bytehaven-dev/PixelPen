@@ -18,7 +18,7 @@ import { toUserMessage } from "../core/errorMessages";
 import { modelPixel, modelPixelFaces, modelStroke } from "../core/material3d/modelPaint";
 import type { ModelHit } from "../core/material3d/modelPaint";
 import { createModelRenderer, modelMaterial } from "../core/material3d/modelRenderer";
-import type { ModelFilter } from "../core/material3d/modelRenderer";
+import type { ModelFilter, ModelInspection } from "../core/material3d/modelRenderer";
 import type { Material3DChannel, Material3DMaps } from "../core/material3d/types";
 import "./material3d-view.css";
 import { modelGridKey, trackModelChanges } from "../core/material3d/workspace";
@@ -82,6 +82,7 @@ function ModelView({ maps, atlas, tileSize, tile, channel, paintKey = maps, onPa
   const thumb = useRef<HTMLCanvasElement>(null), trace = useRef<SVGPolylineElement>(null);
   const renderer = useRef<ReturnType<typeof createModelRenderer> | null>(null), drag = useRef<Gesture | null>(null);
   const [tool, setTool] = useState<Tool>("orbit"), [allowShared, setAllowShared] = useState(false);
+  const [inspection, setInspection] = useState<ModelInspection>("lit");
   const [where, setWhere] = useState<Location | null>(null), [blocked, setBlocked] = useState(false);
   const [busy, setBusy] = useState(false), [unavailable, setUnavailable] = useState(false);
   const [note, setNote] = useState("");
@@ -162,6 +163,7 @@ function ModelView({ maps, atlas, tileSize, tile, channel, paintKey = maps, onPa
     const image = thumb.current?.getContext("2d");
     image?.putImageData(new ImageData(maps.base, width, height), 0, 0);
   }, [maps, atlas, tileSize, filter, width, height]);
+  useLayoutEffect(() => { renderer.current?.inspect(inspection); }, [inspection]);
   useLayoutEffect(() => {
     renderer.current?.mark(where?.face ?? null, where?.others ?? []);
   }, [model, where, uvVersion]);
@@ -400,6 +402,7 @@ function ModelView({ maps, atlas, tileSize, tile, channel, paintKey = maps, onPa
   };
   const sharedCount = where?.others.length ?? 0;
   const assignLabel = t("贴格", "Tile");
+  const lightingGroup = t("临时试照", "Lighting preview"), dataGroup = t("单通道 · 无光照", "Unlit channels");
   return <section className="pp-model" aria-label={t("三维材质预览", "3D material preview")}>
     <div className="pp-model-row pp-model-head">
       <VisualSelect<ModelShape> ariaLabel={t("预览模型", "Preview shape")} value={shape}
@@ -423,6 +426,17 @@ function ModelView({ maps, atlas, tileSize, tile, channel, paintKey = maps, onPa
         click={() => file.current?.click()} />
       <IconButton icon={Download} title={t("保存含贴图和 UV 的 GLB 副本", "Save GLB copy with textures and UVs")}
         disabled={busy} click={() => void saveCopy()} />
+      <VisualSelect<ModelInspection> value={inspection} ariaLabel={t("通道检查", "Inspect channels")} size="xs"
+        className={"pp-model-inspection" + (inspection !== "lit" ? " is-inspecting" : "")}
+        onChange={setInspection} disabled={unavailable} options={[
+          { value: "lit", label: t("完整材质", "Full material") },
+          { value: "noNormal", label: t("关闭法线", "No normals"), group: lightingGroup },
+          { value: "fixedRoughness", label: t("粗糙度 0.5", "Roughness 0.5"), group: lightingGroup },
+          { value: "normal", label: t("法线", "Normal"), group: dataGroup },
+          { value: "roughness", label: t("粗糙度", "Roughness"), group: dataGroup },
+          { value: "metallic", label: t("金属度", "Metallic"), group: dataGroup },
+          { value: "ao", label: t("遮蔽", "AO"), group: dataGroup },
+        ]} />
     </div>
     <SegmentedControl<Tool> size="xs" fullWidth value={tool} ariaLabel={t("模型工具", "Model tools")}
       onChange={next => { setTool(next); setAllowShared(false); }} disabled={busy || unavailable} options={[

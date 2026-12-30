@@ -212,7 +212,7 @@ fn decode_preview(asset: &AssetPath, current: &mut Option<ProfileOutputs>) -> Fi
         return Ok(SourcePreview::plain(image_thumbnail(image, THUMB_SIDE)?));
     }
     let project = match asset.kind {
-        WorkspaceAssetKind::Aseprite => aseprite::import(&asset.path)?,
+        WorkspaceAssetKind::Aseprite => aseprite::import_for_review(&asset.path)?.project,
         _ => open_project(&asset.path)?,
     };
     let mut preview = SourcePreview::plain(project_thumbnail(&project, 0, THUMB_SIDE)?);
@@ -325,7 +325,7 @@ fn recent_thumbnail(path: &Path) -> FileResult<ProjectThumbnail> {
             let project = if extension(path, "gif") {
                 gif::import(path)?
             } else if extension(path, "aseprite") || extension(path, "ase") {
-                aseprite::import(path)?
+                aseprite::import_for_review(path)?.project
             } else {
                 open_project(path)?
             };

@@ -1,11 +1,12 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Crosshair, Scan, Sun, X } from "lucide-react";
 import { compositeFrame } from "../core/compositor";
-import { checkPreview, inspectPixels, issues } from "../core/artCheck";
-import type { CheckView, Highlight } from "../core/artCheck";
+import { checkPreview, inspectionPalette, inspectPixels, issues, nextIssueFrame } from "../core/artCheck";
+import type { CheckView, FrameIssues, Highlight, Issue } from "../core/artCheck";
+import { scanArtwork } from "../core/artScan";
+import { recordDiagnostic } from "../core/diagnostics";
 import type { PixelDocument, Point } from "../core/types";
 import { formatColor, readColor } from "../core/palette/color";
-import { buildPaletteSwap, findPaletteVariant } from "../core/palette/swap";
 import { Dialog, label } from "../ui";
 import { SegmentedControl } from "./ui/Controls";
 import "./artCheck.css";
@@ -17,6 +18,74 @@ type Props = {
   onClose: () => void;
   onLocate: (frame: number, point: Point) => void;
 };
+
+function IssueNavigator({ doc, variant, frame, issue, jump }: Pick<Props, "doc" | "variant"> & {
+  frame: number; issue: Issue | null; jump: (frame: number) => void;
+}) {
+  const job = useRef<AbortController | null>(null);
+  const [summary, setSummary] = useState<FrameIssues[]>();
+  const [status, setStatus] = useState<number | "cancelled" | "error">();
+  const scanning = typeof status === "number";
+  useLayoutEffect(() => { setSummary(undefined); }, [doc, variant]);
+  useLayoutEffect(() => {
+    setStatus(undefined);
+    return () => { job.current?.abort(); job.current = null; };
+  }, [doc, variant, issue, frame]);
+
+  const hitsFor = (rows: FrameIssues[]) => rows.flatMap((row, index) => issue && row[issue] ? [index] : []);
+  const hits = summary && issue ? hitsFor(summary) : undefined;
+  function advance(indices: number[]) {
+    const next = nextIssueFrame(indices, frame);
+    if (next !== undefined) jump(next);
+  }
+  async function next() {
+    if (job.current) {
+      job.current.abort();
+      job.current = null;
+      setStatus("cancelled");
+      return;
+    }
+    if (!issue) return;
+    if (hits) return advance(hits);
+    const controller = new AbortController();
+    job.current = controller;
+    setStatus(0);
+    try {
+      const rows = await scanArtwork(doc, variant, controller.signal, setStatus);
+      if (!rows || controller.signal.aborted) return;
+      setSummary(rows);
+      setStatus(undefined);
+      advance(hitsFor(rows));
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      recordDiagnostic("artwork.scan", error);
+      setStatus("error");
+    } finally {
+      if (job.current === controller) job.current = null;
+    }
+  }
+  const count = doc.frames.length;
+  return <div className="ac-scan">
+    {hits?.length ? <select aria-label={label("问题帧", "Frames with issues")} value={hits.includes(frame) ? frame : ""}
+      onChange={event => jump(Number(event.currentTarget.value))}>
+      {!hits.includes(frame) && <option value="" disabled>{label(`命中 ${hits.length} 帧`, `${hits.length} matching`)}</option>}
+      {hits.map((index, i) => <option key={index} value={index}>
+        {label(`第 ${index + 1} 帧`, `Frame ${index + 1}`)} · {i + 1}/{hits.length}
+      </option>)}
+    </select> : <span role="status">
+      {!issue ? label("先选检查项", "Select a check")
+        : scanning ? label(`已查 ${status}/${count} 帧`, `Scanned ${status}/${count}`)
+        : status === "cancelled" ? label("已取消扫描", "Scan cancelled")
+        : status === "error" ? label("扫描失败，请重试", "Scan failed. Retry.")
+        : hits ? label("没有匹配帧", "No matching frames")
+        : label(`共 ${count} 帧`, `${count} frames`)}
+    </span>}
+    <button type="button" className="secondary" disabled={!issue || (!!hits && nextIssueFrame(hits, frame) === undefined)}
+      onClick={() => void next()} data-tip={scanning ? undefined : label("按选中的检查项查找，末帧后从头继续", "Find the selected issue and wrap after the last frame")}>
+      {scanning ? label("取消扫描", "Cancel scan") : label("下一问题帧", "Next issue frame")}
+    </button>
+  </div>;
+}
 
 export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, onLocate }: Props) {
   const [position, setPosition] = useState(initialFrame);
@@ -34,8 +103,7 @@ export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, on
   const stage = useRef<HTMLDivElement>(null);
   const { width, height } = doc;
   const report = useMemo(() => {
-    const swap = findPaletteVariant(doc, variant);
-    const palette = swap ? Array.from(buildPaletteSwap(doc.palette, swap).values(), formatColor) : doc.palette;
+    const palette = inspectionPalette(doc, variant);
     return inspectPixels(compositeFrame(doc, frame, { forExport: true, variantId: variant }), width, height, palette);
   }, [doc, frame, variant, width, height]);
   const limit = Math.max(1, Math.min(4096, Math.round(Number(budget) || 32)));
@@ -144,10 +212,13 @@ export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, on
         {colors.length > limit && <small className="ac-over">{label(`超出参考上限 ${colors.length - limit} 色，不影响绘制和导出。`,
           `${colors.length - limit} over target. You can still draw and export.`)}</small>}
         <div className="ac-checks">
-          {issues.map(key => <button type="button" key={key} aria-pressed={key === filter} disabled={!totals[key] && key !== filter}
+          {issues.map(key => <button type="button" key={key} aria-pressed={key === filter}
+            disabled={doc.frames.length === 1 && !totals[key] && key !== filter}
             data-tip={hints[key]} aria-description={hints[key]} onClick={() => focus(key)}>
             <span>{names[key]}</span><b>{totals[key].toLocaleString()}</b></button>)}
         </div>
+        {doc.frames.length > 1 && <IssueNavigator doc={doc} variant={variant} frame={frame}
+          issue={typeof filter === "string" ? filter : null} jump={step} />}
         <SegmentedControl<"used" | "unused"> ariaLabel={label("色板分析", "Palette analysis")} value={list} fullWidth
           onChange={value => { setPage(0); setList(value); focus(null); }}
           options={[{ value: "used", label: label("用色占比", "Color usage") }, { value: "unused", label: label(`未用色 ${unused.length}`, `Unused ${unused.length}`) }]} />

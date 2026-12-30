@@ -72,7 +72,10 @@ function Raster({ grant, frame, kind, after, brush, merged, maskColor }: {
   </div><figcaption>{title}</figcaption></figure>;
 }
 
-type ReviewProps = { grant: AgentAuthorization; review?: ScopeReview; brushPlan?: readonly BrushSpec[] };
+type ReviewProps = {
+  grant: AgentAuthorization; review?: ScopeReview; brushPlan?: readonly BrushSpec[];
+  excluded?: readonly string[]; toggleBrush?: (id: string) => void;
+};
 
 export function AgentScopeReview(props: ReviewProps) {
   const group = props.grant.group;
@@ -80,7 +83,7 @@ export function AgentScopeReview(props: ReviewProps) {
   return <LayerReview {...props} />;
 }
 
-function BrushReview({ grant, brushes, review }: ReviewProps & { brushes: readonly BrushSpec[] }) {
+function BrushReview({ grant, brushes, review, excluded = [], toggleBrush }: ReviewProps & { brushes: readonly BrushSpec[] }) {
   const [selected, select] = useState(0);
   const [whole, setWhole] = useState(true);
   const markers = brushMarkers(grant.group!.brushes);
@@ -105,7 +108,7 @@ function BrushReview({ grant, brushes, review }: ReviewProps & { brushes: readon
   }), [grant, brushes, review]);
   return <section className="pp-approval-review">
     <div className="pp-approval-target">
-      <strong>{t("协作画笔", "Brushes")} · {brushes.length}</strong>
+      <strong>{t("协作画笔", "Brushes")} · {excluded.length ? (brushes.length - excluded.length) + " / " : ""}{brushes.length}</strong>
       {counts && <span>{t("变更像素", "Changed pixels")} · {counts.reduce((n, c) => n + c, 0)}</span>}
     </div>
     <div className="pp-brush-review-list">
@@ -114,7 +117,7 @@ function BrushReview({ grant, brushes, review }: ReviewProps & { brushes: readon
         const area = b.bounds;
         const marker = markers.get(b.id)!;
         return <button key={b.id} type="button" className="pp-button" aria-pressed={i === selected}
-          data-brush-id={b.id}
+          data-brush-id={b.id} data-excluded={excluded.includes(b.id) || undefined}
           onClick={() => { select(i); setWhole(false); }}>
           <span className="pp-brush-review-name">
             <span className="pp-brush-number" style={{ backgroundColor: marker.color }}>{marker.number}</span>
@@ -123,7 +126,8 @@ function BrushReview({ grant, brushes, review }: ReviewProps & { brushes: readon
           </span>
           <bdi title={b.layer}>{layer?.name ?? b.layer} · {t("帧 ", "Frame ")}{b.frame + 1}</bdi>
           <span>{area ? `(${area.x}, ${area.y}) · ${area.w}×${area.h}` : t("整帧", "Full frame")}</span>
-          {counts && <span className="pp-brush-review-pixels">{counts[i]} px</span>}
+          {counts && <span className="pp-brush-review-pixels">
+            {excluded.includes(b.id) ? t("未采用", "Excluded") : counts[i] + " px"}</span>}
         </button>;
       })}
     </div>
@@ -132,6 +136,9 @@ function BrushReview({ grant, brushes, review }: ReviewProps & { brushes: readon
         {t("整图", "Composite")} · {t("帧 ", "Frame ")}{frame + 1}</button>
       <button type="button" className="pp-button" aria-pressed={!whole} onClick={() => setWhole(false)}>
         {t("当前画笔", "Selected brush")}</button>
+      {toggleBrush && <button type="button" className="pp-button pp-brush-choice" onClick={() => toggleBrush(brush.id)}>
+        {excluded.includes(brush.id) ? t("恢复画笔 ", "Restore brush ") : t("不采用画笔 ", "Exclude brush ")}
+        {markers.get(brush.id)!.number}</button>}
     </div>}
     <div className="pp-approval-images">
       {review ? (["before", "after", "diff"] as const).map(kind =>

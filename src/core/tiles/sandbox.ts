@@ -1,7 +1,20 @@
 import { rasterLine } from "../drawing/geometry";
 import type { Point } from "../types";
+import { autoTileMaskAt, getAutoTileSlot, type AutoTileLayout, type AutoTileSlot } from "./autotile";
 
 export const SANDBOX_SIDE = 8;
+
+/** Use the same connections for the hand-painted sandbox and the 3×3 inspection. */
+export function sandboxSlotAt(layout: AutoTileLayout, terrain: readonly boolean[], x: number, y: number,
+  side = SANDBOX_SIDE) {
+  const mask = autoTileMaskAt(layout.mode, terrain, side, side, x, y);
+  return mask === null ? undefined : getAutoTileSlot(layout, mask);
+}
+
+export function sandboxNeighborhood(slot: AutoTileSlot): boolean[] {
+  const [n, ne, e, se, s, sw, w, nw] = slot.wangId;
+  return [nw, n, ne, w, 1, e, sw, s, se].map(Boolean);
+}
 
 /** Paint a continuous stroke within the sandbox; reuse the input for a no-op. */
 export function paintSandboxTerrain(terrain: boolean[], from: Point, to: Point, paint: boolean): boolean[] {

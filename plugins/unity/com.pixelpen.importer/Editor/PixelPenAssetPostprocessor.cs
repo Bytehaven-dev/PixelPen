@@ -18,7 +18,7 @@ namespace PixelPen.Editor
             ("_s", "_MaskTex", TextureImporterType.Default, false)
         };
         private const string LutSuffix = "_lut";
-        private const float MillisecondSampleRate = 1000f;
+        internal const float MillisecondSampleRate = 1000f;
 
         private static readonly Dictionary<string, bool> Pending = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         private static readonly EditorCurveBinding SpriteBinding = EditorCurveBinding.PPtrCurve("", typeof(SpriteRenderer), "m_Sprite");
@@ -234,9 +234,9 @@ namespace PixelPen.Editor
 
             string owner = "PixelPen-" + AssetDatabase.AssetPathToGUID(texturePath);
             var doll = PixelPenPaperDollImporter.LoadForAtlas(stem);
-            BuildData(stem, manifest, owner, sprites, doll);
+            var previous = BuildData(stem, manifest, owner, sprites, doll);
             foreach (PixelPenManifest.Tag tag in manifest.tags)
-                BuildClip(stem, manifest, tag, sprites, owner, doll);
+                BuildClip(stem, manifest, tag, sprites, owner, doll, previous);
         }
 
         private static void ForceImport(string path) =>
@@ -282,13 +282,14 @@ namespace PixelPen.Editor
             return changed;
         }
 
-        private static void BuildData(string stem, PixelPenManifest manifest, string owner,
+        private static PixelPenClipEvents BuildData(string stem, PixelPenManifest manifest, string owner,
             IReadOnlyDictionary<string, Sprite> sprites, PaperDollManifest doll)
         {
             string path = stem + "_Data.asset";
             if (!TryGetGeneratedAsset(path, owner, out PixelPenSpriteData data))
-                return;
+                return new PixelPenClipEvents(null);
 
+            var previous = new PixelPenClipEvents(data);
             bool create = data == null;
             if (create)
                 data = ScriptableObject.CreateInstance<PixelPenSpriteData>();
@@ -296,11 +297,12 @@ namespace PixelPen.Editor
             var source = AssetDatabase.LoadAssetAtPath<TextAsset>(stem + PixelPenManifest.Extension);
             manifest.Populate(data, source, doll, doll.SourceManifest ? sprites : null);
             SaveGeneratedAsset(path, owner, data, create);
+            return previous;
         }
 
         private static void BuildClip(
             string stem, PixelPenManifest manifest, PixelPenManifest.Tag tag,
-            IReadOnlyDictionary<string, Sprite> sprites, string owner, PaperDollManifest doll)
+            IReadOnlyDictionary<string, Sprite> sprites, string owner, PaperDollManifest doll, PixelPenClipEvents previous)
         {
             string path = $"{stem}_{FileTag(tag.name)}.anim";
             if (!TryGetGeneratedAsset(path, owner, out AnimationClip clip))
@@ -313,7 +315,6 @@ namespace PixelPen.Editor
             var keys = new ObjectReferenceKeyframe[tag.frameIndices.Length + 1];
             var offsets = new Vector2[keys.Length];
             var orders = doll.SourceManifest ? new List<Keyframe>() : null;
-            var events = new List<AnimationEvent>();
             int elapsedMs = 0;
             for (int i = 0; i < tag.frameIndices.Length; i++)
             {
@@ -327,11 +328,6 @@ namespace PixelPen.Editor
                     int order = doll.GetSortingOrder(frame.sourceFrameIndex);
                     if (orders.Count == 0 || orders[orders.Count - 1].value != order)
                         orders.Add(new Keyframe(time, order, float.PositiveInfinity, float.PositiveInfinity));
-                }
-                foreach (PixelPenManifest.FrameEvent frameEvent in frame.events ?? Array.Empty<PixelPenManifest.FrameEvent>())
-                {
-                    if (!string.IsNullOrWhiteSpace(frameEvent.name))
-                        events.Add(new AnimationEvent { time = time, functionName = frameEvent.name, stringParameter = frameEvent.payload ?? "" });
                 }
                 elapsedMs += frame.durationMs;
             }
@@ -347,7 +343,7 @@ namespace PixelPen.Editor
             AnimationUtility.SetObjectReferenceCurve(clip, SpriteBinding, keys);
             AnimationUtility.SetEditorCurve(clip, OrderBinding, orders == null ? null : new AnimationCurve(orders.ToArray()));
             ApplyPivotOffsets(clip, keys, offsets);
-            AnimationUtility.SetAnimationEvents(clip, events.ToArray());
+            previous.Update(clip, create, manifest, tag);
             var settings = AnimationUtility.GetAnimationClipSettings(clip);
             settings.loopTime = tag.loop;
             AnimationUtility.SetAnimationClipSettings(clip, settings);
@@ -397,7 +393,7 @@ namespace PixelPen.Editor
             AssetDatabase.SaveAssetIfDirty(asset);
         }
 
-        private static string FileTag(string name)
+        internal static string FileTag(string name)
         {
             // Escape invalid filename characters and the escape marker itself to avoid collisions.
             var fileTag = new StringBuilder(name.Length);

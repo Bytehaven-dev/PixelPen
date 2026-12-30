@@ -14,6 +14,7 @@ import { writeRasterCels } from "../core/timeline/ops";
 import type { LayerId, LiveLayerFx, PixelDocument, Pixels, SelectionMask } from "../core/types";
 import { AppError, type Result } from "../core/errors";
 import { toUserMessage } from "../core/errorMessages";
+import { recordDiagnostic } from "../core/diagnostics";
 import { label } from "../ui";
 import "./creationPreview.css";
 
@@ -90,8 +91,9 @@ export function CreationPreview({ source, edit, frame = source.doc.activeFrame }
         const after = draft.value === doc ? before : compositeFrame(draft.value, frame, options);
         setResult({ edit, source, frame, before, after });
         if (frame === doc.activeFrame) display(after);
-      } catch {
+      } catch (error) {
         if (!signal.aborted) {
+          recordDiagnostic("creation.preview", error, null);
           display(null);
           setResult({ edit, source, frame, before, after: null });
         }

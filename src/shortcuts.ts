@@ -101,6 +101,7 @@ const commands = {
 
 const movement = {
   holdOnion: ["临时切换洋葱皮（按住）", "Toggle onion skin (hold)", "Shift+O"],
+  holdLayerPick: ["临时选层（按住）", "Pick layer (hold)", "C"],
   pan: ["临时平移（按住）", "Temporary pan (hold)", "Space"],
   left: ["左移 1px", "Nudge left 1px", "ArrowLeft"],
   right: ["右移 1px", "Nudge right 1px", "ArrowRight"],
@@ -138,6 +139,7 @@ const definitions: Definition[] = [
   ...(Object.keys(movement) as MovementCommand[]).map((id) => {
     const [zh, en, ...defaults] = movement[id];
     const group = id === "holdOnion" ? ["动画", "Animation"] as const
+      : id === "holdLayerPick" ? ["图层", "Layers"] as const
       : ["视口与浮动选区", "Viewport and floating selection"] as const;
     return { id, zh, en, group, defaults };
   }),
@@ -260,6 +262,7 @@ export type ShortcutActions = Record<ShortcutCommand, () => void> & {
   cancelPointer: () => boolean;
   pan: (held: boolean) => void;
   holdOnion: (held: boolean) => void;
+  holdLayerPick: (held: boolean) => void;
   nudge: (dx: number, dy: number) => void;
 };
 
@@ -285,6 +288,7 @@ export function installShortcuts(
 ): () => void {
   let panCode: string | undefined;
   let onionCode: string | undefined;
+  let layerPick: { code: string; chord: string } | undefined;
   let eraser: { code: string; start: number; previous: Tool; choiceId: number } | undefined;
   const down = (event: KeyboardEvent) => {
     const actions = current();
@@ -329,6 +333,14 @@ export function installShortcuts(
       if (!event.repeat) { onionCode = event.code || event.key; actions.holdOnion(true); }
       return;
     }
+    if (id === "holdLayerPick") {
+      event.preventDefault();
+      if (!event.repeat && !layerPick) {
+        layerPick = { code: event.code || event.key, chord: key };
+        actions.holdLayerPick(true);
+      }
+      return;
+    }
     if (id === "pan") {
       event.preventDefault();
       if (!event.repeat) { panCode = event.code || event.key; actions.pan(true); }
@@ -336,6 +348,7 @@ export function installShortcuts(
     }
     if (nudge) {
       event.preventDefault();
+      if (layerPick) return;
       const [x, y] = offsets[id];
       actions.nudge(x, y);
       return;
@@ -360,16 +373,27 @@ export function installShortcuts(
     onionCode = undefined;
     current().holdOnion(false);
   }
+  function releaseLayerPick(event?: KeyboardEvent) {
+    if (!layerPick) return;
+    if (event && (event.code || event.key) !== layerPick.code) {
+      // A rebound chord ends when either its key or a required modifier is released.
+      const modifier = event.key === "Control" || event.key === "Meta" ? "ctrl" : event.key.toLowerCase();
+      if (!["ctrl", "shift", "alt"].includes(modifier) || !layerPick.chord.includes(modifier + "+")) return;
+    }
+    layerPick = undefined;
+    current().holdLayerPick(false);
+  }
   function releaseEraser(event?: KeyboardEvent) {
     if (!eraser || event && (event.code || event.key) !== eraser.code) return;
     const held = eraser;
     eraser = undefined;
     if (!event || event.timeStamp - held.start >= 250) current().restoreAfterErase(held.previous, held.choiceId);
   }
-  const blur = () => { releasePan(); releaseOnion(); releaseEraser(); };
+  const blur = () => { releasePan(); releaseOnion(); releaseLayerPick(); releaseEraser(); };
   const release = (event: KeyboardEvent) => {
     if ((event.code || event.key) === panCode) releasePan();
     if ((event.code || event.key) === onionCode) releaseOnion();
+    releaseLayerPick(event);
     releaseEraser(event);
   };
   bindingReaders.set(target, getBindings);

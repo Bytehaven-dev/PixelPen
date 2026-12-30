@@ -60,9 +60,9 @@ import { tryRotateFloating, tryScaleFloating, trySkewFloating, translateFloating
 import { AppError, type Result } from "./core/errors";
 import type { FloatingSelection } from "./core/selection/transform";
 import { getTileGridLines, getTileWrapCopies } from "./core/tiles/wrap";
-import { tileStrokePoints } from "./core/tiles/paintStroke";
+import { tileEditBounds, tileStrokePoints, tryPaintTilePixel } from "./core/tiles/paintStroke";
 import { tryAutoTileGuidePaths, resolveAutoTileLayout } from "./core/tiles/autotile";
-import { tryEditTilePixelInPlace, floodFillTiles, tryGetTilemapContext, paintTileStamp, pickTileAt, tryUpdateTilemapCel } from "./core/tiles/tilemap";
+import { floodFillTiles, tryGetTilemapContext, paintTileStamp, pickTileAt, tryUpdateTilemapCel } from "./core/tiles/tilemap";
 import { tryPaintTerrainBrush } from "./core/tiles/terrainBrush";
 import { canTransformReference, isLayerEffectivelyLocked, isLayerEffectivelyVisible } from "./core/layers";
 import type { PbrFrame } from "./core/pbr/materialOps";
@@ -72,7 +72,7 @@ import type { PbrPreview } from "./core/pbr/pbrPreview";
 import { toUserMessage as lightingMessage } from "./core/errorMessages";
 import { recordDiagnostic } from "./core/diagnostics";
 import { formatColor, packRgba, parseColor, tryParseColor, unpackRgba } from "./core/palette/color";
-import type { OnionSettings } from "./core/timeline/onion";
+import type { OnionView } from "./core/timeline/onion";
 import { TILE_INDEX_MASK } from "./core/types";
 import type { Color, FrameId, LayerId, MaterialChannel, PixelDocument, Pixels, Point, Rect, SelectionMask } from "./core/types";
 import type { Viewport } from "./core/workspace";
@@ -132,12 +132,13 @@ type Props = {
   symmetry: SymmetryOptions; onSymmetry: (next: SymmetryOptions) => void;
   tile: TileLightView;
   frameCache?: import("./core/frameCache").FrameCache | null;
-  onion: OnionSettings | null; playing: boolean; selection: SelectionMask; floating: FloatingEdit | null;
+  onion: OnionView | null; playing: boolean; selection: SelectionMask; floating: FloatingEdit | null;
   overlay: Pick<MetadataOverlayProps, "visible" | "mode" | "name" | "hold" | "hiddenIds" | "selectedId"
     | "onMetadataChange" | "onSelectAnnotation" | "projectPath" | "motionPath" | "playheadMs">;
   stamp: CapturedCustomBrush | null;
   onTiles: (view: TilemapPaletteView) => void;
   move: MoveOptions;
+  onPickLayer?: (point: Point) => void;
   onBeginMove: (point: Point, menu: Point | null, toggle: boolean) => LayerId[] | undefined;
   onMove: (ids: LayerId[], delta: Point) => void; onMoveError: (error: unknown) => void;
   onDocumentDraft: (doc: PixelDocument | null) => void; onTilePaint: (base: PixelDocument, draft: PixelDocument) => void;
@@ -172,6 +173,7 @@ type PaintGesture = {
 type CurveEdit = { stroke: PaintGesture; points: Point[] };
 type TileGesture = {
   kind: "tile"; base: PixelDocument; doc: PixelDocument; layerId: LayerId; frame: number; last: Point;
+  onlyCell?: Rect;
   color: Color; erase: boolean; fill: boolean; tiles: TilemapPaletteView; selection: SelectionMask; hitSelection?: boolean;
 };
 type LayerDrag = { kind: "layers"; origin: Point; ids: LayerId[]; geometry: MoveGeometry;
@@ -468,6 +470,22 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   useEffect(() => {
     if (guide && !guide.ok) props.onError(guide.error);
   }, [guide]);
+  const lastTileRequest = useRef(tile.locateTile);
+  const [locatedTile, setLocatedTile] = useState<Rect>();
+  useLayoutEffect(() => {
+    const rect = tile.locateTile;
+    if (!rect || rect === lastTileRequest.current) return;
+    lastTileRequest.current = rect;
+    const limit = Math.min(availW / rect.w, availH / rect.h) * 0.56;
+    const scale = SCALES.filter(value => value <= limit).at(-1) ?? SCALES[0];
+    props.onViewport({ zoom: scale, pan: {
+      x: ((width - rect.w) / 2 - rect.x) * scale,
+      y: ((height - rect.h) / 2 - rect.y) * scale,
+    } });
+    setLocatedTile(rect);
+    const timer = window.setTimeout(() => setLocatedTile(undefined), 1600);
+    return () => window.clearTimeout(timer);
+  }, [tile.locateTile]);
   const onion = useMemo(() => props.onion && !playing && !materialEditing && !lighting
     ? onionArt(doc, props.frame, props.onion, { variantId: props.variantId }, props.frameCache) : [],
   [doc, props.frame, props.onion, props.variantId, props.frameCache, playing, materialEditing, lighting]);
@@ -744,7 +762,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       replacing = true;
     } else if (strokeTool === "stamp" && gesture.stamp) {
       result = gesture.stamp(gesture.output, [point]);
-    } else if (strokeTool === "shade") {
+    } else if (strokeTool === "shade" && brush.shadeMode !== "replace") {
       const mode = gesture.shadeRamp ? { mode: "ramp", ramp: gesture.shadeRamp } as const
         : { mode: "auto", valueStep: brush.shadeStrength / 100, hueStep: brush.shadeStrength } as const;
       const points = Array.from(strokeBatches(from, samples, brush, false)).flatMap((batch) => batch.points);
@@ -767,8 +785,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
       const preview = pending ? stampBrush(gesture.stable, width, height, [pending], color, options) : stable;
       result = { pixels: preview.pixels, dirty: unionBounds(stable.dirty ?? undefined, preview.dirty) ?? null };
       replacing = true;
-    } else if (strokeTool === "pencil" || strokeTool === "eraser") {
-      gesture.pencil ??= createPencilStroke(gesture.output, width, height, strokeTool, {
+    } else if (strokeTool === "pencil" || strokeTool === "eraser" || strokeTool === "shade") {
+      // Replacement is idempotent, so it can use the pressure-aware, buffered pencil path.
+      gesture.pencil ??= createPencilStroke(gesture.output, width, height, strokeTool === "shade" ? "replace" : strokeTool, {
         brush, options, color, background, ramp: [], random: gesture.random,
       });
       gesture.pencil.append(from, samples);
@@ -802,7 +821,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         for (const { x, y } of tileStrokePoints(base, gesture.last, point)) {
           if (!isSelected(gesture.selection, x, y)) continue;
           gesture.hitSelection = true;
-          const edited = tryEditTilePixelInPlace(next, x, y, gesture.color, layerId, frame);
+          const edited = tryPaintTilePixel(next, base, x, y, gesture.color, layerId, frame, gesture.onlyCell);
           if (!edited.ok) return reject(edited.error);
           next = edited.value;
         }
@@ -948,6 +967,13 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     if (!Number.isSafeInteger(point.x) || !Number.isSafeInteger(point.y)) {
       return props.onError(new AppError("INVALID_INPUT", label("指针坐标无效，请重试。", "Invalid pointer position. Try again.")));
     }
+    if (props.onPickLayer) {
+      // Never start a drag or a brush stroke, even if the key is released before pen-up.
+      event.preventDefault();
+      pane.current!.focus({ preventScroll: true });
+      if (event.button === 0 && projected) props.onPickLayer(projected);
+      return;
+    }
     if (event.button === 1 || (event.button === 0 && (space || (tool === "hand" && !floating)))) {
       event.preventDefault();
       pane.current!.focus({ preventScroll: true });
@@ -1071,6 +1097,8 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
           label("请重新选择绘制颜色。", "Choose a valid paint color.")));
         const color = unpackRgba(ink);
         const gesture: TileGesture = { kind: "tile", base: doc, doc, layerId: layer.id, frame: props.frame,
+          onlyCell: tileBrush.mode === "pixel" && tileBrush.onlyCell
+            ? tileEditBounds(projected, grid.tileset.tileW, grid.tileset.tileH) : undefined,
           last: point, erase, fill: tool === "fill", color, tiles: tileBrush, selection };
         capture(event, gesture);
         paintTiles(gesture, point);
@@ -1132,7 +1160,9 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     }
     const effectiveTool: Tool = secondary && rightAction === "eraser" ? "eraser" : tool;
     if (!target || effectiveTool === "metadata" || (effectiveTool === "eraser" && target.alphaLock) || (effectiveTool !== "fill" && !hasBrush(effectiveTool))) return;
-    const settings = effectiveTool === "eraser" ? props.eraserBrush : brush;
+    // Ramp/hue shading uses a fixed footprint. Keep replacement pressure out of those modes.
+    const settings = effectiveTool === "eraser" ? props.eraserBrush
+      : effectiveTool === "shade" && brush.shadeMode !== "replace" ? { ...brush, pressure: "off" as const } : brush;
     const check = effectiveTool === "eraser" ? validateBrushSettings("eraser", settings) : brushCheck;
     if (!check.ok) return props.onError(check.error);
     const normalMode = effectiveTool === "pencil" && normalInvertY !== undefined ? props.normalBrush ?? "direction" : undefined;
@@ -1612,7 +1642,8 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
   const tipMask = useMemo(() => !brushCheck.ok && !tip ? undefined : scatter ? sprayMask(tipExtent)
     : createBrushMask(tipExtent, tipBrush.shape), [brushCheck.ok, tip, scatter, tipExtent, tipBrush.shape]);
   const tilePick = props.context.tiles && props.context.tiles.mode !== "pixel";
-  const picking = drawing?.kind === "sample" || (!materialBlocked && !drawing && !space && !floating && !tilePick && !curve.current
+  const pickingLayer = !!props.onPickLayer && !drawing;
+  const picking = drawing?.kind === "sample" || (!pickingLayer && !materialBlocked && !drawing && !space && !floating && !tilePick && !curve.current
     && (tool === "picker" || (altHeld && !isSelectionTool(tool) && tool !== "move" && tool !== "hand" && tool !== "metadata")));
   const samplePreview = picking && !playing && hover ? sampledColor(hover, pointerAction === "bg") : undefined;
   useLayoutEffect(() => {
@@ -1631,7 +1662,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     }
     showPointer(pointer(client), !!target.closest("[data-canvas-handle]"));
   }, [boardX, boardY, zoom, size, width, height, tileConfig.wrapX, tileConfig.wrapY, props.controlBarDock, dragging]);
-  const showTip = !job && !picking && props.target && hasBrush(tipTool) && !floating && !space && !playing && !dragging && !handleDrag;
+  const showTip = !job && !pickingLayer && !picking && props.target && hasBrush(tipTool) && !floating && !space && !playing && !dragging && !handleDrag;
   const lastDab = tip?.lastDab, strokeOptions = tip?.options, tipTarget = tip?.target ?? props.target;
   const stampPreview = useMemo(() => {
     if (!showTip || !hover || tipTool !== "stamp" || !props.stamp
@@ -1653,7 +1684,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     : "", [tipTool, stampPreview, showTip, hover, width, height, tipMask, selection, symmetry, tileConfig.wrapX, tileConfig.wrapY, zoom]);
   const overSelection = isSelectionTool(tool) && !space && hover && selection && props.selectionOptions.mode === "replace"
     && isSelected(selection, hover.x, hover.y);
-  const cursor = dragging || handleDrag === "light" || handleDrag === "curve" || handleDrag === "center"
+  const cursor = pickingLayer ? "pointer" : dragging || handleDrag === "light" || handleDrag === "curve" || handleDrag === "center"
     ? "grabbing"
     : regionPreview || handleDrag === "axisX" || handleDrag === "guideX"
       ? "ew-resize"
@@ -1710,7 +1741,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
     onContextMenu={(event) => event.preventDefault()} onPointerMove={movePointer}
     onPointerUp={(event) => finish(event, false)} onPointerCancel={(event) => finish(event, true)}
     onLostPointerCapture={(event) => finish(event, true)}
-    onDoubleClick={() => closePolygon()} onPointerEnter={event => { if (!active.current) change(event); }}
+    onDoubleClick={() => { if (!props.onPickLayer) closePolygon(); }} onPointerEnter={event => { if (!active.current) change(event); }}
     onPointerLeave={() => { lastClient.current = null; setHover(null); props.onHover(null); }}>
     {samplePreview && props.picker.loupe && hover && <ColorLoupe doc={doc} point={hover}
       source={sourceForPicker} anchor={{ x: pointerAt.current.x + shiftX, y: pointerAt.current.y + shiftY }} color={samplePreview}
@@ -1746,6 +1777,11 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
             style={{ position: "absolute", inset: 0, pointerEvents: "none", opacity: 0.66 }}>
             {guide.value.map(({ d, fill }) => <path key={fill} d={d} fill={fill} />)}
           </svg>}
+          {locatedTile && <div aria-hidden className="auto-tile-location" style={{
+            position: "absolute", pointerEvents: "none", left: locatedTile.x * zoom, top: locatedTile.y * zoom,
+            width: locatedTile.w * zoom, height: locatedTile.h * zoom, outline: "2px solid var(--accent)",
+            outlineOffset: -2, boxShadow: "inset 0 0 0 3px var(--well)",
+          }} />}
           {tint && tinted && <Artwork className="region-tint" pixels={tint} width={tinted.bounds.w} height={tinted.bounds.h}
             style={{ left: tinted.bounds.x * zoom, top: tinted.bounds.y * zoom,
               width: tinted.bounds.w * zoom, height: tinted.bounds.h * zoom }} />}
@@ -1788,7 +1824,7 @@ export const Drawing = forwardRef<ViewActions, Props>(function Drawing(props, ha
         </div>
         {(tool === "metadata" || props.overlay.visible || props.overlay.motionPath || doc.metadata.socketAttachments?.length) &&
           <Suspense fallback={null}><LazyMetadataOverlay {...props.overlay} metadata={doc.metadata} width={width} height={height}
-            zoom={zoom} frameIndex={props.frame} frameCount={doc.frames.length} active={tool === "metadata" && !space && !floating} /></Suspense>}
+            zoom={zoom} frameIndex={props.frame} frameCount={doc.frames.length} active={tool === "metadata" && !pickingLayer && !space && !floating} /></Suspense>}
         {(symmetry.mode === "horizontal" || symmetry.mode === "both") &&
           <button type="button" className="symmetry-axis axis-x" data-canvas-handle="axisX" title={label("拖动水平对称轴", "Drag horizontal symmetry axis")}
             aria-label={label("水平对称轴", "Horizontal symmetry axis")} tabIndex={-1} style={{ left: (symmetry.axisX ?? width / 2) * zoom }} />}

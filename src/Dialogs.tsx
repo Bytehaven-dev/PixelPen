@@ -46,6 +46,7 @@ import { MAX_CUSTOM_BRUSHES, MAX_SIDE } from "./core/types";
 import type { AnimationTag, ExportProfile, ExportTarget, LiveLayerFx, MaterialChannel, PackingOptions, PixelDocument, Pixels, Point, SelectionMask } from "./core/types";
 import { idAllocator } from "./core/layers/edit";
 import { atlasMaterials } from "./core/atlasMaterials";
+import { MAX_ATLAS_SIDE } from "./core/atlasLayout";
 import { atlasSources, buildAtlasPreview, buildTilePreview } from "./core/atlasPreview";
 import { cleanExportProfile, defaultExportBase, exportBaseKey, exportFormat, exportProfileChanged, framePacking,
   MAX_GRID_COLUMNS, resolveExportPacking, validExportBase, validGridColumns } from "./core/exportProfile";
@@ -242,7 +243,7 @@ function ExportOutputList({ review, busy, back }: {
         : review.confirm?.overwrite ? label(`将覆盖 ${existing} 个已有文件，是否继续？`, `Overwrite ${existing} existing ${existing === 1 ? "file" : "files"}?`)
         : label(`新建 ${files.length - existing} · 已存在 ${existing}`, `${files.length - existing} new · ${existing} existing`)}
     </div>
-    <div style={{ maxHeight: "min(340px, 44vh)", overflow: "auto", userSelect: "text", overflowWrap: "anywhere", fontSize: "var(--font-control)" }}>
+    <div style={{ maxHeight: "min(340px, 44vh)", overflow: "auto", scrollbarGutter: "stable", userSelect: "text", overflowWrap: "anywhere", fontSize: "var(--font-control)" }}>
       {!!sync?.automatic.unverified.length && <div role="alert" style={{ color: "var(--warning)" }}>
         {label("无法核对自动同步预设", "Could not check sync profiles")} · {sync.automatic.unverified.join(", ")}
       </div>}
@@ -281,7 +282,9 @@ function exportNameMessage() {
 
 function exportFailure(cause: unknown, fallback = "IO"): ExportStatus | undefined {
   const error = toAppError(cause, fallback);
-  if (error.kind === "cancelled") return;
+  if (error.kind === "cancelled") {
+    return { text: label("已取消，未写入任何文件。", "Cancelled. No files were written."), error: false };
+  }
   // Generated companion names also pass through native validate_component.
   const invalidName = error.code === "INVALID_INPUT" && error.message.startsWith("Invalid output filename or base name:");
   return { text: invalidName ? exportNameMessage() : toUserMessage(error), error: true };
@@ -815,9 +818,10 @@ export function ExportDialog({ doc, path, frame, selectedTagId, lightingView, pr
     ? review.files.filter(file => /\.png$/i.test(file.path)).length
     : !plainFrame ? 0 : profile.target === "png-sequence"
       ? Math.max(1, doc.tags.filter(t => t.from <= frame && frame <= t.to).length) : 1;
+  const frameSize = output && `${doc.width * output.scale}×${doc.height * output.scale} px`;
   const summary = !previewError && !lightingIssue && output ? [
     rangeText, colorText, pngCount > 0 && label(`${pngCount} 张 PNG`, `${pngCount} PNG${pngCount === 1 ? "" : "s"}`),
-    plainFrame && `${doc.width * output.scale}×${doc.height * output.scale} px`,
+    plainFrame && frameSize,
   ].filter(Boolean).join(" · ") : undefined;
   const showLayout = !framePreview && !tileTarget && !mapTarget;
   const splitField = (!animationTarget || p.layerSplit !== "merged") && <label className="export-split">
@@ -872,7 +876,20 @@ export function ExportDialog({ doc, path, frame, selectedTagId, lightingView, pr
             onChange={(e) => patch({ outputDir: e.currentTarget.value })} /><button className="secondary" type="button" data-initial-focus={currentPng && !path || undefined} onClick={() => void browse()}>
               <FolderOpen size={13} aria-hidden="true" /> {label("浏览", "Browse")}</button></span></label>
           {!path && profile.outputDir && !absolute && <p className="field-error">{label("请为未保存的工程选择绝对目录。", "Choose an absolute path for an unsaved project.")}</p>}
-          {currentPng ? skinField : <>
+          {currentPng ? <>
+            {skinField}
+            <div className="export-png-size">
+              <span>{label("输出尺寸", "Output size")} <output className="mono">{frameSize}</output></span>
+              <SegmentedControl size="md" fullWidth ariaLabel={label("导出倍率", "Export scale")} value={String(p.scale)}
+                options={[1, 4, 8].map(scale => {
+                  const disabled = Math.max(doc.width, doc.height) * scale > MAX_ATLAS_SIDE;
+                  return { value: String(scale), label: scale === 1 ? label("原尺寸", "Original") : scale + "×", disabled,
+                    title: disabled ? label(`${scale}× 超出 ${MAX_ATLAS_SIDE} px 边长上限`,
+                      `${scale}× exceeds the ${MAX_ATLAS_SIDE} px side limit`) : undefined };
+                })}
+                onChange={value => packing({ scale: Number(value) })} />
+            </div>
+          </> : <>
           <ExportLighting doc={rangeDoc} frame={exportFrame} tagId={tag?.id} layerSplit={p.layerSplit}
             view={lightingView} target={profile.target} settings={lighting}
             engine={outputEngine} onEngineChange={engineOptions => {
@@ -1055,7 +1072,7 @@ export function ExportDialog({ doc, path, frame, selectedTagId, lightingView, pr
         </aside>
         : <aside className="export-preview-pane" aria-label={previewTitle}>
         <div className="export-preview-head">
-          <strong>{previewTitle}</strong>
+          <strong>{currentPng ? label("预览缩放", "Preview zoom") : previewTitle}</strong>
           <div className="export-preview-tools">
             <SegmentedControl size="xs" ariaLabel={label("预览缩放", "Preview zoom")} value={previewZoom}
               options={[

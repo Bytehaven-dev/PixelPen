@@ -1,12 +1,93 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { inspectPixels, checkPreview } from "./artCheck.ts";
+import { inspectPixels, checkPreview, scanFrameIssues, nextIssueFrame, inspectionPalette } from "./artCheck.ts";
+import { scanArtwork } from "./artScan.ts";
+import { compositeFrame } from "./compositor.ts";
 import { findIsolatedPixels, isolatedPixelPreview, removeIsolatedPixels } from "./fx/cleanup.ts";
 import { rectangleSelection } from "./selection/mask.ts";
 import { image, red } from "./drawing/testSetup.mjs";
 import { parseColor } from "./palette/color.ts";
 import { firstReviewFrame, pairFrames, reviewPixels } from "./agentCompare.ts";
 import { addRecentFile, changeRecentFile, defaultSettings, normalizeRecentFiles } from "./settings.ts";
+
+function inspectionDoc() {
+  const layer = { id: "ink", kind: "raster", parentId: null, visible: true, opacity: 100, blendMode: "normal" };
+  return {
+    width: 2, height: 2, layers: [layer, { ...layer, id: "hidden", visible: false }],
+    palette: ["#ff0000"], paletteVariants: [{ id: "green", colors: ["#00ff00"] }], tileConfig: {},
+    frames: Array.from({ length: 120 }, (_, i) => ({ id: String(i), cels: {
+      ink: i === 7 || i === 96 ? "faint" : i === 32 ? "diagonal" : "clean", hidden: "faint",
+    }})),
+    celStore: new Map([["clean", image(["rr", ".."])], ["diagonal", image(["r.", ".b"])],
+      ["faint", image(["..", ".a"], { a: [255, 0, 0, 1] })]]),
+    normalMap: { enabled: false, cels: {} },
+  };
+}
+
+test("on-demand inspection finds sparse frames, wraps, and agrees with the active palette variant", () => {
+  const doc = inspectionDoc();
+  const original = structuredClone(doc);
+  const rows = scanFrameIssues(doc, "green");
+  const hits = rows.flatMap((row, i) => row.translucent ? [i] : []);
+  assert.deepEqual(hits, [7, 96]);
+  assert.equal(nextIssueFrame(hits, 0), 7);
+  assert.equal(nextIssueFrame(hits, 7), 96);
+  assert.equal(nextIssueFrame(hits, 96), 7);
+  assert.equal(nextIssueFrame([7], 7), undefined);
+  assert.equal(nextIssueFrame([], 0), undefined);
+  assert.equal(rows[0].outside, 0);
+  assert.equal(rows[32].suspect, 2);
+  assert.equal(rows[32].isolated, 0);
+  assert.equal(rows[32].outside, 1);
+  assert.equal(rows[7].isolated, 1);
+  for (const frame of [0, 7, 32, 96]) {
+    const pixels = compositeFrame(doc, frame, { forExport: true, variantId: "green" });
+    assert.deepEqual(rows[frame], inspectPixels(pixels, 2, 2, inspectionPalette(doc, "green")).totals);
+  }
+  assert.deepEqual(doc, original);
+});
+
+test("linked frames respect per-frame draw order when counting off-palette pixels", () => {
+  const doc = inspectionDoc();
+  const ink = doc.layers[0];
+  doc.layers = [ink, { ...ink, id: "slot", kind: "group", groupMode: "slot", frameOrder: { 1: "back" } },
+    { ...ink, id: "piece", parentId: "slot" }];
+  doc.celStore.set("blue", image(["bb", ".."]));
+  doc.frames = ["a", "b", "c"].map(id => ({ id, cels: { ink: "clean", piece: "blue" } }));
+  const rows = scanFrameIssues(doc, null);
+  assert.deepEqual(rows.map(row => row.outside), [2, 0, 2]);
+  assert.equal(rows[0], rows[2]);
+});
+
+test("cancelling a scan terminates its worker, keeps editor storage and ignores a late reply", async t => {
+  const doc = inspectionDoc();
+  const artwork = structuredClone(doc.celStore);
+  doc.normalMap = { enabled: true, cels: { 0: "normal", 1: "clean" } };
+  doc.celStore.set("normal", image(["bb", "bb"]));
+  const original = structuredClone(doc);
+  const old = globalThis.Worker;
+  t.after(() => { if (old === undefined) delete globalThis.Worker; else globalThis.Worker = old; });
+  const progress = [];
+  let active, stopped = 0;
+  globalThis.Worker = class {
+    constructor() { active = this; }
+    postMessage(payload, transfer) {
+      const copy = structuredClone(payload, { transfer });
+      assert.deepEqual(copy.doc.celStore, artwork);
+      this.onmessage({ data: { completed: 3 } });
+    }
+    terminate() { stopped++; }
+  };
+  const controller = new AbortController();
+  const result = scanArtwork(doc, null, controller.signal, count => { progress.push(count); controller.abort(); });
+  assert.equal(await result, undefined);
+  assert.equal(stopped, 1);
+  active.onmessage({ data: { completed: 4 } });
+  assert.deepEqual(progress, [3]);
+  assert.deepEqual(doc, original);
+  assert.equal(await scanArtwork(doc, null, controller.signal, assert.fail), undefined);
+  assert.equal(stopped, 1);
+});
 
 test("inspection ignores hidden RGB, distinguishes alpha, and checks four neighbors without row wrap", () => {
   const pixels = image(["..r", "a..", "xrr"], { x: [12, 24, 36, 0], a: [255, 0, 0, 128] });

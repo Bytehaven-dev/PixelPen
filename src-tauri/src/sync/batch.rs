@@ -17,7 +17,7 @@ use super::render::{prepare_batch, profile_location};
 use super::verify::{DigestWriter, OutputWriter, Signatures};
 use super::{
     directory_key, keyed_outputs, output_key, validate_component,
-    validate_output_directory, ExportResult,
+    cancelled_export_result_fields, validate_output_directory, ExportResult,
 };
 
 pub(super) enum ExportMode {
@@ -126,6 +126,9 @@ pub(crate) fn macro_output_version(path: &Path) -> FileResult<Option<String>> {
 
 pub(crate) struct ExportBatch {
     pub(super) directory: PathBuf,
+    // SpriteFrames publishes the ownership record and its resources together.
+    // A concurrent change to any of these files invalidates the whole group.
+    pub(super) pin_versions: bool,
     review_directory: Option<PathBuf>,
     sensitive: bool,
     names: HashMap<String, usize>,
@@ -154,7 +157,7 @@ impl ExportBatch {
 
     pub(super) fn new(directory: PathBuf, mode: ExportMode, range: (usize, usize)) -> Self {
         let sensitive = case_sensitive(&directory);
-        Self { directory, review_directory: None, mode, range, sensitive,
+        Self { directory, pin_versions: false, review_directory: None, mode, range, sensitive,
             names: HashMap::new(), identities: HashMap::new(), outputs: Vec::new(),
             pending: Vec::new(), unity_dependencies: HashMap::new() }
     }
@@ -171,7 +174,7 @@ impl ExportBatch {
             source.check_output(&path)?;
         }
         let sync = matches!(self.mode, ExportMode::Sync | ExportMode::Guarded(_));
-        let (version, mut conflict) = inspect_output(&path, sync && !engine_companion(&path))?;
+        let (version, mut conflict) = inspect_output(&path, sync && !self.pin_versions && !engine_companion(&path))?;
         // Keep the existing case-insensitive package check on non-Windows hosts.
         let name_key = if cfg!(windows) && self.sensitive { name.to_owned() } else { folded_name(name) };
         let identity = if sync || version.is_some() { output_identity(&path) } else { None };
@@ -285,7 +288,9 @@ impl ExportBatch {
         if self.mode.is_preview() || matches!(self.mode, ExportMode::Verify(_)) {
             return Err(Kind::Internal.error("Cannot publish a preview."));
         }
-        let reviewed = matches!(self.mode, ExportMode::Reviewed(_) | ExportMode::Staged(..));
+        let pin_versions = self.pin_versions || matches!(self.mode, ExportMode::Reviewed(_) | ExportMode::Staged(..));
+        // Earlier macro steps can legitimately replace an output's file ID.
+        let pin_identity = pin_versions && !matches!(self.mode, ExportMode::Staged(..));
         let parent = match &self.mode {
             ExportMode::Staged(parent, _) => Some(parent),
             _ => self.review_directory.as_ref(),
@@ -306,7 +311,7 @@ impl ExportBatch {
             .outputs
             .iter()
             .map(|output| {
-                if (reviewed || engine_companion(&output.path)) && output.version.is_none() {
+                if (pin_versions || engine_companion(&output.path)) && output.version.is_none() {
                     Ok(None)
                 } else {
                     self.previous_version(&output.path)
@@ -353,12 +358,12 @@ impl ExportBatch {
                 _ => Ok(()),
             };
             let result = guard.and_then(|_| {
-                let pinned = reviewed || engine_companion(&path);
+                let pinned = pin_versions || engine_companion(&path);
                 // Never replace a GUID created between planning and publication.
                 let new_only = path.extension().is_some_and(|ext| ext == "meta") ||
                     (pinned && output.version.is_none());
                 if !new_only && pinned && (backup.is_none()
-                    || (self.mode.approved().is_some() && output.identity != output_identity(&path))
+                    || (pin_identity && output.identity != output_identity(&path))
                     || !matches!(inspect_output(&path, false)?, (version, None) if version == output.version))
                 {
                     return Err(Kind::Conflict.error("输出已变化，请重新预览。"));
@@ -469,9 +474,16 @@ pub(crate) fn publish_macro_batches(batches: Vec<(MacroBatch, bool)>, saved: Opt
         }).collect(),
     };
     let mut versions = HashMap::new();
-    batches.into_iter().take_while(|_| !crate::project_io::operation::stopped()).map(|(batch, terminal)| {
-        batch.publish(&mut versions, if terminal { saved } else { None })
-    }).collect()
+    let mut results = Vec::with_capacity(batches.len());
+    for (batch, terminal) in batches {
+        if crate::project_io::operation::stopped() {
+            results.push(cancelled_export_result_fields(
+                batch.result.profile_id.clone(), batch.result.profile_name.clone()));
+            continue;
+        }
+        results.push(batch.publish(&mut versions, if terminal { saved } else { None }));
+    }
+    results
 }
 
 /// BMFont uses the same no-clobber, version check and rollback as the export

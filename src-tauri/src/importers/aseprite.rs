@@ -22,7 +22,27 @@ const HEADER_BYTES: usize = 128;
 const FRAME_HEADER_BYTES: usize = 16;
 const MAX_PALETTE_COLORS: usize = 65_536;
 
+#[derive(Debug)]
+pub struct Decoded {
+    pub project: Project,
+    // Zero-based layer indices and animation frame indices, in source order.
+    pub clipped_frames: BTreeMap<usize, Vec<usize>>,
+}
+
+/// Unattended converters cannot ask for consent. A thumbnail or the editor
+/// can instead review the decoded candidate without writing any files.
 pub fn import(path: &Path) -> FileResult<Project> {
+    let decoded = import_for_review(path)?;
+    if let Some((&layer, frames)) = decoded.clipped_frames.first_key_value() {
+        return Err(Kind::Conflict.error(format!(
+            "Aseprite 第 {layer} 层第 {frame} 帧有非透明像素超出画布。请在「打开或导入」中确认裁切。 / Nontransparent pixels outside the canvas on layer {layer}, frame {frame}. Review cropping in Open or Import.",
+            layer = layer + 1, frame = frames[0] + 1
+        )));
+    }
+    Ok(decoded.project)
+}
+
+pub fn import_for_review(path: &Path) -> FileResult<Decoded> {
     if !extension(path, "ase") && !extension(path, "aseprite") {
         return Err(Kind::Unsupported.error("请选择 .ase 或 .aseprite 工程。"));
     }
@@ -140,6 +160,23 @@ struct Cel {
 type Palette = Vec<[u8; 4]>;
 type CelKey = (usize, usize);
 
+#[derive(Clone, Copy)]
+struct Bounds {
+    left: u16,
+    top: u16,
+    right: u16,
+    bottom: u16,
+}
+
+// Per-source bounds grouped by alpha (or palette index). A large image can be
+// linked hundreds of times at different positions and with different palettes.
+// Never rescan the full source for each linked frame.
+type Coverage = HashMap<CelKey, Vec<(u8, Bounds)>>;
+
+fn effective_alpha(alpha: u8, opacity: u8) -> u8 {
+    ((u16::from(alpha) * u16::from(opacity) + 127) / 255) as u8
+}
+
 struct Import {
     header: Header,
     layers: Vec<Layer>,
@@ -156,7 +193,7 @@ struct Import {
     source_pixels: usize,
 }
 
-pub fn decode(bytes: &[u8], name: String) -> FileResult<Project> {
+pub fn decode(bytes: &[u8], name: String) -> FileResult<Decoded> {
     if bytes.len() as u64 > MAX_IMPORT_BYTES {
         return Err(Kind::Limit.error("Aseprite 文件大小超出导入上限。"));
     }
@@ -183,7 +220,7 @@ pub fn decode(bytes: &[u8], name: String) -> FileResult<Project> {
     if !data.0.is_empty() {
         return Err(Kind::CorruptInput.error("Aseprite 文件包含多余的帧数据。"));
     }
-    document.to_project(name)
+    document.into_project(name)
 }
 
 impl Import {
@@ -441,7 +478,7 @@ impl Import {
         Ok(())
     }
 
-    fn to_project(mut self, name: String) -> FileResult<Project> {
+    fn into_project(mut self, name: String) -> FileResult<Decoded> {
         let mut project = make_project(
             name,
             self.header.width,
@@ -459,6 +496,8 @@ impl Import {
             .collect();
         let canvas_len = project.manifest.cel_byte_len();
         let mut shared = HashMap::new();
+        let mut coverage = Coverage::new();
+        let mut clipped_frames = BTreeMap::<usize, Vec<usize>>::new();
         for (&(frame, layer), cel) in &self.cels {
             let layer_info = project
                 .manifest
@@ -472,6 +511,9 @@ impl Import {
             } else {
                 0
             };
+            if self.clips_pixels(cel, (source_frame, layer), palette, &mut coverage)? {
+                clipped_frames.entry(layer).or_default().push(frame);
+            }
             let key = (source_frame, layer, cel.left, cel.top, cel.opacity, palette);
             let cel_id = if let Some(id) = shared.get(&key) {
                 String::clone(id)
@@ -505,7 +547,7 @@ impl Import {
         }
         import_slices(&mut project, &self.slices);
         project.manifest.validated_buffers().map_err(|msg| Kind::CorruptInput.error(msg))?;
-        Ok(project)
+        Ok(Decoded { project, clipped_frames })
     }
 
     fn image_source(&self, mut frame: usize, layer: usize) -> FileResult<usize> {
@@ -517,6 +559,51 @@ impl Import {
             }
         }
         Err(Kind::CorruptInput.error("Aseprite Linked Cel 存在循环引用。"))
+    }
+
+    fn indexed_color(&self, index: u8, palette: usize, layer: usize) -> FileResult<[u8; 4]> {
+        let mut pixel = *self.palettes[palette].get(usize::from(index))
+            .ok_or_else(|| Kind::CorruptInput.error("Aseprite Cel 使用了越界的调色板索引。"))?;
+        if index == self.header.transparent && !self.backgrounds[layer] {
+            pixel[3] = 0;
+        }
+        Ok(pixel)
+    }
+
+    fn clips_pixels(&self, cel: &Cel, source: CelKey, palette: usize, cache: &mut Coverage) -> FileResult<bool> {
+        let CelImage::Pixels { width, height, pixels } = &self.cels[&source].image else {
+            return Err(Kind::CorruptInput.error("Aseprite Linked Cel 缺少图像。"));
+        };
+        let (x, y) = (i32::from(cel.left), i32::from(cel.top));
+        let (w, h) = (self.header.width as i32, self.header.height as i32);
+        if cel.opacity == 0 || (x >= 0 && y >= 0 && x + i32::from(*width) <= w && y + i32::from(*height) <= h) {
+            return Ok(false);
+        }
+        let bytes = self.header.pixel_bytes;
+        let groups = cache.entry(source).or_insert_with(|| {
+            let mut bounds = [None; 256];
+            for (row, line) in pixels.chunks_exact(usize::from(*width) * bytes).enumerate() {
+                for (column, pixel) in line.chunks_exact(bytes).enumerate() {
+                    let (left, top) = (column as u16, row as u16);
+                    let group = usize::from(pixel[bytes - 1]);
+                    let b = bounds[group].get_or_insert(Bounds { left, top, right: left, bottom: top });
+                    b.left = b.left.min(left);
+                    b.right = b.right.max(left);
+                    b.bottom = top;
+                }
+            }
+            bounds.into_iter().enumerate().filter_map(|(i, b)| b.map(|b| (i as u8, b))).collect()
+        });
+        for &(value, b) in groups.iter() {
+            let alpha = if bytes == 1 { self.indexed_color(value, palette, source.1)?[3] } else { value };
+            if effective_alpha(alpha, cel.opacity) > 0
+                && (x + i32::from(b.left) < 0 || y + i32::from(b.top) < 0
+                    || x + i32::from(b.right) >= w || y + i32::from(b.bottom) >= h)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn blit(
@@ -546,20 +633,11 @@ impl Import {
                 let from =
                     (y as usize * usize::from(*width) + x as usize) * self.header.pixel_bytes;
                 let mut pixel = match self.header.pixel_bytes {
-                    1 => {
-                        let index = pixels[from];
-                        let mut pixel = *self.palettes[palette]
-                            .get(usize::from(index))
-                            .ok_or_else(|| Kind::CorruptInput.error("Aseprite Cel 使用了越界的调色板索引。"))?;
-                        if index == self.header.transparent && !self.backgrounds[source.1] {
-                            pixel[3] = 0;
-                        }
-                        pixel
-                    }
+                    1 => self.indexed_color(pixels[from], palette, source.1)?,
                     2 => [pixels[from], pixels[from], pixels[from], pixels[from + 1]],
                     _ => pixels[from..from + 4].try_into()?,
                 };
-                pixel[3] = ((u16::from(pixel[3]) * u16::from(placement.opacity) + 127) / 255) as u8;
+                pixel[3] = effective_alpha(pixel[3], placement.opacity);
                 let to = (dst_y as usize * self.header.width as usize + (left + x) as usize) * 4;
                 canvas[to..to + 4].copy_from_slice(&pixel);
             }
@@ -836,6 +914,75 @@ mod tests {
     }
 
     #[test]
+    fn clipping_reports_each_layer_and_link_without_trimming_the_source_file() {
+        fn place(mut data: Vec<u8>, layer: u16, left: i16, top: i16) -> Vec<u8> {
+            data[6..8].copy_from_slice(&layer.to_le_bytes());
+            data[8..10].copy_from_slice(&left.to_le_bytes());
+            data[10..12].copy_from_slice(&top.to_le_bytes());
+            data
+        }
+        let rgba = cel(0, &[1, 2, 3, 1, 4, 5, 6, 255]);
+        let linked = cel(1, &[0, 0]);
+        let data = file(32, vec![
+            frame(40, vec![layer(0, 0, "雪"), layer(0, 0, "山"),
+                place(rgba.clone(), 0, -1, 0), place(rgba, 1, 2, 1)]),
+            frame(80, vec![place(linked.clone(), 0, -1, 0), place(linked.clone(), 1, 0, 0)]),
+            frame(90, vec![place(linked.clone(), 0, 0, -1), place(linked, 1, 0, 2)]),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scroll.aseprite");
+        std::fs::write(&path, &data).unwrap();
+        let decoded = import_for_review(&path).unwrap();
+        assert_eq!(decoded.clipped_frames, BTreeMap::from([(0, vec![0, 1, 2]), (1, vec![0, 2])]));
+        let project = decoded.project;
+        assert_eq!(&project.cel_store["ase-cel-0-0"][..4], &[4, 5, 6, 255]);
+        assert_eq!(project.manifest.frames[1].duration_ms, 80);
+        assert_eq!(project.manifest.frames[1].cels["ase-layer-0"], "ase-cel-0-0");
+        let packet = crate::project_io::encode_packet(&project, None, None, decoded.clipped_frames).unwrap();
+        let end = 8 + u32::from_le_bytes(packet[4..8].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&packet[8..end]).unwrap();
+        assert_eq!(header["clippedFrames"], json!({"0":[0,1,2],"1":[0,2]}));
+        assert!(header["manifest"].get("clippedFrames").is_none());
+        assert_eq!(import(&path).unwrap_err().code(), "CONFLICT");
+        assert_eq!(std::fs::read(path).unwrap(), data);
+    }
+
+    #[test]
+    fn clipping_respects_transparency_opacity_and_per_frame_indexed_palettes() {
+        for (depth, pixels, opacity, visible) in [
+            (32, vec![8, 9, 1, 0, 0, 0, 0, 255], 255, false),
+            (16, vec![5, 0, 45, 255], 255, false),
+            (16, vec![5, 1, 45, 255], 255, true),
+            (16, vec![5, 255, 45, 255], 0, false),
+            (8, vec![0, 1], 255, false),
+        ] {
+            let mut pixels = cel(0, &pixels);
+            pixels[8..10].copy_from_slice(&(-1i16).to_le_bytes());
+            pixels[12] = opacity;
+            let bytes = file(depth, vec![frame(40, vec![layer(1, 0, "group"), layer(0, 1, "ink"), pixels])]);
+            let result = decode(&bytes, "fixture".into()).unwrap();
+            assert_eq!(!result.clipped_frames.is_empty(), visible);
+        }
+        let palette = |alpha| {
+            let mut bytes: Vec<u8> = [2u32, 1, 1].into_iter().flat_map(u32::to_le_bytes).collect();
+            bytes.extend([0; 8]);
+            bytes.extend([0, 0, 20, 30, 40, alpha]);
+            chunk(0x2019, bytes)
+        };
+        let mut original = cel(0, &[1, 0]);
+        let mut link = cel(1, &[0, 0]);
+        for data in [&mut original, &mut link] {
+            data[8..10].copy_from_slice(&(-1i16).to_le_bytes());
+        }
+        let bytes = file(8, vec![
+            frame(30, vec![layer(1, 0, "group"), layer(0, 1, "ink"), original, palette(0)]),
+            frame(60, vec![link, palette(128)]),
+        ]);
+        let result = decode(&bytes, "fixture".into()).unwrap();
+        assert_eq!(result.clipped_frames, BTreeMap::from([(1, vec![1])]));
+    }
+
+    #[test]
     fn compressed_linked_group_tags_palette_and_slice_round_trip() {
         let mut palette: Vec<u8> = [2u32, 0, 1]
             .into_iter()
@@ -878,7 +1025,7 @@ mod tests {
                 frame(93, vec![cel(1, &[0, 0])]),
             ],
         );
-        let project = decode(&bytes, "fixture".into()).unwrap();
+        let project = decode(&bytes, "fixture".into()).unwrap().project;
         assert_eq!(project.manifest.version, crate::schema::PROJECT_VERSION);
         assert_eq!(
             project.manifest.layers[1].parent_id.as_deref(),
@@ -937,7 +1084,7 @@ mod tests {
         ];
         for (depth, source, mut chunks, expected) in cases {
             chunks.extend([layer(1, 0, "Group"), layer(0, 1, "Layer"), cel(0, &source)]);
-            let asset = decode(&file(depth, vec![frame(25, chunks)]), "fixture".into()).unwrap();
+            let asset = decode(&file(depth, vec![frame(25, chunks)]), "fixture".into()).unwrap().project;
             assert_eq!(&asset.cel_store["ase-cel-0-1"][4..8], &expected);
         }
     }

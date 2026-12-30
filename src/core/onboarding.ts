@@ -36,8 +36,8 @@ export type TourStep = {
 export const FIRST_RUN: TourStep = {
   id: "start", selector: null, placement: "center",
   titleZh: "欢迎来到 PixelPen", titleEn: "Welcome to PixelPen",
-  summaryZh: "用示例副本给围巾换色、播放动画、导出 PNG。",
-  summaryEn: "Recolor the scarf in a sample copy, play the animation, then export a PNG.",
+  summaryZh: "给围巾换色，或亲手画一颗心，再导出 PNG。",
+  summaryEn: "Recolor the fox’s scarf or draw a heart from scratch, then export a PNG.",
   tips: [],
 };
 

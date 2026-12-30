@@ -77,9 +77,18 @@ function translated(error: AppError) {
   }
 }
 
+// The CLI reports both languages. Batch rows can also have a profile name
+// before the notice and unrelated errors on other lines. Preserve them verbatim.
+export function localizeSyncConflicts(message: string) {
+  return message.replace(/(^| · )(SpriteFrames 已更改[^/·\r\n]*) \/ (SpriteFrames changed[^·\r\n]*)(?= · )/gm,
+    (_, prefix, zh, en) => prefix + (getLocale() === "en-US" ? en : zh));
+}
+
 // Older native export reports combine both languages in one field. Translate the
 // fixed caption alone, keeping the conflicting path and profile names intact.
 function outputConflict(message: string) {
+  const localized = localizeSyncConflicts(message);
+  if (localized !== message) return localized;
   const duplicate = /^(?:输出路径冲突 \/ Output conflict: |输出路径冲突 · |Output conflict \(Duplicate\)(?:: | · ))(.+)$/.exec(message);
   if (duplicate) return t("error.outputDuplicate", { target: duplicate[1] });
   const output = /^(?:输出冲突 \/ )?Output conflict(?: \((\w+)\))?(?:: | · )(.+)$/.exec(message);

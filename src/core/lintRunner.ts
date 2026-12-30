@@ -26,7 +26,7 @@ function needsWorker(doc: PixelDocument, rules: LintRules) {
 
 /** Only transfer owned views. A small cel may share the entire decoded PXP1
  * buffer, which must stay attached to the editor and its history. */
-async function lintSnapshot(doc: PixelDocument, signal?: AbortSignal) {
+export async function copyInspectionSnapshot(doc: PixelDocument, signal?: AbortSignal) {
   const transfer: ArrayBuffer[] = [];
   let pending = 0;
   async function copy<T extends Pixels | Uint32Array<ArrayBuffer>>(store?: Map<string, T>, ids: Iterable<string> | undefined = store?.keys()) {
@@ -83,7 +83,7 @@ export async function tryRunDocumentLint(
   let copied;
   try {
     if (typeof Worker === "undefined" || !needsWorker(doc, rules)) return local();
-    copied = await lintSnapshot(doc, signal);
+    copied = await copyInspectionSnapshot(doc, signal);
     if (!copied || signal?.aborted) return cancelled();
     try { worker = new Worker(new URL("./lint.worker.ts", import.meta.url), { type: "module" }); }
     catch { return signal?.aborted ? cancelled() : local(); }

@@ -222,22 +222,20 @@ pub fn read_project(reader: impl Read + Seek) -> FileResult<Project> {
     read_project_archive(reader).map(|(project, _)| project)
 }
 
-// The normalized editor manifest and the version actually read from this
-// archive have different lifetimes. Keep the latter out of editable state.
-fn read_project_archive(reader: impl Read + Seek) -> FileResult<(Project, u32)> {
+fn open_archive<R: Read + Seek>(reader: R) -> FileResult<ZipArchive<R>> {
+    checkpoint()?;
+    ZipArchive::new(reader).map_err(|source| {
+        archive_error("无法解析工程压缩包。请选择完整、有效的 .pxp 文件。", source)
+    })
+}
+
+fn archive_header(archive: &mut ZipArchive<impl Read + Seek>) -> FileResult<(Vec<u8>, u32)> {
     #[derive(Deserialize)]
     struct VersionHeader {
         format: String,
         version: u32,
     }
 
-    checkpoint()?;
-    let mut archive = ZipArchive::new(reader).map_err(|source| {
-        archive_error(
-            "无法解析工程压缩包。请选择完整、有效的 .pxp 文件。",
-            source,
-        )
-    })?;
     let manifest_bytes = {
         let entry = archive.by_name("project.json").map_err(|source| {
             let message = match source {
@@ -268,6 +266,14 @@ fn read_project_archive(reader: impl Read + Seek) -> FileResult<(Project, u32)> 
     if !matches!(header.version, PROJECT_VERSION | EXTENDED_ARCHIVE_VERSION) {
         return Err(Kind::Unsupported.error("无法识别此 .pxp 工程版本。"));
     }
+    Ok((manifest_bytes, header.version))
+}
+
+// The normalized editor manifest and the version actually read from this
+// archive have different lifetimes. Keep the latter out of editable state.
+fn read_project_archive(reader: impl Read + Seek) -> FileResult<(Project, u32)> {
+    let mut archive = open_archive(reader)?;
+    let (manifest_bytes, version) = archive_header(&mut archive)?;
     let mut manifest: ProjectManifest = parse_manifest(&manifest_bytes)
         .map_err(|error| RejectedManifest { bytes: manifest_bytes, error })?;
     // Both archive versions decode into the same validated editor/IPC manifest.
@@ -289,7 +295,7 @@ fn read_project_archive(reader: impl Read + Seek) -> FileResult<(Project, u32)> 
             }
         }
     }
-    Ok((read_linked_project(&mut archive, manifest)?, header.version))
+    Ok((read_linked_project(&mut archive, manifest)?, version))
 }
 
 pub(crate) fn has_extension(path: &Path, extension: &str) -> bool {
@@ -582,7 +588,7 @@ fn lock_publication(path: &Path) -> FileResult<File> {
 
 // Use the same absolute name for both sides of a Save As / Open race.
 // For a new file the existing parent still resolves directory links and "..".
-fn project_path(path: &Path) -> FileResult<PathBuf> {
+pub(crate) fn project_path(path: &Path) -> FileResult<PathBuf> {
     let canonical = match std::fs::canonicalize(path) {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -612,13 +618,14 @@ fn atomic_write_checked(
     expected: Option<&str>,
     write: impl FnOnce(&mut File) -> FileResult<()>,
 ) -> FileResult<()> {
-    write_target(path, expected, false, write)
+    write_target(path, expected, false, None, write)
 }
 
 fn write_target(
     path: &Path,
     expected: Option<&str>,
     stage: bool,
+    review_upgrade: Option<&ProjectManifest>,
     write: impl FnOnce(&mut File) -> FileResult<()>,
 ) -> FileResult<()> {
     // Fail fast on a missing/replaced target. Pay for one full comparison
@@ -684,9 +691,22 @@ fn write_target(
             if publication_stamp(&_publishing)? != before {
                 return Err(Kind::FileChanged.error(FILE_CHANGED));
             }
+            // Inspect only the manifest on the same locked target as the fingerprint.
+            // A concurrent replacement must surface as FILE_CHANGED before any review.
+            let archive = review_upgrade.map(|_| {
+                let mut archive = open_archive(BufReader::new(&mut file))?;
+                archive_header(&mut archive).map(|(_, version)| version)
+            });
             let actual = read_project_version(path, &stamp, &mut file)?;
             if actual != version || publication_stamp(&open_versioned_file(path)?)? != before {
                 return Err(Kind::FileChanged.error(FILE_CHANGED));
+            }
+            if let (Some(manifest), Some(PROJECT_VERSION)) = (review_upgrade, archive.transpose()?) {
+                let features = manifest.v2_features().collect::<Vec<_>>();
+                return Err(Kind::Conflict.caused_by(
+                    format!("需升级至 PXP v2，请另存副本或在编辑器中确认。 / PXP v2 required. Save a copy or confirm in the editor. · {}", features.join(", ")),
+                    error::ArchiveUpgrade(features),
+                ));
             }
         }
         let publication = claim_publication()?;
@@ -832,7 +852,7 @@ impl<'a> ProjectTarget<'a> {
     }
 
     pub(crate) fn write<P: AsRef<[u8]>>(&self, project: &Project<P>) -> FileResult<()> {
-        write_checked_archive(self.path, project, Some(&self.version), None)
+        write_checked_archive(self.path, project, Some(&self.version), None, false)
             .map_err(|err| err.at_path(self.path))
     }
 }
@@ -883,7 +903,7 @@ pub(crate) fn write_archive_with_fingerprint<P: AsRef<[u8]>>(
     project: &Project<P>,
 ) -> FileResult<u64> {
     let mut digest = 0;
-    write_checked_archive(path, project, None, Some(&mut digest))?;
+    write_checked_archive(path, project, None, Some(&mut digest), false)?;
     Ok(digest)
 }
 
@@ -892,6 +912,7 @@ fn write_checked_archive<P: AsRef<[u8]>>(
     project: &Project<P>,
     expected: Option<&str>,
     saved_content: Option<&mut u64>,
+    allow_upgrade: bool,
 ) -> FileResult<()> {
     let layout = validate_project_buffers(project)?;
     let mut header = project.manifest.clone().with_material_maps();
@@ -900,7 +921,8 @@ fn write_checked_archive<P: AsRef<[u8]>>(
     if manifest.len() > MAX_MANIFEST_BYTES {
         return Err(Kind::Limit.error("工程描述文件过大。"));
     }
-    write_target(path, expected, expected.is_none(), |output| {
+    let review = (!allow_upgrade && header.version == EXTENDED_ARCHIVE_VERSION).then_some(&header);
+    write_target(path, expected, expected.is_none(), review, |output| {
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         // Write sequentially (data descriptors instead of patching local headers)
         // so the writer can fingerprint the exact staged bytes on the way out.
@@ -950,6 +972,9 @@ struct PacketHeader<M, D> {
     macro_def: Option<MacroDef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     disk_version: Option<String>,
+    // Import review travels with these exact pixels, never in the editable manifest.
+    #[serde(skip_deserializing, skip_serializing_if = "BTreeMap::is_empty")]
+    clipped_frames: BTreeMap<usize, Vec<usize>>,
 }
 
 /// PXP1, little-endian JSON length, UTF-8 header and zero padding to four bytes.
@@ -967,12 +992,22 @@ pub(crate) fn encode_versioned_packet<P: AsRef<[u8]>>(
     destination: Option<&str>,
     disk_version: Option<String>,
 ) -> FileResult<Vec<u8>> {
+    encode_packet(project, destination, disk_version, BTreeMap::new())
+}
+
+pub(crate) fn encode_packet<P: AsRef<[u8]>>(
+    project: &Project<P>,
+    destination: Option<&str>,
+    disk_version: Option<String>,
+    clipped_frames: BTreeMap<usize, Vec<usize>>,
+) -> FileResult<Vec<u8>> {
     let layout = validate_project_buffers(project)?;
     let header = serde_json::to_vec(&PacketHeader {
         manifest: project.manifest.clone().with_material_maps(),
         destination,
         macro_def: None,
         disk_version,
+        clipped_frames,
     })?;
     if header.len() > MAX_MANIFEST_BYTES {
         return Err(Kind::Limit.error("IPC 工程描述过大。"));
@@ -1032,6 +1067,7 @@ fn decode_packet(data: &[u8]) -> FileResult<(Project<&[u8]>, PacketOptions)> {
         destination,
         macro_def,
         disk_version,
+        ..
     }: PacketHeader<ProjectManifest, String> = parse_manifest(&data[PACKET_PREFIX..header_end])?;
     let manifest = manifest.with_material_maps();
     let layout = manifest.validated_buffers().map_err(|msg| Kind::CorruptProject.error(msg))?;
@@ -1208,7 +1244,7 @@ fn open_file_packet(path: &Path) -> FileResult<Vec<u8>> {
     encode_versioned_packet(&project, path.to_str(), Some(target.version))
 }
 
-fn save_file_packet(bytes: &[u8]) -> FileResult<String> {
+fn save_file_packet(bytes: &[u8], allow_upgrade: bool) -> FileResult<String> {
     let (project, header) = decode_packet(bytes)?;
     let path = Path::new(header.destination.as_deref().ok_or_else(|| Kind::InvalidInput.error("缺少保存路径。"))?);
     if !has_extension(path, PROJECT_EXTENSION) {
@@ -1217,7 +1253,7 @@ fn save_file_packet(bytes: &[u8]) -> FileResult<String> {
     // Never turn a missing stamp into permission to overwrite an existing file.
     let expected = header.disk_version.as_deref().unwrap_or(FILE_MISSING);
     let mut content = 0;
-    write_checked_archive(path, &project, Some(expected), Some(&mut content))?;
+    write_checked_archive(path, &project, Some(expected), Some(&mut content), allow_upgrade)?;
     let stamp = metadata_version(path)?;
     if stamp == FILE_MISSING {
         return Err(Kind::FileChanged.error(FILE_CHANGED));
@@ -1232,8 +1268,9 @@ pub(crate) async fn open_project_file(path: PathBuf) -> Result<Response, Command
 
 #[tauri::command]
 pub(crate) async fn save_project_file(request: Request<'_>) -> Result<String, CommandError> {
+    let allow_upgrade = request.headers().get("x-pixelpen-upgrade-v1").is_some_and(|v| v == "2");
     let bytes = copy_request_body(request)?;
-    run_file(move || save_file_packet(&bytes)).await
+    run_file(move || save_file_packet(&bytes, allow_upgrade)).await
 }
 
 #[tauri::command]
@@ -1336,6 +1373,77 @@ mod tests {
     }
 
     #[test]
+    fn archive_upgrade_lists_each_feature_once_and_ignores_disabled_presets() {
+        let (mut value, _) = raster_fixture();
+        value["exportProfiles"][0]["engineOptions"]["godotCanvasSpecular"] = json!(false);
+        value["exportProfiles"][0]["engineOptions"]["unityUrpLit"] = json!(false);
+        let plain: ProjectManifest = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(plain.archive_version(), PROJECT_VERSION);
+        assert_eq!(plain.v2_features().count(), 0);
+        value["material3d"] = json!({"layers":{"base":"s"},"normalSource":"height","strength":1,"tileSize":1,"atlas":false});
+        value["layers"][0]["groupMode"] = json!("slot");
+        value["layers"][0]["frameOrder"] = json!({"0":"front","1":"back"});
+        value["metadata"]["socketAttachments"] = json!([{
+            "socketId":"p","sourcePath":"hat.png","offsetX":0,"offsetY":0,"angleOffset":0,
+            "zOrder":"front","visible":true,"frameOrder":{"0":"back"}
+        }]);
+        value["materialMaps"]["normalInvertY"] = json!(true);
+        value["exportProfiles"][0]["engineOptions"]["godotCanvasSpecular"] = json!(true);
+        value["exportProfiles"][0]["engineOptions"]["unityUrpLit"] = json!(true);
+        let mut extended: ProjectManifest = serde_json::from_value(value).unwrap();
+        extended.export_profiles.push(extended.export_profiles[0].clone());
+        assert_eq!(extended.archive_version(), EXTENDED_ARCHIVE_VERSION);
+        assert_eq!(extended.v2_features().collect::<Vec<_>>(),
+            ["material3d", "normalInvertY", "layerFrameOrder", "socketFrameOrder", "godotCanvasSpecular", "unityUrpLit"]);
+    }
+
+    #[test]
+    fn archive_upgrade_keeps_original_and_requires_the_reviewed_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hero.pxp");
+        let copy = dir.path().join("hero-v2.pxp");
+        let (_, mut doc) = raster_fixture();
+        write_project(&path, &doc).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let stamp = disk_version(&path).unwrap();
+        let packet = |doc, path: &Path, stamp| encode_versioned_packet(doc, path.to_str(), stamp).unwrap();
+        assert_eq!(doc.manifest.archive_version(), 1);
+        doc.manifest.material_maps.as_mut().unwrap().normal_invert_y = true;
+        doc.manifest.export_profiles[0].engine_options.unity_urp_lit = Some(true);
+        let save = packet(&doc, &path, Some(stamp));
+        let refusal = CommandError::from(save_file_packet(&save, false).unwrap_err());
+        assert_eq!(refusal.code, "CONFLICT");
+        assert_eq!(serde_json::to_value(refusal).unwrap()["detail"]["archiveUpgrade"],
+            json!(["normalInvertY", "unityUrpLit"]));
+        assert_eq!(ProjectTarget::capture(&path).unwrap().write(&doc).unwrap_err().code(), "CONFLICT");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // New copies and recovery archives never require consent to change a source.
+        save_file_packet(&packet(&doc, &copy, None), false).unwrap();
+        let snapshot = dir.path().join("snapshot");
+        write_project_archive(&snapshot, &doc).unwrap();
+        assert_eq!(read_project_archive(File::open(snapshot).unwrap()).unwrap().1, 2);
+        assert_eq!(open_project_with_archive_version(&copy).unwrap().1, Some(2));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // Explicit consent affects one write. A v2 resave and a downgrade are ordinary saves.
+        let saved = save_file_packet(&save, true).unwrap();
+        let (reopened, version) = open_project_with_archive_version(&path).unwrap();
+        assert_eq!(version, Some(2));
+        assert!(reopened.manifest.effective_material_maps().normal_invert_y);
+        let saved = save_file_packet(&packet(&doc, &path, Some(saved)), false).unwrap();
+        let (_, plain) = raster_fixture();
+        save_file_packet(&packet(&plain, &path, Some(saved)), false).unwrap();
+        assert_eq!(open_project_with_archive_version(&path).unwrap().1, Some(1));
+        let pending = packet(&doc, &path, Some(disk_version(&path).unwrap()));
+        assert_eq!(save_file_packet(&pending, false).unwrap_err().code(), "CONFLICT");
+        std::fs::write(&path, b"outside edit").unwrap();
+        assert_eq!(save_file_packet(&pending, true).unwrap_err().code(), "FILE_CHANGED");
+        assert_eq!(std::fs::read(&path).unwrap(), b"outside edit");
+    }
+
+    #[test]
     fn project_packet_guards_changed_and_deleted_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("精灵.pxp");
@@ -1347,13 +1455,13 @@ mod tests {
         let save = encode_versioned_packet(&project, path.to_str(), Some(version)).unwrap();
         std::fs::write(&path, b"external edit").unwrap();
         assert_eq!(
-            save_file_packet(&save).unwrap_err().to_string(),
+            save_file_packet(&save, false).unwrap_err().to_string(),
             FILE_CHANGED
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"external edit");
         std::fs::remove_file(&path).unwrap();
         assert_eq!(
-            save_file_packet(&save).unwrap_err().to_string(),
+            save_file_packet(&save, false).unwrap_err().to_string(),
             FILE_CHANGED
         );
         assert_eq!(
@@ -1363,10 +1471,10 @@ mod tests {
         assert!(!path.exists());
 
         let new_file = encode_project_packet(&project, path.to_str()).unwrap();
-        let saved = save_file_packet(&new_file).unwrap();
+        let saved = save_file_packet(&new_file, false).unwrap();
         assert_eq!(saved, disk_version(&path).unwrap());
         let next = encode_versioned_packet(&project, path.to_str(), Some(saved)).unwrap();
-        save_file_packet(&next).unwrap();
+        save_file_packet(&next, false).unwrap();
         assert_eq!(open_project(&path).unwrap().manifest, project.manifest);
     }
 

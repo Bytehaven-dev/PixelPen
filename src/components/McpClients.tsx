@@ -33,7 +33,8 @@ function guidance(r: McpClientInfo) {
   if (r.receipt) {
     const time = new Date(r.receipt.atMs).toLocaleTimeString();
     switch (r.receipt.outcome) {
-      case "verified": return label(`${time} 收到客户端的只读查询。`, `Read-only request received at ${time}.`);
+      case "verified": return label(`${time} 收到只读查询。回到助手描述想画的图，或在「作画设置」指定已有标签。`,
+        `Read-only request received at ${time}. Describe your drawing in the assistant or select an existing tab in Drawing.`);
       case "unknownClient": return label("已收到验证请求，助手未提供可识别的客户端名称。", "The request arrived without a recognizable client name.");
       case "differentClient": return label("其他客户端发来了验证请求，请在选中的客户端重试。", "The reply came from another client. Retry in the selected one.");
       case "differentVersion": return label("MCP 与桌面版版本不同，请重连后再验证。", "MCP and desktop versions differ. Reconnect and retry.");

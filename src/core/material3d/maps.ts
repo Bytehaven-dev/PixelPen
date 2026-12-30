@@ -1,10 +1,12 @@
 import { compositeFrame } from "../compositor";
+import { intersectRects } from "../drawing/geometry";
 import type { Result } from "../errors";
 import { asRangeError, projectError } from "../projectErrors";
 import { getLocale } from "../i18n";
 import { newRasterLayer } from "../layers/edit";
 import { encodeNormalChannel } from "../normal/encoding";
 import { PALETTE_PRESETS } from "../palette/presets";
+import { isSelected, type ActiveSelection } from "../selection/mask";
 import { defaultMetadata, defaultTileConfig, materialMapsFromNormalMap, MAX_SIDE, PROJECT_FORMAT, PROJECT_VERSION } from "../types";
 import type { Color, PixelDocument, Pixels } from "../types";
 import { material3DChannels } from "./types";
@@ -144,7 +146,12 @@ export function hasPaintedNormal(doc: PixelDocument): boolean {
   return result.value;
 }
 
-export function tryHasPaintedNormal(doc: PixelDocument): Result<boolean> {
+function normalBounds(doc: PixelDocument, selection?: ActiveSelection) {
+  const canvas = { x: 0, y: 0, w: doc.width, h: doc.height };
+  return selection ? intersectRects(selection.bounds, canvas) : canvas;
+}
+
+export function tryHasPaintedNormal(doc: PixelDocument, selection?: ActiveSelection): Result<boolean> {
   if (!doc.material3d) return { ok: true, value: false };
   const ids = materialSourceIds(doc, doc.material3d);
   if (!ids.ok) return ids;
@@ -152,9 +159,12 @@ export function tryHasPaintedNormal(doc: PixelDocument): Result<boolean> {
   if (!read.ok) return read;
   const pixels = read.value?.pixels;
   if (!pixels) return { ok: true, value: false };
-  const [r, g, b] = defaults.normal;
-  for (let i = 0; i < pixels.length; i += 4) {
-    if (pixels[i + 3] && (pixels[i] !== r || pixels[i + 1] !== g || pixels[i + 2] !== b)) return { ok: true, value: true };
+  const [r, g, b] = defaults.normal, area = normalBounds(doc, selection);
+  for (let y = area.y; y < area.y + area.h; y++) {
+    for (let x = area.x, i = (y * doc.width + x) * 4; x < area.x + area.w; x++, i += 4) {
+      if (pixels[i + 3] && (pixels[i] !== r || pixels[i + 1] !== g || pixels[i + 2] !== b) &&
+          isSelected(selection, x, y)) return { ok: true, value: true };
+    }
   }
   return { ok: true, value: false };
 }
@@ -174,16 +184,23 @@ function source(doc: PixelDocument, settings: Material3DSettings, channel: Mater
   };
 }
 
-function heightNormals(doc: PixelDocument, settings: Material3DSettings, normal: Pixels, pixels?: Pixels) {
+function heightNormals(doc: PixelDocument, settings: Material3DSettings, normal: Pixels, pixels?: Pixels, selection?: ActiveSelection) {
   const { width, height } = doc;
   const w = settings.atlas ? settings.tileSize : width, h = settings.atlas ? settings.tileSize : height;
   const read = source(doc, settings, "height", pixels);
   const scale = settings.strength / (2 * 255);
-  // Compute neighbours inside each logical tile, before any atlas extrusion.
-  for (let y = 0, i = 0; y < height; y++) {
+  // Limit writes only. Neighbours across a mask edge or hole still come from
+  // the full logical tile, using the same wrap as the exported normal map.
+  const area = normalBounds(doc, selection);
+  let wrote = !selection;
+  for (let y = area.y; y < area.y + area.h; y++) {
     const above = (y % h === 0 ? h - 1 : -1) * width * 4;
     const below = (y % h === h - 1 ? 1 - h : 1) * width * 4;
-    for (let x = 0; x < width; x++, i += 4) {
+    for (let x = area.x, i = (y * width + x) * 4; x < area.x + area.w; x++, i += 4) {
+      if (selection) {
+        if (!isSelected(selection, x, y)) continue;
+        wrote = true;
+      }
       const left = i + (x % w === 0 ? w - 1 : -1) * 4;
       const right = i + (x % w === w - 1 ? 1 - w : 1) * 4;
       const nx = (read(left) - read(right)) * scale;
@@ -195,6 +212,7 @@ function heightNormals(doc: PixelDocument, settings: Material3DSettings, normal:
       normal[i + 3] = 255;
     }
   }
+  return wrote;
 }
 
 function materialSourceIds(doc: PixelDocument, settings: Material3DSettings): Result<Set<string>> {
@@ -217,13 +235,26 @@ function materialSourceIds(doc: PixelDocument, settings: Material3DSettings): Re
 }
 
 /** Bake with the export sampler without composing unrelated maps. */
-export function tryMakeHeightNormal(doc: PixelDocument, settings: Material3DSettings): Result<Pixels> {
+export function tryMakeHeightNormal(doc: PixelDocument, settings: Material3DSettings,
+  patch?: { selection: ActiveSelection; previous?: Pixels }): Result<Pixels> {
   const ids = materialSourceIds(doc, settings);
   if (!ids.ok) return ids;
   const read = tryReadMaterial3DCel(doc, settings.layers.height);
   if (!read.ok) return read;
-  const normal = new Uint8ClampedArray(doc.width * doc.height * 4);
-  heightNormals(doc, settings, normal, read.value?.pixels);
+  const size = doc.width * doc.height * 4;
+  const invalid = () => projectError("INVALID_INPUT", "请先选中要更新的像素。", "Select pixels to update first.");
+  if (patch) {
+    const { selection, previous } = patch;
+    if (previous && previous.length !== size) return { ok: false, error: projectError("CORRUPT_PROJECT",
+      "手绘法线尺寸不符。", "The painted normal map has the wrong size.") };
+    if (!selection) return { ok: false, error: invalid() };
+    const { x, y, w, h } = selection.bounds;
+    if (![x, y, w, h].every(Number.isSafeInteger) || w <= 0 || h <= 0 || selection.mask.length !== w * h) {
+      return { ok: false, error: invalid() };
+    }
+  }
+  const normal = patch?.previous?.slice() ?? new Uint8ClampedArray(size);
+  if (!heightNormals(doc, settings, normal, read.value?.pixels, patch?.selection)) return { ok: false, error: invalid() };
   return { ok: true, value: normal };
 }
 

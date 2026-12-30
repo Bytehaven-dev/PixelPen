@@ -2,6 +2,9 @@ import { isTabDirty } from "./workspace";
 import type { DocTab, Viewport, WorkspaceState } from "./workspace";
 
 export const SESSION_KEY = "pixelpen.recovery.workspace.v1";
+const MAX_SESSION_ZOOM = 256;
+const MAX_SESSION_PAN = 1_000_000;
+const ORIGIN = { x: 0, y: 0 };
 
 /** Settings store unsigned seconds, but a browser timer accepts only signed 32-bit milliseconds. */
 export function scheduleRecovery(seconds: number, tick: () => void) {
@@ -50,27 +53,48 @@ export function sessionTabs(state: WorkspaceState): SessionTab[] {
     .map(item => sessionTab(item, item.id === state.activeTabId));
 }
 
+function normalizeViewport(view: unknown, dimensions?: { width?: number; height?: number }): Viewport {
+  const source = view && typeof view === "object" ? view as Partial<Viewport> : {};
+  const zoom = source.zoom;
+  if (typeof zoom !== "number" || !Number.isFinite(zoom) || zoom <= 0 || zoom > MAX_SESSION_ZOOM) {
+    return { zoom: null, pan: { ...ORIGIN } };
+  }
+
+  const pan = source.pan;
+  const x = typeof pan?.x === "number" && Number.isFinite(pan.x) ? pan.x : 0;
+  const y = typeof pan?.y === "number" && Number.isFinite(pan.y) ? pan.y : 0;
+  const maxDimension = Math.max(dimensions?.width ?? 0, dimensions?.height ?? 0);
+  // Keep the artwork crossing the canvas center when dimensions are known.
+  // Reading a session happens before its document opens, so use a generous
+  // fallback there and apply the document-aware bound during restoration.
+  const maxPan = maxDimension > 0 ? Math.max(4096, maxDimension * zoom / 2) : MAX_SESSION_PAN;
+  return Math.abs(x) <= maxPan && Math.abs(y) <= maxPan
+    ? { zoom, pan: { x, y } }
+    : { zoom, pan: { ...ORIGIN } };
+}
+
 export function readSession(raw: string | null): SessionTab[] {
   if (!raw) return [];
   try {
     const tabs = JSON.parse(raw);
     if (!Array.isArray(tabs)) return [];
-    return tabs.filter((t) => {
+    return tabs.flatMap((t) => {
       const view = t?.viewport;
-      return typeof t?.id === "string" && typeof t.name === "string"
+      const valid = typeof t?.id === "string" && typeof t.name === "string"
         && (t.path === null || (typeof t.path === "string" && /\.pxp$/i.test(t.path)))
         && (t.sourcePath === undefined || (typeof t.sourcePath === "string" && /\.pxp$/i.test(t.sourcePath)))
         && Number.isSafeInteger(t.frame) && Number.isSafeInteger(t.layer)
-        && Number.isFinite(view?.pan?.x) && Number.isFinite(view.pan.y)
-        && (view.zoom === null || (Number.isFinite(view.zoom) && view.zoom > 0 && view.zoom <= 256));
+        && view && typeof view === "object";
+      return valid ? [{ ...t, viewport: normalizeViewport(view) } as SessionTab] : [];
     });
   } catch { return []; }
 }
 
 export function restoreView(tab: DocTab, saved: SessionTab, selection: "session" | "snapshot" = "session"): DocTab {
   // The latest session's layer and frame indices may point to different content in an earlier version.
-  if (selection === "snapshot") return { ...tab, viewport: saved.viewport };
-  return { ...tab, viewport: saved.viewport,
+  const viewport = normalizeViewport(saved.viewport, { width: tab.doc.width, height: tab.doc.height });
+  if (selection === "snapshot") return { ...tab, viewport };
+  return { ...tab, viewport,
     activeFrame: Math.max(0, Math.min(tab.doc.frames.length - 1, saved.frame)),
     activeLayer: Math.max(0, Math.min(tab.doc.layers.length - 1, saved.layer)) };
 }

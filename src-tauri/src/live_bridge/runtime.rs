@@ -39,7 +39,16 @@ pub(super) fn serve(
                 loop {
                     let next = match live_lock(&jobs) {
                         Ok(receiver) => receiver.recv(),
-                        Err(_) => break,
+                        Err(_) => {
+                            // A queue lock failure must not terminate every
+                            // ingress worker. The shared helper normally
+                            // recovers poisoned receivers. Keep retrying here
+                            // as a final error boundary if a future lock
+                            // implementation reports an unrecoverable error.
+                            crate::diagnostics::record("live_bridge.queue_lock");
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
                     };
                     let Ok((at, mut socket)) = next else { break };
                     if closed.load(Ordering::Relaxed) {
@@ -397,6 +406,7 @@ impl Runtime {
                 // Never retain the project, path, operation body, prompts or an image.
                 for k in [
                     "action",
+                    "created",
                     "streamId",
                     "nextSeq",
                     "brushes",
@@ -591,6 +601,26 @@ mod tests {
     }
 
     #[test]
+    fn live_create_has_one_workspace_slot_and_a_replayable_receipt() {
+        let mut rt = Runtime::default();
+        let create = |operation: &str| Admission {
+            tab: None, stream: None, endpoint: "create", ..task("", Lane::Write, operation)
+        };
+        rt.admit("first", create("draw-1")).unwrap();
+        assert_eq!(rt.admit("other", create("draw-2")).unwrap_err()["code"], "BUSY");
+        assert_eq!(rt.replay("draw-1", 42).unwrap()["code"], "PENDING");
+        assert_eq!(rt.operation_request("draw-1").as_deref(), Some("first"));
+        rt.claim("first");
+        assert!(rt.operation_request("draw-1").is_none());
+        rt.complete("first", Ok(&json!({"created":true,"tabId":"new-tab","revision":0,"path":null})));
+        let receipt = rt.replay("draw-1", 42).unwrap();
+        assert_eq!(receipt["created"], true);
+        assert_eq!(receipt["tabId"], "new-tab");
+        assert_eq!(receipt["revision"], 0);
+        assert_eq!(rt.replay("draw-1", 41).unwrap()["code"], "OPERATION_CONFLICT");
+    }
+
+    #[test]
     fn cancellation_cannot_win_after_claim_and_completed_steps_are_queryable() {
         let mut runtime = Runtime::default();
         runtime.admit("one", task("A", Lane::Write, "ink")).unwrap();
@@ -645,6 +675,21 @@ mod tests {
         assert!(rt.admit("overflow", task("Z", Lane::Write, "")).is_err());
         rt.admit("status", task("Z", Lane::Read, "")).unwrap();
         rt.admit("stop", task("tab-0", Lane::Stop, "")).unwrap();
+    }
+
+    #[test]
+    fn poisoned_ingress_queue_keeps_its_receiver_and_messages() {
+        let (send, receive) = mpsc::sync_channel(1);
+        let jobs = Mutex::new(receive);
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = jobs.lock().unwrap();
+            panic!("injected queue worker failure");
+        }));
+        assert!(panic_result.is_err());
+
+        send.send(7).unwrap();
+        let receiver = live_lock(&jobs).expect("poisoned queue is recoverable");
+        assert_eq!(receiver.recv().unwrap(), 7);
     }
 
     #[test]

@@ -8,12 +8,13 @@ import { agentStreamUsesBaseRequest } from "./agentDrawing";
 import { packAgentSnapshot, readAgentDelta } from "./agentDelta";
 import { reuseMacroResult } from "./macroResult";
 import { tryParseProjectJson } from "./projectJson";
+import { clippedLayers, type ClippedLayer } from "./fileReview";
 import { extractedEmissionVariant } from "./pbr/skinEmission";
 import { branchCelIds, exportBranches } from "./pbr/exportBranches";
 import { MAX_MANIFEST_BYTES, tryProjectBufferLayout, tryProjectWireManifest } from "./projectBudget";
 import { projectError } from "./projectErrors";
 import type { Size, TilemapBuffer, WireManifest } from "./projectBudget";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   materialMapsFromNormalMap, withMaterialMaps, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION,
   TILE_FLIP_H, TILE_FLIP_V, TILE_INDEX_MASK, TILE_ROT_90,
@@ -30,7 +31,7 @@ const NATIVE_LITTLE_ENDIAN = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-type PacketHeader = { manifest: WireManifest; destination?: string; macroDef?: MacroDef; diskVersion?: string };
+type PacketHeader = { manifest: WireManifest; destination?: string; macroDef?: MacroDef; diskVersion?: string; clippedFrames?: unknown };
 export const FILE_CHANGED = "PIXELPEN_FILE_CHANGED";
 export const FILE_MISSING = "PIXELPEN_FILE_MISSING";
 type BufferEntry = [id: CelId, size: Size];
@@ -143,7 +144,7 @@ function tryEncodePacket(doc: PixelDocument, destination?: string, macroDef?: Ma
 }
 
 /** Decode PXP1. RGBA and little-endian tilemap buffers are packet views. */
-export function decodeProjectPacket(buffer: ArrayBuffer): { doc: DecodedPixelDocument; destination?: string; macroDef?: MacroDef; diskVersion?: string } {
+export function decodeProjectPacket(buffer: ArrayBuffer): { doc: DecodedPixelDocument; destination?: string; macroDef?: MacroDef; diskVersion?: string; clippedFrames?: unknown } {
   const bytes = new Uint8Array(buffer);
   if (bytes.length < PACKET_PREFIX || !PACKET_MAGIC.every((byte, index) => bytes[index] === byte)) {
     throw new AppError("CORRUPT_PROJECT", "IPC 工程数据标识无效。");
@@ -201,7 +202,7 @@ export function decodeProjectPacket(buffer: ArrayBuffer): { doc: DecodedPixelDoc
   }
   const tilePixelStore = readPixels(layout.tiles);
   const doc = withMaterialMaps({ ...fields, celStore, tilemapStore, tilePixelStore }, maps);
-  return { doc, destination, macroDef, diskVersion: header.diskVersion };
+  return { doc, destination, macroDef, diskVersion: header.diskVersion, clippedFrames: header.clippedFrames };
 }
 
 export const launchPath = (): Promise<string | null> => invoke<string | null>("launch_path");
@@ -224,11 +225,12 @@ export async function openProject(path: string): Promise<DecodedPixelDocument> {
 export type SaveTarget = { path: string; diskVersion: string };
 export const inspectProjectTarget = (path: string) => invoke<SaveTarget>("inspect_project_target", { path });
 
-export async function saveProject(path: string, doc: PixelDocument, diskVersion?: string): Promise<Result<string>> {
+export async function saveProject(path: string, doc: PixelDocument, diskVersion?: string, approveUpgrade = false): Promise<Result<string>> {
   const packet = tryEncodeProjectPacket(doc, path, undefined, diskVersion);
   if (!packet.ok) return packet;
   try {
-    const version = await invoke<string>("save_project_file", packet.value);
+    const version = await invoke<string>("save_project_file", packet.value,
+      approveUpgrade ? { headers: { "x-pixelpen-upgrade-v1": "2" } } : undefined);
     if (typeof version !== "string" || !version.trim()) {
       return { ok: false, error: new AppError("INVALID_RESPONSE", "未收到工程写入版本，请核对磁盘文件。") };
     }
@@ -272,8 +274,12 @@ export type MacroStep =
   | { kind: "syncAllProfiles" };
 export type MacroDef = { name: string; steps: MacroStep[] };
 
-export async function importAseprite(path: string): Promise<DecodedPixelDocument> {
-  return decodeProjectPacket(await invoke<ArrayBuffer>("import_aseprite", { path })).doc;
+export async function importAseprite(path: string, confirm: (layers: ClippedLayer[]) => Promise<boolean>): Promise<DecodedPixelDocument | undefined> {
+  const { doc, clippedFrames } = decodeProjectPacket(await invoke<ArrayBuffer>("import_aseprite", { path }));
+  const layers = clippedLayers(doc, clippedFrames);
+  // Do not reopen a potentially different file after approval.
+  if (layers.length && !await confirm(layers)) return;
+  return doc;
 }
 
 export async function importGif(path: string): Promise<DecodedPixelDocument> {
@@ -600,6 +606,7 @@ export type AgentRequest = {
   label?: string | null;
   compare?: boolean | null;
   open?: boolean | null;
+  create?: import("./agentProjects").AgentCreate;
 };
 
 export const updateLiveSessionState = (activeTabId: string | null, agentTabId: string | null, tabs: LiveTabSummary[], readOnly: boolean, reviewMode = false): Promise<void> =>
@@ -730,7 +737,7 @@ export const confirmAgentOpRequest = (requestId: string, revision: number, playb
   invoke<void>("confirm_agent_op_request", { requestId, revision, playback });
 
 export const confirmAgentStream = (requestId: string, reply: {
-  brushes?: readonly AgentBrush[];
+  brushes?: readonly (AgentBrush & { applied?: boolean })[];
   action: StreamStep["action"]; streamId: string; tabId: string; nextSeq: number | null; opCount: number;
   previousRevision: number; revision: number; changed: boolean; autosave: StreamSave;
 }): Promise<{ clippedWrites?: number } | void> => invoke("confirm_agent_stream", { requestId, reply: { ...reply, ok: true } });
@@ -754,7 +761,7 @@ export type AgentAuditEntry = {
   atMs: number;
   tabId: string | null;
   label: string | null;
-  source: "stream" | "apply" | "open" | "compare";
+  source: "stream" | "apply" | "open" | "create" | "compare";
   opCount: number;
   result: "ok" | "error";
   revision: number | null;
@@ -921,12 +928,22 @@ export type StylePipelineReport = {
   failed: number;
   paletteSize: number;
   entries: StylePipelineEntry[];
+  retry: AssetOutput[];
 };
 
 export type AssetOutput = { input: string; inputKey: string; inputVersion: string; directoryKey: string; outputPxp: string; outputPng: string | null };
+export type StylePipelineProgress = { completed: number; total: number; file: string | null };
 
 export const previewStylePipeline = (options: StylePipelineOptions): Promise<AssetOutput[]> =>
   invoke<AssetOutput[]>("preview_style_pipeline", { options });
 
-export const runStylePipeline = (options: StylePipelineOptions, approved?: AssetOutput[]): Promise<StylePipelineReport> =>
-  invoke<StylePipelineReport>("run_style_pipeline", { options, approved });
+export async function runStylePipeline(options: StylePipelineOptions, approved?: AssetOutput[],
+  retry?: AssetOutput[], progress?: (value: StylePipelineProgress) => void): Promise<StylePipelineReport> {
+  const onProgress = new Channel<StylePipelineProgress>(progress);
+  try {
+    return await invoke<StylePipelineReport>("run_style_pipeline", { options, approved, retry, onProgress });
+  } finally {
+    // A queued progress event from this invocation must not reach a later batch.
+    onProgress.onmessage = () => {};
+  }
+}

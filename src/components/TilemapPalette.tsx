@@ -3,12 +3,14 @@ import type { CSSProperties, PointerEvent } from "react";
 import { Crosshair, FlipHorizontal, FlipVertical, Grid2X2, Layers, RotateCw, Shield } from "lucide-react";
 import { SegmentedControl, VisualSelect } from "./ui/Controls";
 import { TerrainReuseButton } from "./TerrainReuse";
+import { TileCoverage } from "./TileCoverage";
 import { TileThumbnail, tileCollisions } from "./TileThumbnail";
 import type { VisualSelectOption } from "./ui/Controls";
 import { isLayerEffectivelyLocked, isLayerEffectivelyVisible } from "../core/layers/tree";
 import { selectTileset, supportsTerrain, tileStampPage } from "../core/tiles/palette";
 import type { TilemapEditMode, TilemapPaletteView } from "../core/tiles/palette";
 import { getAutoTileLayout } from "../core/tiles/autotile";
+import { tilesetCoverage } from "../core/tiles/coverage";
 import { packTileCell, transformTileStamp, unpackTileCell } from "../core/tiles/tilemap";
 import type { TileStamp } from "../core/tiles/tilemap";
 import {
@@ -154,6 +156,7 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
     ?? doc.tilesets?.find(({ id }) => id === active?.tilesetId) ?? doc.tilesets?.[0];
   const stamp = tileset?.id === view.tilesetId ? view.stamp : null;
   const tiles = useMemo(() => [...tileset?.tiles ?? []].sort((a, b) => a.index - b.index), [tileset]);
+  const coverage = useMemo(() => tileset && tilesetCoverage(tileset, doc.tilePixelStore), [tileset, doc.tilePixelStore]);
   const columns = tileset?.autoTileMode === "blob16" ? 4 : tileset?.autoTileMode === "blob47" ? 8 : 6;
   const pageSize = columns * 6;
   const pageCount = Math.max(1, Math.ceil(tiles.length / pageSize));
@@ -210,6 +213,12 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
 
   function setSelection(first: number, last: number) {
     if (tileset) onViewChange({ ...view, tilesetId: tileset.id, stamp: selectStamp(visibleTiles, first, last, columns) });
+  }
+
+  function locateTile(index: number) {
+    if (!tileset) return;
+    setManualPage(undefined);
+    onViewChange({ ...view, tilesetId: tileset.id, stamp: { width: 1, height: 1, cells: Uint32Array.of(index) } });
   }
 
   function pointerSlot(event: PointerEvent<HTMLDivElement>): number | undefined {
@@ -295,6 +304,8 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
       </div>
       {tileset && <>
         {tiles.length > 0 && <TerrainReuseButton key={tileset.id} doc={doc} target={tileset} onDocumentChange={onDocumentChange} />}
+        {coverage && <TileCoverage key={"coverage-" + tileset.id} report={coverage}
+          locate={(_, index) => locateTile(index)} locateUnassigned={locateTile} />}
         <div style={{ ...row, flexWrap: "nowrap" }}>
           {maps.length > 0 && <div style={{ flex: 1, minWidth: 0, display: "grid" }}>
             {!target && maps.length === 1 && !maps[0].disabled
@@ -349,6 +360,12 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
             onChange={(mode) => onViewChange({ ...view, tilesetId: tileset.id, mode })}
           />
         </div>
+        {view.mode === "pixel" && <SegmentedControl size="xs" fullWidth disabled={!activeMap}
+          ariaLabel={uiLabel("像素修改范围", "Pixel edit scope")} value={view.onlyCell ? "cell" : "all"}
+          options={[
+            { value: "all", label: uiLabel("同步所有副本", "All copies") },
+            { value: "cell", label: uiLabel("仅此格", "This cell"), title: uiLabel("复制并只修改落笔的地图格", "Make a copy and edit only the starting cell") },
+          ]} onChange={scope => onViewChange({ ...view, onlyCell: scope === "cell" })} />}
         {stamp && <div style={row} role="group" aria-label={uiLabel("瓦片笔刷变换", "Tile stamp transform")}>
           <output className="mono" aria-label={uiLabel("笔刷尺寸", "Stamp size")}>{stamp.width}×{stamp.height}</output>
           <button type="button" className="pp-panel-btn is-icon" data-tip={uiLabel("顺时针旋转", "Rotate clockwise")} aria-label={uiLabel("顺时针旋转", "Rotate clockwise")} onClick={() => onViewChange({ ...view, stamp: transformTileStamp(stamp, { rot90: true }) })}>

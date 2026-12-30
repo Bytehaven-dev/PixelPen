@@ -890,8 +890,15 @@ mod tests {
             assert_eq!(inspect_file(&path, false, None, None).unwrap()["version"], disk);
             assert_eq!(inspect_project(&live, Some(&path), false, None, None).unwrap()["version"], required);
             assert_eq!(inspect_project(&live, None, false, None, None).unwrap()["version"], required);
-            write_project(&path, &live).unwrap();
-            assert_eq!(inspect_file(&path, true, None, None).unwrap()["version"], required);
+            let output = if disk < required {
+                assert_eq!(write_project(&path, &live).unwrap_err().code(), "CONFLICT");
+                assert_eq!(inspect_file(&path, false, None, None).unwrap()["version"], disk);
+                dir.path().join("upgraded.pxp")
+            } else {
+                path.clone()
+            };
+            write_project(&output, &live).unwrap();
+            assert_eq!(inspect_file(&output, true, None, None).unwrap()["version"], required);
         }
     }
 

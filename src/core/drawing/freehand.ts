@@ -1,7 +1,7 @@
 import type { BrushSettings, FreehandTool } from "./brushPresets";
 import type { BrushOptions } from "./brushes";
 import type { Color, Pixels } from "../types";
-import { createBrushMask, paintBrush } from "./brushes";
+import { createBrushMask, paintBrush, visitBrushPixels } from "./brushes";
 import { paintDither } from "./dither";
 import { paintJumble, paintSpray } from "./spray";
 import { PixelEditor } from "./pixels";
@@ -24,7 +24,7 @@ export function paintFreehand(
 }
 
 /** Rasterize each input immediately. Only publish immutable buffers at preview/commit boundaries. */
-export function createPencilStroke(pixels: Pixels, width: number, height: number, tool: "pencil" | "eraser", ink: Ink) {
+export function createPencilStroke(pixels: Pixels, width: number, height: number, tool: "pencil" | "eraser" | "replace", ink: Ink) {
   let edit: PixelEditor | undefined;
   return {
     append(from: StrokeSample, samples: StrokeSample[]) {
@@ -42,7 +42,7 @@ export function createPencilStroke(pixels: Pixels, width: number, height: number
 }
 
 function paintSamples(
-  edit: PixelEditor, width: number, height: number, tool: Exclude<FreehandTool, "shade">,
+  edit: PixelEditor, width: number, height: number, tool: Exclude<FreehandTool, "shade"> | "replace",
   from: StrokeSample, samples: StrokeSample[], ink: Ink,
 ) {
   const { brush, options, color, background, random, ramp } = ink;
@@ -55,7 +55,15 @@ function paintSamples(
       continue;
     }
     const mask = size === options.brush?.size ? options.brush : createBrushMask(size, brush.shape);
-    if (tool === "dither") {
+    if (tool === "replace") {
+      // Match the source RGB only. An alpha-locked write preserves partial coverage and skips transparent ink.
+      visitBrushPixels(width, height, points, { ...options, brush: mask }, index => {
+        const offset = index * 4, pixels = edit.pixels;
+        if (pixels[offset] === color[0] && pixels[offset + 1] === color[1] && pixels[offset + 2] === color[2]) {
+          edit.write(index, background, true);
+        }
+      });
+    } else if (tool === "dither") {
       const mode = brush.dual ? { mode: "dual", background } as const : { mode: "single" } as const;
       const { kind } = brush.pattern;
       const pattern = coverage !== undefined && (kind === "bayer2" || kind === "bayer4" || kind === "bayer8")

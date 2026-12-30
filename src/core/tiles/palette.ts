@@ -3,7 +3,7 @@ import type { PixelDocument, TileEntry, Tileset } from "../types";
 import type { TileStamp } from "./tilemap";
 
 export type TilemapEditMode = "stamp" | "pixel" | "terrain";
-type Brush = { stamp: TileStamp | null; mode: TilemapEditMode };
+type Brush = { stamp: TileStamp | null; mode: TilemapEditMode; onlyCell?: boolean };
 export type TilemapPaletteView = Brush & {
   tilesetId: string | null;
   saved?: ReadonlyMap<string, Brush>;
@@ -19,7 +19,7 @@ export function selectTileset(view: TilemapPaletteView, set: Tileset): TilemapPa
   const brush = same ? view : view.saved?.get(set.id);
   let saved = view.saved;
   if (!same && view.tilesetId) {
-    saved = new Map(saved).set(view.tilesetId, { stamp: view.stamp, mode: view.mode });
+    saved = new Map(saved).set(view.tilesetId, { stamp: view.stamp, mode: view.mode, onlyCell: view.onlyCell });
   }
   const mode = brush?.mode === "terrain" && !supportsTerrain(set) ? "stamp" : brush?.mode ?? "stamp";
   let stamp = brush?.stamp ?? null;
@@ -27,7 +27,7 @@ export function selectTileset(view: TilemapPaletteView, set: Tileset): TilemapPa
     const first = set.tiles[0];
     stamp = first ? { width: 1, height: 1, cells: Uint32Array.of(first.index) } : null;
   }
-  return same && mode === view.mode && stamp === view.stamp ? view : { tilesetId: set.id, mode, stamp, saved };
+  return same && mode === view.mode && stamp === view.stamp ? view : { tilesetId: set.id, mode, stamp, saved, onlyCell: brush?.onlyCell };
 }
 
 /** Follow a newly selected map. Asset edits alone must not end an explicit visit to another set. */
