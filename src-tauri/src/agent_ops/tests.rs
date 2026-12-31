@@ -512,7 +512,11 @@ fn schema_lists_every_agent_op_once() {
 #[test]
 fn schema_documents_p2_mcp_and_live_bridge_controls() {
     let schema = schema_json();
-    assert_eq!(schema["mcp"]["protocolVersion"], "2025-06-18");
+    assert_eq!(schema["mcp"]["protocolVersion"], "2026-07-28");
+    assert_eq!(
+        schema["mcp"]["legacyProtocolVersions"],
+        json!(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"])
+    );
     assert_eq!(
         schema["mcp"]["resourceTemplates"],
         json!(["pixelpen://guide/{topic}", "pixelpen://guide-en/{topic}"])

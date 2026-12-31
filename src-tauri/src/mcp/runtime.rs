@@ -79,7 +79,11 @@ pub(super) fn serve(
         inflight,
         pools,
         registry: local::Registry::default(),
+        tasks: tasks::Registry::default(),
+        forms: elicitation::Pending::default(),
         family: "",
+        legacy_current: false,
+        modern_only: false,
     };
     let mut session = false;
     let mut failed = false;
@@ -119,7 +123,7 @@ pub(super) fn serve(
         }
         let bytes = data.len().max(resident(&request));
         drop(data);
-        session |= matches!(
+        session |= request["params"]["_meta"].get(wire::VERSION).is_some() || matches!(
             request["method"].as_str(),
             Some("initialize" | "notifications/initialized")
         );
@@ -129,6 +133,7 @@ pub(super) fn serve(
     // connects. Once connected, EOF withdraws that exchange. Never suppress
     // an already completed reply queued solely behind a slow stdout reader.
     server.withdraw_pending(failed, session);
+    server.tasks.cancel_pending(&server.pools);
     failed |= !server.pools.shutdown();
     drop(server);
     if output::drained(done) && !failed {
@@ -219,7 +224,7 @@ pub(super) fn next_request(reader: &mut impl BufRead) -> io::Result<Option<Vec<u
 
 // Charge decoded arrays and object keys as well as the serialized input.
 // Unknown fields count too. This is an admission budget, not an RSS limit.
-fn resident(v: &Value) -> usize {
+pub(super) fn resident(v: &Value) -> usize {
     std::mem::size_of::<Value>()
         + match v {
             Value::String(s) => s.capacity(),
@@ -234,7 +239,11 @@ struct Session {
     inflight: InFlight,
     pools: Pools,
     registry: local::Registry,
+    tasks: tasks::Registry,
+    forms: elicitation::Pending,
     family: &'static str,
+    legacy_current: bool,
+    modern_only: bool,
 }
 
 // clientInfo is self-reported. Keep only a known family label in the session.
@@ -297,7 +306,10 @@ impl Session {
         }
     }
 
-    fn respond(&self, id: Value, result: Value) {
+    fn respond(&self, id: Value, mut result: Value, modern: bool) {
+        if modern {
+            wire::complete(&mut result);
+        }
         self.output
             .send(json!({"jsonrpc":"2.0","id":id,"result":result}));
     }
@@ -364,30 +376,63 @@ impl Session {
             self.output.send(jsonrpc_error(id, -32600, "Notifications must omit id".into()));
             return;
         }
+        let modern = match wire::modern(method, &msg["params"], &id) {
+            Ok(value) => value,
+            Err(error) => {
+                self.output.send(error);
+                return;
+            }
+        };
+        if modern {
+            self.modern_only = true;
+        } else if method == "initialize" {
+            self.modern_only = false;
+        } else if self.modern_only {
+            self.output.send(jsonrpc_error(id, -32602,
+                "Missing per-request MCP metadata. Legacy clients must initialize first.".into()));
+            return;
+        }
+        if modern && matches!(method, "tasks/get" | "tasks/cancel" | "tasks/update") {
+            if !tasks::supported(&msg["params"]) {
+                let mut error = jsonrpc_error(id, -32021, "Missing required client capability".into());
+                error["error"]["data"] = json!({
+                    "requiredCapabilities":{"extensions":{(tasks::EXTENSION):{}}}
+                });
+                self.output.send(error);
+                return;
+            }
+            match self.tasks.request(method, &msg["params"], &self.pools) {
+                Ok(result) => self.respond(id, result, true),
+                Err((code, reason)) => self.output.send(jsonrpc_error(id, code, reason.into())),
+            }
+            return;
+        }
         if method == "resources/read" && msg["params"]["uri"] == "pixelpen://diagnostics" {
             let snapshot = json!({"scope":"mcp","groups":self.pools.diagnostics(),
-                "output":self.output.diagnostics(),"localOperations":self.registry.diagnostics()});
-            self.respond(
-                id,
-                resource_contents(
-                    "pixelpen://diagnostics",
-                    "application/json",
-                    &snapshot.to_string(),
-                ),
-            );
+                "output":self.output.diagnostics(),"localOperations":self.registry.diagnostics(),
+                "tasks":self.tasks.diagnostics()});
+            let mut result = resource_contents("pixelpen://diagnostics", "application/json", &snapshot.to_string());
+            if modern {
+                wire::complete(&mut result);
+                cache::annotate(method, &msg["params"], &mut result);
+            }
+            self.respond(id, result, false);
             return;
         }
         if method != "tools/call" {
-            if method == "initialize" {
-                self.family = client_family(msg["params"]["clientInfo"]["name"].as_str().unwrap_or_default());
-            }
-            if let Some(response) = handle_jsonrpc_message(&msg) {
+            if let Some(mut response) = handle_jsonrpc_message(&msg) {
+                if method == "initialize" && response.get("result").is_some() {
+                    self.family = client_family(msg["params"]["clientInfo"]["name"].as_str().unwrap_or_default());
+                    self.legacy_current = response["result"]["protocolVersion"] == SUPPORTED_PROTOCOL_VERSION;
+                } else if method == "tools/list" && self.legacy_current && !modern {
+                    wire::tools(&mut response["result"], false);
+                }
                 self.output.send(response);
             }
             return;
         }
         let received = Instant::now();
-        let name = match tool_call_name(&msg["params"]) {
+        let name = match wire::tool_name(&msg["params"], modern || self.legacy_current) {
             Ok(name) => name.to_owned(),
             Err(error) => {
                 self.output.send(jsonrpc_error(id, -32602, error.into()));
@@ -395,7 +440,22 @@ impl Session {
             }
         };
         let params = &mut msg["params"];
+        let family = if modern {
+            client_family(params["_meta"][wire::CLIENT]["name"].as_str().unwrap_or_default())
+        } else {
+            self.family
+        };
         let mut args = params.get_mut("arguments").map(Value::take).unwrap_or_else(|| json!({}));
+        // Complete any client form before reserving an operation or scheduling
+        // a write. A rejected or stale reply never consumes a worker slot.
+        if let Some(result) = self.forms.prepare(&name, params, &mut args, modern, &id) {
+            self.respond(id, result, modern);
+            return;
+        }
+        if (modern || self.legacy_current) && let Some(hint) = catalog::argument_error(&name, &args) {
+            self.respond(id, tool_err(hint), modern);
+            return;
+        }
         let progress = params
             .get("_meta")
             .and_then(|m| m.get("progressToken"))
@@ -413,28 +473,33 @@ impl Session {
                     None
                 }
                 Err(result) => {
-                    self.respond(id, result);
+                    self.respond(id, result, modern);
                     return;
                 }
             }
         } else {
             None
         };
+        // The extension is optional per request. Fall back to the ordinary
+        // result when the retained task budget is full, never evict a receipt.
+        let asynchronous = modern && replay.is_none() && tasks::eligible(&name, params, &args)
+            && self.tasks.available();
         let call = Arc::new(ToolCall {
             id,
+            modern,
+            task: asynchronous.then(tasks::Task::new),
             key: key.clone(),
             flag: AtomicBool::new(false),
             operation,
-            live: lane.live().then(|| live_bridge::ClientConnection::for_mcp(self.family)),
+            live: lane.live().then(|| live_bridge::ClientConnection::for_mcp(family)),
             local_id,
             received,
             progress,
         });
-        let Some(mut table) = self.table() else {
-            return;
-        };
-        table.insert(key, call.clone());
-        drop(table);
+        if !asynchronous {
+            let Some(mut table) = self.table() else { return };
+            table.insert(key, call.clone());
+        }
         if self.output.failed() {
             self.withdraw(&call.key);
             return;
@@ -477,7 +542,14 @@ impl Session {
             if let Some(id) = &call.local_id {
                 self.registry.unreserve(id);
             }
-            self.output.finish(call, failure, false);
+            if asynchronous {
+                self.respond(call.id.clone(), failure, true);
+            } else {
+                self.output.finish(call, failure, false);
+            }
+        } else if let Some(task) = &call.task {
+            let handle = self.tasks.publish(&call, task);
+            self.respond(call.id.clone(), handle, true);
         }
     }
 }

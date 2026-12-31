@@ -212,6 +212,7 @@ impl Output {
 
     pub(super) fn opening(&self, call: &Arc<ToolCall>) {
         if let Some(token) = &call.progress
+            && call.task.is_none()
             && !call.flag.load(Ordering::Acquire)
         {
             // Once dispatched the opening notification is an established
@@ -227,6 +228,10 @@ impl Output {
         if let Some(connection) = &call.live {
             connection.cancel();
         }
+        if let Some(task) = &call.task {
+            task.finish(&call, result);
+            return;
+        }
         if call.flag.load(Ordering::Acquire) {
             return;
         }
@@ -240,12 +245,18 @@ impl Output {
         };
         let mut reply = json!({"jsonrpc":"2.0","id":call.id});
         reply["result"] = result;
+        if call.modern {
+            wire::complete(&mut reply["result"]);
+        }
         let start = data.len();
         if serde_json::to_writer(Limited(&mut data), &reply).is_err() {
             data.truncate(start);
             reply["result"] = tool_err(
                 "PAYLOAD_TOO_LARGE: MCP result exceeds 32 MiB. Check operation status before retrying any write.",
             );
+            if call.modern {
+                wire::complete(&mut reply["result"]);
+            }
             if serde_json::to_writer(&mut data, &reply).is_err() {
                 self.fail("mcp.stdout.fallback.failed");
                 return;
@@ -295,6 +306,8 @@ mod tests {
         let inflight = InFlight::default();
         let call = Arc::new(ToolCall {
             id: json!(1),
+            modern: false,
+            task: None,
             key: RequestIdKey::from_value(&json!(1)),
             operation: Arc::new(Operation::default()),
             flag: AtomicBool::new(false),

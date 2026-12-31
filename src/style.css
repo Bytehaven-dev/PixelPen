@@ -3940,7 +3940,6 @@ html.is-splash-docking .titlebar-brand img {
 .pp-agent-hub .pp-agent-setup { gap: 9px; }
 .pp-agent-badge { color: var(--muted); }
 .pp-agent-badge.is-live { color: var(--text); }
-.pp-agent-badge.is-live svg { color: var(--success); }
 .pp-agent-badge.is-unknown, .pp-agent-interrupt { color: var(--warning); }
 .pp-agent-status-error, .pp-agent-interrupt, .pp-agent-feedback {
   margin: 0; font-size: var(--font-control); max-height: 54px; overflow: auto;

@@ -85,8 +85,8 @@ function verificationPrompt(target?: DocTab) {
     target ? label(`在 session.tabs 中查找 id=${JSON.stringify(target.id)}，报告工程名、帧号（activeFrame + 1）、activeLayerId 和 revision。找不到该标签时请说明。`,
       `Find id=${JSON.stringify(target.id)} in session.tabs. Report its project name, frame (activeFrame + 1), activeLayerId and revision, or say if the tab is missing.`)
       : label("列出 session.tabs 中的标签，若为空请说明。", "List the tabs in session.tabs or report an empty list."),
-    label("分别报告桌面版本 version 和 MCP 版本 mcpVersion。缺失时写明未上报，版本不一致时提醒我检查启动路径。",
-      "Report desktop version (version) and MCP version (mcpVersion) separately. Mark missing fields as unknown. If they differ, flag the executable path."),
+    label("分别报告桌面版本 version 和 MCP 版本 mcpVersion。缺失时写明未上报，版本不一致时提醒我核对启动路径并重连。",
+      "Report desktop version (version) and MCP version (mcpVersion) separately. Mark missing fields as unknown. If they differ, remind me to check the executable path and reconnect."),
   ].join(" ");
 }
 
@@ -267,8 +267,6 @@ export function AgentConnectDialog({
   const otherWindow = live && info?.discoveryState === "otherWindow";
   const notFound = live && info?.discoveryState === "unavailable";
   const reachable = live && !otherWindow && !notFound;
-  const lastCheck = reachable && info?.lastStatusCheck;
-  const mismatch = lastCheck && lastCheck.mcpVersion && lastCheck.mcpVersion !== info?.version;
   const exeJson = exePath.replace(/\\/g, "/");
   const exeDir = dirname(exePath);
   const isWin = (info?.platform ?? "windows").toLowerCase().includes("win");
@@ -552,7 +550,7 @@ export function AgentConnectDialog({
             </div>}
           </div>}
 
-          {section === "setup" && <div className={"pp-agent-section pp-agent-setup" + (reachable && !lastCheck ? " is-compact" : "")} role="region"
+          {section === "setup" && <div className={"pp-agent-section pp-agent-setup" + (reachable ? " is-compact" : "")} role="region"
             aria-label={label("MCP 客户端配置", "MCP client configuration")}>
             {runtime && info && <div className="pp-agent-program">
               <span>{label("当前程序", "Executable")}</span>
@@ -563,7 +561,8 @@ export function AgentConnectDialog({
               </button>
             </div>}
             {runtime && <McpClients onManual={client => showManual(client === "codex" || client === "antigravity" ? client : "dsh")}
-              executable={exePath} reachable={!!reachable}
+              executable={exePath} desktopVersion={info?.version} reachable={!!reachable}
+              lastStatusCheck={reachable ? info?.lastStatusCheck : null}
               onCopyText={onCopyText} />}
             <details className="pp-mcp-manual" ref={manual} open={!runtime}>
               <summary>{label("手动配置与其他客户端", "Manual setup and other clients")}</summary>
@@ -603,11 +602,6 @@ export function AgentConnectDialog({
               </div>
             </details>
             {reachable && <div className="pp-agent-setup-row">
-              {lastCheck && <span className={mismatch ? "pp-agent-interrupt" : undefined} role="status">
-                {label("上次查询", "Last status request")} {new Date(lastCheck.atMs).toLocaleTimeString()}
-                {" · "}{lastCheck.mcpVersion ? `MCP v${lastCheck.mcpVersion}` : label("未上报 MCP 版本", "MCP version unknown")}
-                {mismatch && label(" · 版本不同，请核对启动路径", " · Version mismatch. Check the executable path.")}
-              </span>}
               <button type="button" className="pp-panel-btn" onClick={() => void copyText("verify", verificationPrompt(target))}>
                 {copiedKey === "verify" ? <Check aria-hidden /> : <Copy aria-hidden />}
                 {copiedKey === "verify" ? label("已复制", "Copied") : label("复制只读检查", "Copy read-only check")}

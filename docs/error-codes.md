@@ -56,3 +56,4 @@
 | `INVALID_INPUT` | 输入内容未通过校验。 |
 | `EXPORT_FAILED` | 导出失败，旧版报告未提供更具体的原因。查看失败预设的错误文本。 |
 | `BATCH_FAILED` | 批处理中至少一项失败，旧版报告未提供更具体的原因。检查分项结果。 |
+| `MCP_VERSION_MISMATCH` | 桌面端与 MCP 版本不同。检查启动路径，重连并刷新工具列表。出现在 connectionNotice 中时仅为提示，状态查询已成功。 |

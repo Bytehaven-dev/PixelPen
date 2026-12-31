@@ -101,29 +101,67 @@ fn hub_distinguishes_an_active_listener_from_the_default_window() {
 
 #[test]
 fn hub_versions_are_bounded_informational_labels() {
+    let mut status = json!({"version":"1.7.5"});
+    add_version_notice(&mut status, None);
+    add_version_notice(&mut status, Some("1.7.5"));
+    assert!(status.get("connectionNotice").is_none());
+    add_version_notice(&mut status, Some("1.7.1"));
+    assert_eq!(status["connectionNotice"]["code"], "MCP_VERSION_MISMATCH");
+    assert_eq!(status["connectionNotice"]["mcpVersion"], "1.7.1");
     assert_eq!(status_version("1.7.1-rc.1+build").as_deref(), Some("1.7.1-rc.1+build"));
     for invalid in ["", "unknown", "1.7.1\nextra", "7 1", &"9".repeat(49)] {
         assert_eq!(status_version(invalid), None);
     }
+    let mut ring = AuditRing::new(1);
+    let mut seen = Observation { at_ms: 42, mcp_version: status_version("1.7.1"), received: Instant::now() };
+    ring.record_status(&seen);
+    seen.received -= Duration::from_secs(1);
+    seen.mcp_version = None;
+    ring.record_status(&seen);
+    assert_eq!(json!(ring.recent_status()), json!({"atMs":42, "mcpVersion":"1.7.1"}));
+    seen.received = Instant::now();
+    ring.record_status(&seen);
+    assert_eq!(json!(ring.recent_status()), json!({"atMs":42, "mcpVersion":null}));
+    ring.last_status_check.as_mut().unwrap().received -= Duration::from_secs(300);
+    assert!(ring.recent_status().is_none());
 }
 
 #[test]
 fn verification_requires_an_explicit_mcp_status_request() {
     let id = uuid::Uuid::new_v4();
-    let client = ClientConnection::for_mcp("dsh");
-    assert!(mcp_status_headers("GET", "/status", None, Some(id)).is_empty());
-    assert!(mcp_status_headers("POST", "/inspect", Some(&client), Some(id)).is_empty());
-    let ordinary = mcp_status_headers("GET", "/status", Some(&client), None);
-    assert_eq!(ordinary, concat!("X-PixelPen-MCP-Version: ", env!("CARGO_PKG_VERSION"), "\r\n"));
-
-    let mut received = McpStatusHeaders::default();
-    for line in mcp_status_headers("GET", "/status", Some(&client), Some(id)).lines() {
-        let (key, value) = line.split_once(": ").unwrap();
-        received.read(&key.to_ascii_lowercase(), value);
+    let parse = |headers: String| {
+        let mut received = McpHeaders::default();
+        for line in headers.lines() {
+            let (key, value) = line.split_once(": ").unwrap();
+            received.read(&key.to_ascii_lowercase(), value);
+        }
+        received
+    };
+    assert!(mcp_headers("GET", "/status", None, Some(id)).is_empty());
+    assert!(mcp_headers("POST", "/inspect", None, None).is_empty());
+    for family in ["codex", "antigravity", "dsh"] {
+        let client = ClientConnection::for_mcp(family);
+        for (method, path, requested) in [
+            ("GET", "/status", None),
+            ("POST", "/inspect", Some(id)),
+            ("POST", "/stream", None),
+            ("POST", "/control", None),
+        ] {
+            let received = parse(mcp_headers(method, path, Some(&client), requested));
+            assert_eq!(received.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+            assert_eq!(received.identity(method == "GET"), Some((family, None)));
+            assert!(received.id.is_none());
+        }
+        let mut received = parse(mcp_headers("GET", "/status", Some(&client), Some(id)));
+        assert_eq!(received.identity(true), Some((family, Some(id))));
+        assert_eq!(received.identity(false), Some((family, None)));
+        received.read("x-pixelpen-mcp-verification", &id.to_string());
+        assert!(received.identity(true).is_none());
     }
-    assert_eq!(received.receipt(), Some((id, env!("CARGO_PKG_VERSION"), "dsh")));
-    received.read("x-pixelpen-mcp-verification", &id.to_string());
-    assert!(received.receipt().is_none());
+    let unknown = ClientConnection::for_mcp("private user-supplied name");
+    let headers = mcp_headers("GET", "/status", Some(&unknown), None);
+    assert_eq!(headers, concat!("X-PixelPen-MCP-Version: ", env!("CARGO_PKG_VERSION"), "\r\n"));
+    assert!(parse(headers).identity(true).is_none());
 }
 
 #[test]
@@ -144,17 +182,34 @@ fn poisoned_client_connection_is_cancelled_and_unpoisoned() {
 #[test]
 fn verification_requires_uuid_v4_and_version_and_filters_family() {
     for invalid in [
-        "123e4567-e89b-12d3-a456-426614174000", "123e4567-e89b-42d3-7456-426614174000",
+        "", "123e4567-e89b-12d3-a456-426614174000", "123e4567-e89b-42d3-7456-426614174000",
         "123e4567e89b42d3a456426614174000", "123e4567-e89b-42d3-a456-426614174000\n",
     ] {
         assert!(verification_id(invalid).is_none());
     }
-    let mut received = McpStatusHeaders::default();
+    let mut received = McpHeaders::default();
     received.read("x-pixelpen-mcp-verification", "123E4567-E89B-42D3-A456-426614174000");
-    assert!(received.receipt().is_none());
+    assert!(received.identity(true).is_none());
     received.read("x-pixelpen-mcp-version", "1.7.1");
+    assert_eq!(received.identity(true), Some(("", received.id)));
     received.read("x-pixelpen-mcp-family", "unrecognized user-supplied name");
-    assert_eq!(received.receipt().unwrap().2, "");
+    assert_eq!(received.identity(true), Some(("", received.id)));
+    received.read("x-pixelpen-mcp-family", "codex");
+    assert!(received.identity(true).is_none());
+
+    let mut legacy = McpHeaders::default();
+    legacy.read("x-pixelpen-mcp-version", "1.7.1");
+    assert!(legacy.identity(true).is_none());
+    legacy.read("x-pixelpen-mcp-family", "codex");
+    legacy.read("x-pixelpen-mcp-version", "1.7.1");
+    assert!(legacy.identity(true).is_none());
+
+    let mut unknown = McpHeaders::default();
+    unknown.read("x-pixelpen-mcp-family", "codex");
+    unknown.read("x-pixelpen-mcp-verification", &uuid::Uuid::new_v4().to_string());
+    assert_eq!(unknown.identity(true), Some(("codex", None)));
+    unknown.read("x-pixelpen-mcp-version", "not a version");
+    assert!(unknown.identity(true).is_none());
 }
 
 fn write_json(path: &Path, value: &impl Serialize) {
@@ -171,11 +226,11 @@ fn free_port() -> u16 {
     port
 }
 
-#[derive(Debug, Clone)]
 struct MockRequest {
     method: String,
     path: String,
     auth: String,
+    mcp: McpHeaders,
     body: String,
 }
 
@@ -266,6 +321,7 @@ where
     let path = parts.next().unwrap_or("").to_string();
     let mut content_length = 0usize;
     let mut auth = String::new();
+    let mut mcp = McpHeaders::default();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -279,7 +335,7 @@ where
             match key.trim().to_ascii_lowercase().as_str() {
                 "content-length" => content_length = value.trim().parse().unwrap_or(0),
                 "authorization" => auth = value.trim().to_string(),
-                _ => {}
+                key => mcp.read(key, value.trim()),
             }
         }
     }
@@ -291,6 +347,7 @@ where
         method,
         path,
         auth,
+        mcp,
         body: String::from_utf8_lossy(&body).into_owned(),
     };
     match responder(&request) {
@@ -323,6 +380,7 @@ where
 
 fn status_server(pid: u32, version: &'static str) -> impl Fn(&MockRequest) -> MockReply + Send + Sync + 'static {
     move |request| {
+        assert!(request.mcp.version.is_none() && request.mcp.identity(true).is_none());
         if request.method == "GET" && request.path == "/status" {
             MockReply::Json(
                 200,
@@ -364,6 +422,33 @@ fn client_get_status_reads_the_single_discovery_without_tokens() {
     assert!(!serialized.contains("SECRET-main-token"));
     assert!(!serialized.to_ascii_lowercase().contains("token"));
     assert_eq!(server.hits(), 1);
+}
+
+#[test]
+fn client_request_live_sends_family_without_leaking_the_check_to_other_calls() {
+    let env = EnvGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("live-session.json");
+    let id = uuid::Uuid::new_v4();
+    let (tx, rx) = mpsc::channel();
+    let server = MockServer::start(move |request| {
+        assert_eq!(request.auth, "Bearer mock-live");
+        assert_eq!(request.mcp.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert!(!request.body.contains(&id.to_string()));
+        tx.send((request.mcp.family, request.mcp.id)).unwrap();
+        MockReply::Json(200, json!({"ok":true}))
+    });
+    write_json(&file, &discovery(111, server.port, "mock-live", 0));
+    env.use_session_file(&file);
+    for (path, args, expected) in [
+        ("/status", json!({"verificationId":id.to_string()}), Some(id)),
+        ("/status", json!({}), None),
+        ("/inspect", json!({}), None),
+    ] {
+        let connection = ClientConnection::for_mcp("codex");
+        client_request_live(path, &args, Some(&connection)).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), (Some("codex"), expected));
+    }
 }
 
 #[test]

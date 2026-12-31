@@ -763,12 +763,13 @@ export const confirmAgentStream = (requestId: string, reply: {
 export const rejectAgentOpRequest = (requestId: string, error: string, info?: {
   code?: string; retryable?: boolean; details?: unknown;
 }): Promise<void> => invoke<void>("reject_agent_op_request", { requestId, error, ...info });
+export type McpStatusCheck = { atMs: number; mcpVersion: string | null };
 export type AgentConnectInfo = {
   executablePath: string;
   liveBridgeActive: boolean;
   liveBridgePort: number | null;
   discoveryState?: "current" | "inactive" | "otherWindow" | "unavailable";
-  lastStatusCheck?: { atMs: number; mcpVersion: string | null } | null;
+  lastStatusCheck?: McpStatusCheck | null;
   sessionFilePath: string;
   version: string;
   platform: string;
@@ -805,6 +806,8 @@ export type McpClientInfo = {
   revision: string;
   canConfigure: boolean;
   canUndo: boolean;
+  lastSeen?: McpStatusCheck | null;
+  staleProcessCount?: number;
   receipt: { outcome: "verified" | "unknownClient" | "differentClient" | "differentVersion"; atMs: number } | null;
 };
 

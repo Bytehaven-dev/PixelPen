@@ -145,8 +145,12 @@ pub fn tool_response(args: &Value) -> Result<Value, String> {
         return Err("INVALID_ARGS: Use a nonempty cacheKey without whitespace or control characters.".into());
     }
 
+    let choices = |start: usize| {
+        lang.topics()[start..].iter().map(|&(key, _)| key).collect::<Vec<_>>().join(", ")
+    };
     let topic = string("topic")?;
-    let (name, guide) = lookup(topic, lang).ok_or("INVALID_ARGS: Unknown art topic.")?;
+    let (name, guide) = lookup(topic, lang)
+        .ok_or_else(|| format!("INVALID_ARGS: Choose topic from {}.", choices(0)))?;
     let mut extras = Vec::new();
     if let Some(value) = fields.get("topics") {
         if topic.is_some() {
@@ -156,7 +160,7 @@ pub fn tool_response(args: &Value) -> Result<Value, String> {
             .ok_or("INVALID_ARGS: topics must be an array of 1 to 3 topic keys.")?;
         for item in requested {
             let (key, text) = item.as_str().and_then(|key| lookup(Some(key), lang))
-                .ok_or("INVALID_ARGS: Each entry in topics must be a known topic key.")?;
+                .ok_or_else(|| format!("INVALID_ARGS: Choose 1 to 3 distinct topics from {}.", choices(1)))?;
             if key == "overview" || extras.iter().any(|&(previous, _)| previous == key) {
                 return Err("INVALID_ARGS: Use distinct topics and omit the automatic overview.".into());
             }

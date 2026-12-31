@@ -13,7 +13,7 @@ import { stampPixelState } from "../core/drawing/stampPixelState";
 import { recordDiagnostic } from "../core/diagnostics";
 import { AppError } from "../core/errors";
 import { SegmentedControl } from "./ui/Controls";
-import { guardToolLibrary, libraryEscape, ToolLibraryList } from "./ui/ToolLibrary";
+import { guardToolLibrary, libraryEscape, placeToolLibrary, ToolLibraryList } from "./ui/ToolLibrary";
 import { bindAnchoredPanel } from "./ui/anchoredPanel";
 import { settleToolbarMotion } from "./ui/useToolbarMotion";
 import { StampEditor } from "./StampEditor";
@@ -39,51 +39,6 @@ function Preview({ image }: { image: CapturedCustomBrush }) {
   // Fit the fallback to .stamp-thumbnail in CSS pixels before fractional display scaling.
   const preview = useMemo(() => stampThumbnail({ w, h, pixels }, { w: 58, h: 40 }), [w, h, pixels]);
   return <span className="stamp-thumbnail checker checker-slate"><Artwork pixels={preview.pixels} width={preview.w} height={preview.h} /></span>;
-}
-
-// A command can open the library while another tool is active. Anchor to the
-// dock in that case, without switching tools until a stamp is actually chosen.
-function placeStampLibrary(panel: HTMLElement, button: HTMLElement | null) {
-  const gap = 6;
-  const dock = button?.closest<HTMLElement>(".controls") ?? document.querySelector<HTMLElement>(".controls");
-  const rect = (button ?? dock?.querySelector(".controls-head") ?? dock)?.getBoundingClientRect();
-  const width = panel.offsetWidth;
-  const edge = dock?.dataset.dock;
-  // In narrow windows, clamping a side flyout would cover the button itself.
-  const toRight = edge === "left" && rect && innerWidth - rect.right >= width + 2 * gap;
-  const toLeft = edge === "right" && rect && rect.left >= width + 2 * gap;
-  const left = !rect ? (innerWidth - width) / 2 : toRight ? rect.right + gap
-    : toLeft ? rect.left - width - gap : rect.left;
-  panel.style.left = Math.round(Math.max(gap, Math.min(left, innerWidth - width - gap))) + "px";
-  panel.removeAttribute("data-compact");
-  if (toLeft || toRight) {
-    panel.dataset.side = toRight ? "right" : "left";
-    panel.style.bottom = "";
-    panel.style.maxHeight = "";
-    panel.style.top = Math.round(Math.max(gap, Math.min(rect.top, innerHeight - panel.offsetHeight - gap))) + "px";
-    return;
-  }
-  // Reserve a row plus all fixed controls, even if the previous cap hid some of
-  // them. Switching between short and long lists alone must not flip the shelf.
-  const list = panel.querySelector<HTMLElement>(".stamp-list")!;
-  const required = () => panel.offsetHeight - list.offsetHeight + (panel.scrollHeight - panel.clientHeight)
-    + parseFloat(getComputedStyle(list).minHeight);
-  const minimum = required();
-  const above = Math.floor((rect?.top ?? innerHeight) - 2 * gap);
-  const below = rect ? Math.floor(innerHeight - rect.bottom - 2 * gap) : 0;
-  let up = above >= below || (edge === "bottom" && above >= minimum);
-  // Keep a bottom dock opening upward across shelf changes if tighter spacing
-  // alone leaves enough room for the current stamp and one complete row.
-  if (!up && edge === "bottom") {
-    panel.toggleAttribute("data-compact", true);
-    up = above >= required();
-  }
-  const space = up ? above : below;
-  panel.dataset.side = up ? "top" : "bottom";
-  panel.toggleAttribute("data-compact", space < minimum);
-  panel.style.maxHeight = space + "px";
-  panel.style[up ? "top" : "bottom"] = "";
-  panel.style[up ? "bottom" : "top"] = innerHeight - space - gap + "px";
 }
 
 // The row disappears on the first click. A canvas stroke starts on pointerdown,
@@ -201,7 +156,7 @@ export function StampLibraryDialog({ popup, closing, doc, current, fg, bg, revis
     const button = document.querySelector<HTMLElement>(".controls .stamp-library-trigger");
     settleToolbarMotion(button ?? document.querySelector(".controls"));
     trigger.current ??= button;
-    const position = () => placeStampLibrary(panel, button);
+    const position = () => placeToolLibrary(panel, button);
     position();
     const observer = new ResizeObserver(position);
     observer.observe(panel);

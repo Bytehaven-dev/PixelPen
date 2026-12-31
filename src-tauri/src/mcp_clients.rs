@@ -5,11 +5,14 @@ mod codex;
 mod discovery;
 mod dsh;
 mod probe;
+#[cfg(windows)]
+mod running;
 mod storage;
 #[cfg(test)]
 mod tests;
 mod verification;
 
+pub(crate) use verification::{Observation, known_family};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, hash_map::RandomState},
@@ -73,6 +76,9 @@ pub(crate) struct ClientInfo {
     can_configure: bool,
     can_undo: bool,
     receipt: Option<verification::Receipt>,
+    last_seen: Option<Observation>,
+    #[cfg(windows)]
+    stale_process_count: usize,
 }
 
 fn classify(command: &str, exe: &str) -> Entry {
@@ -356,6 +362,9 @@ impl Registry {
             can_configure,
             can_undo,
             receipt: None,
+            last_seen: None,
+            #[cfg(windows)]
+            stale_process_count: 0,
         }
     }
 
@@ -498,10 +507,10 @@ async fn run(state: &ClientRegistry, change: Option<(Client, String, Action)>) -
             .map(|(t, input)| registry.info_from_read(t, &exe, input))
             .collect::<Vec<_>>();
         drop(registry);
+        #[cfg(windows)]
+        running::annotate(&mut rows);
         let mut checks = lock_registry(&shared.checks, "mcp_clients.checks.lock")?;
-        for row in &mut rows {
-            row.receipt = checks.receipt(row.client, &row.revision, row.entry);
-        }
+        checks.annotate(&mut rows);
         Ok(rows)
     })
     .await
@@ -555,18 +564,28 @@ pub(crate) async fn begin_mcp_check(
     .map_err(|_| Failure::Unavailable)?
 }
 
-pub(crate) fn observe(app: &tauri::AppHandle, id: &str, version: &str, family: &str) {
+fn update_checks(app: &tauri::AppHandle, update: impl FnOnce(&mut verification::Checks) -> bool) {
     let Some(state) = app.try_state::<ClientRegistry>() else {
         return;
     };
-    let accepted = match state.checks.lock() {
-        Ok(mut checks) => checks.accept(id, version, family),
-        Err(_) => {
-            crate::diagnostics::record("mcp_clients.checks.lock");
-            false
-        }
+    let changed = match lock_registry(&state.checks, "mcp_clients.checks.lock") {
+        Ok(mut checks) => update(&mut checks),
+        Err(_) => return,
     };
-    if accepted {
+    if changed {
         let _ = app.emit("pixelpen://mcp-client-check", ());
     }
+}
+
+pub(crate) fn observe(
+    app: &tauri::AppHandle,
+    family: &'static str,
+    observation: Observation,
+    verification: Option<uuid::Uuid>,
+) {
+    update_checks(app, |checks| checks.observe(family, observation, verification));
+}
+
+pub(crate) fn expire_checks(app: &tauri::AppHandle) {
+    update_checks(app, verification::Checks::expire);
 }

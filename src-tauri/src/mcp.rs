@@ -12,6 +12,10 @@ mod pool;
 mod output;
 mod catalog;
 mod local;
+mod cache;
+mod wire;
+mod tasks;
+mod elicitation;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -37,7 +41,46 @@ static SCHEMA_PRETTY: LazyLock<String> = LazyLock::new(|| {
     serde_json::to_string_pretty(&*SCHEMA_JSON).unwrap_or_default()
 });
 
-const SUPPORTED_PROTOCOL_VERSION: &str = "2025-06-18";
+pub(crate) const SUPPORTED_PROTOCOL_VERSION: &str = "2025-11-25";
+pub(crate) const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+
+const INSTRUCTIONS: &str = concat!(
+    "Start live work with pixelpen_live_status (lang: zh or en). For art, read its complete artGuide.guide overview. ",
+    "No local skill or extra overview call required. Use pixelpen_art_guide only for relevant topics before ",
+    "pixelpen_live_inspect, e.g. topics [character, style, light] with includeOverview=false for figures. ",
+    "Reuse matching topics for the same server, guideVersion and language in this conversation. ",
+    "For connection checks stop after status. If connectionNotice is present, report both versions and recommend reconnecting before using new features. ",
+    "Follow the requested style, palette and scope. ",
+    "For critique only, inspect existing art without starting a drawing or changing the project. ",
+    "Match comparable assets at display size. Preserve intentional features and protect unrelated areas, layers and frames. ",
+    "Default to at most 32 visible colors per composite frame unless the brief or palette dictates otherwise. ",
+    "Share ramps and keep useful outlines and overlap lines. For figures check same-view pose, proportions, pivot, support, ",
+    "shoulder-elbow-wrist and hip-knee-ankle. Read gestures from palm orientation and contact. Project foot placement ",
+    "from the ground plane and check which faces of gear are visible as it turns. ",
+    "For props check symmetry of paired parts and light each side separately. ",
+    "Respect readOnly and locked tabs. Never create or open a project just to connect, verify or critique. Errors carry a stable code field alongside the message. ",
+    "Pin the requested tabId, else session.agentTabId, else the original active tab. Never change focus. Do not substitute another target if the requested one is unavailable. ",
+    "For a clear drawing request with no target and no open tabs use pixelpen_live_create with intent firstDrawing. If tabs exist, only create another when the user explicitly requests a new project (intent newProject, expectedTabIds from session.tabs). ",
+    "Use the user's project type, size, animation timing and atlas settings first. Choose suitable missing values when clear, otherwise ask. Never invent a disk path. Only use pixelpen_live_open for a requested existing .pxp. ",
+    "After create or open, check pixelpen_live_status and pixelpen_live_inspect with the returned tabId. Verify write access, frame, layer and revision before drawing. ",
+    "When asked to draw or refine, immediately after inspection begin pixelpen_live_stream with tabId and expectedRevision. Begin may first add layers, frames, tags or palette setup before strokes. ",
+    "Use a single brush for simple work. For collaboration check tab.brushPolicy, begin with brushes and no ops, then have one coordinator append ordered batches in a shared stream. Respect stopped brushes. ",
+    "Append strokes as generated, never replay a precomputed drawing. Send heartbeat while thinking so the stream does not expire. Inspect drafts via pixelpen_live_preview with tabId and streamId, ",
+    "using view silhouette for pose, grayscale for values and color at scale 1 before finish. Use pixelpen_live_compare for a before/after image and change regions. ",
+    "Check actual draft colors with pixelpen_live_inspect(tabId, streamId, deep=true) via project.frameDiagnostics[].uniqueColors. ",
+    "A stream can require per-step confirmation or scoped approval. Multi-brush finish always requests whole-draft review. The user decides whether to apply and save. Respect changed locks, scope and manual takeover. ",
+    "Only report saving to the original file when finish returns autosave.kind=project. A draft or recovery is a separate copy. ",
+    "Before each live write choose a new operationId (e.g. UUID). After disconnect or timeout query pixelpen_live_control action=status. ",
+    "Do not replay unknown outcomes. cancelRequest withdraws one unclaimed operation. stopStream retains the accepted draft. ",
+    "Disk tools accept local.<unique-id> within this MCP process only. Query these IDs through the same control tool. ",
+    "Stop on CANCELLED. Reinspect on conflict. Reserve pixelpen_live_apply_ops for structure or explicit batches. ",
+    "For files use pixelpen_inspect, pixelpen_render_preview and pixelpen_apply_ops. See pixelpen_schema. ",
+    "Tool results may carry structuredContent mirroring content[0].text, and every tool declares a title, ",
+    "annotations (readOnlyHint, destructiveHint, idempotentHint, openWorldHint) and an object outputSchema. ",
+    "Add _meta.progressToken to tools/call params for notifications/progress; cancel an in-flight call with ",
+    "notifications/cancelled and its requestId. Discover per-topic guides via resources/templates/list: ",
+    "pixelpen://guide/{topic} and pixelpen://guide-en/{topic}."
+);
 
 /// Type-tagged JSON-RPC request id so `1` and `"1"` never collide in the in-flight table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -61,6 +104,8 @@ impl RequestIdKey {
 
 struct ToolCall {
     id: Value,
+    modern: bool,
+    task: Option<tasks::Task>,
     key: RequestIdKey,
     flag: AtomicBool,
     live: Option<live_bridge::ClientConnection>,
@@ -173,14 +218,19 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
         return None;
     }
     let req_id = id.unwrap_or(Value::Null);
+    let modern = match wire::modern(method, params, &req_id) {
+        Ok(value) => value,
+        Err(error) => return Some(error),
+    };
 
     let result = match method {
+        "server/discover" => Ok(wire::discovery()),
         "initialize" => {
             let requested = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
                 .unwrap_or(SUPPORTED_PROTOCOL_VERSION);
-            let negotiated = if matches!(requested, "2024-11-05" | "2025-03-26" | "2025-06-18") {
+            let negotiated = if matches!(requested, "2024-11-05" | "2025-03-26" | "2025-06-18" | SUPPORTED_PROTOCOL_VERSION) {
                 requested
             } else {
                 SUPPORTED_PROTOCOL_VERSION
@@ -191,56 +241,27 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
                     "tools": { "listChanged": false },
                     "resources": { "subscribe": false, "listChanged": false }
                 },
-                "serverInfo": {
-                    "name": "pixelpen",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "instructions": concat!(
-                    "Start live work with pixelpen_live_status (lang: zh or en). For art, read its complete artGuide.guide overview. ",
-                    "No local skill or extra overview call required. Use pixelpen_art_guide only for relevant topics before ",
-                    "pixelpen_live_inspect, e.g. topics [character, style, light] with includeOverview=false for figures. ",
-                    "Reuse matching topics for the same server, guideVersion and language in this conversation. ",
-                    "For connection checks stop after status. ",
-                    "Follow the requested style, palette and scope. ",
-                    "For critique only, inspect existing art without starting a drawing or changing the project. ",
-                    "Match comparable assets at display size. Preserve intentional features and protect unrelated areas, layers and frames. ",
-                    "Default to at most 32 visible colors per composite frame unless the brief or palette dictates otherwise. ",
-                    "Share ramps and keep useful outlines and overlap lines. For figures check same-view pose, proportions, pivot, support, ",
-                    "shoulder-elbow-wrist and hip-knee-ankle. Read gestures from palm orientation and contact. Project foot placement ",
-                    "from the ground plane and check which faces of gear are visible as it turns. ",
-                    "For props check symmetry of paired parts and light each side separately. ",
-                    "Respect readOnly and locked tabs. Never create or open a project just to connect, verify or critique. Errors carry a stable code field alongside the message. ",
-                    "Pin the requested tabId, else session.agentTabId, else the original active tab. Never change focus. Do not substitute another target if the requested one is unavailable. ",
-                    "For a clear drawing request with no target and no open tabs use pixelpen_live_create with intent firstDrawing. If tabs exist, only create another when the user explicitly requests a new project (intent newProject, expectedTabIds from session.tabs). ",
-                    "Use the user's project type, size, animation timing and atlas settings first. Choose suitable missing values when clear, otherwise ask. Never invent a disk path. Only use pixelpen_live_open for a requested existing .pxp. ",
-                    "After create or open, check pixelpen_live_status and pixelpen_live_inspect with the returned tabId. Verify write access, frame, layer and revision before drawing. ",
-                    "When asked to draw or refine, immediately after inspection begin pixelpen_live_stream with tabId and expectedRevision. Begin may first add layers, frames, tags or palette setup before strokes. ",
-                    "Use a single brush for simple work. For collaboration check tab.brushPolicy, begin with brushes and no ops, then have one coordinator append ordered batches in a shared stream. Respect stopped brushes. ",
-                    "Append strokes as generated, never replay a precomputed drawing. Send heartbeat while thinking so the stream does not expire. Inspect drafts via pixelpen_live_preview with tabId and streamId, ",
-                    "using view silhouette for pose, grayscale for values and color at scale 1 before finish. Use pixelpen_live_compare for a before/after image and change regions. ",
-                    "Check actual draft colors with pixelpen_live_inspect(tabId, streamId, deep=true) via project.frameDiagnostics[].uniqueColors. ",
-                    "A stream can require per-step confirmation or scoped approval. Multi-brush finish always requests whole-draft review. The user decides whether to apply and save. Respect changed locks, scope and manual takeover. ",
-                    "Only report saving to the original file when finish returns autosave.kind=project. A draft or recovery is a separate copy. ",
-                    "Before each live write choose a new operationId (e.g. UUID). After disconnect or timeout query pixelpen_live_control action=status. ",
-                    "Do not replay unknown outcomes. cancelRequest withdraws one unclaimed operation. stopStream retains the accepted draft. ",
-                    "Disk tools accept local.<unique-id> within this MCP process only. Query these IDs through the same control tool. ",
-                    "Stop on CANCELLED. Reinspect on conflict. Reserve pixelpen_live_apply_ops for structure or explicit batches. ",
-                    "For files use pixelpen_inspect, pixelpen_render_preview and pixelpen_apply_ops. See pixelpen_schema. ",
-                    "Protocol 2025-06-18: tool results may carry structuredContent mirroring content[0].text, and every tool declares a title, ",
-                    "annotations (readOnlyHint, destructiveHint, idempotentHint, openWorldHint) and an object outputSchema. ",
-                    "Add _meta.progressToken to tools/call params for notifications/progress; cancel an in-flight call with ",
-                    "notifications/cancelled and its requestId. Discover per-topic guides via resources/templates/list: ",
-                    "pixelpen://guide/{topic} and pixelpen://guide-en/{topic}."
-                )
+                "serverInfo": if negotiated == SUPPORTED_PROTOCOL_VERSION {wire::description()} else {wire::identity()},
+                "instructions": INSTRUCTIONS
             }))
         }
-        "ping" => Ok(json!({})),
+        "ping" if !modern => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": TOOLS_CATALOG.clone() })),
-        "tools/call" => tool_call_name(params).map(|name| {
+        "tools/call" => wire::tool_name(params, modern).map(|name| {
             let args = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            // This single-message helper owns no form state. Only the stdio
+            // session can safely correlate replies or start interactive calls.
+            if params.get("requestState").is_some() || params.get("inputResponses").is_some()
+                || (name == "pixelpen_live_create" && args.get("askUser").is_some_and(|v| v != false))
+            {
+                return tool_err("INVALID_ARGS: Use the MCP stdio session for interactive canvas creation.");
+            }
+            if modern && let Some(hint) = catalog::argument_error(name, &args) {
+                return tool_err(hint);
+            }
             dispatch_tool(name, args, None)
         }).map_err(|error| (-32602, error.into())),
         "resources/list" => Ok(json!({
@@ -295,7 +316,18 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
     };
 
     Some(match result {
-        Ok(value) => json!({ "jsonrpc": "2.0", "id": req_id, "result": value }),
+        Ok(mut value) => {
+            if modern {
+                wire::complete(&mut value);
+                if method == "server/discover" {
+                    value["_meta"]["io.modelcontextprotocol/serverInfo"] = wire::description();
+                } else if method == "tools/list" {
+                    wire::tools(&mut value, true);
+                }
+                cache::annotate(method, params, &mut value);
+            }
+            json!({ "jsonrpc": "2.0", "id": req_id, "result": value })
+        }
         Err((code, message)) => jsonrpc_error(req_id, code, message),
     })
 }
@@ -509,6 +541,8 @@ fn dispatch_call(name: &str, args: Value, cancelled: Option<&AtomicBool>, connec
             // Enrich only the MCP result. The desktop's internal /status polling stays lightweight.
             live_bridge::client_request_live("/status", &args, connection).map(|mut status| {
                 status["mcpVersion"] = json!(env!("CARGO_PKG_VERSION"));
+                // Covers the opposite pairing: an older desktop with a newer client MCP.
+                live_bridge::add_version_notice(&mut status, Some(env!("CARGO_PKG_VERSION")));
                 status["artGuide"] = json!({
                     "topic": "overview",
                     "lang": lang.code(),

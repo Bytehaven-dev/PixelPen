@@ -51,6 +51,7 @@ const defaults = {
   INVALID_INPUT: "error.input",
   EXPORT_FAILED: "error.export",
   BATCH_FAILED: "error.batch",
+  MCP_VERSION_MISMATCH: "error.mcpVersionMismatch",
 } as const satisfies Record<ErrorCode, TranslationKey>;
 
 // Unlike a remote request, an expired filter batch cannot still commit pixels.

@@ -18,11 +18,13 @@
 
 将「复制只读检查」的内容发给助手。返回的 `version` 是桌面版本，`mcpVersion` 是处理这次查询的 MCP 进程版本。旧版可能只返回前者。即使工具数量相同，也要核对启动路径和版本。切换窗口后若默认指向另一实例，先确认目标窗口及标签，再发绘制请求。
 
-「本地服务已就绪」表示本机服务已启动，连接信息指向当前窗口。「上次查询」记录一次状态请求的时间，命令行或旧客户端的请求可能没有 MCP 版本。该记录不能证明客户端现在仍在线。
+「本地服务已就绪」表示本机服务已启动，连接信息指向当前窗口。「全局最近查询」记录一次状态请求，「最近通信」按客户端类别显示近 5 分钟内上报的版本。命令行或旧客户端可能没有版本，历史记录也不能证明仍在线。Windows 下可识别的旧进程数量只供排查，不能代替该客户端的验证回复。
+
+升级后先看「客户端配置」。旧路径需要核对后点「确认更新路径」。路径已经正确时，无需重复写入配置。在原客户端重连 PixelPen、刷新工具列表，再点「重新验证」，将指令发给同一个客户端。若版本不同，状态中的 `connectionNotice.code` 为 `MCP_VERSION_MISMATCH`。先完成或保留现有草稿，再重连。PixelPen 不会主动结束客户端的进程。
 
 PixelPen 在单二进制底层内置了面向 AI Agent 的三层能力，无需额外安装 Python/Node 桥接依赖：
 
-1. **嵌入式 stdio MCP Server（`pixelpen --mcp`）** 基于 MCP 2025-06-18，直接接入 Antigravity、Claude Code、Cursor、Codex 等支持 MCP 的客户端。内置 22 个工具、4 个固定资源和 2 个资源模板，支持工具注解、`structuredContent`、进度通知、请求取消与并发工具调用。`pixelpen_render_preview` 原生返回 `image/png` 供多模态模型实时看图校验。
+1. **嵌入式 stdio MCP Server（`pixelpen --mcp`）** 支持新版逐请求协议和旧版握手，直接接入 Antigravity、Claude Code、Cursor、Codex 等支持 MCP 的客户端。内置 22 个工具、4 个固定资源和 2 个资源模板，支持工具注解、`structuredContent`、进度通知、请求取消与并发工具调用。`pixelpen_render_preview` 原生返回 `image/png` 供多模态模型实时看图校验。
 2. **机器优先的无头 CLI（`pixelpen --cli`）**：支持创建、导入（含智能切图）、原子批量绘制与元数据编辑、高清预览渲染、深度诊断、自修复 Lint、宏执行、单工程/工作区批量导出与 `schema` 自描述。
 3. **本地鉴权实时协同（Live Bridge）与外部变更安全热重载**：
    - 桌面端启动时在 `127.0.0.1` 随机端口开启本地桥接，生成带 256-bit 随机 Bearer Token 的会话文件 `live-session.json`（Unix 0600；Windows 用 `icacls` 收紧到当前用户），拒绝任何带 `Origin` 头的浏览器跨站请求。
@@ -77,13 +79,49 @@ PixelPen 在单二进制底层内置了面向 AI Agent 的三层能力，无需�
 | `pixelpen_live_control` | 通过 `operationId` 查询结果或撤回一个请求，通过 `tabId` 与 `streamId` 停止整段作画并保留已接收的草稿 |
 | `pixelpen_live_apply_ops` | 直接向运行中桌面画布注入 `AgentOp[]`（实时渲染 + 支持 `Ctrl+Z` 撤销） |
 
-### MCP 2025-06-18 协议能力
+### 协议版本与客户端能力
 
-- `initialize` 默认协商 `2025-06-18`，并继续兼容 `2024-11-05` 与 `2025-03-26` 客户端。`serverInfo` 与工具集沿用 `pixelpen` 命名。
+桌面与 MCP 的应用版本（如 `1.7.5`）和协议日期分别核对。升级桌面后仍可沿用 `pixelpen --mcp` 与自动端口。
+
+- 按 [MCP 版本协商规则](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)，`2026-07-28` 客户端可先发 `server/discover`。每次请求都在 `params._meta` 里声明协议版本和客户端能力，建议同时附上客户端名称和版本。结果里的 `_meta["io.modelcontextprotocol/serverInfo"]` 标明实际处理请求的程序版本。
+- 旧客户端用 `initialize` 协商，默认 `2025-11-25`，也接受 `2025-06-18`、`2025-03-26` 与 `2024-11-05`。等待初始化回复后再发送 `notifications/initialized`。无需更换现有工具名。
+
+以下是开启画布表单和后台任务的新版请求示例。只声明客户端实际支持的能力，两者都不支持时将 `clientCapabilities` 的值设为 `{}`。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "server/discover",
+  "params": {
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": { "name": "example-client", "version": "1.0" },
+      "io.modelcontextprotocol/clientCapabilities": {
+        "elicitation": { "form": {} },
+        "extensions": { "io.modelcontextprotocol/tasks": {} }
+      }
+    }
+  }
+}
+```
+
+**新建画布时补问参数**　用户已经要求绘制或新建，但尺寸或类型尚不明确时，调用 `pixelpen_live_create` 并传 `askUser: true`，保留原有的 `intent`、目标标签快照和操作 ID。按[多轮请求规则](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)，收到 `resultType: "input_required"` 后显示 `inputRequests.canvas`。默认中文，`_meta["openai/locale"]` 以 `en` 开头时使用英文。
+
+在同一 MCP 进程用新的 JSON-RPC ID 重试原请求，保持工具名、参数和客户端信息不变。在 `params` 下回传一次性 `requestState` 和 `inputResponses.canvas`。接受时填 `action: "accept"`，在 `content` 里给出 `kind`、`width`、`height`，仅动画还要给出 `frames`。拒绝或取消时只回传 `action: "decline"` 或 `"cancel"`。表单 5 分钟后过期，最多同时保留 32 份。提交后仍执行桌面端校验与确认。客户端不支持表单时，先在对话里问清参数，再省略 `askUser` 直接调用。
+
+**后台任务**　声明 [Tasks 扩展](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks) 后，`pixelpen_export`、`pixelpen_export_bmfont`、`pixelpen_batch_sync`、`pixelpen_run_macro`、`pixelpen_unify_assets` 和带有效 `operationId` 的 `pixelpen_live_stream` 收尾操作（`finish`）可返回 `resultType: "task"`。普通落笔仍按顺序返回结果。每次调用都要同时处理直接完成的情形。
+
+- 使用返回的 `result.taskId`，按 `pollIntervalMs` 间隔查询 `tasks/get`。查询、更新和取消都要在各自的请求里声明 Tasks 能力。状态为 `completed` 时检查内层工具结果的 `isError`。画布表单在任务开始前完成，无需用 `tasks/update` 回复。
+- 用 `tasks/cancel` 请求停止，收到回执后仍需查询最终状态。已经写完的文件不会回滚。任务记录仅在本次 stdio 进程内有效，完成后保留 5 分钟，最多共 32 条。没有空位时回到同步调用。重连前请保存结果，写入状态不明时先按操作 ID 核对，避免重复执行。
+- 新版客户端可私有缓存工具目录、协议描述和静态绘画指导 5 分钟。`pixelpen://diagnostics` 每次重读，包含队列、输出和任务计数。实时画布查询与工具执行结果不使用这份缓存。更换版本后应重新获取工具列表。
+
+### 工具调用与资源
+
 - `tools/list` 为每个工具提供 `title`、`outputSchema` 和 `annotations`。只读查询包括 `art_guide`、`schema`、`inspect`、`live_status`、`live_inspect`、`live_preview` 和 `live_compare`。
 - `render_preview` 省略 `outputPath` 时只返回预览。传入该参数时可能覆盖已有 PNG，所以整个工具标记为 `readOnlyHint:false`、`destructiveHint:true`。创建、导入、绘制、导出、同步和可自动修复的 `validate` 也按可能写入处理。`live_open` 会在桌面打开或复用标签，标记为 `readOnlyHint:false`、`destructiveHint:false`、`idempotentHint:true`。
 - 当工具结果是 JSON 对象（包括图片工具的摘要）时，结果同时包含与 `content[0].text` 完全一致的 `structuredContent`；错误结果的 `structuredContent` 为 `{ok:false, code, error}`，并与 `isError:true` 同时出现。非对象结果不附带 `structuredContent`。
-- `tools/call` 可携带 `params._meta.progressToken`。服务在开始时发送 `notifications/progress`（`progress:0,total:1`），结束时发送 `progress:1,total:1`。`tools/call` 在 worker 线程执行，读写、Live 调用、状态和控制分别使用固定配额。长任务期间仍可查询状态，响应按请求 ID 区分，每条 JSON 各占一行。
+- 同步 `tools/call` 可携带 `params._meta.progressToken`。服务在开始时发送 `notifications/progress`（`progress:0,total:1`），结束时发送 `progress:1,total:1`。读写、Live 调用、状态和控制分别使用固定配额。长任务期间仍可查询状态，响应按请求 ID 区分，每条 JSON 各占一行。
 - `notifications/cancelled` 用 `params.requestId` 取消本连接的调用。数字 `1` 与字符串 `"1"` 相互独立。取消后不再等待原调用的响应。需要确定写入结果时，提前分配操作 ID，用下方控制工具查询。批量输出按文件或输出组检查取消，已经开始原子发布的组可能完成，后续组停止。
 - `resources/templates/list` 提供 `pixelpen://guide/{topic}` 与 `pixelpen://guide-en/{topic}`；`resources/read` 接受具体模板 URI（如 `pixelpen://guide-en/style`），按 `pixelpen_art_guide` 相同的专题键返回中/英文指导。固定资源 `pixelpen://schema`、`pixelpen://guide`、`pixelpen://guide-en` 和 `pixelpen://diagnostics` 分别提供协议、双语指导和本次 MCP 进程的调度统计。
 

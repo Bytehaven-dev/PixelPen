@@ -552,16 +552,125 @@ impl IoHarness {
 }
 
 #[test]
-fn mcp_protocol_version_negotiates_2025_06_18_and_advertises_new_capabilities() {
+fn task_cancellation_uses_task_handles_not_recycled_rpc_ids() {
+    let gate = Arc::new(Gate::default());
+    let worker = gate.clone();
+    let io = IoHarness::start(move |_, _, flag| {
+        worker.mark_started();
+        worker.wait_released();
+        if flag.load(Ordering::Acquire) {
+            tool_err("CANCELLED: test dispatch withdrawn.")
+        } else {
+            tool_ok_json(&json!({"ok":true}))
+        }
+    });
+    let send = |method: &str, mut params: Value, tasks: bool| {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": if tasks {
+                json!({"extensions":{"io.modelcontextprotocol/tasks":{}}})
+            } else {json!({})}
+        });
+        if method == "tools/call" && tasks {
+            params["_meta"]["progressToken"] = json!(1);
+        }
+        io.send(json!({"jsonrpc":"2.0","id":20,"method":method,"params":params}));
+        let response = io.recv(method);
+        assert_eq!(response["id"], 20, "no progress frames for tasks");
+        response
+    };
+    let export = json!({"name":"pixelpen_export","arguments":{"path":"sample.pxp","outputPath":"test.png"}});
+    let created = send("tools/call", export.clone(), true);
+    let handle = &created["result"]["taskId"];
+    assert!(handle.is_string() && created["result"].get("task").is_none());
+    assert_eq!(created["result"]["resultType"], "task");
+    assert!(gate.wait_started(1, Duration::from_secs(10)));
+    io.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":20}}));
+    let args = json!({"taskId":handle});
+    assert_eq!(send("tasks/cancel", args.clone(), false)["error"]["code"], -32021);
+    let waiting = send("tasks/get", args.clone(), true);
+    assert_eq!(waiting["result"]["status"], "working");
+    assert_eq!(waiting["result"]["statusMessage"], "running");
+    let cancelled = send("tasks/cancel", args.clone(), true);
+    gate.release();
+    assert_eq!(cancelled["result"]["resultType"], "complete");
+    // This request has no task capability. It cannot inherit the previous one.
+    let synchronous = send("tools/call", export, false);
+    assert_eq!(synchronous["result"]["resultType"], "complete");
+    assert_eq!(synchronous["result"]["isError"], false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let detail = send("tasks/get", args.clone(), true);
+        if detail["result"]["status"] == "cancelled" {
+            assert!(detail["result"].get("result").is_none());
+            break;
+        }
+        assert_eq!(detail["result"]["status"], "working");
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(send("tasks/get", json!({"taskId":"missing"}), true)["error"]["code"], -32602);
+    assert_eq!(io.finish(), (0, vec![]));
+}
+
+#[test]
+fn modern_stdio_is_self_describing_and_keeps_legacy_results_separate() {
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{}
+    });
+    let batch = [
+        json!({"method":"server/discover","params":{"_meta":meta}}),
+        json!({"method":"tools/call","params":{"name":"pixelpen_art_guide","arguments":{"topic":"light"},"_meta":meta}}),
+        json!({"method":"resources/read","params":{"uri":"pixelpen://diagnostics","_meta":meta}}),
+        json!({"method":"tools/list","params":{}}),
+        json!({"method":"tools/call","params":{"name":"pixelpen_live_create","_meta":{
+            "io.modelcontextprotocol/protocolVersion":"2099-01-01","io.modelcontextprotocol/clientCapabilities":{}
+        }}}),
+        json!({"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}),
+        json!({"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+        json!({"method":"tools/list","params":{}}),
+    ];
+    let mut input = Vec::new();
+    for (i, mut request) in batch.into_iter().enumerate() {
+        request["id"] = json!(i);
+        request["jsonrpc"] = json!("2.0");
+        writeln!(&mut input, "{request}").unwrap();
+    }
+    let (writer, captured) = CaptureWriter::new();
+    assert_eq!(run_io(std::io::Cursor::new(input), writer), 0);
+    let mut replies = parse_lines(&captured);
+    replies.sort_by_key(|r| r["id"].as_u64());
+    assert_eq!(replies.len(), 8);
+    for result in replies.iter().take(3).map(|r| &r["result"]) {
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(result["_meta"]["io.modelcontextprotocol/serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+    }
+    assert_eq!(replies[0]["result"]["supportedVersions"], json!(["2026-07-28"]));
+    assert!(replies[0]["result"]["ttlMs"].as_u64().unwrap() > 0);
+    assert_eq!(replies[1]["result"]["isError"], false);
+    assert!(replies[1]["result"].get("ttlMs").is_none());
+    assert_eq!(replies[2]["result"]["ttlMs"], 0);
+    assert_eq!(replies[3]["error"]["code"], -32602);
+    assert_eq!(replies[4]["error"]["code"], -32022);
+    assert_eq!(replies[5]["error"]["code"], -32602);
+    assert_eq!(replies[6]["result"]["protocolVersion"], "2025-11-25");
+    assert!(replies[7]["result"].get("ttlMs").is_none());
+    assert!(replies[7]["result"].get("resultType").is_none());
+    assert!(replies[7]["result"]["tools"].is_array());
+}
+
+#[test]
+fn mcp_protocol_version_negotiates_legacy_versions_and_advertises_capabilities() {
     let default_init = handle_jsonrpc_message(&json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
     }))
     .unwrap();
-    assert_eq!(default_init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(default_init["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(default_init["result"]["capabilities"]["tools"]["listChanged"], false);
     assert_eq!(default_init["result"]["capabilities"]["resources"]["listChanged"], false);
 
-    for requested in ["2024-11-05", "2025-03-26", "2025-06-18"] {
+    for requested in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
         let reply = handle_jsonrpc_message(&json!({
             "jsonrpc": "2.0", "id": 2, "method": "initialize",
             "params": { "protocolVersion": requested }
@@ -574,7 +683,7 @@ fn mcp_protocol_version_negotiates_2025_06_18_and_advertises_new_capabilities() 
         "params": { "protocolVersion": "1999-01-01" }
     }))
     .unwrap();
-    assert_eq!(fallback["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(fallback["result"]["protocolVersion"], "2025-11-25");
 
     let instructions = default_init["result"]["instructions"].as_str().unwrap();
     for needle in [
@@ -1405,4 +1514,501 @@ fn run_io_answers_ping_and_tools_list_while_a_tool_worker_is_blocked() {
         rest[0]["result"]["structuredContent"],
         json!({"ok": true, "unblocked": true})
     );
+}
+
+fn catalog_result(method: &str, mut params: Value) -> Value {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let mut reply = handle_jsonrpc_message(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": method, "params": params
+    })).unwrap();
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"]["resultType"], "complete");
+    reply["result"].take()
+}
+
+#[test]
+fn catalog_cache_preserves_legacy_order_and_sorts_modern_lists() {
+    for (method, list, key) in [
+        ("tools/list", "tools", "name"),
+        ("resources/list", "resources", "uri"),
+        ("resources/templates/list", "resourceTemplates", "uriTemplate"),
+    ] {
+        let first = catalog_result(method, json!({}));
+        assert_eq!(first["cacheScope"], "private");
+        assert!(first["ttlMs"].as_u64().unwrap() > 0);
+        assert_eq!(first, catalog_result(method, json!({})));
+        let entries = first[list].as_array().unwrap();
+        assert!(entries.windows(2).all(|pair|
+            pair[0][key].as_str().unwrap() < pair[1][key].as_str().unwrap()
+        ), "{method}");
+
+        let legacy = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": method
+        })).unwrap();
+        assert!(legacy["result"].get("ttlMs").is_none());
+        assert!(legacy["result"].get("cacheScope").is_none());
+        let original = legacy["result"][list].as_array().unwrap();
+        assert_eq!(entries.len(), original.len());
+        let mut names: Vec<_> = original.iter().map(|item| item[key].as_str().unwrap()).collect();
+        if list == "tools" {
+            assert_eq!(names, P1_TOOL_NAMES);
+        }
+        names.sort_unstable();
+        assert!(entries.iter().map(|item| item[key].as_str().unwrap()).eq(names));
+    }
+}
+
+#[test]
+fn catalog_cache_distinguishes_embedded_resources_and_dynamic_results() {
+    let version = "com.pixel-pen.studio/guideVersion";
+    for method in ["server/discover", "resources/list", "resources/templates/list"] {
+        let result = catalog_result(method, json!({}));
+        assert_eq!(result["_meta"][version], art_guide::guide_version());
+        assert_eq!(result["cacheScope"], "private");
+        assert!(result["ttlMs"].as_u64().unwrap() > 0);
+    }
+    for uri in [
+        "pixelpen://guide", "pixelpen://guide-en", "pixelpen://guide/light",
+        "pixelpen://guide-en/light", "pixelpen://schema", "pixelpen://diagnostics",
+    ] {
+        let result = catalog_result("resources/read", json!({"uri":uri}));
+        assert_eq!(result["contents"][0]["uri"], uri);
+        assert_eq!(result["cacheScope"], "private");
+        assert_eq!(result["ttlMs"].as_u64().unwrap() > 0, uri != "pixelpen://diagnostics");
+        assert_eq!(result["_meta"][version].as_str(),
+            uri.starts_with("pixelpen://guide").then(art_guide::guide_version));
+    }
+    for params in [json!({"inputResponses":{}}), json!({"requestState":"resume"})] {
+        let mut result = json!({"resultType":"complete","resources":[]});
+        cache::annotate("resources/list", &params, &mut result);
+        assert_eq!(result["cacheScope"], "private");
+        assert_eq!(result["ttlMs"], 0);
+    }
+    let mut interim = json!({"resultType":"input_required"});
+    cache::annotate("resources/read", &json!({"uri":"pixelpen://guide"}), &mut interim);
+    assert_eq!(interim, json!({"resultType":"input_required"}));
+}
+
+#[test]
+fn catalog_guide_keys_reduce_repeat_payloads_and_refetch_on_version_change() {
+    let call = |known: Option<&str>| {
+        let mut args = json!({"topics":["character","style","light"],"includeOverview":false});
+        if let Some(key) = known {
+            args["knownCacheKey"] = json!(key);
+        }
+        let result = catalog_result("tools/call", json!({"name":"pixelpen_art_guide","arguments":args}));
+        assert!(result.get("ttlMs").is_none() && result.get("cacheScope").is_none());
+        assert_eq!(result["isError"], false);
+        result
+    };
+    let full = call(None);
+    let key = full["structuredContent"]["cacheKey"].as_str().unwrap();
+    let hit = call(Some(key));
+    assert_eq!(hit["structuredContent"]["notModified"], true);
+    let stale = key.replacen(art_guide::guide_version(), "previous", 1);
+    assert_eq!(call(Some(&stale)), full);
+    let (full_len, hit_len) = (full.to_string().len(), hit.to_string().len());
+    println!("Guide result UTF-8 bytes: full={full_len}, knownCacheKey hit={hit_len}");
+    assert!(hit_len < full_len);
+}
+
+#[test]
+fn catalog_schemas_have_named_object_inputs_and_compatible_defaults() {
+    let tools = TOOLS_CATALOG.as_array().unwrap();
+    let mut names = std::collections::HashSet::new();
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        assert!((1..=128).contains(&name.len()) && names.insert(name));
+        assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')));
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "{name}");
+        let fields = schema["properties"].as_object().unwrap();
+        assert!(fields.values().all(Value::is_object), "{name}");
+        if let Some(required) = schema.get("required") {
+            for key in required.as_array().unwrap() {
+                assert!(fields.contains_key(key.as_str().unwrap()), "{name}: {key}");
+            }
+        }
+        if fields.contains_key("expectedRevision") {
+            assert_eq!(schema["dependentRequired"]["expectedRevision"], json!(["tabId"]));
+            if fields.contains_key("streamId") {
+                assert_eq!(schema["dependentRequired"]["streamId"], json!(["tabId"]));
+            }
+        }
+        if name == "pixelpen_live_create" {
+            assert!(fields["fps"].get("default").is_none());
+        }
+        if name == "pixelpen_import_asset" {
+            assert_eq!(schema["dependentRequired"], json!({"cellW":["cellH"],"cellH":["cellW"]}));
+        }
+    }
+}
+
+#[test]
+fn catalog_argument_hints_do_not_echo_input_or_block_legacy_calls() {
+    for (name, args, expected) in [
+        ("pixelpen_art_guide", json!({"topic":"PRIVATE"}), "overview"),
+        ("pixelpen_art_guide", json!({"topics":["PRIVATE"]}), "character"),
+        ("pixelpen_schema", json!({"extra":"PRIVATE"}), "{}"),
+        ("pixelpen_live_status", json!({"topic":"PRIVATE"}), "pixelpen_art_guide"),
+        ("pixelpen_live_open", json!({"path":"PRIVATE.png"}), ".pxp"),
+        ("pixelpen_live_create", json!({"outputPath":"PRIVATE.pxp"}), "expectedTabIds"),
+        ("pixelpen_live_create", json!({"kind":"animation"}), "frames"),
+        ("pixelpen_live_create", json!({"kind":"material3d","fps":8}), "fps"),
+        ("pixelpen_live_create", json!({}), "intent"),
+        ("pixelpen_live_preview", json!({"streamId":"PRIVATE"}), "tabId"),
+        ("pixelpen_live_inspect", json!({"expectedRevision":0}), "tabId"),
+        ("pixelpen_live_stream", json!({"action":"append","tabId":"a","streamId":"PRIVATE"}), "nextSeq"),
+        ("pixelpen_live_stream", json!({"action":"PRIVATE"}), "action"),
+        ("pixelpen_live_stream", json!({"action":"append","tabId":"a","streamId":"b","seq":1,"ops":[],"batches":[]}), "batches"),
+        ("pixelpen_live_apply_ops", json!({"ops":[]}), "ops"),
+        ("pixelpen_apply_ops", json!({"ops":[{}],"dryRun":"false"}), "boolean"),
+        ("pixelpen_validate", json!({"autoFix":1}), "boolean"),
+    ] {
+        let result = catalog_result("tools/call", json!({"name":name,"arguments":args}));
+        let body = error_body(&result);
+        assert_eq!(body["code"], "INVALID_ARGS");
+        assert!(result.get("ttlMs").is_none() && result.get("cacheScope").is_none());
+        assert!(body["error"].as_str().unwrap().contains(expected), "{name}: {body}");
+        assert!(!result.to_string().contains("PRIVATE"));
+    }
+    for (name, args) in [
+        ("pixelpen_schema", json!({})),
+        ("pixelpen_live_status", json!({"lang":"en"})),
+        ("pixelpen_live_open", json!({"path":"relative.PXP"})),
+        ("pixelpen_live_create", json!({"intent":"firstDrawing","kind":"material3d","width":8,"height":8})),
+        ("pixelpen_live_preview", json!({"path":"relative.pxp"})),
+        ("pixelpen_live_inspect", json!({"tabId":"t","expectedRevision":0})),
+        ("pixelpen_live_stream", json!({"action":"begin"})),
+        ("pixelpen_live_stream", json!({"action":"interrupt","tabId":"t","streamId":"s"})),
+        ("pixelpen_live_control", json!({"action":"status","operationId":"local.test"})),
+        ("pixelpen_validate", json!({"path":"x.pxp","autoFix":false})),
+        ("pixelpen_unknown", json!({"autoFix":1})),
+    ] {
+        assert_eq!(catalog::argument_error(name, &args), None, "{name}");
+    }
+}
+
+#[test]
+fn catalog_stdio_distinguishes_invalid_arguments_from_unknown_tools() {
+    let mut input = Vec::new();
+    for message in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}
+        }}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"pixelpen_live_status","arguments":{"topic":"style"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pixelpen_unknown","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pixelpen_schema","arguments":[]}}),
+    ] {
+        writeln!(&mut input, "{message}").unwrap();
+    }
+    let (writer, captured) = CaptureWriter::new();
+    assert_eq!(run_io(input.as_slice(), writer), 0);
+    let mut replies = parse_lines(&captured);
+    replies.sort_by_key(|reply| reply["id"].as_u64());
+    assert_eq!(replies.len(), 4);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+    let result = &replies[1]["result"];
+    assert_eq!(error_body(result)["code"], "INVALID_ARGS");
+    assert!(result.get("resultType").is_none() && result.get("cacheScope").is_none());
+    for reply in &replies[2..] {
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(reply.get("result").is_none());
+    }
+}
+
+mod elicitation_tests {
+    use super::*;
+    use super::super::elicitation::Pending;
+
+    const CREATE: &str = "pixelpen_live_create";
+
+    fn meta() -> Value {
+        json!({
+            (wire::VERSION): MODERN_PROTOCOL_VERSION,
+            (wire::CAPS): {"elicitation":{"form":{}}},
+            (wire::CLIENT): {"name":"PRIVATE-client","version":"1"}
+        })
+    }
+
+    fn original() -> Value {
+        json!({"intent":"firstDrawing","askUser":true})
+    }
+
+    fn answer(state: &Value) -> Value {
+        json!({"_meta":meta(),"requestState":state,"inputResponses":{"canvas":{
+            "action":"accept","content":{"kind":"sprite","width":32,"height":16}
+        }}})
+    }
+
+    fn begin(pending: &mut Pending, args: &Value) -> Value {
+        let form = pending.prepare(CREATE, &json!({"_meta":meta()}), &mut args.clone(), true, &json!(1)).unwrap();
+        assert_eq!(form["resultType"], "input_required", "{form}");
+        assert!(form["requestState"].is_string());
+        answer(&form["requestState"])
+    }
+
+    #[test]
+    fn stdio_asks_before_dispatch_and_schedules_only_one_accepted_create() {
+        let (sent, received) = mpsc::channel();
+        let io = IoHarness::start(move |name, args, _| {
+            sent.send((name.to_owned(), args)).unwrap();
+            tool_ok_json(&json!({"ok":true}))
+        });
+        let args = json!({
+            "askUser":true,"intent":"newProject","expectedTabIds":["PRIVATE-tab"],
+            "operationId":"PRIVATE-id","approvalTimeoutMs":12345,"name":"PRIVATE-art",
+            "kind":"animation","width":48
+        });
+        let call = |id, params| {
+            io.send(json!({"jsonrpc":"2.0","method":"tools/call","id":id,"params":params}));
+            let reply = io.recv("canvas form");
+            assert_eq!(reply["id"], id, "{reply}");
+            assert_eq!(reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"], wire::identity());
+            reply["result"].clone()
+        };
+        let mut params = json!({"name":CREATE,"_meta":meta(),"arguments":args});
+        let prompt = call(1, params.clone());
+        assert_eq!(prompt["resultType"], "input_required");
+        assert!(prompt.get("content").is_none() && !prompt.to_string().contains("PRIVATE"));
+        assert_eq!(prompt["requestState"].as_str().unwrap().len(), 36);
+        let request = &prompt["inputRequests"]["canvas"];
+        assert_eq!(request["method"], "elicitation/create");
+        assert_eq!(request["params"]["mode"], "form");
+        assert!(request["params"]["message"].as_str().unwrap().contains("新画布"));
+        let schema = &request["params"]["requestedSchema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], json!(["kind","width","height"]));
+        let fields = &schema["properties"];
+        assert_eq!(fields.as_object().unwrap().len(), 4);
+        assert_eq!(fields["kind"]["enum"], json!(["sprite","animation","material3d"]));
+        assert_eq!(fields["kind"]["default"], "animation");
+        assert_eq!(fields["width"]["default"], 48);
+        assert_eq!(fields["height"]["maximum"], crate::schema::MAX_SIDE);
+        assert_eq!(fields["frames"]["maximum"], crate::schema::MAX_FRAMES);
+        assert!(received.try_recv().is_err());
+
+        params["requestState"] = prompt["requestState"].clone();
+        params["inputResponses"] = json!({"canvas":{"action":"accept","content":{
+            "kind":"animation","width":32,"height":32,"frames":8
+        }}});
+        let complete = call(2, params.clone());
+        assert_eq!(complete["resultType"], "complete");
+        assert_eq!(complete["isError"], false);
+        assert_eq!(received.try_recv().unwrap(), (CREATE.into(), json!({
+            "intent":"newProject","expectedTabIds":["PRIVATE-tab"],
+            "operationId":"PRIVATE-id","approvalTimeoutMs":12345,"name":"PRIVATE-art",
+            "kind":"animation","width":32,"height":32,"frames":8
+        })));
+        assert_eq!(error_body(&call(3, params.clone()))["code"], "EXPIRED");
+        params["arguments"] = json!({"intent":"firstDrawing","kind":"sprite","width":16,"height":16});
+        params.as_object_mut().unwrap().remove("requestState");
+        assert_eq!(error_body(&call(4, params))["code"], "EXPIRED");
+        for (id, response, code) in [
+            (5, json!({"action":"cancel"}), "CANCELLED"),
+            (7, json!({"action":"decline"}), "CANCELLED"),
+            (9, json!({"error":{"code":-32603,"message":"PRIVATE"}}), "INVALID_ARGS"),
+        ] {
+            let mut params = json!({"name":CREATE,"_meta":meta(),"arguments":original()});
+            let prompt = call(id, params.clone());
+            params["requestState"] = prompt["requestState"].clone();
+            params["inputResponses"] = json!({"canvas":response});
+            let stopped = call(id + 1, params);
+            assert_eq!(stopped["resultType"], "complete");
+            assert_eq!(error_body(&stopped)["code"], code);
+            assert!(!stopped.to_string().contains("PRIVATE"));
+        }
+        assert_eq!(io.finish(), (0, vec![]));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn english_form_requires_a_fresh_typed_request_id_and_keeps_the_live_operation_id() {
+        let mut pending = Pending::default();
+        let mut params = json!({"_meta":meta()});
+        params["_meta"]["openai/locale"] = json!("en-GB");
+        let mut args = json!({"askUser":true,"intent":"firstDrawing","operationId":"same-live-id"});
+        let form = pending.prepare(CREATE, &params, &mut args, true, &json!(1)).unwrap();
+        let request = &form["inputRequests"]["canvas"]["params"];
+        assert!(request["message"].as_str().unwrap().contains("PixelPen"));
+        assert!(request.to_string().is_ascii());
+        assert_eq!(request["requestedSchema"]["properties"]["width"]["title"], "Width (pixels)");
+        let reply = answer(&form["requestState"]);
+        let error = pending.prepare(CREATE, &reply, &mut args, true, &json!(1)).unwrap();
+        assert_eq!(error_body(&error)["code"], "INVALID_ARGS");
+        let used = pending.prepare(CREATE, &reply, &mut args, true, &json!(2)).unwrap();
+        assert_eq!(error_body(&used)["code"], "EXPIRED");
+        let reply = begin(&mut pending, &args);
+        assert!(pending.prepare(CREATE, &reply, &mut args, true, &json!("1")).is_none());
+        assert_eq!(args["operationId"], "same-live-id");
+    }
+
+    #[test]
+    fn only_an_explicit_opt_in_with_this_requests_form_capability_can_prompt() {
+        let mut pending = Pending::default();
+        for modern in [false, true] {
+            let mut args = json!({"intent":"firstDrawing","kind":"sprite","width":1,"height":1});
+            let unchanged = args.clone();
+            assert!(pending.prepare(CREATE, &json!({}), &mut args, modern, &json!(1)).is_none());
+            args["askUser"] = json!(false);
+            assert!(pending.prepare(CREATE, &json!({}), &mut args, modern, &json!(1)).is_none());
+            assert_eq!(args, unchanged);
+        }
+        for (modern, caps) in [
+            (false, json!({"elicitation":{"form":{}}})),
+            (true, json!({})), (true, json!({"elicitation":{"url":{}}})),
+            (true, json!({"elicitation":{"form":true}})),
+        ] {
+            let params = json!({"_meta":{(wire::CAPS):caps}});
+            let result = pending.prepare(CREATE, &params, &mut original(), modern, &json!(1)).unwrap();
+            let message = error_body(&result)["error"].as_str().unwrap();
+            assert!(message.contains("Ask the user") && message.contains("remove askUser"));
+        }
+        let mut params = json!({"_meta":{(wire::CAPS):{"elicitation":{}}}});
+        let state = pending.prepare(CREATE, &params, &mut original(), true, &json!(1)).unwrap();
+        assert_eq!(state["resultType"], "input_required");
+        params["requestState"] = state["requestState"].clone();
+        params["inputResponses"] = answer(&state["requestState"])["inputResponses"].clone();
+        let mut args = original();
+        assert!(pending.prepare(CREATE, &params, &mut args, true, &json!(2)).is_none());
+        assert_eq!(args, json!({"intent":"firstDrawing","kind":"sprite","width":32,"height":16}));
+    }
+
+    #[test]
+    fn retries_bind_all_original_fields_client_and_tool_but_allow_form_edits() {
+        let mut pending = Pending::default();
+        let original = json!({"askUser":true,"intent":"newProject","expectedTabIds":["a","b"],
+            "operationId":"original","approvalTimeoutMs":500,"kind":"animation","frames":8,"width":12});
+        for (key, value) in [
+            ("intent", json!("firstDrawing")), ("expectedTabIds", json!(["b","a"])),
+            ("operationId", json!("changed")), ("approvalTimeoutMs", json!(501)),
+            ("askUser", json!(false)), ("name", json!("PRIVATE")),
+            ("width", json!(32)), ("kind", json!("sprite")), ("frames", json!(1)),
+        ] {
+            let reply = begin(&mut pending, &original);
+            let mut changed = original.clone();
+            changed[key] = value;
+            let result = pending.prepare(CREATE, &reply, &mut changed, true, &json!(2)).unwrap();
+            assert_eq!(error_body(&result)["code"], "INVALID_ARGS", "{key}");
+            assert!(!result.to_string().contains("PRIVATE"));
+            assert!(pending.prepare(CREATE, &reply, &mut original.clone(), true, &json!(2)).is_some());
+        }
+        for field in ["name", "version"] {
+            let mut reply = begin(&mut pending, &original);
+            reply["_meta"][wire::CLIENT][field] = json!("changed");
+            assert!(pending.prepare(CREATE, &reply, &mut original.clone(), true, &json!(2)).is_some());
+        }
+        let reply = begin(&mut pending, &original);
+        assert!(pending.prepare("pixelpen_live_open", &reply, &mut original.clone(), true, &json!(2)).is_some());
+        let mut reply = begin(&mut pending, &original);
+        reply["_meta"][wire::CAPS] = json!({});
+        let result = pending.prepare(CREATE, &reply, &mut original.clone(), true, &json!(2)).unwrap();
+        assert!(error_body(&result)["error"].as_str().unwrap().contains("remove askUser"));
+        let reply = begin(&mut pending, &original);
+        let mut args = original.clone();
+        assert!(pending.prepare(CREATE, &reply, &mut args, true, &json!(2)).is_none());
+        assert_eq!(args, json!({"intent":"newProject","expectedTabIds":["a","b"],"operationId":"original",
+            "approvalTimeoutMs":500,"kind":"sprite","width":32,"height":16}));
+    }
+
+    #[test]
+    fn original_timing_and_material_settings_limit_the_choices_and_survive_submission() {
+        let mut pending = Pending::default();
+        for (fixed, options, accepted, rejected) in [
+            (json!({"fps":12}), json!(["sprite","animation"]), "sprite", "material3d"),
+            (json!({"tileSize":8}), json!(["material3d"]), "material3d", "sprite"),
+        ] {
+            let mut args = original();
+            args.as_object_mut().unwrap().extend(fixed.as_object().unwrap().clone());
+            let form = pending.prepare(CREATE, &json!({"_meta":meta()}), &mut args, true, &json!(1)).unwrap();
+            let schema = &form["inputRequests"]["canvas"]["params"]["requestedSchema"];
+            assert_eq!(schema["properties"]["kind"]["enum"], options);
+            let mut reply = answer(&form["requestState"]);
+            reply["inputResponses"]["canvas"]["content"]["kind"] = json!(rejected);
+            assert!(pending.prepare(CREATE, &reply, &mut args, true, &json!(2)).is_some());
+            let mut reply = begin(&mut pending, &args);
+            reply["inputResponses"]["canvas"]["content"]["kind"] = json!(accepted);
+            assert!(pending.prepare(CREATE, &reply, &mut args, true, &json!(2)).is_none());
+            for (key, value) in fixed.as_object().unwrap() {
+                assert_eq!(&args[key], value);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_rejected_and_invalid_responses_consume_state_without_writing() {
+        let mut pending = Pending::default();
+        let mut args = original();
+        for (action, code) in [("cancel","CANCELLED"), ("decline","CANCELLED"), ("bad","INVALID_ARGS")] {
+            let mut reply = begin(&mut pending, &args);
+            reply["inputResponses"]["canvas"] = json!({"action":action});
+            let result = pending.prepare(CREATE, &reply, &mut args, true, &json!(2)).unwrap();
+            assert_eq!(error_body(&result)["code"], code);
+            assert!(pending.prepare(CREATE, &answer(&reply["requestState"]), &mut args, true, &json!(2)).is_some());
+        }
+        for change in [
+            json!({"width":0}), json!({"width":"32"}), json!({"height":2.5}), json!({"height":1025}),
+            json!({"kind":"unknown"}), json!({"kind":"animation"}), json!({"kind":"animation","frames":513}),
+            json!({"frames":1}), json!({"operationId":"PRIVATE"}), json!({"intent":"newProject"}),
+            json!({"expectedTabIds":[]}), json!({"path":"PRIVATE"}), json!({"fps":12}),
+        ] {
+            let mut reply = begin(&mut pending, &args);
+            reply["inputResponses"]["canvas"]["content"].as_object_mut().unwrap()
+                .extend(change.as_object().unwrap().clone());
+            let result = pending.prepare(CREATE, &reply, &mut args, true, &json!(2)).unwrap();
+            assert_eq!(error_body(&result)["code"], "INVALID_ARGS", "{change}");
+            assert!(!result.to_string().contains("PRIVATE"));
+            assert_eq!(args, original());
+        }
+        for bad in [json!(null), json!({}), json!({"canvas":{"error":"PRIVATE"}}),
+            json!({"canvas":{"action":"accept","content":{}}}), json!({"unrelated":{"action":"accept"}})] {
+            let mut reply = begin(&mut pending, &args);
+            reply["inputResponses"] = bad;
+            assert!(pending.prepare(CREATE, &reply, &mut args, true, &json!(2)).is_some());
+        }
+        for params in [json!({"requestState":null}), json!({"inputResponses":null}),
+            json!({"inputResponses":{},"_meta":meta()})] {
+            let result = pending.prepare(CREATE, &params, &mut args, true, &json!(1)).unwrap();
+            assert_eq!(error_body(&result)["code"], "EXPIRED");
+        }
+    }
+
+    #[test]
+    fn local_state_is_short_lived_bounded_and_never_exposes_large_inputs() {
+        let mut pending = Pending::default();
+        let params = json!({"_meta":meta()});
+        for invalid in [
+            json!({"intent":"verify"}), json!({"expectedTabIds":["a"]}), json!({"askUser":"true"}),
+            json!({"operationId":"local.test"}), json!({"operationId":"a b"}), json!({"path":"PRIVATE"}),
+            json!({"kind":"PRIVATE"}), json!({"width":0}), json!({"height":-1}), json!({"frames":0}),
+        ] {
+            let mut args = original();
+            args.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
+            let error = pending.prepare(CREATE, &params, &mut args, true, &json!(1)).unwrap();
+            assert_eq!(error_body(&error)["code"], "INVALID_ARGS");
+            assert!(!error.to_string().contains("PRIVATE"));
+        }
+        let mut args = original();
+        args["name"] = json!("PRIVATE".repeat(10000));
+        let result = pending.prepare(CREATE, &params, &mut args, true, &json!(1)).unwrap();
+        assert_eq!(error_body(&result)["code"], "PAYLOAD_TOO_LARGE");
+        assert!(!result.to_string().contains("PRIVATE"));
+        let mut args = original();
+        let first = begin(&mut pending, &args);
+        assert!(Pending::default().prepare(CREATE, &first, &mut args, true, &json!(2)).is_some());
+        for _ in 1..32 {
+            assert_ne!(first["requestState"], begin(&mut pending, &args)["requestState"]);
+        }
+        let busy = pending.prepare(CREATE, &params, &mut args, true, &json!(1)).unwrap();
+        assert_eq!(error_body(&busy)["code"], "BUSY");
+        pending.expire(Instant::now() + Duration::from_secs(301));
+        let expired = pending.prepare(CREATE, &first, &mut args, true, &json!(2)).unwrap();
+        assert_eq!(error_body(&expired)["code"], "EXPIRED");
+        begin(&mut pending, &args);
+    }
 }

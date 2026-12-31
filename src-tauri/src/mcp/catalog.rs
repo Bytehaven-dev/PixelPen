@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::LazyLock;
 
 use serde_json::{json, Value};
@@ -6,6 +7,61 @@ use crate::{agent_ops, art_guide};
 
 pub(super) static TOOLS_CATALOG: LazyLock<Value> =
     LazyLock::new(|| annotate_tools(tool_definitions()));
+
+/// Catch fields that would otherwise be silently ignored or sent to a desktop
+/// before the caller learns how to fix them. The dispatchers still own serde,
+/// operation IDs, art-guide selection and project-specific validation.
+pub(super) fn argument_error(name: &str, args: &Value) -> Option<String> {
+    let fields = args.as_object()?;
+    let hint = match name {
+        "pixelpen_schema" if !fields.is_empty() =>
+            "pixelpen_schema takes no arguments. Pass {} to read the complete schema.",
+        "pixelpen_live_status" if fields.keys().any(|k| !matches!(k.as_str(), "lang" | "verificationId")) =>
+            "Only lang and verificationId are accepted. For topics use pixelpen_art_guide.",
+        "pixelpen_live_open" if !args["path"].as_str().is_some_and(|path|
+            crate::project_io::has_extension(Path::new(path), crate::schema::PROJECT_EXTENSION)) =>
+            "Supply path to an existing .pxp file. For a new unsaved tab use pixelpen_live_create.",
+        "pixelpen_live_create" if ["path", "outputPath", "tabId", "expectedRevision"].iter()
+            .any(|key| !args[*key].is_null()) =>
+            "Omit path, outputPath, tabId and expectedRevision for an unsaved tab. Use expectedTabIds from pixelpen_live_status.",
+        "pixelpen_live_create" if args["kind"] == "animation" && args["frames"].is_null() =>
+            "Supply frames for an animation. Use kind sprite for a single still image.",
+        "pixelpen_live_create" if args["kind"] == "material3d" && !args["fps"].is_null() =>
+            "Omit fps for material3d. Only sprite and animation accept fps.",
+        "pixelpen_live_create" if ["intent", "kind", "width", "height"].iter().any(|key| args[*key].is_null()) =>
+            "Supply intent, kind, width and height. Check pixelpen_live_status for open tabs before creating a project.",
+        "pixelpen_live_apply_ops" if !args["streamId"].is_null() =>
+            "Omit streamId for a committed edit. Use pixelpen_live_stream to continue a draft.",
+        "pixelpen_live_inspect" | "pixelpen_live_preview" | "pixelpen_live_compare"
+        | "pixelpen_live_stream" | "pixelpen_live_apply_ops"
+            if (!args["expectedRevision"].is_null() || !args["streamId"].is_null())
+                && args["tabId"].as_str().is_none_or(|id| id.trim().is_empty()) =>
+            "Supply the matching tabId with expectedRevision or streamId. Copy tabId from pixelpen_live_inspect or stream begin.",
+        "pixelpen_live_stream" => match args["action"].as_str() {
+            Some("begin") if !args["streamId"].is_null() =>
+                "Omit streamId on begin. To continue an existing draft use append.",
+            Some("append" | "finish" | "heartbeat" | "cancel" | "stopBrush")
+                if args["streamId"].as_str().is_none_or(|id| id.trim().is_empty()) =>
+                "Copy tabId and streamId from the same begin response.",
+            Some("append" | "finish") if args["seq"].as_u64().is_none_or(|n| n == 0) =>
+                "Use the preceding nextSeq as the positive integer seq on append and finish.",
+            Some("append") if fields.contains_key("ops") == fields.contains_key("batches") =>
+                "For append supply either ops or collaborative batches, never both.",
+            // Older clients may still use the bridge's interrupt action.
+            Some("begin" | "append" | "finish" | "heartbeat" | "cancel" | "stopBrush" | "interrupt") => return None,
+            _ => "Use begin, append, finish, heartbeat, cancel or stopBrush for action.",
+        },
+        "pixelpen_apply_ops" | "pixelpen_live_apply_ops" if args["ops"].as_array().is_none_or(Vec::is_empty) =>
+            "Supply a nonempty ops array of AgentOp objects. See pixelpen_schema for operation fields.",
+        "pixelpen_apply_ops" | "pixelpen_live_apply_ops" if fields.get("dryRun").is_some_and(|v| !v.is_boolean()) =>
+            "Use a JSON boolean for dryRun. Set true to simulate without committing.",
+        "pixelpen_validate" if fields.get("autoFix").is_some_and(|v| !v.is_boolean()) =>
+            "Use a JSON boolean for autoFix. Omit it to validate without writing.",
+        _ => return None,
+    };
+    Some(format!("INVALID_ARGS: {hint}"))
+}
+
 pub(super) fn tool_definitions() -> Value {
     let unsigned = json!({ "type":"integer", "minimum":0, "maximum":u32::MAX });
     let macro_step = json!({ "type":"object", "oneOf":[
@@ -58,7 +114,12 @@ pub(super) fn tool_definitions() -> Value {
         props["tabId"] = json!({"type":"string","description":"Tab ID from live_status or live_inspect. Omit both tabId and path for session.agentTabId if assigned, otherwise the active tab."});
         props["path"] = json!({"type":"string","description":"Path of an open tab."});
         props["expectedRevision"] = json!({"type":"integer","minimum":0,"description":"Requires tabId. Reject if the inspected document has changed."});
-        json!({"type":"object","additionalProperties":false,"required":required,"properties":props})
+        let mut dependencies = json!({"expectedRevision":["tabId"]});
+        if props.get("streamId").is_some() {
+            dependencies["streamId"] = json!(["tabId"]);
+        }
+        json!({"type":"object","additionalProperties":false,"required":required,
+            "dependentRequired":dependencies,"properties":props})
     };
     let with_draft = |mut props: Value| {
         props["streamId"] = json!({"type":"string","description":"Read an in-progress drawing using streamId and tabId from begin. Omit for committed pixels."});
@@ -140,10 +201,10 @@ pub(super) fn tool_definitions() -> Value {
                 "properties": {
                     "outputPath": { "type": "string", "description": "Destination .pxp file path." },
                     "name": { "type": "string", "description": "Project display name." },
-                    "width": { "type": "integer", "minimum": 1, "maximum": 1024 },
-                    "height": { "type": "integer", "minimum": 1, "maximum": 1024 },
+                    "width": { "type": "integer", "minimum": 1, "maximum": crate::schema::MAX_SIDE },
+                    "height": { "type": "integer", "minimum": 1, "maximum": crate::schema::MAX_SIDE },
                     "fps": { "type": "integer", "minimum": 1, "maximum": agent_ops::MAX_DEFAULT_FPS, "default": 8 },
-                    "frames": { "type": "integer", "minimum": 1, "maximum": 512, "default": 1 },
+                    "frames": { "type": "integer", "minimum": 1, "maximum": crate::schema::MAX_FRAMES, "default": 1 },
                     "palette": { "type": "array", "items": { "type": "string" } },
                     "layers": { "type": "array", "items": { "type": "string" } }
                 }
@@ -155,6 +216,7 @@ pub(super) fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "required": ["inputPath", "outputPath"],
+                "dependentRequired": {"cellW":["cellH"], "cellH":["cellW"]},
                 "properties": {
                     "inputPath": { "type": "string" },
                     "outputPath": { "type": "string" },
@@ -352,7 +414,8 @@ pub(super) fn tool_definitions() -> Value {
                     "width":{"type":"integer","minimum":1,"maximum":crate::schema::MAX_SIDE},
                     "height":{"type":"integer","minimum":1,"maximum":crate::schema::MAX_SIDE},
                     "frames":{"type":"integer","minimum":1,"maximum":crate::schema::MAX_FRAMES,"description":"Required for animation only."},
-                    "fps":{"type":"integer","minimum":1,"maximum":agent_ops::MAX_DEFAULT_FPS,"default":8,"description":"2D projects only."},
+                    // Clients that insert a default here would invalidate material3d requests.
+                    "fps":{"type":"integer","minimum":1,"maximum":agent_ops::MAX_DEFAULT_FPS,"description":"2D projects only. Defaults to 8. Omit for material3d."},
                     "tileSize":{"type":"integer","minimum":0,"maximum":crate::schema::MAX_SIDE,"description":"material3d only. Omit or use 0 for a seamless tile. For an atlas choose a square cell size dividing both dimensions."}
                 },
                 "allOf":[

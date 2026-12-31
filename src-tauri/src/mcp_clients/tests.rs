@@ -12,6 +12,17 @@ const OLD: &str = if cfg!(windows) {
     "/old/PixelPen"
 };
 
+#[cfg(windows)]
+#[test]
+fn stale_processes_are_hints_only_for_identifiable_older_clients() {
+    let report = "codex 1.5.2\r\ncodex 1.7.4\ncodex 1.7.5\nantigravity 1.7.10\ndshDesktop 1.7.1\nnode 1.0.0\nunknown\n";
+    assert_eq!(
+        running::older_clients(report, "1.7.5"),
+        [Client::Codex, Client::Codex, Client::DshDesktop]
+    );
+    assert!(running::older_clients("codex 1.2\ncodex 1.6.1.extra", "1.7.5").is_empty());
+}
+
 fn sandbox(dir: &Path, client: Client) -> Target {
     Target {
         client,

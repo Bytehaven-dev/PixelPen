@@ -800,7 +800,7 @@ fn mcp_live_tools_cover_compare_open_status_and_stable_error_codes_via_desktop()
         schema_concurrent["result"]["content"][0]["text"].as_str().unwrap(),
     )
     .unwrap();
-    assert_eq!(schema_concurrent_json["mcp"]["protocolVersion"], "2025-06-18");
+    assert_eq!(schema_concurrent_json["mcp"]["protocolVersion"], "2026-07-28");
     let guide_concurrent_json: Value = serde_json::from_str(
         guide_concurrent["result"]["content"][0]["text"].as_str().unwrap(),
     )

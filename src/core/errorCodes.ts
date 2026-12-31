@@ -43,6 +43,7 @@ export const ERROR_CODES = [
   "INVALID_INPUT",
   "EXPORT_FAILED",
   "BATCH_FAILED",
+  "MCP_VERSION_MISMATCH",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];

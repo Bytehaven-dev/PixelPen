@@ -3256,11 +3256,16 @@ pub fn schema_json() -> Value {
         "cliCommands": crate::cli::command_signatures(),
         "mcpEntrypoint": "PixelPen --mcp",
         "mcp": {
-            "protocolVersion": "2025-06-18",
+            "protocolVersion": "2026-07-28",
+            "legacyProtocolVersions": ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"],
+            "stdio": "For 2026-07-28, probe with server/discover. Every request requires io.modelcontextprotocol/protocolVersion and io.modelcontextprotocol/clientCapabilities in params._meta. Include io.modelcontextprotocol/clientInfo when available. For legacy versions, use a separate --mcp process and wait for the initialize response before sending notifications/initialized.",
             "artGuide": "pixelpen_live_status returns the complete artGuide.guide overview (lang zh or en). Fetch optional sections via pixelpen_art_guide with topic, or topics and includeOverview=false for 1-3 sections. Offline, use {} for the overview. No local skill required.",
             "toolsList": "Every tool exposes title, annotations (title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint=false) and outputSchema {type:'object'}.",
             "structuredContent": "Object results repeat content[0].text JSON in structuredContent; tool errors expose {ok:false, code, error}.",
-            "progress": "tools/call params._meta.progressToken receives notifications/progress with progress 0/1 at start and 1/1 at end.",
+            "progress": "For synchronous tools/call, params._meta.progressToken receives notifications/progress at start and end.",
+            "tasks": "2026-07-28 only. Declare extensions.io.modelcontextprotocol/tasks on each request to allow background exports, batches, macros or stream finish with an operationId. For resultType=task poll tasks/get with taskId on this process. Use tasks/cancel to request cancellation. Check terminal status and result.isError.",
+            "canvasForm": "For 2026-07-28 clients declaring elicitation.form, pixelpen_live_create accepts askUser=true. On input_required, retry the same arguments with a fresh request ID, requestState and inputResponses.canvas. Desktop review and revision checks still apply.",
+            "connection": "Compare version and mcpVersion on live_status. On MCP_VERSION_MISMATCH check the configured executable, reconnect, refresh tools and verify again.",
             "cancellation": "notifications/cancelled with a matching requestId suppresses that request's response.",
             "resourceTemplates": ["pixelpen://guide/{topic}", "pixelpen://guide-en/{topic}"]
         },

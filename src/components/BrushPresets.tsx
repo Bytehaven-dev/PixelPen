@@ -1,11 +1,11 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, Pencil, Plus, RotateCcw, Star, SwatchBook, Trash2, X } from "lucide-react";
 import { Artwork } from "../Artwork";
 import { IconButton, label } from "../ui";
 import { toolName } from "../shortcuts";
 import { SegmentedControl } from "./ui/Controls";
-import { libraryEscape, ToolLibraryList } from "./ui/ToolLibrary";
+import { libraryEscape, placeToolLibrary, ToolLibraryList } from "./ui/ToolLibrary";
 import { bindAnchoredPanel, usePopupPresence } from "./ui/anchoredPanel";
 import { settleToolbarMotion } from "./ui/useToolbarMotion";
 import { applyBrushPreset, builtins, changeToolBrush, defaultBrushForTool, removePreset, validateBrushSettings } from "../core/drawing/brushPresets";
@@ -62,72 +62,9 @@ type Props = {
 };
 type Filter = "all" | "favorites" | "recent";
 
-function placeBrushLibrary(button: HTMLElement, panel: HTMLElement, anchor: DOMRect) {
-  const gap = 6;
-  const rail = button.closest(".workspace")?.querySelector(".rail")?.getBoundingClientRect();
-  const canvas = button.closest(".stage-shell")?.querySelector(".canvas-workarea");
-  const area = canvas?.getBoundingClientRect();
-  const board = canvas?.querySelector(".sprite-board")?.getBoundingClientRect() ?? area;
-  // A zoomed or panned board can extend far outside its visible work area.
-  const visible = area && board && {
-    left: Math.max(area.left, board.left), right: Math.min(area.right, board.right),
-    top: Math.max(area.top, board.top), bottom: Math.min(area.bottom, board.bottom),
-  };
-  const art = visible && visible.left < visible.right && visible.top < visible.bottom ? visible : undefined;
-  const top = (rail?.top ?? 0) + gap, bottom = innerHeight - gap, right = innerWidth - gap;
-  const railEnd = (rail?.right ?? 0) + gap;
-  const idealWidth = panel.offsetWidth, minWidth = Math.min(256, idealWidth);
-  const list = panel.querySelector<HTMLElement>(".brush-list")!;
-  // Reserve the same space when switching filters, even if the current list is empty.
-  const fixed = panel.offsetHeight - list.offsetHeight;
-  const listStyle = getComputedStyle(list);
-  const idealHeight = fixed + parseFloat(listStyle.maxHeight);
-  const above = anchor.top - gap - top, below = bottom - anchor.bottom - gap;
-  const minHeight = Math.min(fixed + parseFloat(listStyle.minHeight), Math.max(above, below));
-  type Side = "top" | "bottom" | "left" | "right";
-  const choices: { left: number; y: number; width: number; height: number; side: Side; overlap: number; distance: number }[] = [];
-  function add(left: number, y: number, width: number, height: number, side: Side) {
-    if (width < minWidth || height < minHeight) return;
-    const overlap = art ? Math.max(0, Math.min(left + width, art.right) - Math.max(left, art.left))
-      * Math.max(0, Math.min(y + height, art.bottom) - Math.max(y, art.top)) : 0;
-    const distance = Math.max(0, left - anchor.right, anchor.left - left - width, y - anchor.bottom, anchor.top - y - height);
-    choices.push({ left, y, width, height, side, overlap, distance });
-  }
-  // Try the trigger first, then the free strips around the visible board.
-  const strips = [[gap, right, top, bottom]];
-  if (art) strips.push([railEnd, art.left - gap, top, bottom], [gap, art.left - gap, top, bottom],
-    [art.right + gap, right, top, bottom], [gap, right, top, art.top - gap], [gap, right, art.bottom + gap, bottom]);
-  for (const [start, end, minY, maxY] of strips) {
-    const width = Math.min(idealWidth, end - start);
-    const upEnd = Math.min(anchor.top - gap, maxY), downStart = Math.max(anchor.bottom + gap, minY);
-    for (const x of [anchor.left, anchor.right - width]) {
-      const left = Math.max(start, Math.min(x, end - width));
-      const height = Math.min(upEnd - minY, idealHeight);
-      add(left, upEnd - height, width, height, "top");
-      add(left, downStart, width, Math.min(maxY - downStart, idealHeight), "bottom");
-    }
-  }
-  const height = Math.min(bottom - top, idealHeight);
-  const up = above > below;
-  const y = Math.max(top, Math.min(up ? anchor.bottom - height : anchor.top, bottom - height));
-  const leftWidth = Math.min(idealWidth, anchor.left - 2 * gap);
-  add(anchor.left - gap - leftWidth, y, leftWidth, height, "left");
-  add(anchor.right + gap, y, Math.min(idealWidth, right - anchor.right - gap), height, "right");
-  const best = choices.sort((a, b) => a.overlap - b.overlap || a.distance - b.distance || b.height - a.height
-    || Number(a.left < railEnd) - Number(b.left < railEnd) || b.width - a.width)[0];
-  panel.style.left = Math.round(best.left) + "px";
-  panel.style.width = Math.floor(best.width) + "px";
-  panel.style.maxHeight = Math.floor(best.height) + "px";
-  panel.dataset.side = best.side;
-  // A side placement keeps its nearest corner pinned when the list shrinks.
-  const pinBottom = best.side === "top" || (best.side !== "bottom" && up);
-  panel.style[pinBottom ? "bottom" : "top"] = Math.round(pinBottom ? innerHeight - best.y - best.height : best.y) + "px";
-}
-
 export function BrushPresets({ tool, select, library, setLibrary }: Props) {
-  const trigger = useRef<HTMLButtonElement>(null);
-  const [anchor, setAnchor] = useState<DOMRect>();
-  const { ref: panel, displayed, closing } = usePopupPresence(anchor ?? null);
+  const [trigger, setTrigger] = useState<HTMLButtonElement | null>(null);
+  const { ref: panel, displayed, closing } = usePopupPresence(trigger);
   const [filter, setFilter] = useState<Filter>("all");
   const [editing, setEditing] = useState<{ id?: string; name: string }>();
   const [deleting, setDeleting] = useState<string>();
@@ -136,15 +73,15 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
   const current = useMemo(() => validateBrushSettings(tool, brush), [tool, brush]);
   const scatter = tool === "spray" || tool === "jumble";
   function dismiss() {
-    setAnchor(undefined);
+    setTrigger(null);
     setEditing(undefined);
     setDeleting(undefined);
   }
   useLayoutEffect(() => {
-    if (!anchor || !trigger.current || !panel.current) return;
-    placeBrushLibrary(trigger.current, panel.current, anchor);
-    return bindAnchoredPanel(panel.current, trigger.current, dismiss);
-  }, [anchor]);
+    if (!trigger || !panel.current) return;
+    placeToolLibrary(panel.current, trigger);
+    return bindAnchoredPanel(panel.current, trigger, dismiss);
+  }, [trigger]);
   function save() {
     const name = editing?.name.trim();
     if (!editing || !name) return;
@@ -167,12 +104,12 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
   });
   const presets = filter === "all" ? all : library[filter].map((id) => all.find((item) => item.id === id)!).filter(Boolean);
   return <>
-    <button ref={trigger} type="button" className={"pp-chip brush-trigger" + (anchor ? " is-on" : "")}
-      aria-label={title} aria-haspopup="dialog" aria-expanded={!!anchor} data-tip={title}
+    <button type="button" className={"pp-chip brush-trigger" + (trigger ? " is-on" : "")}
+      aria-label={title} aria-haspopup="dialog" aria-expanded={!!trigger} data-tip={title}
       onClick={event => {
-        if (anchor) return dismiss();
+        if (trigger) return dismiss();
         settleToolbarMotion(event.currentTarget);
-        setAnchor(event.currentTarget.getBoundingClientRect());
+        setTrigger(event.currentTarget);
       }}>
       <SwatchBook size={13} /><span>{label("预设", "Presets")}</span>
     </button>
@@ -182,14 +119,14 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
         onKeyDown={(e) => {
           if (!libraryEscape(e)) return;
           if (editing || deleting) { setEditing(undefined); setDeleting(undefined); panel.current?.focus({ preventScroll: true }); }
-          else { dismiss(); trigger.current?.focus(); }
+          else { dismiss(); trigger?.focus(); }
         }}>
         <header><strong>{title}</strong>
           <span>{toolName(tool)} · {scatter ? "R" + brush.sprayRadius : brush.width} px</span>
           <IconButton icon={RotateCcw} title={label("重置当前工具", "Reset current tool")} click={() => {
             setLibrary(changeToolBrush(library, tool, defaultBrushForTool(tool))); dismiss(); select(tool);
           }} />
-          <IconButton icon={X} title={label("关闭", "Close")} click={() => { dismiss(); trigger.current?.focus(); }} />
+          <IconButton icon={X} title={label("关闭", "Close")} click={() => { dismiss(); trigger?.focus(); }} />
         </header>
         <SegmentedControl size="sm" fullWidth ariaLabel={label("筛选预设", "Filter presets")} value={filter}
           options={[{ value: "all", label: label("全部", "All") }, { value: "favorites", label: label("收藏", "Favorites") },

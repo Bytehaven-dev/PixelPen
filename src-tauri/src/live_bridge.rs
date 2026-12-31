@@ -17,6 +17,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::agent_ops::{self, AgentOp};
 use crate::agent_preview::{self, PixelRegion, PreviewOptions};
 use crate::lint;
+use crate::mcp_clients::{Observation, known_family};
 use crate::project_io::{
     copy_request_body, decode_project_packet, encode_project_packet, file_time_ns, project_response,
     run_file, unpack_agent_snapshot, FileResult,
@@ -213,7 +214,7 @@ enum ConfirmationState {
 /// Bounded in-memory ring: `record` pushes the newest entry at the back.
 struct AuditRing {
     runtime: runtime::Runtime,
-    last_status_check: Option<StatusCheck>,
+    last_status_check: Option<Observation>,
     entries: VecDeque<AgentAuditEntry>,
     /// Terminal GUI confirmation receipts keyed by requestId. GUI requests do
     /// not always carry an operationId, so the runtime receipt alone cannot
@@ -241,6 +242,18 @@ impl AuditRing {
         while self.entries.len() > self.capacity {
             self.entries.pop_front();
         }
+    }
+
+    // Status can come from a CLI or a legacy MCP without a family. Never
+    // use this global history to infer the client for a verification.
+    fn record_status(&mut self, seen: &Observation) {
+        if self.last_status_check.as_ref().is_none_or(|old| old.received <= seen.received) {
+            self.last_status_check = Some(seen.clone());
+        }
+    }
+
+    fn recent_status(&self) -> Option<Observation> {
+        self.last_status_check.as_ref().filter(|seen| seen.recent()).cloned()
     }
 
     /// Newest first, at most `limit` entries.
@@ -950,6 +963,7 @@ impl LiveBridge {
                     break;
                 }
                 reap_orphaned_requests(&pending_bg, &audit_bg, Instant::now());
+                crate::mcp_clients::expire_checks(&app_watch);
                 let paths: Vec<PathBuf> = live_lock(&watched_bg)
                     .map(|guard| {
                         guard.files.iter()
@@ -1276,7 +1290,7 @@ fn handle_http_client(
 
     let mut content_length: Option<usize> = None;
     let mut auth_header = String::new();
-    let mut mcp = McpStatusHeaders::default();
+    let mut mcp = McpHeaders::default();
     let mut has_origin = false;
     let mut remaining_headers = 16 * 1024u64;
     let mut line = String::new();
@@ -1340,6 +1354,19 @@ fn handle_http_client(
         return;
     }
 
+    // Timestamp after authentication, but publish only for a recognized request
+    // with a complete body. A slow upload must not displace a later observation.
+    let identity = mcp.identity(method == "GET" && path == "/status");
+    let seen = Observation {
+        received: Instant::now(),
+        at_ms: now_ms(),
+        mcp_version: if mcp.invalid { None } else { mcp.version },
+    };
+    let observe = |seen| {
+        if let Some((family, id)) = identity {
+            crate::mcp_clients::observe(app, family, seen, id);
+        }
+    };
     let mut body = Vec::with_capacity(content_length.min(64 * 1024));
     if content_length > 0 {
         let read_ok = reader
@@ -1369,6 +1396,7 @@ fn handle_http_client(
             }
         };
         if let Some(op) = ctrl.operation_id {
+            observe(seen);
             let cancelled = ctrl.action == "cancelRequest"
                 && withdraw(app, pending, audit, |runtime| runtime.operation_request(&op));
             let mut receipt = state!(audit).runtime.lookup(&op);
@@ -1403,24 +1431,22 @@ fn handle_http_client(
             // Snapshot guard is already released; take the audit lock only briefly.
             let (recent, diagnostics) = {
                 let mut ring = state!(audit);
-                ring.last_status_check = Some(StatusCheck { at_ms: now, mcp_version: mcp.version.clone() });
+                ring.record_status(&seen);
                 (ring.recent(RECENT_AUDIT_LIMIT), ring.runtime.snapshot(RECENT_AUDIT_LIMIT))
             };
-            if let Some((id, version, family)) = mcp.receipt() {
-                crate::mcp_clients::observe(app, &id.to_string(), version, family);
-            }
-            write_http_json(
-                &mut writer,
-                200,
-                &json!({
-                    "ok": true,
-                    "pid": std::process::id(),
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "session": snap,
-                    "recentAudit": recent,
-                    "diagnostics": diagnostics
-                }),
-            );
+            let mut status = json!({
+                "ok": true,
+                "pid": std::process::id(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "session": snap,
+                "recentAudit": recent,
+                "diagnostics": diagnostics
+            });
+            // Send the hint even to an older MCP that forwards the desktop
+            // response verbatim. A CLI request is not an outdated MCP.
+            add_version_notice(&mut status, seen.mcp_version.as_deref());
+            observe(seen);
+            write_http_json(&mut writer, 200, &status);
         }
         (
             "POST",
@@ -1433,6 +1459,7 @@ fn handle_http_client(
                     return;
                 }
             };
+            observe(seen);
             let (read_only, label, duration_ms, step) = match &action {
                 LiveAction::Apply(args) => (args.dry_run, args.label.clone(), args.duration_ms, None),
                 LiveAction::Stream(args) => (false, args.label.clone(), None, Some(args.step())),
@@ -1754,12 +1781,15 @@ fn write_http_json(writer: &mut impl Write, status: u16, value: &Value) {
 // Tauri Commands invoked by the Frontend GUI
 // ---------------------------------------------------------------------------
 
-// A status read is evidence of a request, never a persistent client connection.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StatusCheck {
-    at_ms: u64,
-    mcp_version: Option<String>,
+pub(crate) fn add_version_notice(status: &mut Value, mcp: Option<&str>) {
+    let Some(mcp) = mcp else { return };
+    let Some(desktop) = status["version"].as_str().and_then(status_version) else { return };
+    if desktop != mcp {
+        status["connectionNotice"] = json!({
+            "code":"MCP_VERSION_MISMATCH", "desktopVersion":desktop, "mcpVersion":mcp,
+            "action":"Check the executable path in PixelPen, reconnect the client MCP, refresh the tool list and verify both versions before using new features."
+        });
+    }
 }
 
 fn status_version(value: &str) -> Option<String> {
@@ -1778,14 +1808,14 @@ fn verification_id(value: &str) -> Option<uuid::Uuid> {
 
 // Request-local only. Never include the challenge in status, audit or diagnostics.
 #[derive(Default)]
-struct McpStatusHeaders {
+struct McpHeaders {
     version: Option<String>,
     id: Option<uuid::Uuid>,
     family: Option<&'static str>,
     invalid: bool,
 }
 
-impl McpStatusHeaders {
+impl McpHeaders {
     fn read(&mut self, key: &str, value: &str) {
         match key {
             "x-pixelpen-mcp-version" => {
@@ -1800,22 +1830,19 @@ impl McpStatusHeaders {
             }
             "x-pixelpen-mcp-family" => {
                 self.invalid |= self.family.is_some();
-                self.family = Some(match value {
-                    "codex" => "codex",
-                    "antigravity" => "antigravity",
-                    "dsh" => "dsh",
-                    _ => "",
-                });
+                self.family = Some(known_family(value));
             }
             _ => {}
         }
     }
 
-    fn receipt(&self) -> Option<(uuid::Uuid, &str, &'static str)> {
+    fn identity(&self, status: bool) -> Option<(&'static str, Option<uuid::Uuid>)> {
         if self.invalid {
             return None;
         }
-        Some((self.id?, self.version.as_deref()?, self.family.unwrap_or_default()))
+        let family = self.family.unwrap_or_default();
+        let id = self.id.filter(|_| status && self.version.is_some());
+        (!family.is_empty() || id.is_some()).then_some((family, id))
     }
 }
 
@@ -1838,7 +1865,7 @@ pub struct AgentConnectInfo {
     pub live_bridge_active: bool,
     pub live_bridge_port: Option<u16>,
     pub discovery_state: &'static str,
-    last_status_check: Option<StatusCheck>,
+    last_status_check: Option<Observation>,
     pub session_file_path: String,
     pub version: String,
     pub platform: String,
@@ -1853,7 +1880,7 @@ pub(crate) async fn agent_connect_info(
     let discovery_path = bridge.discovery_path.clone();
     let last_status_check = live_lock(&bridge.audit)
         .ok()
-        .and_then(|ring| ring.last_status_check.clone());
+        .and_then(|ring| ring.recent_status());
     let session_file_path = discovery_path.to_string_lossy().into_owned();
     let live_bridge_active = discovery.is_some();
     let live_bridge_port = discovery.as_ref().map(|disc| disc.port);
@@ -3037,7 +3064,7 @@ enum ClientSocket {
 
 impl ClientConnection {
     pub(crate) fn for_mcp(family: &'static str) -> Self {
-        Self { family, ..Self::default() }
+        Self { family: known_family(family), ..Self::default() }
     }
 
     pub(crate) fn waiting(&self) -> bool {
@@ -3229,19 +3256,22 @@ fn http_request(
     http_exchange(disc, method, path, body, None, None)
 }
 
-fn mcp_status_headers(
+fn mcp_headers(
     method: &str,
     path: &str,
     connection: Option<&ClientConnection>,
     verification: Option<uuid::Uuid>,
 ) -> String {
     // CLI and internal scope probes have no stdio MCP connection.
-    let ("GET", "/status", Some(client)) = (method, path, connection) else { return String::new() };
-    let version = concat!("X-PixelPen-MCP-Version: ", env!("CARGO_PKG_VERSION"), "\r\n");
-    match verification {
-        Some(id) => format!("{version}X-PixelPen-MCP-Verification: {id}\r\nX-PixelPen-MCP-Family: {}\r\n", client.family),
-        None => version.to_owned(),
+    let Some(client) = connection else { return String::new() };
+    let mut headers = concat!("X-PixelPen-MCP-Version: ", env!("CARGO_PKG_VERSION"), "\r\n").to_owned();
+    if !client.family.is_empty() {
+        headers.push_str(&format!("X-PixelPen-MCP-Family: {}\r\n", client.family));
     }
+    if let ("GET", "/status", Some(id)) = (method, path, verification) {
+        headers.push_str(&format!("X-PixelPen-MCP-Verification: {id}\r\n"));
+    }
+    headers
 }
 
 fn http_exchange(
@@ -3278,9 +3308,9 @@ fn http_exchange(
     stream.set_read_timeout(Some(read_wait))?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let body_bytes = body.unwrap_or(&[]);
-    let status_headers = mcp_status_headers(method, path, connection, verification);
+    let mcp_headers = mcp_headers(method, path, connection, verification);
     let header = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n{status_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n{mcp_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         disc.port,
         disc.token,
         body_bytes.len()
