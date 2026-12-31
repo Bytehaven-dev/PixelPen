@@ -417,7 +417,9 @@ npm run tauri -- build --bundles app,dmg
 
 Build outputs are generated in `dist/` and `src-tauri/target/release/` (NSIS installer under `src-tauri/target/release/bundle/nsis/`).
 
-> **Versioning and releases** Tauri reads the version from the root `package.json` and Vite injects it into the UI. After editing the version, run `npm run version:sync` to update the Cargo manifest and both lockfiles, then verify them with `npm run version:check`. Pushing the matching `v<version>` tag triggers the [release workflow](.github/workflows/release.yml). It tests and builds Windows x64 and macOS Apple Silicon releases, generates signatures and combines both platforms in `latest.json`. A rerun can only reuse an unpublished draft for the same commit.
+> **Versioning and releases** Tauri reads the version from the root `package.json` and Vite injects it into the UI. After editing the version, run `npm run version:sync` to update the Cargo manifest and both lockfiles, then verify them with `npm run version:check`. Pushing the matching `v<version>` tag triggers the [release workflow](.github/workflows/release.yml). It tests, builds and signs Windows x64 and macOS Apple Silicon releases in parallel. Once both platforms pass verification, the Windows runner generates `latest.json` and `SHA256SUMS.txt` and publishes the release.
+>
+> If publication is interrupted, choose **Re-run all jobs** in GitHub Actions so both platforms are verified in the same attempt. A rerun can only reuse an unpublished draft for the same commit.
 
 ### Tests & Cross-Runtime Verification
 

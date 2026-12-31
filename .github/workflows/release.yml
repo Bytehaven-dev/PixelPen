@@ -193,7 +193,11 @@ jobs:
           EOF
 
   build:
+    name: build (${{ matrix.label }})
     needs: prepare
+    permissions:
+      actions: read
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -387,126 +391,15 @@ jobs:
           }
           EOF
 
-  publish:
-    needs: [prepare, build]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 26
-
-      - name: Generate unified latest.json, SHA256SUMS.txt, and publish Release
+      # Keep both builds parallel. Only Windows publishes, on its existing runner.
+      # macOS uploads before verifying the DMG, so files alone cannot signal success.
+      - name: Wait for the verified macOS build and finalize the release
+        if: success() && matrix.label == 'windows-x64'
+        timeout-minutes: 100
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
           APP_VERSION: ${{ needs.prepare.outputs.version }}
           APP_TAG: ${{ needs.prepare.outputs.tag }}
           KEEP_DRAFT: ${{ needs.prepare.outputs.keep_draft }}
-        run: |
-          node --input-type=module - <<'EOF'
-          import crypto from "node:crypto";
-          import fs from "node:fs";
-          import { buildLatestManifest, extractVersionChangelog, releaseDownloads, releaseNames, requireDraft } from "./scripts/release-manifest.mjs";
-
-          const repo = process.env.GITHUB_REPOSITORY;
-          const releaseId = process.env.RELEASE_ID;
-          const version = process.env.APP_VERSION;
-          const keepDraft = process.env.KEEP_DRAFT === "true";
-          const token = process.env.GITHUB_TOKEN;
-          const headers = {
-            Authorization: `Bearer ${token}`,
-            Accept: "application/vnd.github+json",
-            "User-Agent": "PixelPen-Release-Pipeline",
-            "X-GitHub-Api-Version": "2022-11-28",
-          };
-
-          const relRes = await fetch(`https://api.github.com/repos/${repo}/releases/${releaseId}`, { headers });
-          if (!relRes.ok) throw new Error(`Failed to fetch release: ${relRes.status}`);
-          const rel = await relRes.json();
-          requireDraft(rel, process.env.APP_TAG, process.env.GITHUB_SHA);
-          const uploadBase = rel.upload_url.replace(/\{\?name,label\}$/, "");
-
-          async function downloadAssetBuffer(asset) {
-            const res = await fetch(asset.url, {
-              headers: { ...headers, Accept: "application/octet-stream" },
-              redirect: "follow",
-            });
-            if (!res.ok) throw new Error(`Failed to download ${asset.name}: ${res.status}`);
-            return Buffer.from(await res.arrayBuffer());
-          }
-
-          async function replaceAsset(name, content, contentType) {
-            const existing = rel.assets.find((item) => item.name === name);
-            if (existing) {
-              const del = await fetch(`https://api.github.com/repos/${repo}/releases/assets/${existing.id}`, {
-                method: "DELETE",
-                headers,
-              });
-              if (!del.ok) throw new Error(`Failed to delete stale ${name}: ${del.status}`);
-            }
-            const up = await fetch(`${uploadBase}?name=${encodeURIComponent(name)}`, {
-              method: "POST",
-              headers: { ...headers, "Content-Type": contentType },
-              body: content,
-            });
-            if (!up.ok) throw new Error(`Failed to upload ${name}: ${up.status} ${await up.text()}`);
-            console.log(`Uploaded ${name}`);
-          }
-
-          // 1. Only the requested version and architecture can supply signatures or checksums.
-          const checksumAssets = releaseDownloads(rel.assets, version);
-          const { installer, macArchive } = releaseNames(version);
-          const wanted = new Set([installer + ".sig", macArchive + ".sig"]);
-          const signatures = new Map();
-          for (const asset of rel.assets.filter((item) => wanted.has(item.name))) {
-            const buf = await downloadAssetBuffer(asset);
-            signatures.set(asset.name, buf.toString("utf8"));
-          }
-
-          const latest = buildLatestManifest({
-            version,
-            notes: rel.body ?? "",
-            assets: rel.assets,
-            signatures,
-            repo,
-            tag: process.env.APP_TAG,
-          });
-          if (fs.existsSync("CHANGELOG.md")) {
-            const expected = extractVersionChangelog(fs.readFileSync("CHANGELOG.md", "utf8"), version);
-            if (expected && latest.notes !== expected) throw new Error("Updater notes differ from CHANGELOG.md.");
-          }
-          // 2. Compute unified SHA256SUMS.txt across user-facing downloads
-          const hashLines = [];
-          for (const asset of checksumAssets) {
-            const buf = await downloadAssetBuffer(asset);
-            const hash = crypto.createHash("sha256").update(buf).digest("hex");
-            hashLines.push(`${hash}  ${asset.name}`);
-          }
-          await replaceAsset("latest.json", Buffer.from(JSON.stringify(latest, null, 2) + "\n", "utf8"), "application/json");
-          await replaceAsset("SHA256SUMS.txt", Buffer.from(hashLines.join("\n") + "\n", "utf8"), "text/plain; charset=utf-8");
-
-          // 3. Publish the release unless draft mode was requested
-          if (!keepDraft) {
-            const pubRes = await fetch(`https://api.github.com/repos/${repo}/releases/${releaseId}`, {
-              method: "PATCH",
-              headers: { ...headers, "Content-Type": "application/json" },
-              body: JSON.stringify({
-                tag_name: process.env.APP_TAG,
-                name: `PixelPen ${process.env.APP_TAG}`,
-                draft: false,
-                make_latest: "true",
-              }),
-            });
-            if (!pubRes.ok) throw new Error(`Failed to publish release: ${pubRes.status} ${await pubRes.text()}`);
-            const published = await pubRes.json();
-            console.log(`Published ${published.html_url}`);
-          } else {
-            console.log(`Kept release ${releaseId} as draft per workflow_dispatch input.`);
-          }
-          EOF
+        run: node scripts/release-publish.mjs
