@@ -1,7 +1,7 @@
 import { memo, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useToolbarPages } from "./components/ui/useToolbarPages";
 import { createPortal } from "react-dom";
-import { retryableLazy as lazy } from "./components/PanelBoundary";
+import { PanelBoundary, retryableLazy as lazy } from "./components/PanelBoundary";
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 import {
   ArrowDown, ArrowLeftRight, ArrowUp, Blend, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, Crosshair, Ellipsis, Eraser,
@@ -9,7 +9,7 @@ import {
   PaintBucket, Paintbrush, Pause, PenTool, Pencil, Pipette, Play, Plus, Scan, Shuffle, Slash,
   Square, Sun, WandSparkles, Grip, Lasso, SlidersHorizontal, Image, Sparkles, Grid3X3,
   CornerDownRight, Shirt, X, Wind, ListVideo, Move, Group, Ungroup, Copy, Trash2, Search, Maximize2, Minimize2, Pin, Undo2,
-  Contrast, Spline, SprayCan, Stamp, Type,
+  Contrast, Spline, SprayCan, Stamp, SwatchBook, Type,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import {
@@ -27,12 +27,13 @@ import type { SelectionControlsProps } from "./components/SelectionControls";
 import { BrushPresets } from "./components/BrushPresets";
 import { MaterialTools } from "./components/MaterialTools";
 import type { MaterialControls } from "./core/materialControls";
-import { isFreehand } from "./core/drawing/brushPresets";
+import { defaultBrushForTool, isFreehand } from "./core/drawing/brushPresets";
 import type { BrushSettings, BrushLibrary } from "./core/drawing/brushPresets";
-import type { ToolContext } from "./core/drawing/toolContext";
+import type { CapturedCustomBrush } from "./core/drawing/customBrush";
+import { hasBrush, type ToolContext } from "./core/drawing/toolContext";
 import type { TilemapPaletteView } from "./core/tiles/palette";
 import { SCALES } from "./Drawing";
-import { familyModes, isSelectionTool, toolFamily, toolName, TOOLS } from "./shortcuts";
+import { cycleTool, familyModes, isSelectionTool, toolFamily, toolName, TOOLS } from "./shortcuts";
 import type { ShortcutId, Tool, ToolFamily } from "./shortcuts";
 import { IconButton, label, SearchField, usePointerSort } from "./ui";
 import type { MenuItem, OpenMenu } from "./ui";
@@ -74,7 +75,7 @@ import type { BlendMode, Layer, LayerId, PixelDocument, Pixels } from "./core/ty
 import { MAX_LAYERS, TILE_INDEX_MASK } from "./core/types";
 
 export const toolIcons: Record<Tool, LucideIcon> = {
-  pencil: Pencil, eraser: Eraser, dither: Grip, shade: Blend, fill: PaintBucket, picker: Pipette,
+  pencil: Pencil, brush: Paintbrush, eraser: Eraser, dither: Grip, shade: Blend, fill: PaintBucket, picker: Pipette,
   line: Slash, rect: Square, ellipse: Circle, select: Scan, lasso: Lasso, wand: WandSparkles, move: Move, hand: Hand, metadata: Crosshair,
   text: Type, stamp: Stamp, gradient: Contrast, bezier: Spline, spray: SprayCan, jumble: Shuffle,
 };
@@ -87,12 +88,13 @@ const annotationNames: Record<AnnotationMode, readonly [string, string]> = {
 };
 
 // Memoized so App re-renders from unrelated state (such as a stroke draft) skip the rail.
-export const ToolRail = memo(function ToolRail({ tool, fg, bg, modeFor, activate, select, color, swap, shortcut, pickLayerKey, showMenu, menuCommand, hasStamp }: {
+export const ToolRail = memo(function ToolRail({ tool, fg, bg, modeFor, activate, select, color, swap, shortcut, showMenu, menuCommand, hasStamp }: {
   locale: Locale; // Invalidate memoized tool labels when the status bar switches languages.
   tool: Tool; fg: string; bg: string; modeFor: (family: ToolFamily) => Tool; activate: (family: ToolFamily) => void;
   select: (tool: Tool) => void; color: (secondary: boolean) => void; swap: () => void;
-  shortcut: (id: ShortcutId) => string; pickLayerKey: string; showMenu: OpenMenu; menuCommand?: string; hasStamp: boolean;
+  shortcut: (id: ShortcutId) => string; showMenu: OpenMenu; menuCommand?: string; hasStamp: boolean;
 }) {
+  const pickLayerKey = shortcut("holdLayerPick");
   function slot(name: ToolFamily) {
     const modes = familyModes(name);
     const grouped = modes.length > 1;
@@ -102,10 +104,9 @@ export const ToolRail = memo(function ToolRail({ tool, fg, bg, modeFor, activate
     const expanded = menuCommand === "tool." + name;
     const title = toolName(current);
     const keys = shortcut(`tool.${current}`);
-    const other = modes.find((mode) => mode !== current);
+    const other = grouped ? cycleTool(current, hasStamp) : undefined;
     const hint = name === "move" && pickLayerKey ? label(`按住 ${pickLayerKey} 点击像素，只选层不移动`, `Hold ${pickLayerKey} and click to pick a layer without moving it`)
       : other === undefined ? undefined
-      : other === "stamp" && !hasStamp ? label("右键准备印章笔刷", "Right-click to set up a stamp")
       : active ? label(`再点选${toolName(other)}，右键展开`, `Click again for ${toolName(other)} or right-click for options`)
         : label(`右键可选${toolName(other)}`, `Right-click for ${toolName(other)}`);
     const group = modes.map(toolName).join(" / ");
@@ -156,6 +157,7 @@ type ControlsProps = SelectionControlsProps & {
   context: ToolContext;
   fg: string; bg: string; swapColors: () => void;
   material?: MaterialControls;
+  materialPanelOpen: boolean;
   move: MoveOptions; setMove: (next: MoveOptions) => void; moveCount: number; frameCount: number;
   moveSelectedOnly: boolean; onMoveAuto: (auto: boolean) => void;
   picker: PickerOptions; skinPicker: boolean; changePicker: (patch: Partial<PickerOptions>) => void;
@@ -166,21 +168,22 @@ type ControlsProps = SelectionControlsProps & {
   onName: (name: string) => void; onHold: (hold: boolean) => void;
   zoom: number; view: ViewActions | null; showMenu: OpenMenu;
   onTool: (tool: Tool) => void; onManageBrushes: () => void; onCaptureBrush: () => void;
-  onText: () => void; hasStamp: boolean; shortcut: (id: ShortcutId) => string;
+  onText: () => void; stamp: CapturedCustomBrush | null; takingStamp: boolean; hasSelection: boolean; shortcut: (id: ShortcutId) => string;
   dock: ControlBarPosition;
 };
 
 function ToolNumber({ label: text, value, min, max, change, prefix, unit, resetValue }: {
   label: string; value: number; min: number; max: number; change: (value: number) => void; prefix?: ReactNode; unit?: string; resetValue?: number;
 }) {
-  return <ScrubNumber compact resetValue={resetValue} label={text} ariaLabel={text} prefix={prefix} unit={unit} value={value} min={min} max={max} onChange={change} />;
+  return <ScrubNumber compact className="tool-number" resetValue={resetValue} label={text} ariaLabel={text}
+    prefix={prefix} unit={unit} value={value} min={min} max={max} onChange={change} />;
 }
 
 function ToolFields({ vertical, children }: { vertical: boolean; children: ReactNode }) {
   // Groups with display: contents contribute their children as horizontal controls.
   const { row, edges, page } = useToolbarPages(
     ":scope > *, :scope > :is(.control-pair, .control-transform-group, .selection-numbers) > *", vertical);
-  const fields = <div ref={row} className="control-fields">{children}</div>;
+  const fields = <div ref={row} className="control-fields" tabIndex={-1}>{children}</div>;
   if (vertical) return fields;
   return <div className="control-pages">
     {edges.overflow && <IconButton icon={ChevronLeft} title={label("上一组工具属性", "Previous tool options")}
@@ -216,22 +219,41 @@ function TileFields({ tool, tiles }: { tool: Tool; tiles: TilemapPaletteView }) 
 // Memoized so App re-renders from unrelated state (such as a stroke draft) skip the controls.
 export const ToolControls = memo(function ToolControls(props: ControlsProps) {
   const { tool, brush, changeBrush, floating, zoom, showMenu, view, dock } = props;
-  // A pending transform owns its target until it is committed or cancelled.
-  const material = floating ? undefined : props.material;
   const { tiles, size } = props.context;
   const vertical = dock === "left" || dock === "right";
   const selectAlign = dock === "right" ? "right" : "left";
+  if (props.takingStamp) return <section className={`controls stamp-taking${vertical ? " is-vertical" : " is-horizontal"}`}
+    data-dock={dock} aria-label={label("框选印章", "Capture stamp")}>
+    <span role="status"><Stamp size={14} />{label("拖框取印章", "Drag to capture")}</span>
+    <button type="button" className="pp-chip" onClick={props.onCaptureBrush}>{label("取消", "Cancel")}</button>
+  </section>;
   const ToolIcon = floating ? Focus : tiles && tool !== "picker" && tool !== "eraser" && !(tool === "fill" && tiles.mode === "stamp")
     ? Grid2X2 : toolIcons[tool];
   const modes = familyModes(tool);
   const selectTool = isSelectionTool(tool);
+  // Navigating or making a selection leaves the active paint channel intact.
+  const material = !floating && !tiles && (hasBrush(tool) || tool === "fill" || tool === "text")
+    ? props.material : undefined;
   const normal = material?.channel === "normal";
   const presets = isFreehand(tool) && <BrushPresets key={tool} tool={tool} library={props.library}
     setLibrary={props.setLibrary} select={props.onTool} />;
   const fill = !tiles && (tool === "fill" || tool === "wand");
   const replace = tool === "shade" && brush.shadeMode === "replace";
+  const brushOrEraser = tool === "brush" || tool === "eraser";
+  const soft = brushOrEraser && (!material || material.channel === "diffuse");
+  const showShape = brush.width > 2 && (brushOrEraser || tool === "pencil" || tool === "line" || replace);
+  const precise = brush.width === 1 && (tool === "pencil" || tool === "eraser");
   const densityPressure = (tool === "dither" && brush.pattern.kind.startsWith("bayer")) || tool === "spray" || tool === "jumble";
-  const pressure = (tool === "shade" && !replace) || (brush.pressure === "density" && !densityPressure) ? "off" : brush.pressure;
+  const sizePressure = size === "sprayRadius" ? brush.sprayRadius > 2
+    : brush.width > 1 && (brushOrEraser || tool === "pencil" || tool === "dither" || replace);
+  const pressure = (brush.pressure === "size" && !sizePressure) || (brush.pressure === "density" && !densityPressure) ? "off" : brush.pressure;
+  const dynamics = brushOrEraser && sizePressure;
+  const stabilizers = [
+    { value: "off", label: label("稳定关", "Smoothing off") },
+    { value: "low", label: label("稳定低", "Smooth low") },
+    { value: "medium", label: label("稳定中", "Smooth medium") },
+    { value: "high", label: label("稳定高", "Smooth high") },
+  ] as const;
   const keyTitle = (name: string, id: ShortcutId) => [name, props.shortcut(id)].filter(Boolean).join(" · ");
   const ditherPatternOptions: VisualSelectOption<BrushSettings["pattern"]["kind"]>[] = [
     { value: "bayer2", label: "Bayer 2×2", icon: <DitherGlyph kind="bayer2" /> },
@@ -252,19 +274,25 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
   const pressureOptions = [{ value: "off", label: label("压感关", "Pressure off"), pressure: "off" as const,
     pressureCurve: brush.pressureCurve, icon: <PenTool size={12} /> },
     ...(["size", "density"] as const).flatMap((mode) => {
-      if (mode === "density" && !densityPressure) return [];
-      const name = mode === "size" ? label("笔宽", "Size") : label("密度", "Density");
+      if (mode === "density" ? !densityPressure : !sizePressure) return [];
+      const name = mode === "density" ? label("密度", "Density")
+        : size === "sprayRadius" ? label("半径", "Radius") : label("笔宽", "Size");
       return (Object.keys(curves) as (keyof typeof curves)[]).map((curve) => ({
         value: mode + curve, label: name + " · " + curves[curve], icon: <PenTool size={12} />,
         pressure: mode, pressureCurve: curve,
       }));
     }),
   ];
+  const pressureValue = pressure === "off" ? pressure : pressure + brush.pressureCurve;
+  function selectPressure(value: string) {
+    const next = pressureOptions.find((option) => option.value === value);
+    if (next) changeBrush({ pressure: next.pressure, pressureCurve: next.pressureCurve });
+  }
 
   return <section
     className={`controls${vertical ? " is-vertical" : " is-horizontal"}`}
     data-dock={dock} data-selection={selectTool || !!floating || undefined} data-transform={!!floating || undefined}
-    data-brush={!floating && !tiles && isFreehand(tool) || undefined} data-pressure={pressure} data-region={!floating && fill ? tool : undefined}
+    data-brush={!floating && !tiles && (isFreehand(tool) || tool === "stamp") || undefined} data-pressure={pressure} data-region={!floating && fill ? tool : undefined}
     data-tile-mode={tiles?.mode} data-material={material?.channel}
     aria-label={label("工具属性", "Tool properties")}
   >
@@ -279,7 +307,7 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
             onChange={(next) => props.onTool(next as Tool)} />
         : vertical && <span className="controls-tool-title">{floating ? label("变换", "Transform") : tiles ? label("瓦片", "Tiles") : toolName(tool)}</span>}
     </div>
-    {material && <MaterialTools material={material} showMenu={showMenu} />}
+    {material && <MaterialTools material={material} panelOpen={props.materialPanelOpen} showMenu={showMenu} />}
     <ToolFields key={floating ? "transform" : tiles ? tool + tiles.mode : normal ? tool + "-normal" : tool} vertical={vertical}>
       {tiles && <TileFields tool={tool} tiles={tiles} />}
       {!floating && !tiles && <>
@@ -321,14 +349,17 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
       {!normal && presets}
       {size === "width" && <ToolNumber label={label("笔宽", "Size")} unit="px"
         prefix={<BrushDotGlyph shape={brush.shape} size={brush.width} />}
-        value={brush.width} resetValue={1} min={1} max={32} change={(width) => changeBrush({ width })} />}
+        value={brush.width} resetValue={defaultBrushForTool(tool).width} min={1} max={32} change={(width) => changeBrush({ width })} />}
       {normal && presets}
       {tool === "stamp" && <>
-        {!props.hasStamp && <>
-          <span role="status">{label("尚无印章", "No stamp loaded")}</span>
-          <button type="button" onClick={props.onCaptureBrush}>{label("捕获选区", "Capture selection")}</button>
-        </>}
-        <button type="button" onClick={props.onManageBrushes}>{label("笔刷槽", "Stamps")}</button>
+        <button type="button" className="pp-chip stamp-library-trigger" onClick={props.onManageBrushes}>
+          {props.stamp ? <Artwork width={props.stamp.w} height={props.stamp.h} pixels={props.stamp.pixels}
+            maxSide={32} className="stamp-loaded checker checker-slate" /> : <SwatchBook size={13} />}{label("印章库", "Stamp library")}
+        </button>
+        <button type="button" className="pp-chip stamp-capture" onClick={props.onCaptureBrush}
+          data-tip-keys={props.shortcut("captureBrush")}><Scan size={13} />
+          {props.hasSelection ? label("选区转印章", "Use selection") : label("框选印章", "Capture stamp")}</button>
+        {props.stamp && <>
         <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("印章着色", "Stamp color")} value={brush.stampTint}
           options={[{ value: "original", label: label("原色", "Orig") }, { value: "fgTint", label: label("前景色", "FG") }]}
           onChange={(stampTint) => changeBrush({ stampTint })} />
@@ -336,6 +367,7 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
           change={(stampSpacing) => changeBrush({ stampSpacing })} />
         <ToggleChip icon={<Shuffle size={12} />} label={label("随机变换", "Random")} checked={brush.stampRandom}
           onChange={(stampRandom) => changeBrush({ stampRandom })} />
+        </>}
       </>}
       {tool === "gradient" && <>
         <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("渐变形状", "Gradient shape")} value={brush.gradientKind}
@@ -358,29 +390,32 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
           change={(sprayDensity) => changeBrush({ sprayDensity })} />
         {tool === "spray" && <button type="button" onClick={props.editRamp}>{label("自定义色带", "Custom ramp")}</button>}
       </>}
-      {(tool === "pencil" || tool === "eraser" || tool === "line" || replace) &&
+      {showShape &&
         <SegmentedControl className="brush-shape" size="xs" fullWidth={vertical} ariaLabel={label("笔刷形状", "Brush shape")} value={brush.shape}
           options={[
-            { value: "square", icon: <Square size={12} />, title: label("方形笔刷", "Square brush") },
-            { value: "circle", icon: <Circle size={12} />, title: label("圆形笔刷", "Circle brush") },
+            { value: "square", icon: <BrushDotGlyph shape="square" size={brush.width} option />, title: label("方形笔刷", "Square brush") },
+            { value: "circle", icon: <BrushDotGlyph shape="circle" size={brush.width} option />, title: label("圆形笔刷", "Circle brush") },
           ]}
           onChange={(shape) => changeBrush({ shape })} />}
+      {soft && brush.width > 2 && <ToolNumber label={label("硬度", "Hardness")} unit="%" value={brush.hardness}
+        min={0} max={100} resetValue={100} change={(hardness) => changeBrush({ hardness })} />}
+      {soft && <ToolNumber label={tool === "eraser" ? label("擦除强度", "Strength") : label("不透明度", "Opacity")} unit="%"
+        value={brush.opacity} min={0} max={100} resetValue={100} change={(opacity) => changeBrush({ opacity })} />}
       {tool === "line" && <ToggleChip
         icon={<Grid2X2 size={12} />}
         label={label("2:1 等距", "2:1 Iso")}
         title={label("锁定 2:1 等距斜率与正交轴（像素等距建筑专用）", "Lock to pixel-art 2:1 isometric slopes and orthogonal axes")}
         checked={Boolean(brush.isoLock)}
         onChange={(isoLock) => changeBrush({ isoLock })} />}
-      {(tool === "pencil" || tool === "eraser") && <><ToggleChip
+      {precise && <><ToggleChip
         icon={<Sparkles size={12} />}
         label={label("像素完美", "Pixel perfect")}
         title={label("消除 L 形多余拐点（仅 1px 笔宽可用）", "Remove extra L-corners (1px brush only)")}
-        checked={brush.perfect && brush.width === 1}
-        disabled={brush.width > 1}
+        checked={brush.perfect}
         onChange={(perfect) => changeBrush({ perfect })} />
         <ToggleChip className="brush-clean" icon={<WandSparkles size={12} />} label={label("修线", "Clean")}
           title={label("智能修线 · 消除笔迹中多余的单像素毛刺（仅 1px）", "Clean up one-pixel spikes in this stroke (1px only)")}
-          checked={brush.cleanup && brush.width === 1} disabled={brush.width > 1}
+          checked={brush.cleanup}
           onChange={(cleanup) => changeBrush({ cleanup })} />
       </>}
       {tool === "dither" && <>
@@ -418,20 +453,18 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
           change={(shadeStrength) => changeBrush({ shadeStrength })} /> : brush.shadeMode === "ramp" &&
           <button type="button" onClick={props.editRamp}>{label("自定义色带", "Custom ramp")}</button>}
       </>}
-      {isFreehand(tool) && <VisualSelect size="sm" align={selectAlign} ariaLabel={label("笔迹稳定器", "Stroke stabilizer")}
-        value={brush.stabilizer} options={[
-          { value: "off", label: label("稳定关", "Smoothing off") },
-          { value: "low", label: label("稳定低", "Smooth low") },
-          { value: "medium", label: label("稳定中", "Smooth medium") },
-          { value: "high", label: label("稳定高", "Smooth high") },
-        ]} onChange={(stabilizer) => changeBrush({ stabilizer })} />}
-      {(tool === "pencil" || tool === "eraser" || tool === "dither" || replace || densityPressure) &&
+      {dynamics ? <button type="button" className={"pp-chip brush-dynamics" + (pressure !== "off" || brush.stabilizer !== "off" ? " is-on" : "")}
+        aria-haspopup="menu" data-tip={label("笔迹稳定器与数位板压感", "Stroke stabilizer and pen pressure")}
+        onClick={(e) => showMenu(e.currentTarget, [
+          ...stabilizers.map(({ label: text, value }) => ({ text, checked: value === brush.stabilizer, action: () => changeBrush({ stabilizer: value }) })),
+          null,
+          ...pressureOptions.map(({ label: text, value }) => ({ text, checked: value === pressureValue, action: () => selectPressure(value) })),
+        ])}><PenTool size={12} />{label("动态", "Dynamics")}<ChevronDown size={12} /></button>
+        : isFreehand(tool) && <VisualSelect size="sm" align={selectAlign} ariaLabel={label("笔迹稳定器", "Stroke stabilizer")}
+          value={brush.stabilizer} options={stabilizers} onChange={(stabilizer) => changeBrush({ stabilizer })} />}
+      {!dynamics && (sizePressure || densityPressure) &&
         <VisualSelect size="sm" align={selectAlign} className="brush-pressure" ariaLabel={label("数位板压感", "Pen pressure")}
-          value={pressure === "off" ? pressure : pressure + brush.pressureCurve} options={pressureOptions}
-          onChange={(value) => {
-            const next = pressureOptions.find((option) => option.value === value);
-            if (next) changeBrush({ pressure: next.pressure, pressureCurve: next.pressureCurve });
-          }} />}
+          value={pressureValue} options={pressureOptions} onChange={selectPressure} />}
       {fill && <>
         <ToolNumber label={label("容差", "Tol")} value={brush.tolerance} min={0} max={255} resetValue={0} change={(tolerance) => changeBrush({ tolerance })} />
         <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("匹配范围", "Match range")}
@@ -500,7 +533,25 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
 
 // Inspector sections never read the live preview pixels, so the Inspector keeps
 // rendering them unchanged while a stroke draft streams new frames.
-type InspectorSectionProps = Omit<PanelProps, "pixels" | "litPreview" | "blankPreview" | "tile" | "lighting" | "engine">;
+type PaletteCardProps = Pick<PanelProps,
+  "layout" | "adjust" | "locale" | "paintReady" | "recentColors" | "favorites" | "favorite"
+  | "addRamp" | "setGradientRamp" | "setShadingRamp" | "openColor"
+  | "doc" | "edit" | "error" | "fg" | "bg" | "variant" | "liveRecolor" | "setVariant" | "setLiveRecolor"
+  | "choose" | "editColor" | "selectColor" | "editVariant" | "beginPaletteImport" | "showMenu"
+> & {
+  frameRef: { readonly current: number };
+  pickerTarget: ColorPickerTarget;
+  setPickerTarget: (target: ColorPickerTarget) => void;
+  rampAnchor: RampAnchor;
+};
+
+type LayersCardProps = Pick<PanelProps,
+  "layout" | "adjust" | "locale" | "shortcut" | "agentJob"
+  | "doc" | "frame" | "layer" | "selectedIds" | "layerAction" | "layerList" | "layerListState"
+  | "patchLayerList" | "layerCommands" | "runLayerCommand" | "appendLayer" | "moveTool"
+  | "edit" | "error" | "selectLayer" | "openFx" | "renamingLayer" | "locatedLayer"
+  | "renameLayer" | "importReference" | "solo" | "settleLayerEdit" | "showMenu" | "setOpacityDraft"
+>;
 
 type EditDoc = (apply: (doc: PixelDocument) => PixelDocument | Result<PixelDocument>, label?: string) => void;
 type EditLayer = (apply: (doc: PixelDocument) => ValidationResult<PixelDocument>, label?: string) => void;
@@ -614,7 +665,8 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, va
   const [backdropUrl, setBackdropUrl] = useState<string | null>(null);
   const [backdropScale, setBackdropScale] = useState<1 | 2 | 3>(1);
   const [scrollSpeed, setScrollSpeed] = useState(saved?.scrollSpeed ?? 0);
-  const [scrollOffset, setScrollOffset] = useState(0);
+  const scrollOffsetRef = useRef(0);
+  const livePreviewRef = useRef<HTMLDivElement>(null);
   const [tagChain, setTagChain] = useState<string[]>(saved?.tagChain ?? []);
   const backdropInputRef = useRef<HTMLInputElement>(null);
   const [transport, setTransport] = useState<PreviewTransport | null>(null);
@@ -713,13 +765,23 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, va
   }, [playing, transport, plan, collapsed]);
 
   useEffect(() => {
-    if (!playing || collapsed || scrollSpeed === 0) return;
+    const el = livePreviewRef.current;
+    if (!playing || collapsed || scrollSpeed === 0) {
+      if (el && scrollSpeed === 0) {
+        scrollOffsetRef.current = 0;
+        el.style.backgroundPositionX = "";
+      }
+      return;
+    }
     let raf = 0;
     let last = performance.now();
     const tick = (now: number) => {
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
-      setScrollOffset((prev) => (prev + scrollSpeed * dt) % 1024);
+      scrollOffsetRef.current = (scrollOffsetRef.current + scrollSpeed * dt) % 1024;
+      if (livePreviewRef.current) {
+        livePreviewRef.current.style.backgroundPositionX = `${Math.round(scrollOffsetRef.current)}px`;
+      }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -749,9 +811,6 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, va
       backgroundRepeat: "repeat-x",
       backgroundSize: `auto ${backdropScale * 100}%`,
       imageRendering: "pixelated",
-    } : {}),
-    ...(animated && scrollSpeed !== 0 ? {
-      backgroundPositionX: `${Math.round(scrollOffset)}px`,
     } : {}),
   };
 
@@ -787,7 +846,7 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, va
       </button> : <span className="mono preview-index">{displayed + 1} / {displayDoc.frames.length}</span>}
     </header>
     <CollapsibleSection open={!collapsed}>
-      <div className={"live-preview" + (useBackdrop ? " is-backdrop" : " checker " + previewBackground) + (size === "fit" ? " fit" : "")}
+      <div ref={livePreviewRef} className={"live-preview" + (useBackdrop ? " is-backdrop" : " checker " + previewBackground) + (size === "fit" ? " fit" : "")}
         style={previewStyle}>
         <div className="preview-art" style={size !== "fit" ? { width: doc.width * size, height: doc.height * size } : undefined}>
           <Artwork width={doc.width} height={doc.height} pixels={liveInk?.pixels ?? canvasLight ?? preview} className={valueCheck ? "value-check-art" : undefined}
@@ -928,9 +987,7 @@ function replaceSlots(doc: PixelDocument, palette: readonly string[]): PixelDocu
 
 const normalizedSwatch = (color: string) => formatColor(parseColor(color));
 
-const PaletteCard = memo(function PaletteCard(props: InspectorSectionProps & {
-  pickerTarget: ColorPickerTarget; setPickerTarget: (target: ColorPickerTarget) => void; rampAnchor: RampAnchor;
-}) {
+const PaletteCard = memo(function PaletteCard(props: PaletteCardProps) {
   const { pickerTarget, setPickerTarget, rampAnchor, layout, adjust, locale } = props;
   const [rampTrigger, setRampTrigger] = useState<HTMLButtonElement | null>(null);
   const closeRamp = useCallback((event?: MouseEvent<HTMLButtonElement>) => {
@@ -1088,7 +1145,7 @@ const PaletteCard = memo(function PaletteCard(props: InspectorSectionProps & {
         action: () => exportPalette(kind) })),
       null,
       { text: label("提取色板 · 本帧可见合成", "Extract palette · Visible frame composite"),
-        action: () => edit((doc) => applyExtractedPalette(doc, { frameIndex: props.frame, variantId: variant, keepHiddenMappings: true })) },
+        action: () => edit((doc) => applyExtractedPalette(doc, { frameIndex: props.frameRef.current, variantId: variant, keepHiddenMappings: true })) },
       { text: label("提取工程源色 · 含隐藏层和瓦片", "Extract project colors · Hidden layers and tiles included"),
         action: () => edit((doc) => applyExtractedPalette(doc, { source: "project" })) },
       { text: label("按色相排序", "Sort by hue"), action: () => edit((doc) => sortPalette(doc, "hue")) },
@@ -1241,7 +1298,7 @@ const LayerThumbnail = memo(function LayerThumbnail({ width, height, pixels, pla
   return <Artwork width={width} height={height} pixels={source} maxSide={26} />;
 });
 
-const LayersCard = memo(function LayersCard(props: InspectorSectionProps) {
+const LayersCard = memo(function LayersCard(props: LayersCardProps) {
   const { doc, layer: selectedIndex, selectLayer, showMenu, frame, solo, setOpacityDraft } = props;
   const edit: EditLayer = (apply, title) => props.edit(base => {
     const result = apply(base);
@@ -1258,13 +1315,15 @@ const LayersCard = memo(function LayersCard(props: InspectorSectionProps) {
     ? rasterCelAccess(doc, selected.id, doc.frames[frame].id) : null, [doc, selected, frame]);
   const { selectedIds, layerAction, layout, adjust } = props;
   const multi = selectedIds.length > 1;
-  const { layerSearch: search = null, layerFolds, foldedAt } = props.layerListState;
+  const { layerSearch: search = null, layerFolds, foldedAt } = props.layerListState ?? {};
   const [focusSearch, setFocusSearch] = useState(false);
   const [cursor, setCursor] = useState<LayerId | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const focusRow = useRef(false);
   const located = props.locatedLayer?.id === selected.id ? props.locatedLayer : undefined;
   const { order, rangeOrder, expanded, matches, filtering, children, channels, materialRoot, path, indexById } = props.layerList;
+  const orderSet = useMemo(() => new Set(order), [order]);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   // Rows and editing stay on the user's frame. The draft owns its own cel IDs
   // (including empty cells and links detached on write), even after a frame move.
   const display = useAgentDisplay(props.agentJob, doc);
@@ -1387,10 +1446,11 @@ const LayersCard = memo(function LayersCard(props: InspectorSectionProps) {
   });
   function rows(parent: LayerId | null, depth: number, lockedGroup?: Layer): ReactNode[] {
     return [...(children.get(parent) ?? [])].reverse().flatMap((layer) => {
-      if (!order.includes(layer.id)) return [];
+      if (!orderSet.has(layer.id)) return [];
       const index = indexById.get(layer.id)!;
       const isBase = layer.id === materialRoot;
       const isMap = channels.has(layer.id);
+      const isSelected = selectedSet.has(layer.id);
       const celId = layer.kind === "raster" ? getCelId(thumbFrame, layer.id) : null;
       const pixels = celId ? thumbDoc.celStore.get(celId) : undefined;
       const playbackVersion = celId && props.agentJob?.kind === "playback" ? display?.celVersion(celId) ?? 0 : 0;
@@ -1408,12 +1468,12 @@ const LayersCard = memo(function LayersCard(props: InspectorSectionProps) {
       const position = layerSort.active?.target === layer.id ? isMap ? 1 : layerSort.active.fraction : undefined;
       const drop = position == null ? "" : layer.kind === "group" && position > .25 && position < .75
         ? " layer-drop" : position < .5 ? " layer-before" : " layer-after";
-      const row = <div key={layer.id} className={"layer-row" + (selectedIds.includes(layer.id) ? " selected" : "") + (layer.id === selected.id ? " current" : "")
+      const row = <div key={layer.id} className={"layer-row" + (isSelected ? " selected" : "") + (layer.id === selected.id ? " current" : "")
         + (isBase ? " material-base-row" : isMap ? " material-map-row" : "")
         + (visible ? "" : " hidden-layer") + (layer.id === candidate ? " layer-search-hit" : "") + drop}
         data-agent-drawing={drawingHere || undefined} data-agent-frame={drawingHere ? target?.frameIndex : undefined}
-        data-sort-key={layer.id} data-selected={selectedIds.includes(layer.id)} onContextMenu={(event) => {
-          event.preventDefault(); if (!selectedIds.includes(layer.id)) selectLayer(layer.id); showMenu({ x: event.clientX, y: event.clientY }, layerMenu(layer));
+        data-sort-key={layer.id} data-selected={isSelected} onContextMenu={(event) => {
+          event.preventDefault(); if (!isSelected) selectLayer(layer.id); showMenu({ x: event.clientX, y: event.clientY }, layerMenu(layer));
         }}>
         <IconButton icon={layer.visible ? Eye : EyeOff} title={(layer.visible ? label("隐藏 ", "Hide ") : label("显示 ", "Show ")) + layer.name}
           click={(event) => {
@@ -1611,16 +1671,16 @@ function rememberPanelScroll(node: HTMLElement, positions: InspectorPositions, k
 }
 
 export function Inspector(props: PanelProps) {
-  const { doc, frame, pixels, variant, blankPreview, valueCheck, themeChecker, tab, selectTab, locale } = props;
+  const { doc, frame, pixels, variant, blankPreview, litPreview, valueCheck, themeChecker, tab, selectTab, locale } = props;
   const { layout, adjust } = props;
   const maximized = tab === "paint" && layout.maximize;
   const pinned = layout.pinned || maximized;
   const [pickerTarget, setPickerTarget] = useState<ColorPickerTarget>("foreground");
   const foregroundRamp = useRampAnchor(props.fg);
   const backgroundRamp = useRampAnchor(props.bg);
-  // Sections ignore the live preview pixels; keep them out of their props entirely.
-  const { pixels: _pixels, blankPreview: _blankPreview, litPreview, tile: _tile, lighting: _lighting, engine: _engine, ...sections } = props;
   const rampAnchor = pickerTarget === "foreground" ? foregroundRamp : backgroundRamp;
+  const frameRef = useRef(frame);
+  frameRef.current = frame;
   const [dollCollapsed, setDollCollapsed] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
   const colorsRef = useRef<HTMLDivElement>(null);
@@ -1656,17 +1716,43 @@ export function Inspector(props: PanelProps) {
   ];
   return <aside className={"inspector" + (maximized ? " layers-maximized" : "")} aria-label={label("检查器", "Inspector")}>
     <LayoutHandle size="width" title={label("调整侧栏宽度", "Resize sidebar")} layout={layout} adjust={adjust} />
-    <Preview agentJob={props.agentJob} scrollPositions={props.scrollPositions} layout={layout} adjust={adjust} frameCache={props.frameCache} doc={doc} frame={frame} pixels={pixels} litPreview={litPreview} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
+    <PanelBoundary name={label("预览", "Preview")}>
+      <Preview agentJob={props.agentJob} scrollPositions={props.scrollPositions} layout={layout} adjust={adjust} frameCache={props.frameCache} doc={doc} frame={frame} pixels={pixels} litPreview={litPreview} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
+    </PanelBoundary>
     <SegmentedControl className="inspector-tabs" fullWidth size="md" ariaLabel={label("检查器分页", "Inspector tabs")} value={tab} options={tabs} onChange={selectTab} />
     <div ref={contentRef} key={tab} className={"inspector-content" + (tab === "paint" && pinned ? " layers-pinned" : "")}
       data-auto-layers={!maximized && !layout.layers || undefined} role="tabpanel" id="inspector-panel">
       <div className="inspector-pane">
       {tab === "paint" && <>
         <div ref={colorsRef} className="inspector-colors" data-scroll-more={colorsMore || undefined}>
-          <PaletteCard {...sections} pickerTarget={pickerTarget} setPickerTarget={setPickerTarget} rampAnchor={rampAnchor} />
+          <PanelBoundary name={label("调色板", "Palette")}>
+            <PaletteCard
+              layout={layout} adjust={adjust} locale={locale} paintReady={props.paintReady}
+              recentColors={props.recentColors} favorites={props.favorites} favorite={props.favorite}
+              addRamp={props.addRamp} setGradientRamp={props.setGradientRamp} setShadingRamp={props.setShadingRamp}
+              openColor={props.openColor} doc={doc} edit={props.edit} error={props.error} fg={props.fg} bg={props.bg}
+              variant={variant} liveRecolor={props.liveRecolor} setVariant={props.setVariant}
+              setLiveRecolor={props.setLiveRecolor} choose={props.choose} editColor={props.editColor}
+              selectColor={props.selectColor} editVariant={props.editVariant}
+              beginPaletteImport={props.beginPaletteImport} showMenu={props.showMenu}
+              frameRef={frameRef} pickerTarget={pickerTarget} setPickerTarget={setPickerTarget} rampAnchor={rampAnchor}
+            />
+          </PanelBoundary>
         </div>
         {pinned && !maximized && <LayoutHandle size="layers" layout={layout} adjust={adjust} title={label("调整图层面板高度", "Resize layers")} />}
-        <LayersCard {...sections} />
+        <PanelBoundary name={label("图层", "Layers")}>
+          <LayersCard
+            layout={layout} adjust={adjust} locale={locale} shortcut={props.shortcut} agentJob={props.agentJob}
+            doc={doc} frame={frame} layer={props.layer} selectedIds={props.selectedIds}
+            layerAction={props.layerAction} layerList={props.layerList} layerListState={props.layerListState}
+            patchLayerList={props.patchLayerList} layerCommands={props.layerCommands}
+            runLayerCommand={props.runLayerCommand} appendLayer={props.appendLayer} moveTool={props.moveTool}
+            edit={props.edit} error={props.error} selectLayer={props.selectLayer} openFx={props.openFx}
+            renamingLayer={props.renamingLayer} locatedLayer={props.locatedLayer} renameLayer={props.renameLayer}
+            importReference={props.importReference} solo={props.solo} settleLayerEdit={props.settleLayerEdit}
+            showMenu={props.showMenu} setOpacityDraft={props.setOpacityDraft}
+          />
+        </PanelBoundary>
       </>}
       <Suspense fallback={<p className="panel-loading" role="status">{label("正在加载…", "Loading…")}</p>}>
         {tab === "engine" && <>

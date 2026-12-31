@@ -1,7 +1,7 @@
-use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, RwLock};
 
 use image::{Rgba, RgbaImage};
 use serde::Serialize;
@@ -89,13 +89,18 @@ pub struct Atlas {
     pub emission_sheet: Option<RgbaImage>,
     pub specular_sheet: Option<RgbaImage>,
     pub frames: Vec<PackedFrame>,
+    dimensions: Size,
 }
 
 impl Atlas {
     pub fn size(&self) -> Size {
-        Size {
-            w: self.sheet.width(),
-            h: self.sheet.height(),
+        if self.sheet.width() > 0 && self.sheet.height() > 0 {
+            Size {
+                w: self.sheet.width(),
+                h: self.sheet.height(),
+            }
+        } else {
+            self.dimensions
         }
     }
 }
@@ -104,17 +109,67 @@ pub fn trim_rect(image: &RgbaImage) -> Option<Rect> {
     frame_bounds(image, None)
 }
 
+fn has_visible_pixel(diffuse: &RgbaImage, emission: Option<&RgbaImage>) -> bool {
+    if diffuse.as_raw().chunks_exact(4).any(|px| px[3] != 0) {
+        return true;
+    }
+    emission.is_some_and(|map| map.as_raw().chunks_exact(4).any(|px| px[3] != 0))
+}
+
 // Only the diffuse and emission channels can contribute visible pixels on their own.
 fn frame_bounds(diffuse: &RgbaImage, emission: Option<&RgbaImage>) -> Option<Rect> {
-    let (mut left, mut top) = diffuse.dimensions();
-    let mut right = 0;
-    let mut bottom = 0;
-    for (x, y, pixel) in diffuse.enumerate_pixels() {
-        if pixel[3] != 0 || emission.is_some_and(|map| map.get_pixel(x, y)[3] != 0) {
-            left = left.min(x);
-            top = top.min(y);
-            right = right.max(x + 1);
-            bottom = bottom.max(y + 1);
+    let (width, height) = diffuse.dimensions();
+    let w = width as usize;
+    let h = height as usize;
+    let d_raw = diffuse.as_raw();
+    let e_raw = emission.map(RgbaImage::as_raw);
+    let mut left = width;
+    let mut top = height;
+    let mut right = 0u32;
+    let mut bottom = 0u32;
+    for y in 0..h {
+        let row_start = y * w * 4;
+        let d_row = &d_raw[row_start..row_start + w * 4];
+        let e_row = e_raw.map(|raw| &raw[row_start..row_start + w * 4]);
+        let mut row_left = w;
+        let mut row_right = 0usize;
+        if let Some(e_row) = e_row {
+            for x in 0..w {
+                if d_row[x * 4 + 3] != 0 || e_row[x * 4 + 3] != 0 {
+                    row_left = x;
+                    break;
+                }
+            }
+            if row_left < w {
+                for x in (row_left..w).rev() {
+                    if d_row[x * 4 + 3] != 0 || e_row[x * 4 + 3] != 0 {
+                        row_right = x + 1;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for x in 0..w {
+                if d_row[x * 4 + 3] != 0 {
+                    row_left = x;
+                    break;
+                }
+            }
+            if row_left < w {
+                for x in (row_left..w).rev() {
+                    if d_row[x * 4 + 3] != 0 {
+                        row_right = x + 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if row_left < row_right {
+            let y32 = y as u32;
+            left = left.min(row_left as u32);
+            top = top.min(y32);
+            right = right.max(row_right as u32);
+            bottom = bottom.max(y32 + 1);
         }
     }
     (left < right).then(|| Rect {
@@ -153,6 +208,10 @@ impl MaterialImages {
             ("e", self.emission.as_ref()),
             ("s", self.specular.as_ref()),
         ]
+    }
+
+    pub fn into_named(self) -> [(&'static str, Option<RgbaImage>); 3] {
+        [("n", self.normal), ("e", self.emission), ("s", self.specular)]
     }
 }
 
@@ -221,9 +280,8 @@ impl<'a> AtlasBuilder<'a> {
             return Err("A frame and its material maps must have the same dimensions.".into());
         }
 
-        let visible = frame_bounds(&diffuse, materials.emission.as_ref());
-        let empty = visible.is_none();
-        let (sprite, trim_rect) = if self.options.trim {
+        let (empty, sprite, trim_rect) = if self.options.trim {
+            let visible = frame_bounds(&diffuse, materials.emission.as_ref());
             if let Some(bounds) = visible {
                 let scale = self.options.scale;
                 let crop = |image: RgbaImage| {
@@ -234,6 +292,7 @@ impl<'a> AtlasBuilder<'a> {
                         .to_image()
                 };
                 (
+                    false,
                     SpritePixels {
                         diffuse: crop(diffuse),
                         materials: materials.map(crop),
@@ -247,6 +306,7 @@ impl<'a> AtlasBuilder<'a> {
                 )
             } else {
                 (
+                    true,
                     SpritePixels {
                         diffuse: RgbaImage::new(1, 1),
                         materials: materials.map(|_| RgbaImage::new(1, 1)),
@@ -260,7 +320,9 @@ impl<'a> AtlasBuilder<'a> {
                 )
             }
         } else {
+            let empty = !has_visible_pixel(&diffuse, materials.emission.as_ref());
             (
+                empty,
                 SpritePixels { diffuse, materials },
                 Rect::from_size(source_size),
             )
@@ -338,6 +400,26 @@ impl<'a> AtlasBuilder<'a> {
         enabled
     }
 
+    /// Compute atlas geometry and channel presence for preview mode without
+    /// allocating or painting full RGBA texture sheets.
+    pub(crate) fn finish_preview(mut self) -> Result<Atlas, String> {
+        let (size, regions) = self.placement()?;
+        let [normal_sheet, emission_sheet, specular_sheet] = self
+            .material_channels()
+            .map(|enabled| enabled.then(|| RgbaImage::new(0, 0)));
+        for frame in &mut self.frames {
+            frame.region = regions[frame.slot];
+        }
+        Ok(Atlas {
+            sheet: RgbaImage::new(0, 0),
+            normal_sheet,
+            emission_sheet,
+            specular_sheet,
+            frames: self.frames,
+            dimensions: size,
+        })
+    }
+
     pub fn finish(mut self) -> Result<Atlas, String> {
         let (size, regions) = self.placement()?;
         let mut sheet = RgbaImage::new(size.w, size.h);
@@ -378,6 +460,7 @@ impl<'a> AtlasBuilder<'a> {
             emission_sheet,
             specular_sheet,
             frames: self.frames,
+            dimensions: size,
         })
     }
 }
@@ -477,21 +560,21 @@ impl GridGeometry {
 }
 
 fn layout(sizes: &[Size], options: &PackingOptions) -> Result<(Size, Vec<Rect>), String> {
-    if options.layout == Packed {
-        return packed_layout(sizes, options);
+    if sizes.is_empty() {
+        return Err("No frames were selected for the atlas.".into());
     }
     let count = sizes.len() as u32;
     let columns = match options.layout {
+        Packed => return packed_layout(sizes, options),
         Grid => options
             .columns
             .unwrap_or_else(|| count.isqrt() + u32::from(count.isqrt().pow(2) != count)),
         StripH => count,
         StripV => 1,
-        Packed => unreachable!(),
     };
     let cell = Size {
-        w: sizes.iter().map(|size| size.w).max().unwrap(),
-        h: sizes.iter().map(|size| size.h).max().unwrap(),
+        w: sizes.iter().map(|size| size.w).max().unwrap_or(0),
+        h: sizes.iter().map(|size| size.h).max().unwrap_or(0),
     };
     let grid = grid_geometry(cell, columns, count.div_ceil(columns), options)?;
     let regions = sizes
@@ -503,9 +586,12 @@ fn layout(sizes: &[Size], options: &PackingOptions) -> Result<(Size, Vec<Rect>),
 }
 
 fn packed_layout(sizes: &[Size], options: &PackingOptions) -> Result<(Size, Vec<Rect>), String> {
+    if sizes.is_empty() {
+        return Err("No frames were selected for the atlas.".into());
+    }
     let footprints: Vec<_> = sizes.iter().map(|&size| padded(size, options)).collect();
-    let min_w = footprints.iter().map(|size| size.w).max().unwrap();
-    let min_h = footprints.iter().map(|size| size.h).max().unwrap();
+    let min_w = footprints.iter().map(|size| size.w).max().unwrap_or(0);
+    let min_h = footprints.iter().map(|size| size.h).max().unwrap_or(0);
     let area: u64 = footprints.iter().map(|size| size.area()).sum();
     let mut order: Vec<_> = (0..sizes.len()).collect();
     order.sort_by_key(|&i| {
@@ -553,8 +639,8 @@ fn packed_layout(sizes: &[Size], options: &PackingOptions) -> Result<(Size, Vec<
     let mut best: Option<(Size, Vec<Rect>)> = None;
     for bin in candidates {
         if let Some(mut used) = max_rects(bin, &footprints, &order) {
-            let w = used.iter().map(|r| r.right()).max().unwrap() - padding;
-            let h = used.iter().map(|r| r.bottom()).max().unwrap() - padding;
+            let w = used.iter().map(|r| r.right()).max().unwrap_or(0).saturating_sub(padding);
+            let h = used.iter().map(|r| r.bottom()).max().unwrap_or(0).saturating_sub(padding);
             let size = constrained(Size { w, h }, options)?;
             let score = |s: Size| (s.area(), s.w.max(s.h), s.w);
             if best
@@ -577,6 +663,8 @@ fn packed_layout(sizes: &[Size], options: &PackingOptions) -> Result<(Size, Vec<
 
 fn max_rects(bin: Size, sizes: &[Size], order: &[usize]) -> Option<Vec<Rect>> {
     let mut free = vec![Rect::from_size(bin)];
+    let mut next_free = Vec::new();
+    let mut added = Vec::new();
     let mut placed = vec![Rect::default(); sizes.len()];
     for &i in order {
         let Size { w, h } = sizes[i];
@@ -594,39 +682,41 @@ fn max_rects(bin: Size, sizes: &[Size], order: &[usize]) -> Option<Vec<Rect>> {
             h,
         };
         placed[i] = used;
-        free = split_free(&free, used);
+        split_free(&free, used, &mut next_free, &mut added);
+        std::mem::swap(&mut free, &mut next_free);
     }
     Some(placed)
 }
 
-fn split_free(free: &[Rect], used: Rect) -> Vec<Rect> {
-    let mut split = Vec::with_capacity(free.len() + 4);
+fn split_free(free: &[Rect], used: Rect, kept: &mut Vec<Rect>, added: &mut Vec<Rect>) {
+    kept.clear();
+    added.clear();
     for &r in free {
         if !r.intersects(used) {
-            split.push(r);
+            kept.push(r);
             continue;
         }
         if used.x > r.x {
-            split.push(Rect {
+            added.push(Rect {
                 w: used.x - r.x,
                 ..r
             });
         }
         if used.right() < r.right() {
-            split.push(Rect {
+            added.push(Rect {
                 x: used.right(),
                 w: r.right() - used.right(),
                 ..r
             });
         }
         if used.y > r.y {
-            split.push(Rect {
+            added.push(Rect {
                 h: used.y - r.y,
                 ..r
             });
         }
         if used.bottom() < r.bottom() {
-            split.push(Rect {
+            added.push(Rect {
                 y: used.bottom(),
                 h: r.bottom() - used.bottom(),
                 ..r
@@ -634,15 +724,17 @@ fn split_free(free: &[Rect], used: Rect) -> Vec<Rect> {
         }
     }
 
-    // Large rectangles first so each candidate can only be contained by an earlier one.
-    split.sort_by_key(|rect| std::cmp::Reverse(rect.size().area()));
-    let mut maximal: Vec<Rect> = Vec::with_capacity(split.len());
-    for region in split {
-        if !maximal.iter().any(|other| other.contains(region)) {
-            maximal.push(region);
+    // Untouched rects are already mutually maximal and can never be contained by
+    // any newly split sub-rect. Only prune new pieces against kept rects and
+    // against larger new pieces.
+    added.retain(|&piece| !kept.iter().any(|other| other.contains(piece)));
+    added.sort_by_key(|rect| std::cmp::Reverse(rect.size().area()));
+    let kept_len = kept.len();
+    for &piece in added.iter() {
+        if !kept[kept_len..].iter().any(|other| other.contains(piece)) {
+            kept.push(piece);
         }
     }
-    maximal
 }
 
 fn paint(dest: &mut RgbaImage, region: Rect, src: &RgbaImage, input: Rect, extrude: u32) {
@@ -651,19 +743,36 @@ fn paint(dest: &mut RgbaImage, region: Rect, src: &RgbaImage, input: Rect, extru
     let input_length = input.w as usize * 4;
     let region_length = region.w as usize * 4;
     let border_length = extrude as usize * 4;
+    let row_span = region_length + 2 * border_length;
     let offset = (region.x - extrude) as usize * 4;
+    let dest_raw: &mut [u8] = dest.as_mut();
+    let src_raw = src.as_raw();
+    let scale_x = (region.w % input.w == 0).then_some((region.w / input.w) as usize);
+    let mut prev_source_y: Option<(u32, usize)> = None;
     for y in region.y - extrude..region.bottom() + extrude {
         let source_y =
             input.y + (y.clamp(region.y, region.bottom() - 1) - region.y) * input.h / region.h;
-        let source_start = source_y as usize * source_stride + input.x as usize * 4;
         let dest_start = y as usize * dest_stride + offset;
-        let source = &src.as_raw()[source_start..source_start + input_length];
-        let row: &mut [u8] = dest.as_mut();
-        let row = &mut row[dest_start..dest_start + region_length + 2 * border_length];
+        if let Some((last_sy, last_dest)) = prev_source_y
+            && last_sy == source_y
+        {
+            dest_raw.copy_within(last_dest..last_dest + row_span, dest_start);
+            continue;
+        }
+        let source_start = source_y as usize * source_stride + input.x as usize * 4;
+        let source = &src_raw[source_start..source_start + input_length];
+        let row = &mut dest_raw[dest_start..dest_start + row_span];
         let (left, row) = row.split_at_mut(border_length);
         let (interior, right) = row.split_at_mut(region_length);
         if input_length == region_length {
             interior.copy_from_slice(source);
+        } else if let Some(scale) = scale_x {
+            let step = scale * 4;
+            for (src_px, dst_chunk) in source.chunks_exact(4).zip(interior.chunks_exact_mut(step)) {
+                for dst_px in dst_chunk.chunks_exact_mut(4) {
+                    dst_px.copy_from_slice(src_px);
+                }
+            }
         } else {
             for (x, pixel) in interior.chunks_exact_mut(4).enumerate() {
                 let index = x * input.w as usize / region.w as usize * 4;
@@ -676,6 +785,7 @@ fn paint(dest: &mut RgbaImage, region: Rect, src: &RgbaImage, input: Rect, extru
         for pixel in right.chunks_exact_mut(4) {
             pixel.copy_from_slice(&source[input_length - 4..]);
         }
+        prev_source_y = Some((source_y, dest_start));
     }
 }
 
@@ -892,24 +1002,47 @@ pub fn resolve_normal_map(diffuse: &RgbaImage, rgba: Option<&[u8]>) -> RgbaImage
 
 fn resolve_material(diffuse: &RgbaImage, rgba: Option<&[u8]>, neutral: [u8; 3]) -> RgbaImage {
     let mut material = RgbaImage::new(diffuse.width(), diffuse.height());
-    for (i, (src, out)) in diffuse.pixels().zip(material.pixels_mut()).enumerate() {
-        if src.0[3] == 0 {
-            continue;
-        }
-        let mut pixel = [neutral[0], neutral[1], neutral[2], src.0[3]];
-        if let Some(color) = rgba.and_then(|bytes| bytes.get(i * 4..i * 4 + 4)) {
+    let src_raw = diffuse.as_raw();
+    let out_raw = material.as_mut();
+    if let Some(bytes) = rgba {
+        let n = src_raw.len().min(out_raw.len());
+        let valid_bytes = bytes.len().min(n);
+        for (i, (src, out)) in src_raw[..valid_bytes]
+            .chunks_exact(4)
+            .zip(out_raw[..valid_bytes].chunks_exact_mut(4))
+            .enumerate()
+        {
+            let sa = src[3];
+            if sa == 0 {
+                continue;
+            }
+            let color = &bytes[i * 4..i * 4 + 4];
             let alpha = u16::from(color[3]);
             // Generated normals already carry the diffuse alpha. Use their
             // color at full strength when both alphas describe the same edge.
-            let blend = (alpha * 255 / u16::from(src.0[3])).min(255);
-            for channel in 0..3 {
-                pixel[channel] = ((u16::from(pixel[channel]) * (255 - blend)
-                    + u16::from(color[channel]) * blend
-                    + 127)
-                    / 255) as u8;
+            let blend = (alpha * 255 / u16::from(sa)).min(255);
+            let inv = 255 - blend;
+            out[0] = ((u16::from(neutral[0]) * inv + u16::from(color[0]) * blend + 127) / 255) as u8;
+            out[1] = ((u16::from(neutral[1]) * inv + u16::from(color[1]) * blend + 127) / 255) as u8;
+            out[2] = ((u16::from(neutral[2]) * inv + u16::from(color[2]) * blend + 127) / 255) as u8;
+            out[3] = sa;
+        }
+        if valid_bytes < n {
+            for (src, out) in src_raw[valid_bytes..n]
+                .chunks_exact(4)
+                .zip(out_raw[valid_bytes..n].chunks_exact_mut(4))
+            {
+                if src[3] != 0 {
+                    out.copy_from_slice(&[neutral[0], neutral[1], neutral[2], src[3]]);
+                }
             }
         }
-        *out = Rgba(pixel);
+    } else {
+        for (src, out) in src_raw.chunks_exact(4).zip(out_raw.chunks_exact_mut(4)) {
+            if src[3] != 0 {
+                out.copy_from_slice(&[neutral[0], neutral[1], neutral[2], src[3]]);
+            }
+        }
     }
     material
 }
@@ -925,14 +1058,15 @@ enum RenderIdentity {
 }
 
 struct CachedFrame {
-    diffuse: RgbaImage,
+    diffuse: Arc<RgbaImage>,
     materials: MaterialImages,
+    bytes: usize,
 }
 
 #[derive(Default)]
 struct RenderCacheState {
     bytes: usize,
-    diffuse: HashMap<RenderIdentity, HashMap<usize, RgbaImage>>,
+    diffuse: HashMap<RenderIdentity, HashMap<usize, Arc<RgbaImage>>>,
     frames: HashMap<RenderIdentity, HashMap<usize, CachedFrame>>,
 }
 
@@ -943,39 +1077,76 @@ struct RenderCacheState {
 /// callers mutate their own copies (LUT encoding, normal-map flips).
 #[derive(Default)]
 pub struct RenderCache {
-    state: RefCell<RenderCacheState>,
+    state: RwLock<RenderCacheState>,
 }
 
 impl RenderCache {
+    fn read_state(&self) -> std::sync::RwLockReadGuard<'_, RenderCacheState> {
+        self.state.read().unwrap_or_else(|poisoned| {
+            crate::diagnostics::record("atlas.render_cache.reset");
+            poisoned.into_inner()
+        })
+    }
+
+    fn write_state(&self) -> std::sync::RwLockWriteGuard<'_, RenderCacheState> {
+        self.state.write().unwrap_or_else(|poisoned| {
+            let mut state = poisoned.into_inner();
+            *state = RenderCacheState::default();
+            self.state.clear_poison();
+            crate::diagnostics::record("atlas.render_cache.reset");
+            state
+        })
+    }
+
     fn diffuse(&self, identity: &RenderIdentity, index: usize) -> Option<RgbaImage> {
-        let state = self.state.borrow();
+        let state = self.read_state();
         if let Some(frame) = state.frames.get(identity).and_then(|frames| frames.get(&index)) {
-            return Some(frame.diffuse.clone());
+            return Some((*frame.diffuse).clone());
         }
-        state.diffuse.get(identity).and_then(|frames| frames.get(&index)).cloned()
+        state
+            .diffuse
+            .get(identity)
+            .and_then(|frames| frames.get(&index))
+            .map(|img| (**img).clone())
     }
 
     fn frame(&self, identity: &RenderIdentity, index: usize) -> Option<(RgbaImage, MaterialImages)> {
-        let state = self.state.borrow();
+        let state = self.read_state();
         state
             .frames
             .get(identity)
             .and_then(|frames| frames.get(&index))
-            .map(|frame| (frame.diffuse.clone(), frame.materials.clone()))
+            .map(|frame| ((*frame.diffuse).clone(), frame.materials.clone()))
     }
 
     fn store_diffuse(&self, identity: &RenderIdentity, index: usize, image: &RgbaImage) {
         let bytes = image.as_raw().len();
-        let mut state = self.state.borrow_mut();
-        if state.bytes + bytes > RENDER_CACHE_BYTES {
+        let mut state = self.write_state();
+        if state
+            .frames
+            .get(identity)
+            .is_some_and(|frames| frames.contains_key(&index))
+        {
             return;
         }
-        state.bytes += bytes;
-        state.diffuse.entry(identity.clone()).or_default().insert(index, image.clone());
+        let existing = state
+            .diffuse
+            .get(identity)
+            .and_then(|frames| frames.get(&index))
+            .map_or(0, |img| img.as_raw().len());
+        if state.bytes.saturating_sub(existing) + bytes > RENDER_CACHE_BYTES {
+            return;
+        }
+        state.bytes = state.bytes.saturating_sub(existing) + bytes;
+        state
+            .diffuse
+            .entry(identity.clone())
+            .or_default()
+            .insert(index, Arc::new(image.clone()));
     }
 
     fn store_frame(&self, identity: &RenderIdentity, index: usize, diffuse: &RgbaImage, materials: &MaterialImages) {
-        let mut state = self.state.borrow_mut();
+        let mut state = self.write_state();
         // The frame entry supersedes a diffuse-only entry for the same render.
         if let Some(previous) = state
             .diffuse
@@ -984,6 +1155,11 @@ impl RenderCache {
         {
             state.bytes = state.bytes.saturating_sub(previous.as_raw().len());
         }
+        let existing = state
+            .frames
+            .get(identity)
+            .and_then(|frames| frames.get(&index))
+            .map_or(0, |frame| frame.bytes);
         let bytes = diffuse.as_raw().len()
             + materials
                 .named()
@@ -991,31 +1167,35 @@ impl RenderCache {
                 .filter_map(|(_, image)| image)
                 .map(|image| image.as_raw().len())
                 .sum::<usize>();
-        if state.bytes + bytes > RENDER_CACHE_BYTES {
+        if state.bytes.saturating_sub(existing) + bytes > RENDER_CACHE_BYTES {
             return;
         }
-        state.bytes += bytes;
+        state.bytes = state.bytes.saturating_sub(existing) + bytes;
         state.frames.entry(identity.clone()).or_default().insert(
             index,
-            CachedFrame { diffuse: diffuse.clone(), materials: materials.clone() },
+            CachedFrame {
+                diffuse: Arc::new(diffuse.clone()),
+                materials: materials.clone(),
+                bytes,
+            },
         );
     }
 }
 
 /// An export branch uses the same hierarchy and palette blend as the editor.
-pub struct FrameRenderer<'a, P> {
-    project: &'a Project<P>,
+pub struct FrameRenderer<'a, P, T = Vec<u32>> {
+    project: &'a Project<P, T>,
     options: CompositeOptions<'a>,
-    slot_project: Option<Project<&'a [u8]>>,
+    slot_project: Option<Project<&'a [u8], &'a [u32]>>,
     fade_emission: bool,
     branch_cels: Option<&'a crate::schema::MaterialCels>,
     identity: RenderIdentity,
     cache: Option<&'a RenderCache>,
 }
 
-impl<'a, P: AsRef<[u8]>> FrameRenderer<'a, P> {
+impl<'a, P: AsRef<[u8]>, T: AsRef<[u32]>> FrameRenderer<'a, P, T> {
     pub fn new(
-        project: &'a Project<P>,
+        project: &'a Project<P, T>,
         root_layer_id: Option<&'a str>,
         variant_id: Option<&'a str>,
     ) -> Self {
@@ -1062,7 +1242,7 @@ impl<'a, P: AsRef<[u8]>> FrameRenderer<'a, P> {
     }
 
     pub fn slot_item(
-        project: &'a Project<P>,
+        project: &'a Project<P, T>,
         slot: &'a str,
         item: &str,
         variant_id: Option<&'a str>,
@@ -1289,18 +1469,9 @@ impl PaletteLut {
 }
 
 pub(crate) fn parse_color(value: &str) -> Result<[u8; 4], String> {
-    let text =
-        value.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}');
-    let hex = text.strip_prefix('#').unwrap_or(text);
-    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("Invalid palette color {value:?}."));
-    }
-    let rgba = u32::from_str_radix(hex, 16).map_err(|error| error.to_string())?;
-    Ok(if hex.len() == 6 {
-        (rgba << 8 | 0xff).to_be_bytes()
-    } else {
-        rgba.to_be_bytes()
-    })
+    crate::blend::parse_color(value)
+        .map(u32::to_be_bytes)
+        .map_err(|_| format!("Invalid palette color {value:?}."))
 }
 
 #[cfg(test)]

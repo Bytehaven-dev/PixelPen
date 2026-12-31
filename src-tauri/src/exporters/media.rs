@@ -2,7 +2,7 @@ use crate::project_io::{AppError, FileResult, Kind, error::io_kind};
 use std::io::{Seek, SeekFrom, Write};
 
 use gif::{DisposalMethod, Encoder, Frame, Repeat};
-use image::{codecs::png, imageops, ExtendedColorType, ImageEncoder, RgbaImage};
+use image::{codecs::png, ExtendedColorType, ImageEncoder, RgbaImage};
 
 use crate::atlas::{scaled_size, Size, MAX_ATLAS_SIDE};
 
@@ -43,12 +43,29 @@ pub fn scale(image: RgbaImage, scale: u32) -> FileResult<RgbaImage> {
     if scale == 1 {
         return Ok(image);
     }
-    Ok(imageops::resize(
-        &image,
-        size.w,
-        size.h,
-        imageops::FilterType::Nearest,
-    ))
+    let src_w = image.width() as usize;
+    let src_h = image.height() as usize;
+    let factor = scale as usize;
+    let dst_row_bytes = size.w as usize * 4;
+    let src_raw = image.as_raw();
+    let mut dst_raw = vec![0u8; dst_row_bytes * size.h as usize];
+    for y in 0..src_h {
+        let src_row = &src_raw[y * src_w * 4..(y + 1) * src_w * 4];
+        let first_dst = y * factor * dst_row_bytes;
+        let out_row = &mut dst_raw[first_dst..first_dst + dst_row_bytes];
+        let step = factor * 4;
+        for (src_px, dst_chunk) in src_row.chunks_exact(4).zip(out_row.chunks_exact_mut(step)) {
+            for dst_px in dst_chunk.chunks_exact_mut(4) {
+                dst_px.copy_from_slice(src_px);
+            }
+        }
+        for copy in 1..factor {
+            let target = first_dst + copy * dst_row_bytes;
+            dst_raw.copy_within(first_dst..first_dst + dst_row_bytes, target);
+        }
+    }
+    RgbaImage::from_raw(size.w, size.h, dst_raw)
+        .ok_or_else(|| Kind::Internal.error("Scaled frame buffer mismatch."))
 }
 
 pub fn sequence_name(base: &str, tag: &str, frame: usize) -> String {
@@ -249,6 +266,7 @@ pub fn write_apng(
     let mut encoder = ::png::Encoder::new(output, size.0, size.1);
     encoder.set_color(::png::ColorType::Rgba);
     encoder.set_depth(::png::BitDepth::Eight);
+    encoder.set_compression(::png::Compression::Fast);
     encoder
         .set_animated(
             durations_ms
@@ -306,20 +324,31 @@ pub fn write_webp(
     write_chunk(&mut output, b"ANIM", &anim)?;
 
     let mut has_alpha = false;
-    let mut encoded = Vec::new();
-    for &duration in durations_ms {
-        crate::project_io::checkpoint()?;
-        let image = animation_frame(&mut frames, size)?;
-        has_alpha |= image.pixels().any(|pixel| pixel[3] != 255);
+    let workers = if durations_ms.len() >= 4 {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(4)
+    } else {
+        1
+    };
+    let encode_vp8l = |image: &RgbaImage, encoded: &mut Vec<u8>| -> FileResult<bool> {
+        let alpha = image.as_raw().chunks_exact(4).any(|px| px[3] != 255);
         encoded.clear();
-        image::codecs::webp::WebPEncoder::new_lossless(&mut encoded)
+        image::codecs::webp::WebPEncoder::new_lossless(&mut *encoded)
             .write_image(image.as_raw(), size.0, size.1, ExtendedColorType::Rgba8)
             .map_err(AppError::from)?;
-        // The lossless encoder produces a one-frame RIFF whose VP8L chunk already includes padding.
-        let bitstream = encoded
-            .get(12..)
-            .filter(|chunk| chunk.starts_with(b"VP8L"))
-            .ok_or_else(|| Kind::Internal.error("The lossless encoder did not produce a VP8L chunk."))?;
+        if !encoded.get(12..).is_some_and(|chunk| chunk.starts_with(b"VP8L")) {
+            return Err(Kind::Internal.error("The lossless encoder did not produce a VP8L chunk."));
+        }
+        Ok(alpha)
+    };
+    fn write_anmf(
+        output: &mut impl Write,
+        extended: &[u8; 10],
+        duration: u32,
+        bitstream: &[u8],
+    ) -> FileResult<()> {
         let mut header = [0; 16];
         header[6..12].copy_from_slice(&extended[4..10]);
         header[12..15].copy_from_slice(&uint24(duration)?);
@@ -330,6 +359,65 @@ pub fn write_webp(
         output.write_all(&length.to_le_bytes())?;
         output.write_all(&header)?;
         output.write_all(bitstream)?;
+        Ok(())
+    }
+    if workers > 1 {
+        let op = crate::project_io::operation::current();
+        for chunk in durations_ms.chunks(workers) {
+            crate::project_io::checkpoint()?;
+            let mut batch = Vec::with_capacity(chunk.len());
+            for &duration in chunk {
+                batch.push((duration, animation_frame(&mut frames, size)?));
+            }
+            let encoded_batch: Vec<FileResult<(u32, bool, Vec<u8>)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .into_iter()
+                    .map(|(duration, image)| {
+                        let op = op.clone();
+                        scope.spawn(move || {
+                            crate::project_io::operation::with_inherited(op, || {
+                                crate::project_io::checkpoint()?;
+                                let mut buf = Vec::new();
+                                let alpha = encode_vp8l(&image, &mut buf)?;
+                                Ok((duration, alpha, buf))
+                            })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(Kind::Internal.error("WebP encoding worker panicked."))
+                        })
+                    })
+                    .collect()
+            });
+            for item in encoded_batch {
+                let (duration, alpha, buf) = item?;
+                has_alpha |= alpha;
+                write_anmf(&mut output, &extended, duration, &buf[12..])?;
+            }
+        }
+    } else {
+        let mut encoded = Vec::new();
+        for &duration in durations_ms {
+            crate::project_io::checkpoint()?;
+            let image = animation_frame(&mut frames, size)?;
+            if !has_alpha {
+                has_alpha = image.as_raw().chunks_exact(4).any(|px| px[3] != 255);
+            }
+            encoded.clear();
+            image::codecs::webp::WebPEncoder::new_lossless(&mut encoded)
+                .write_image(image.as_raw(), size.0, size.1, ExtendedColorType::Rgba8)
+                .map_err(AppError::from)?;
+            // The lossless encoder produces a one-frame RIFF whose VP8L chunk already includes padding.
+            let bitstream = encoded
+                .get(12..)
+                .filter(|chunk| chunk.starts_with(b"VP8L"))
+                .ok_or_else(|| Kind::Internal.error("The lossless encoder did not produce a VP8L chunk."))?;
+            write_anmf(&mut output, &extended, duration, bitstream)?;
+        }
     }
     check_animation_end(&mut frames)?;
     let end = output.stream_position()?;

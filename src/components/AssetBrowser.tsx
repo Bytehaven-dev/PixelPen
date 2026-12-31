@@ -35,7 +35,7 @@ const PAGE = 60;
 export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTMLInputElement | null> }) {
   const { assets, dirtyPaths, query, search, rootDir, activePath, activity, locale = "zh-CN" } = props;
   const english = locale === "en-US";
-  const t = (zh: string, en: string) => english ? en : zh;
+  const text = (zh: string, en: string) => english ? en : zh;
   const [filter, setFilter] = useState(initialFilter);
   const [limit, setLimit] = useState(PAGE);
   const [stars, setStars] = useState(() => {
@@ -58,11 +58,11 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
   const excluded = checked.size - chosen.length;
   const allChosen = eligible.length > 0 && chosen.length === eligible.length;
   const busy = activity !== "idle";
-  const status = activity === "syncing" ? t("正在同步工程…", "Syncing projects…")
-    : activity === "scanning" ? t("正在扫描目录…", "Scanning folder…") : props.message;
+  const status = activity === "syncing" ? text("正在同步工程…", "Syncing projects…")
+    : activity === "scanning" ? text("正在扫描目录…", "Scanning folder…") : props.message;
   const stateLabels = {
-    synced: t("已同步", "Synced"), stale: t("待同步", "Pending"), unconfigured: t("无预设", "No profiles"),
-    error: t("读取失败", "Unreadable"), dirty: t("未保存", "Unsaved"),
+    synced: text("已同步", "Synced"), stale: text("待同步", "Pending"), unconfigured: text("无预设", "No profiles"),
+    error: text("读取失败", "Unreadable"), dirty: text("未保存", "Unsaved"),
   };
   const currentDir = parentDirectory(activePath);
   function resetRange() {
@@ -84,23 +84,23 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
     try { localStorage.setItem(bookmarkKey, JSON.stringify([...next])); setStarError(false); }
     catch (error) { recordDiagnostic("favorites.write", error, null); setStarError(true); }
   }
-  const open = t("打开项目目录", "Open project folder");
-  const refresh = t("刷新项目资产", "Refresh project assets");
-  const onlyStars = t("只看收藏", "Favorites only");
-  const keyword = t("搜索文件、路径、预设或引擎", "Search files, paths, profiles or engines");
+  const open = text("打开项目目录", "Open project folder");
+  const refresh = text("刷新项目资产", "Refresh project assets");
+  const onlyStars = text("只看收藏", "Favorites only");
+  const keyword = text("搜索文件、路径、预设或引擎", "Search files, paths, profiles or engines");
 
   return <>
     {status && <p className="pp-hub-state" role="status">{status}</p>}
     {props.error && <p className="pp-hub-state pp-error" role="alert">{props.error}</p>}
-    {starError && <p className="pp-hub-state pp-error">{t("收藏暂时无法保存在本机。", "Could not save favorites locally.")}</p>}
+    {starError && <p className="pp-hub-state pp-error">{text("收藏暂时无法保存在本机。", "Could not save favorites locally.")}</p>}
     {review ? <SyncReview assets={assets} paths={review} english={english} dirty={dirty} busy={busy}
       onBack={() => setReview(undefined)} onSync={props.onSync} /> : <>
       <div className="pp-hub-actions">
         <button type="button" className="pp-button pp-hub-open-btn" disabled={busy} onClick={props.onOpenDirectory} aria-label={open}>
-          <FolderOpen size={14} />{t("打开目录", "Open folder")}</button>
+          <FolderOpen size={14} />{text("打开目录", "Open folder")}</button>
         <button type="button" className="pp-button pp-hub-open-btn" disabled={busy || !currentDir}
-          onClick={props.onUseCurrentFolder} data-tip={currentDir ?? t("先保存或打开一个工程", "Save or open a project first")}>
-          <LocateFixed size={14} />{t("当前工程目录", "Project folder")}</button>
+          onClick={props.onUseCurrentFolder} data-tip={currentDir ?? text("先保存或打开一个工程", "Save or open a project first")}>
+          <LocateFixed size={14} />{text("当前工程目录", "Project folder")}</button>
         <button type="button" className={"pp-icon" + (activity === "scanning" ? " is-spinning" : "")}
           disabled={busy || !rootDir} onClick={props.onRefresh} data-tip={refresh} aria-label={refresh}><RefreshCw /></button>
       </div>
@@ -108,40 +108,40 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
         <div className="pp-hub-path" data-tip={rootDir}><Folder size={12} /><span className="pp-ellipsis">{rootDir}</span></div>
         <SearchField inputRef={search} inputClass="pp-hub-search" value={query} placeholder={keyword} onChange={searchFor} />
         <div className="asset-filters">
-          <VisualSelect size="xs" ariaLabel={t("资产类型", "File type")} value={filter.kind} onChange={(kind) => update({ kind })}
-            options={[{ value: "all", label: t("全部类型", "All types") }, { value: "pxp", label: "PXP" },
+          <VisualSelect size="xs" ariaLabel={text("资产类型", "File type")} value={filter.kind} onChange={(kind) => update({ kind })}
+            options={[{ value: "all", label: text("全部类型", "All types") }, { value: "pxp", label: "PXP" },
               { value: "png", label: "PNG" }, { value: "aseprite", label: "Aseprite" }]} />
-          <VisualSelect size="xs" ariaLabel={t("同步状态", "Sync status")} value={filter.status} onChange={(status) => update({ status })}
-            options={[{ value: "all", label: t("全部状态", "Any status") }, ...Object.entries(stateLabels)
+          <VisualSelect size="xs" ariaLabel={text("同步状态", "Sync status")} value={filter.status} onChange={(status) => update({ status })}
+            options={[{ value: "all", label: text("全部状态", "Any status") }, ...Object.entries(stateLabels)
               .map(([value, label]) => ({ value: value as AssetFilter["status"], label }))]} />
-          <VisualSelect size="xs" align="right" ariaLabel={t("资产排序", "Sort assets")} value={filter.order}
+          <VisualSelect size="xs" align="right" ariaLabel={text("资产排序", "Sort assets")} value={filter.order}
             onChange={(order) => setFilter((prev) => ({ ...prev, order }))}
-            options={[{ value: "name", label: t("路径", "Path") }, { value: "modified", label: t("最新", "Recent") },
-              { value: "frames", label: t("帧数", "Frames") }]} />
+            options={[{ value: "name", label: text("路径", "Path") }, { value: "modified", label: text("最新", "Recent") },
+              { value: "frames", label: text("帧数", "Frames") }]} />
           <button type="button" className="pp-icon asset-star" aria-label={onlyStars} data-tip={onlyStars} aria-pressed={filter.starred}
             onClick={() => update({ starred: !filter.starred })}><Star /></button>
         </div>
         <div className="asset-count">
-          <span>{t(`${shown.length} 项 · ${eligible.length} 个可同步工程`, `${shown.length} ${shown.length === 1 ? "item" : "items"} · ${eligible.length} syncable`)}</span>
-          <button type="button" className="text-button" onClick={() => { update(initialFilter); props.onQueryChange(""); }}>{t("重置筛选", "Reset filters")}</button>
+          <span>{text(`${shown.length} 项 · ${eligible.length} 个可同步工程`, `${shown.length} ${shown.length === 1 ? "item" : "items"} · ${eligible.length} syncable`)}</span>
+          <button type="button" className="text-button" onClick={() => { update(initialFilter); props.onQueryChange(""); }}>{text("重置筛选", "Reset filters")}</button>
         </div>
         {excluded > 0 && <div className="asset-count" role="status">
-          <span>{t(`已排除 ${excluded} 个隐藏或不可用的勾选项`, `${excluded} excluded (hidden or unavailable)`)}</span>
+          <span>{text(`已排除 ${excluded} 个隐藏或不可用的勾选项`, `${excluded} excluded (hidden or unavailable)`)}</span>
           <button type="button" className="text-button" disabled={busy} onClick={() => setChecked(new Set())}>
-            {t("清空选择", "Clear all")}</button>
+            {text("清空选择", "Clear all")}</button>
         </div>}
-        <ul className="pp-hub-list asset-rows" aria-label={t("资产列表", "Assets")} aria-busy={busy} ref={list}>
+        <ul className="pp-hub-list asset-rows" aria-label={text("资产列表", "Assets")} aria-busy={busy} ref={list}>
           {shown.slice(0, limit).map((asset) => {
             const key = pathKey(asset.path), starred = stars.has(key);
             const state = asset.error ? "error" : dirty.has(key) ? "dirty" : asset.kind === "pxp" ? asset.syncStatus : null;
             const selectable = !asset.error && !!asset.profiles?.length && state !== "dirty" && asset.kind === "pxp";
-            const starLabel = starred ? t("取消收藏", "Unstar") : t("收藏", "Star");
+            const starLabel = starred ? text("取消收藏", "Unstar") : text("收藏", "Star");
             const folder = parentDirectory(asset.relativePath);
-            const importHint = asset.kind === "pxp" ? "" : t("导入为新工程", "Import as a new project");
+            const importHint = asset.kind === "pxp" ? "" : text("导入为新工程", "Import as a new project");
             const selected = selectable && checked.has(asset.path);
             return <li key={asset.path} data-selected={selected || undefined}>
               <input type="checkbox" disabled={busy || !selectable} checked={selected}
-                aria-label={t("选择 ", "Select ") + asset.relativePath} onChange={() => setChecked((old) => {
+                aria-label={text("选择 ", "Select ") + asset.relativePath} onChange={() => setChecked((old) => {
                   const next = new Set(old);
                   if (!next.delete(asset.path)) next.add(asset.path);
                   return next;
@@ -158,21 +158,21 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
                   {folder && <small className="pp-ellipsis">{folder}</small>}
                   <span className="pp-asset-meta">
                     {!!asset.width && <span>{asset.width}×{asset.height}</span>}
-                    {!!asset.frameCount && <span>{asset.frameCount}{t(" 帧", " fr")}</span>}
-                    {!!asset.tagCount && <span>{asset.tagCount}{t(" 标签", " tags")}</span>}
+                    {!!asset.frameCount && <span>{asset.frameCount}{text(" 帧", " fr")}</span>}
+                    {!!asset.tagCount && <span>{asset.tagCount}{text(" 标签", " tags")}</span>}
                   </span>
                 </span>
                 {state ? <span className="asset-state" data-state={state} data-tip={asset.error ?? stateLabels[state]}>{stateLabels[state]}</span>
-                  : importHint && <span className="asset-state">{t("导入副本", "Import copy")}</span>}
+                  : importHint && <span className="asset-state">{text("导入副本", "Import copy")}</span>}
               </button>
               <button type="button" className="pp-icon asset-star" aria-label={starLabel + " " + asset.relativePath}
                 data-tip={starLabel} aria-pressed={starred} onClick={() => toggleStar(key)}><Star /></button>
             </li>;
           })}
           {shown.length > limit && <li><button className="pp-button" type="button" onClick={() => setLimit(limit + PAGE)}>
-            {t("显示更多", "Show more")}</button></li>}
-          {!shown.length && !busy && <li className="asset-none">{assets.length ? t("没有匹配的资产", "No matching assets")
-            : t("目录中没有可用的 PXP、PNG 或 Aseprite 文件。", "No PXP, PNG or Aseprite files found.")}</li>}
+            {text("显示更多", "Show more")}</button></li>}
+          {!shown.length && !busy && <li className="asset-none">{assets.length ? text("没有匹配的资产", "No matching assets")
+            : text("目录中没有可用的 PXP、PNG 或 Aseprite 文件。", "No PXP, PNG or Aseprite files found.")}</li>}
         </ul>
         <div className="asset-footer">
           <button type="button" className="pp-button" disabled={busy || !eligible.length}
@@ -183,16 +183,16 @@ export function AssetBrowser(props: AssetBrowserProps & { search: RefObject<HTML
               }
               return next;
             })}>
-            {allChosen ? t("取消全选", "Deselect matches") : t("全选可同步", "Select all")}</button>
+            {allChosen ? text("取消全选", "Deselect matches") : text("全选可同步", "Select all")}</button>
           <button type="button" className="primary" disabled={busy || !chosen.length} onClick={() =>
             setReview(new Set(chosen.map((a) => a.path)))}>
-            <Upload size={13} />{t("预览所选", "Review selected")} ({chosen.length})
+            <Upload size={13} />{text("预览所选", "Review selected")} ({chosen.length})
           </button>
         </div>
       </> : <div className="pp-hub-empty">
         <div className="pp-hub-empty-card">
           <span className="pp-hub-empty-icon"><FolderOpen size={18} /></span>
-          <strong>{t("尚未选择项目目录", "Choose a project folder")}</strong>
+          <strong>{text("尚未选择项目目录", "Choose a project folder")}</strong>
         </div>
       </div>}
     </>}

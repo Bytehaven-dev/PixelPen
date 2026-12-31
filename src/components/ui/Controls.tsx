@@ -626,7 +626,12 @@ export function ScrubNumber({
       {(prefix || label) && (
         <span
           className="pp-scrub-handle"
-          onDoubleClick={() => { if (!disabled && resetValue !== undefined) onChange(resetValue); }}
+          onDoubleClick={() => {
+            if (disabled || resetValue === undefined) return;
+            // The handle keeps input focus. Discard pending text so blur cannot undo the reset.
+            setDraft(null);
+            onChange(resetValue);
+          }}
           onPointerDown={handleHandleDown}
           onPointerMove={handleHandleMove}
           onPointerUp={handleHandleUp}

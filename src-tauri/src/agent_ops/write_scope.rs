@@ -57,7 +57,7 @@ impl WriteScope {
             && m.layers.iter().any(|l| l.id == self.layer_id && l.kind == LayerKind::Raster && !m.layer_locked(l))
     }
 
-    pub(crate) fn describe(&self, project: &Project, region: Option<&crate::agent_preview::PixelRegion>) -> Value {
+    pub(crate) fn describe<P>(&self, project: &Project<P>, region: Option<&crate::agent_preview::PixelRegion>) -> Value {
         let frames: Vec<_> = project.manifest.frames.iter().enumerate()
             .filter(|(_, frame)| self.frame_ids.contains(&frame.id)).map(|(index, _)| index).collect();
         let b = &self.bounds;

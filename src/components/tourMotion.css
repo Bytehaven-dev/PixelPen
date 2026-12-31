@@ -1,0 +1,362 @@
+/* Crisp Pixel-Art Micro-Animation Stage for Onboarding & Tour */
+.pp-motion-stage {
+  position: relative;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--canvas-bg, var(--raised));
+  overflow: hidden;
+}
+.pp-motion-stage[data-scene="start"] {
+  width: 40px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  background: #FFE7E3;
+}
+.pp-tour-card[data-paused] .pp-motion-stage * { animation-play-state: paused; }
+.pp-msvg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 100%;
+}
+.ms-surface {
+  fill: color-mix(in srgb, var(--raised) 86%, var(--panel));
+  stroke: var(--border-subtle);
+  stroke-width: 1;
+}
+.ms-card {
+  fill: var(--panel);
+  stroke: var(--border-control);
+  stroke-width: 1;
+}
+.ms-input {
+  fill: var(--raised);
+  stroke: var(--accent-border);
+  stroke-width: 1;
+}
+.ms-badge {
+  fill: var(--accent-soft);
+  stroke: var(--accent-border);
+  stroke-width: 1;
+}
+.ms-accent-bar {
+  fill: var(--accent-soft);
+}
+.ms-accent-fill {
+  fill: var(--accent);
+}
+.ms-accent-ring {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+.ms-muted-fill {
+  fill: var(--muted);
+}
+.ms-mono {
+  fill: var(--accent-text);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: var(--weight-heading);
+}
+.ms-mono-xs {
+  fill: var(--text-soft);
+  font-family: var(--mono);
+  font-size: 7.5px;
+  font-weight: var(--weight-heading);
+}
+
+/* Trace once, leaving the complete heart in place. */
+.ms-heart-outline rect { animation: ms-heart-dot 160ms ease-out backwards; }
+.ms-heart-fill { animation: ms-heart-dot 260ms ease-out 1.65s backwards; }
+@keyframes ms-heart-dot { from { opacity: 0.12; } to { opacity: 1; } }
+
+/* Scene: welcome (Pan & Zoom) */
+.ms-pan-zoom {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ms-pan-zoom 4.2s infinite cubic-bezier(0.32, 0.72, 0, 1);
+}
+.ms-hand-cursor {
+  animation: ms-hand-move 4.2s infinite cubic-bezier(0.32, 0.72, 0, 1);
+}
+.ms-zoom-text-a { animation: ms-zoom-a 4.2s infinite steps(1, end); }
+.ms-zoom-text-b { animation: ms-zoom-b 4.2s infinite steps(1, end); }
+@keyframes ms-pan-zoom {
+  0%, 15% { transform: translate(-18px, 4px) scale(0.86); }
+  38%, 50% { transform: translate(14px, -3px) scale(0.86); }
+  68%, 88% { transform: translate(0px, 0px) scale(1.18); }
+  100% { transform: translate(-18px, 4px) scale(0.86); }
+}
+@keyframes ms-hand-move {
+  0%, 15% { transform: translate(-18px, 4px); opacity: 0.9; }
+  38%, 50% { transform: translate(14px, -3px); opacity: 0.9; }
+  68%, 88% { transform: translate(0px, 0px) scale(0.85); opacity: 0.55; }
+  100% { transform: translate(-18px, 4px); opacity: 0.9; }
+}
+@keyframes ms-zoom-a { 0%, 56% { opacity: 1; } 57%, 96% { opacity: 0; } 97%, 100% { opacity: 1; } }
+@keyframes ms-zoom-b { 0%, 56% { opacity: 0; } 57%, 96% { opacity: 1; } 97%, 100% { opacity: 0; } }
+
+/* Scene: main-menu (Command Palette) */
+.ms-palette-pop {
+  transform-origin: 120px 24px;
+  animation: ms-pal-pop 3.6s infinite ease;
+}
+.ms-caret {
+  fill: var(--accent);
+  animation: ms-blink 0.9s infinite steps(1, end);
+}
+.ms-row-hi {
+  fill: var(--accent-soft);
+  stroke: var(--accent-border);
+  stroke-width: 1;
+  animation: ms-row-hit 3.6s infinite ease;
+}
+@keyframes ms-pal-pop {
+  0%, 100% { opacity: 1; transform: translate(38px, 16px) scale(0.985); }
+  12%, 86% { opacity: 1; transform: translate(38px, 16px) scale(1); }
+}
+@keyframes ms-blink {
+  0%, 50% { opacity: 1; }
+  51%, 100% { opacity: 0; }
+}
+@keyframes ms-row-hit {
+  0%, 44% { opacity: 0.35; }
+  56%, 72% { opacity: 1; }
+  78% { opacity: 0.8; }
+  88%, 100% { opacity: 0.35; }
+}
+
+/* Scene: tools (Pencil + Shift Line + Alt Eyedropper) */
+.ms-stroke-cell {
+  fill: #4EA1FF;
+  opacity: 0.16;
+  animation: ms-stroke-plot 3.8s infinite ease;
+}
+.ms-shift-guide {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  opacity: 0;
+  animation: ms-shift-line 3.8s infinite ease;
+}
+.ms-pick-ring {
+  fill: none;
+  stroke: #F7B801;
+  stroke-width: 2;
+  opacity: 0;
+  animation: ms-pick-flash 3.8s infinite ease;
+}
+@keyframes ms-stroke-plot {
+  0%, 5% { opacity: 0.16; fill: #4EA1FF; }
+  14%, 56% { opacity: 1; fill: #4EA1FF; }
+  66%, 90% { opacity: 1; fill: #F7B801; }
+  96%, 100% { opacity: 0.16; fill: #4EA1FF; }
+}
+@keyframes ms-shift-line {
+  0%, 24% { opacity: 0; }
+  32%, 52% { opacity: 0.85; }
+  60%, 100% { opacity: 0; }
+}
+@keyframes ms-pick-flash {
+  0%, 52% { opacity: 0; }
+  60%, 76% { opacity: 1; }
+  84%, 100% { opacity: 0; }
+}
+
+/* Scene: canvas-actions (Guides + Reference Board) */
+.ms-guide-v {
+  stroke: #38BDF8;
+  stroke-width: 1.25;
+  animation: ms-guide-v 3.6s infinite cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ms-guide-h {
+  stroke: #38BDF8;
+  stroke-width: 1.25;
+  animation: ms-guide-h 3.6s infinite cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ms-snap-block {
+  fill: var(--accent);
+  animation: ms-snap-block 3.6s infinite cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes ms-guide-v {
+  0%, 10% { transform: translateX(-56px); opacity: 0; }
+  30%, 86% { transform: translateX(0); opacity: 0.9; }
+  96%, 100% { transform: translateX(-56px); opacity: 0; }
+}
+@keyframes ms-guide-h {
+  0%, 16% { transform: translateY(-28px); opacity: 0; }
+  36%, 86% { transform: translateY(0); opacity: 0.9; }
+  96%, 100% { transform: translateY(-28px); opacity: 0; }
+}
+@keyframes ms-snap-block {
+  0%, 36% { transform: translate(-18px, -12px); }
+  54%, 86% { transform: translate(0, 0); }
+  100% { transform: translate(-18px, -12px); }
+}
+
+/* Scene: tool-controls (Pixel Perfect) */
+.ms-orphan-px {
+  fill: #F25372;
+  animation: ms-orphan-clean 3.4s infinite ease;
+}
+.ms-toggle-knob {
+  fill: var(--accent);
+  animation: ms-toggle-slide 3.4s infinite ease;
+}
+@keyframes ms-orphan-clean {
+  0%, 28% { opacity: 0.95; fill: var(--accent); }
+  38%, 48% { opacity: 1; fill: #F25372; }
+  56%, 88% { opacity: 0; }
+  96%, 100% { opacity: 0.95; fill: var(--accent); }
+}
+@keyframes ms-toggle-slide {
+  0%, 32% { transform: translateX(0); }
+  46%, 88% { transform: translateX(4px); }
+  100% { transform: translateX(0); }
+}
+
+/* Scene: timeline (Playhead + Bounce + Onion Skin) */
+.ms-bounce-sprite {
+  animation: ms-slime-bounce 2.4s infinite steps(1, end);
+}
+.ms-onion-prev {
+  animation: ms-slime-bounce 2.4s 0.6s infinite steps(1, end), ms-onion-visible 2.4s infinite steps(1, end);
+}
+@keyframes ms-onion-visible {
+  0% { opacity: 0; }
+  25%, 100% { opacity: 1; }
+}
+.ms-playhead-box {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  animation: ms-playhead-step 2.4s infinite steps(4, end);
+}
+@keyframes ms-slime-bounce {
+  0% { transform: translate(-33px, 4px); }
+  25% { transform: translate(-11px, -7px); }
+  50% { transform: translate(11px, -9px); }
+  75% { transform: translate(33px, 2px); }
+}
+@keyframes ms-playhead-step {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(144px); }
+}
+
+/* Scene: inspector & samples (Live Palette Skin Recolor) */
+.ms-recolor-scarf {
+  animation: ms-scarf-cycle 3.6s infinite steps(1, end);
+}
+.ms-swatch-cursor {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 1.8;
+  animation: ms-swatch-step 3.6s infinite steps(1, end);
+}
+@keyframes ms-scarf-cycle {
+  0%, 33% { fill: #FF6688; }
+  34%, 66% { fill: #9281DE; }
+  67%, 100% { fill: #E69939; }
+}
+@keyframes ms-swatch-step {
+  0%, 33% { transform: translateX(0); }
+  34%, 66% { transform: translateX(23px); }
+  67%, 100% { transform: translateX(46px); }
+}
+
+/* Scene: hub-and-slicer */
+.ms-slice-line {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  animation: ms-slice-pulse 3.2s infinite ease;
+}
+.ms-lint-row .ms-ok-dot {
+  fill: #2EA043;
+  opacity: 0.25;
+  animation: ms-lint-check 3.2s infinite ease;
+}
+@keyframes ms-slice-pulse {
+  0%, 15% { opacity: 0.15; }
+  35%, 85% { opacity: 0.95; }
+  100% { opacity: 0.15; }
+}
+@keyframes ms-lint-check {
+  0%, 20% { opacity: 0.25; }
+  35%, 85% { opacity: 1; }
+  100% { opacity: 0.25; }
+}
+
+/* Scene: export (Atlas Packing) */
+.ms-pack-1 { animation: ms-pack-1 3.6s infinite cubic-bezier(0.22, 1, 0.36, 1); }
+.ms-pack-2 { animation: ms-pack-2 3.6s infinite cubic-bezier(0.22, 1, 0.36, 1); }
+.ms-pack-3 { animation: ms-pack-3 3.6s infinite cubic-bezier(0.22, 1, 0.36, 1); }
+.ms-pack-4 { animation: ms-pack-4 3.6s infinite cubic-bezier(0.22, 1, 0.36, 1); }
+.ms-export-ok {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ms-export-pop 3.6s infinite ease;
+}
+@keyframes ms-pack-1 { 0%, 16% { transform: translate(0, 0); } 44%, 88% { transform: translate(94px, 4px); } 100% { transform: translate(0, 0); } }
+@keyframes ms-pack-2 { 0%, 20% { transform: translate(0, 0); } 48%, 88% { transform: translate(94px, 0px); } 100% { transform: translate(0, 0); } }
+@keyframes ms-pack-3 { 0%, 24% { transform: translate(0, 0); } 52%, 88% { transform: translate(94px, 4px); } 100% { transform: translate(0, 0); } }
+@keyframes ms-pack-4 { 0%, 28% { transform: translate(0, 0); } 56%, 88% { transform: translate(94px, 0px); } 100% { transform: translate(0, 0); } }
+@keyframes ms-export-pop { 0%, 56% { opacity: 0; transform: scale(0.6); } 66%, 88% { opacity: 1; transform: scale(1); } 96%, 100% { opacity: 0; } }
+
+/* Home tour scenes */
+.ms-sample-cursor {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 1.5;
+  animation: ms-sample-step 4s infinite steps(4, end);
+}
+@keyframes ms-sample-step { to { transform: translateX(84px); } }
+.ms-canvas-grow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ms-canvas-grow 3.2s infinite ease-in-out;
+}
+.ms-file-glide {
+  animation: ms-file-glide 3.2s infinite ease-in-out;
+}
+.ms-template-ring {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.8;
+  animation: ms-template-step 3.6s infinite steps(1, end);
+}
+@keyframes ms-canvas-grow {
+  0%, 100% { transform: translate(88px, 16px) scale(0.92); }
+  50% { transform: translate(88px, 16px) scale(1.04); }
+}
+@keyframes ms-file-glide {
+  0%, 100% { opacity: 0.72; }
+  50% { opacity: 1; }
+}
+@keyframes ms-template-step {
+  0%, 33% { transform: translateX(0); }
+  34%, 66% { transform: translateX(64px); }
+  67%, 100% { transform: translateX(128px); }
+}
+
+/* Reduced motion: show crisp resting frames immediately */
+@media (prefers-reduced-motion: reduce) {
+  .pp-tour-motion, .ms-zoom-text-b, .ms-caret { display: none; }
+  .pp-motion-stage * {
+    animation: none !important;
+    transition: none !important;
+  }
+  .ms-heart-outline rect,
+  .ms-heart-fill,
+  .ms-stroke-cell,
+  .ms-lint-row .ms-ok-dot,
+  .ms-export-ok {
+    opacity: 1 !important;
+  }
+  .ms-orphan-px {
+    opacity: 0 !important;
+  }
+  .ms-playhead-box { transform: translateX(36px); }
+  .ms-onion-prev { transform: translate(-22px, 11px); }
+  .ms-pack-1, .ms-pack-3 { transform: translate(94px, 4px); }
+  .ms-pack-2, .ms-pack-4 { transform: translate(94px, 0); }
+}

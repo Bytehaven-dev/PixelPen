@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -393,7 +393,7 @@ fn process_single(
     }
 
     if !ops.is_empty() {
-        agent_ops::apply_ops(&mut project, &ops, false)?;
+        project = agent_ops::plan_with_strokes(project, &ops, &mut agent_ops::StrokeTrace::default())?.0;
     }
 
     let preview = if item.output_png.is_some() {
@@ -402,13 +402,19 @@ fn process_single(
         let w = project.manifest.width;
         let h = project.manifest.height;
         let mut sheet = flattened_sheet(w, h, frames)?;
+        let sheet_stride = sheet.width() as usize * 4;
+        let row_bytes = w as usize * 4;
         for i in 0..frames {
             crate::project_io::operation::checkpoint()?;
             let img = renderer.diffuse(i)?;
-            for y in 0..h {
-                for x in 0..w {
-                    sheet.put_pixel(i as u32 * w + x, y, *img.get_pixel(x, y));
-                }
+            let src_raw = img.as_raw();
+            let dst_raw = sheet.as_mut();
+            let dst_x = i * row_bytes;
+            for y in 0..h as usize {
+                let src_start = y * row_bytes;
+                let dst_start = y * sheet_stride + dst_x;
+                dst_raw[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&src_raw[src_start..src_start + row_bytes]);
             }
         }
         Some(sheet)
@@ -514,11 +520,23 @@ fn downsample_with_alpha(project: &mut Project, max_side: u32, snap_alpha: bool)
         })
         .collect();
 
+    let expected_len = (old_w as usize)
+        .checked_mul(old_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("光栅尺寸溢出。 / Raster dimensions overflow.")?;
     let mut brushes = resize::prepare(project, &cel_ids, (new_w, new_h))?;
+    let mut buckets: Vec<([u8; 3], u32, u64, u64, u64)> = Vec::new();
     for cid in cel_ids {
+        crate::project_io::operation::checkpoint()?;
         let src = project.cel_store.get(&cid).ok_or("缺少光栅像素。 / Missing raster pixels.")?;
+        if src.len() != expected_len {
+            return Err("光栅像素尺寸与画布不符。 / Raster buffer size mismatch.".into());
+        }
         let mut dst = vec![0u8; (new_w * new_h * 4) as usize];
         for ny in 0..new_h {
+            if ny & 15 == 0 {
+                crate::project_io::operation::checkpoint()?;
+            }
             let sy0 = ((u64::from(ny) * u64::from(old_h)) / u64::from(new_h)) as u32;
             let sy1 = (((u64::from(ny + 1) * u64::from(old_h)) / u64::from(new_h)) as u32)
                 .max(sy0 + 1)
@@ -530,22 +548,33 @@ fn downsample_with_alpha(project: &mut Project, max_side: u32, snap_alpha: bool)
                     .min(old_w);
                 let mut total = 0u32;
                 let mut coverage = 0u32;
-                let mut buckets: BTreeMap<[u8; 3], (u32, u64, u64, u64)> = BTreeMap::new();
+                buckets.clear();
                 for sy in sy0..sy1 {
+                    let row_off = (sy * old_w) as usize;
                     for sx in sx0..sx1 {
                         total += 1;
-                        let o = ((sy * old_w + sx) * 4) as usize;
+                        let o = (row_off + sx as usize) * 4;
                         let alpha = src[o + 3];
                         let weight = if snap_alpha { u32::from(alpha >= 128) } else { u32::from(alpha) };
                         if weight > 0 {
                             coverage += weight;
                             // Quantize bucket to 5-bit per channel so crisp flat areas win majority vote
                             let key = [src[o] >> 3, src[o + 1] >> 3, src[o + 2] >> 3];
-                            let entry = buckets.entry(key).or_insert((0, 0, 0, 0));
-                            entry.0 += weight;
-                            entry.1 += u64::from(src[o]) * u64::from(weight);
-                            entry.2 += u64::from(src[o + 1]) * u64::from(weight);
-                            entry.3 += u64::from(src[o + 2]) * u64::from(weight);
+                            let w64 = u64::from(weight);
+                            if let Some(entry) = buckets.iter_mut().find(|entry| entry.0 == key) {
+                                entry.1 += weight;
+                                entry.2 += u64::from(src[o]) * w64;
+                                entry.3 += u64::from(src[o + 1]) * w64;
+                                entry.4 += u64::from(src[o + 2]) * w64;
+                            } else {
+                                buckets.push((
+                                    key,
+                                    weight,
+                                    u64::from(src[o]) * w64,
+                                    u64::from(src[o + 1]) * w64,
+                                    u64::from(src[o + 2]) * w64,
+                                ));
+                            }
                         }
                     }
                 }
@@ -555,8 +584,9 @@ fn downsample_with_alpha(project: &mut Project, max_side: u32, snap_alpha: bool)
                     ((coverage + total / 2) / total) as u8
                 };
                 if alpha != 0 {
-                    if let Some((_, &(cnt, sr, sg, sb))) =
-                        buckets.iter().max_by_key(|(_, (cnt, _, _, _))| *cnt)
+                    // Match BTreeMap::iter().max_by_key tie-breaking (highest count, then highest key).
+                    if let Some(&(_, cnt, sr, sg, sb)) =
+                        buckets.iter().max_by_key(|(key, cnt, ..)| (*cnt, *key))
                     {
                         let d = ((ny * new_w + nx) * 4) as usize;
                         dst[d] = (sr / u64::from(cnt)) as u8;
@@ -631,12 +661,23 @@ fn downsample_with_alpha(project: &mut Project, max_side: u32, snap_alpha: bool)
 
 fn snap_project_alpha(project: &mut Project) -> FileResult<()> {
     crate::macro_runner::edit_raster_cels(project, false, |image| {
-        let mut result = image.clone();
-        for px in result.pixels_mut() {
-            if px[3] < 128 { *px = Rgba([0; 4]); } else { px[3] = 255; }
+        if !image.as_raw().chunks_exact(4).any(|px| {
+            let a = px[3];
+            (a > 0 && a < 255) || (a == 0 && (px[0] | px[1] | px[2]) != 0)
+        }) {
+            return image.clone();
         }
-        result
-    }).map(|_| ())
+        let mut raw = image.as_raw().clone();
+        for px in raw.chunks_exact_mut(4) {
+            if px[3] < 128 {
+                px.fill(0);
+            } else {
+                px[3] = 255;
+            }
+        }
+        RgbaImage::from_raw(image.width(), image.height(), raw).unwrap_or_else(|| image.clone())
+    })
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -664,6 +705,7 @@ pub(crate) async fn run_style_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgba;
     use serde_json::json;
 
     fn options(input: &Path, output: &Path) -> StylePipelineOptions {

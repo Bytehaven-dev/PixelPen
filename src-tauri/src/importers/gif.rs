@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -9,7 +9,43 @@ use image::{Rgba, RgbaImage};
 
 use crate::{project_io::{FileResult, Kind}, schema::validate_size};
 
-use super::{append_image, color_string, extension, file_name, image_project, MAX_IMPORT_BYTES};
+use super::{append_image_slice, color_string, extension, file_name, image_project, MAX_IMPORT_BYTES};
+
+struct LimitedReader<R> {
+    inner: R,
+    pos: u64,
+    limit: u64,
+}
+
+impl<R: Read + Seek> LimitedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self { inner, pos: 0, limit }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.pos);
+        if remaining == 0 {
+            return Err(io::Error::other("GIF size exceeded import limit"));
+        }
+        let max = buf.len().min(remaining as usize);
+        let n = self.inner.read(&mut buf[..max])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for LimitedReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next = self.inner.seek(pos)?;
+        if next > self.limit {
+            return Err(io::Error::other("GIF size exceeded import limit"));
+        }
+        self.pos = next;
+        Ok(next)
+    }
+}
 
 pub fn import(path: &Path) -> FileResult<crate::schema::Project> {
     if !extension(path, "gif") {
@@ -19,7 +55,7 @@ pub fn import(path: &Path) -> FileResult<crate::schema::Project> {
     if file.metadata()?.len() > MAX_IMPORT_BYTES {
         return Err(Kind::Limit.error("GIF 大小超出导入上限。"));
     }
-    decode(BufReader::new(file), file_name(path))
+    decode(LimitedReader::new(BufReader::new(file), MAX_IMPORT_BYTES), file_name(path))
 }
 
 fn decode(mut reader: impl Read + Seek, name: String) -> FileResult<crate::schema::Project> {
@@ -49,6 +85,7 @@ fn decode(mut reader: impl Read + Seek, name: String) -> FileResult<crate::schem
         let mut count = 0;
         // next_frame_info skips the compressed pixels. Only decode them on the final pass.
         while let Some(frame) = gif.next_frame_info().map_err(error)? {
+            crate::project_io::checkpoint()?;
             count += 1;
             if count > crate::schema::MAX_FRAMES
                 || frame.palette.is_none()
@@ -77,14 +114,18 @@ fn decode(mut reader: impl Read + Seek, name: String) -> FileResult<crate::schem
         .and_then(|i| gif.global_palette()?.get(i * 3..i * 3 + 3))
         .map(|rgb| Rgba([rgb[0], rgb[1], rgb[2], 255]));
     let mut canvas = RgbaImage::new(width, height);
+    let canvas_w = width as usize;
     while let Some(frame) = gif.read_next_frame().map_err(error)? {
+        crate::project_io::checkpoint()?;
         let frame_bg = if placeholder || frame.transparent.is_some() {
-            Rgba([0; 4])
+            [0u8; 4]
         } else {
-            background.unwrap_or(Rgba([0; 4]))
+            background.map_or([0; 4], |px| px.0)
         };
         if project.manifest.frames.is_empty() && frame_bg[3] != 0 {
-            canvas.pixels_mut().for_each(|pixel| *pixel = frame_bg);
+            for px in canvas.as_mut().chunks_exact_mut(4) {
+                px.copy_from_slice(&frame_bg);
+            }
         }
         let [left, top, w, h] = [frame.left, frame.top, frame.width, frame.height].map(u32::from);
         if left + w > width || top + h > height || frame.buffer.len() != w as usize * h as usize * 4
@@ -93,10 +134,19 @@ fn decode(mut reader: impl Read + Seek, name: String) -> FileResult<crate::schem
         }
         let saved = (frame.dispose == DisposalMethod::Previous)
             .then(|| image::imageops::crop_imm(&canvas, left, top, w, h).to_image());
-        for (pixel, rgba) in frame.buffer.chunks_exact(4).enumerate() {
-            if rgba[3] != 0 {
-                let (x, y) = (left + pixel as u32 % w, top + pixel as u32 / w);
-                canvas.put_pixel(x, y, Rgba([rgba[0], rgba[1], rgba[2], rgba[3]]));
+        let (lx, ty, fw, fh) = (left as usize, top as usize, w as usize, h as usize);
+        {
+            let dst_raw = canvas.as_mut();
+            let src_raw = &frame.buffer;
+            for row in 0..fh {
+                let src_row = &src_raw[row * fw * 4..(row + 1) * fw * 4];
+                let dst_start = ((ty + row) * canvas_w + lx) * 4;
+                let dst_row = &mut dst_raw[dst_start..dst_start + fw * 4];
+                for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    if src_px[3] != 0 {
+                        dst_px.copy_from_slice(src_px);
+                    }
+                }
             }
         }
         let duration_ms = u32::from(frame.delay) * 10;
@@ -106,18 +156,32 @@ fn decode(mut reader: impl Read + Seek, name: String) -> FileResult<crate::schem
                 project.manifest.frames.len() + 1
             )));
         }
-        append_image(&mut project, canvas.as_raw().clone(), duration_ms, true)?;
+        append_image_slice(&mut project, canvas.as_raw(), duration_ms, true)?;
         match frame.dispose {
             DisposalMethod::Background => {
-                for y in top..top + h {
-                    for x in left..left + w {
-                        canvas.put_pixel(x, y, frame_bg);
+                let dst_raw = canvas.as_mut();
+                for row in 0..fh {
+                    let dst_start = ((ty + row) * canvas_w + lx) * 4;
+                    let dst_row = &mut dst_raw[dst_start..dst_start + fw * 4];
+                    if frame_bg == [0; 4] {
+                        dst_row.fill(0);
+                    } else {
+                        for px in dst_row.chunks_exact_mut(4) {
+                            px.copy_from_slice(&frame_bg);
+                        }
                     }
                 }
             }
             DisposalMethod::Previous => {
                 if let Some(saved) = saved {
-                    image::imageops::replace(&mut canvas, &saved, i64::from(left), i64::from(top));
+                    let dst_raw = canvas.as_mut();
+                    let src_raw = saved.as_raw();
+                    for row in 0..fh {
+                        let dst_start = ((ty + row) * canvas_w + lx) * 4;
+                        let src_start = row * fw * 4;
+                        dst_raw[dst_start..dst_start + fw * 4]
+                            .copy_from_slice(&src_raw[src_start..src_start + fw * 4]);
+                    }
                 }
             }
             DisposalMethod::Any | DisposalMethod::Keep => {}

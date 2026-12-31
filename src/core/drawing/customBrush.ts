@@ -272,6 +272,7 @@ export function stampFootprint(width: number, height: number, dab: StampDab, opt
 }
 
 export type CustomBrushStroke = (pixels: Pixels, points: Iterable<Point>) => PixelEdit;
+export type BufferedCustomBrushStroke = { append: (points: Iterable<Point>) => void; flush: () => PixelEdit | undefined };
 
 /** Existing callers construct a stroke directly. Interactive callers check the result before capture. */
 export function createCustomBrushStroke(
@@ -282,10 +283,9 @@ export function createCustomBrushStroke(
   return result.value;
 }
 
-/** A gesture owns a single sampler and random sequence. Pass only new points. */
-export function tryCreateCustomBrushStroke(
-  width: number, height: number, brush: CapturedCustomBrush, options: CustomBrushOptions = {},
-): Result<CustomBrushStroke> {
+function prepareCustomBrushStroke(
+  width: number, height: number, brush: CapturedCustomBrush, options: CustomBrushOptions,
+): Result<(edit: PixelEditor, points: Iterable<Point>) => void> {
   const source = validateStampSource(brush, options.tintMode ?? "original");
   if (!source.ok) return source;
   const gap = resolveSpacing(options.spacing ?? 1, brush.w);
@@ -303,8 +303,7 @@ export function tryCreateCustomBrushStroke(
   const random = randomSource(options);
   const cursor: BrushCursor = { remaining: spacing };
   const canCopy = directStamp(options) && !options.selection && !options.alphaLock && !tint;
-  const append: CustomBrushStroke = (pixels, points) => {
-    const edit = new PixelEditor(pixels, width, height);
+  const paintInto = (edit: PixelEditor, points: Iterable<Point>) => {
     const project = createColorProjector(edit, width, height, options);
     for (const point of sampleCustomBrushStroke(points, spacing, cursor)) {
       const stamp = placeStampDab(brush, options.mapCenter?.(point) ?? point, options, random);
@@ -323,7 +322,49 @@ export function tryCreateCustomBrushStroke(
         }
       });
     }
-    return edit.finish();
   };
-  return { ok: true, value: append };
+  return { ok: true, value: paintInto };
+}
+
+/** A gesture owns a single sampler and random sequence. Pass only new points. */
+export function tryCreateCustomBrushStroke(
+  width: number, height: number, brush: CapturedCustomBrush, options: CustomBrushOptions = {},
+): Result<CustomBrushStroke> {
+  const ready = prepareCustomBrushStroke(width, height, brush, options);
+  if (!ready.ok) return ready;
+  const paintInto = ready.value;
+  return {
+    ok: true,
+    value: (pixels, points) => {
+      const edit = new PixelEditor(pixels, width, height);
+      paintInto(edit, points);
+      return edit.finish();
+    },
+  };
+}
+
+/** Buffered interactive stamp stroke: coalesces dabs into one working buffer per frame. */
+export function tryCreateBufferedCustomBrushStroke(
+  pixels: Pixels, width: number, height: number, brush: CapturedCustomBrush, options: CustomBrushOptions = {},
+): Result<BufferedCustomBrushStroke> {
+  const ready = prepareCustomBrushStroke(width, height, brush, options);
+  if (!ready.ok) return ready;
+  const paintInto = ready.value;
+  let edit: PixelEditor | undefined;
+  return {
+    ok: true,
+    value: {
+      append(points) {
+        edit ??= new PixelEditor(pixels, width, height);
+        paintInto(edit, points);
+      },
+      flush() {
+        if (!edit) return;
+        const result = edit.finish();
+        edit = undefined;
+        pixels = result.pixels;
+        return result;
+      },
+    },
+  };
 }

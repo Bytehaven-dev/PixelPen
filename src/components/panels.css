@@ -189,7 +189,7 @@
 .pp-panel-head h2 { font-size: var(--font-heading); font-weight: var(--weight-heading); overflow-wrap: anywhere; }
 .pp-history {
   position: fixed;
-  z-index: 30;
+  z-index: var(--z-sticky);
   top: calc(var(--titlebar-h, 40px) + 6px);
   right: 8px;
   display: flex;
@@ -869,4 +869,28 @@
   .pp-update-main { display: contents; }
   .pp-update-meta, .pp-update-body { grid-column: 1 / -1; }
   .pp-update-dialog .pp-dialog-actions button:not(.pp-icon, .icon-button) { padding-inline: 9px; }
+}
+
+/* 2D PBR material panel controls (moved out of inline <style>) */
+.palette-grid.pp-emission-palette { max-height: 120px; }
+.pp-emission-palette .swatch { touch-action: pan-y; }
+.pp-specular-brush.pp-seg-full { grid-template-columns: repeat(4, 1fr) 1.25fr; }
+.pp-specular-brush.pp-seg-full:lang(en) { grid-template-columns: 1fr 1.3fr 1fr 1fr 1fr; }
+.pp-material-options.pp-seg-full .pp-seg-btn { padding-inline: 0; }
+.pp-normal-actions { display: grid; gap: var(--space-xs); grid-template-columns: minmax(0, 1fr); }
+.pp-normal-actions.is-pair { grid-template-columns: 1.1fr 1fr; }
+.pp-normal-actions.is-pair > button { grid-area: 1 / 2; }
+.pp-normal-actions > output { grid-column: 1 / -1; }
+.pp-normal-actions button, .pp-normal-trial .pp-chip {
+  padding-inline: 3px; font-size: var(--font-control); min-height: var(--control-sm);
+}
+.pp-normal-trial { display: flex; align-items: center; gap: var(--space-sm); color: var(--muted); font-size: var(--font-control); }
+@container (max-width: 264px) {
+  .pp-specular-brush.pp-seg-full:lang(en) {
+    grid-auto-flow: row; grid-template-columns: repeat(6, minmax(0, 1fr)); grid-auto-rows: var(--control-xs); height: auto;
+  }
+  .pp-specular-brush:lang(en) .pp-seg-pill { display: none; }
+  .pp-specular-brush:lang(en) button { grid-column: span 2; }
+  .pp-specular-brush:lang(en) button:nth-last-child(-n+2) { grid-column: span 3; }
+  .pp-specular-brush:lang(en) .is-active { background: var(--seg-thumb-bg); box-shadow: var(--seg-thumb-shadow); }
 }

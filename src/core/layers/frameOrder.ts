@@ -46,11 +46,13 @@ export function setSlotFrameOrder(
   return { ...doc, layers };
 }
 
-/** Cels can be linked across frames with different draw orders. Used within a single layer stack. */
+/** Shared frame caches span edits, so each override must identify its slot. */
 export function frameOrderKey(layers: readonly Layer[], frame: number): string {
   let key = "";
   for (const layer of layers) {
-    if (layer.frameOrder) key += layer.frameOrder[frame]?.[0] ?? "-";
+    const order = layer.frameOrder?.[frame];
+    // Length-prefix IDs to keep adjacent overrides unambiguous. Other frames do not affect this key.
+    if (order && isOrderSlot(layer)) key += `${layer.id.length}:${layer.id}${order[0]}`;
   }
   return key;
 }

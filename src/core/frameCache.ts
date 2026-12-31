@@ -12,9 +12,9 @@ const WORKER_INPUT_LIMIT = 48 * 1024 * 1024;
 const PREFETCH_TIMEOUT_MS = 15_000;
 
 export type FrameSource = { doc: PixelDocument; layer: LayerId; variant: string | null };
-export type FrameRequest = { frame: number; source?: FrameSource };
-export type FrameReply = { frame: number; data: StrokePreparation }
-  | { frame: number; error: { code: "INTERNAL"; message: string } };
+export type FrameRequest = { frame: number; source?: FrameSource; gen?: number };
+export type FrameReply = { frame: number; gen?: number; data: StrokePreparation }
+  | { frame: number; gen?: number; error: { code: "INTERNAL"; message: string } };
 
 function sizeOf({ pixels, plan }: StrokePreparation) {
   let bytes = pixels.byteLength + (plan.rootPrefix?.byteLength ?? 0);
@@ -24,7 +24,7 @@ function sizeOf({ pixels, plan }: StrokePreparation) {
 }
 
 function canPrefetch(doc: PixelDocument) {
-  if (doc.width * doc.height * doc.layers.length < 300_000 || doc.layers.some(l => l.refImage)) return false;
+  if (doc.width * doc.height * doc.layers.length < 300_000) return false;
   const seen = new Set<ArrayBuffer>();
   let total = 0;
   for (const store of [doc.celStore, doc.tilemapStore, doc.tilePixelStore]) {
@@ -39,14 +39,28 @@ function canPrefetch(doc: PixelDocument) {
   return true;
 }
 
+function workerSourceOf(source: FrameSource): FrameSource {
+  const { doc } = source;
+  if (!doc.layers.some(l => l.refImage)) return source;
+  // forExport omits reference layers; strip refImage data URLs so structured-clone stays lightweight.
+  return { ...source, doc: { ...doc, layers: doc.layers.map(l => l.refImage ? { ...l, refImage: undefined } : l) } };
+}
+
 type Entry = { pixels: Pixels; data?: StrokePreparation; bytes: number; frame: number; background?: string };
 
 /** The pool lives only for the active tab. Identities of immutable pixel buffers
- * survive unrelated edits. The keys themselves never retain old documents. */
+ * and its reusable prefetch worker survive unrelated edits. Keys never retain old documents. */
 export function createFramePool(budget = FRAME_CACHE_BYTES) {
   const ids = new WeakMap<object, number>();
   const entries = new Map<string, Entry>();
   let bytes = 0, sequence = 0;
+  let worker: Worker | undefined;
+  let generation = 0;
+  let workerSource: FrameSource | undefined;
+  let owner: {
+    onReply: (reply: FrameReply) => void;
+    onError: (error: unknown) => void;
+  } | undefined;
   function identity(item?: object) {
     if (!item) return 0;
     let id = ids.get(item);
@@ -68,19 +82,67 @@ export function createFramePool(budget = FRAME_CACHE_BYTES) {
     entries.set(key, value);
     bytes += value.bytes;
   }
-  return { identity, entries, lookup, store, budget, get bytes() { return bytes; } };
+  function terminateWorker() {
+    const previous = worker;
+    worker = undefined;
+    workerSource = undefined;
+    owner = undefined;
+    generation++;
+    previous?.terminate();
+  }
+  function acquireWorker(handlers: NonNullable<typeof owner>) {
+    owner = handlers;
+    if (!worker) {
+      const instance = worker = new Worker(new URL("./frameCache.worker.ts", import.meta.url), { type: "module" });
+      instance.onmessage = ({ data: reply }: MessageEvent<FrameReply>) => {
+        if (instance === worker) owner?.onReply(reply);
+      };
+      instance.onerror = event => {
+        event.preventDefault();
+        if (instance === worker) owner?.onError(event.error);
+      };
+      onWorkerMessageError(instance, () => {
+        if (instance === worker) owner?.onError(new AppError("INVALID_RESPONSE", "Unreadable frame prefetch reply."));
+      });
+    }
+    return worker;
+  }
+  function detachOwner(handlers: NonNullable<typeof owner>) {
+    if (owner === handlers) {
+      owner = undefined;
+      generation++;
+    }
+  }
+  return {
+    identity, entries, lookup, store, budget,
+    get bytes() { return bytes; },
+    get started() { return !!worker; },
+    get workerSource() { return workerSource; },
+    set workerSource(next: FrameSource | undefined) { workerSource = next; },
+    nextGen() { return ++generation; },
+    acquireWorker,
+    detachOwner,
+    dispose: terminateWorker,
+  };
 }
 
 export type FrameCache = ReturnType<typeof createFrameCache>;
 export function createFrameCache(source: FrameSource, storage: number | ReturnType<typeof createFramePool> = FRAME_CACHE_BYTES) {
-  const pool = typeof storage === "number" ? createFramePool(storage) : storage;
+  const ownsPool = typeof storage === "number";
+  const pool = ownsPool ? createFramePool(storage) : storage;
   const { entries, identity, budget } = pool;
   const { doc, layer, variant } = source;
   const options = { variantId: variant, forExport: true };
   const keys = new Map<number, { exact: string; background?: string }>();
   const target = doc.layers.findIndex(l => l.id === layer);
   const visible = doc.layers.map((_, index) => isLayerEffectivelyVisible(doc.layers, index));
-  const context = [doc.width, doc.height, layer, variant, identity(doc.layers), identity(doc.palette),
+  // Key only on fields that affect exported raster composition so renaming, locking,
+  // collapsing groups, or editing reference layers never invalidates cached frames.
+  const layerSignature = doc.layers.map(l => [
+    l.id, l.kind, l.visible, l.opacity, l.blendMode, l.parentId ?? null,
+    l.clippingMask ? 1 : 0, l.tilesetId ?? null, l.liveFx?.length ? identity(l.liveFx) : 0,
+  ]);
+  const context = [doc.width, doc.height, layer, variant, layerSignature, identity(doc.palette),
     identity(doc.paletteVariants), identity(doc.tilesets), identity(doc.tilePixelStore)];
   function key(frame: number) {
     let value = keys.get(frame);
@@ -150,25 +212,46 @@ export function createFrameCache(source: FrameSource, storage: number | ReturnTy
     return result;
   }
 
-  let worker: Worker | undefined;
-  let pending: { frame: number; timeout: ReturnType<typeof setTimeout> } | undefined;
+  let pending: { frame: number; gen: number; timeout: ReturnType<typeof setTimeout> } | undefined;
   let disabled = false;
   let wanted: number[] = [];
   function clearPending() {
     if (pending) clearTimeout(pending.timeout);
     pending = undefined;
   }
-  function stop() {
-    const previous = worker;
-    worker = undefined;
+  const handlers = {
+    onReply(reply: FrameReply) {
+      if (!pending || reply?.frame !== pending.frame) return;
+      if (reply.gen !== undefined && reply.gen !== pending.gen) return;
+      clearPending();
+      if ("error" in reply) return failed(reply.error);
+      if (wanted.includes(reply.frame)) {
+        const data = reply.data;
+        if (!(data?.pixels instanceof Uint8ClampedArray) || data.pixels.length !== doc.width * doc.height * 4
+          || !(data.plan?.changedLayers instanceof Set) || !data.plan.changedLayers.has(layer)
+          || !(data.plan.children instanceof Map)
+          || !(data.plan.staticSources instanceof Map) || !(data.plan.clipPrefixes instanceof Map)) {
+          return failed(new AppError("INVALID_RESPONSE", "Invalid frame prefetch data."));
+        }
+        wanted = wanted.filter(i => i !== reply.frame);
+        put(reply.frame, data);
+      }
+      dispatch();
+    },
+    onError(error: unknown) {
+      failed(error);
+    },
+  };
+  function stop(terminate = ownsPool) {
     clearPending();
     wanted = [];
-    previous?.terminate();
+    if (terminate) pool.dispose();
+    else pool.detachOwner(handlers);
   }
 
   function failed(error: unknown) {
     disabled = true;
-    stop();
+    stop(true);
     recordDiagnostic("compositor.prefetch", error);
   }
 
@@ -177,40 +260,20 @@ export function createFrameCache(source: FrameSource, storage: number | ReturnTy
     const frame = wanted.find(i => !entries.has(key(i).exact) && !background(i));
     if (frame === undefined) return;
     try {
-      const initial = !worker;
-      if (!worker) {
-        if (!canPrefetch(doc)) { disabled = true; return; }
-        const instance = worker = new Worker(new URL("./frameCache.worker.ts", import.meta.url), { type: "module" });
-        instance.onmessage = ({ data: reply }: MessageEvent<FrameReply>) => {
-          if (instance !== worker || !pending || reply?.frame !== pending.frame) return;
-          clearPending();
-          if ("error" in reply) return failed(reply.error);
-          if (wanted.includes(reply.frame)) {
-            const data = reply.data;
-            if (!(data?.pixels instanceof Uint8ClampedArray) || data.pixels.length !== doc.width * doc.height * 4
-              || !(data.plan?.changedLayers instanceof Set) || !data.plan.changedLayers.has(layer)
-              || !(data.plan.children instanceof Map)
-              || !(data.plan.staticSources instanceof Map) || !(data.plan.clipPrefixes instanceof Map)) {
-              return failed(new AppError("INVALID_RESPONSE", "Invalid frame prefetch data."));
-            }
-            wanted = wanted.filter(i => i !== reply.frame);
-            put(reply.frame, data);
-          }
-          dispatch();
-        };
-        instance.onerror = event => {
-          event.preventDefault();
-          if (instance === worker) failed(event.error);
-        };
-        onWorkerMessageError(instance, () => {
-          if (instance === worker) failed(new AppError("INVALID_RESPONSE", "Unreadable frame prefetch reply."));
-        });
-      }
-      const request = { frame, timeout: setTimeout(() => {
+      const needsSource = !pool.started || pool.workerSource !== source;
+      if (needsSource && !canPrefetch(doc)) { disabled = true; return; }
+      const instance = pool.acquireWorker(handlers);
+      const gen = pool.nextGen();
+      const request = { frame, gen, timeout: setTimeout(() => {
         if (pending === request) failed(new AppError("TIMEOUT", "Frame prefetch timed out."));
       }, PREFETCH_TIMEOUT_MS) };
       pending = request;
-      worker.postMessage({ frame, source: initial ? source : undefined } satisfies FrameRequest);
+      if (needsSource) pool.workerSource = source;
+      instance.postMessage({
+        frame,
+        gen,
+        source: needsSource ? workerSourceOf(source) : undefined,
+      } satisfies FrameRequest);
     } catch (error) { failed(error); } // Always retain the synchronous compositor as a fallback.
   }
 
@@ -229,5 +292,5 @@ export function createFrameCache(source: FrameSource, storage: number | ReturnTy
 
   // A thumbnail may reuse a completed frame without forcing a render or displacing the playback window.
   const peek = (frame: number) => entries.get(key(frame).exact)?.pixels;
-  return { get, pixels, peek, prefetch, dispose: stop, get bytes() { return pool.bytes; }, get started() { return !!worker; } };
+  return { get, pixels, peek, prefetch, dispose: () => stop(), get bytes() { return pool.bytes; }, get started() { return pool.started; } };
 }

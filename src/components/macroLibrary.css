@@ -5,7 +5,7 @@
   block-size: min(604px, calc(100dvh - 24px));
   overflow: hidden;
 }
-.pp-macro > .pp-panel-head { flex: none; margin-bottom: 0; }
+.pp-macro > .dialog-head, .pp-macro > .pp-panel-head { flex: none; margin-bottom: 0; }
 .macro-tools, .macro-name, .macro-step-row, .macro-subhead, .macro-group-title,
 .macro-color, .macro-frame, .macro-confirm-line, .macro-footer, .macro-footer .primary {
   display: flex;

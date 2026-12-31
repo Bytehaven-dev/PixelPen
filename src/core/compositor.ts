@@ -17,7 +17,6 @@ const MAX_LUMA = 255 * 100;
 const EMPTY_TILE_PIXELS = new Map<string, Pixels>();
 
 type SeparableMode = Exclude<BlendMode, "color" | "luminosity">;
-type Rgb = [number, number, number];
 
 function roundDiv(numerator: number, denominator: number): number {
   return Math.floor((numerator + Math.floor(denominator / 2)) / denominator);
@@ -68,7 +67,9 @@ function lum100(r: number, g: number, b: number): number {
 }
 
 // W3C SetLum and ClipColor. Keep luma in hundredths of a byte until the final Q12 rounding.
-function setLum(r: number, g: number, b: number, target: number): Rgb {
+// Reusable out-tuple avoids per-pixel array & closure allocations in color/luminosity modes.
+const lumOut: [number, number, number] = [0, 0, 0];
+function setLumInto(r: number, g: number, b: number, target: number): [number, number, number] {
   const original = lum100(r, g, b);
   const delta = target - original;
   const low = Math.min(r, g, b) * 100 + delta;
@@ -82,9 +83,12 @@ function setLum(r: number, g: number, b: number, target: number): Rgb {
     numerator = MAX_LUMA - target;
     denominator = high - target;
   }
-  const adjust = (channel: number) =>
-    roundDiv((target * denominator + (100 * channel - original) * numerator) * CHANNEL_UNIT, 100 * denominator);
-  return [adjust(r), adjust(g), adjust(b)];
+  const base = target * denominator;
+  const denom100 = 100 * denominator;
+  lumOut[0] = roundDiv((base + (100 * r - original) * numerator) * CHANNEL_UNIT, denom100);
+  lumOut[1] = roundDiv((base + (100 * g - original) * numerator) * CHANNEL_UNIT, denom100);
+  lumOut[2] = roundDiv((base + (100 * b - original) * numerator) * CHANNEL_UNIT, denom100);
+  return lumOut;
 }
 
 function percent(opacity: number): number {
@@ -127,8 +131,8 @@ function blendAt(
   const overlap = strength * da;
   const destinationOnly = (ALPHA_UNIT - strength) * da;
   const total = sourceOnly + overlap + destinationOnly;
-  const fixedColor = mode === "color" ? setLum(r, g, b, lum100(dst[offset], dst[offset + 1], dst[offset + 2]))
-    : mode === "luminosity" ? setLum(dst[offset], dst[offset + 1], dst[offset + 2], lum100(r, g, b)) : undefined;
+  const fixedColor = mode === "color" ? setLumInto(r, g, b, lum100(dst[offset], dst[offset + 1], dst[offset + 2]))
+    : mode === "luminosity" ? setLumInto(dst[offset], dst[offset + 1], dst[offset + 2], lum100(r, g, b)) : undefined;
   for (let channel = 0; channel < 3; channel++) {
     const s = channel === 0 ? r : channel === 1 ? g : b;
     const d = dst[offset + channel];
@@ -210,45 +214,87 @@ function normalWords(dst: Pixels, src: Pixels, start: number, stride: number, ro
   }
 }
 
+function normalWordsOpacity(dst: Pixels, src: Pixels, start: number, stride: number, rowBytes: number, opacity: number) {
+  const dest = pixelWords(dst), source = pixelWords(src);
+  const width = rowBytes >>> 2, step = stride >>> 2;
+  let previous = -1, background = -1, result = 0;
+  for (let row = 0, offset = start >>> 2; row < dest.length; row += width, offset += step) {
+    for (let j = row, k = offset; j < row + width; j++, k++) {
+      const s = source[k], a = s >>> 24;
+      if (!a) continue;
+      const d = dest[j];
+      if (s === previous && d === background) {
+        let end = j + 1;
+        while (end < row + width && source[k + end - j] === s && dest[end] === d) end++;
+        if (end - j >= 16) dest.fill(result, j, end);
+        else for (let n = j; n < end; n++) dest[n] = result;
+        k += end - j - 1;
+        j = end - 1;
+        continue;
+      }
+      const da = d >>> 24;
+      const strength = a * opacity;
+      if (da === 0) {
+        result = (s & 0x00ffffff) | (roundDiv(strength, 100) << 24);
+        dest[j] = result;
+      } else if (da === 255) {
+        const inv = ALPHA_UNIT - strength;
+        const r = roundDiv(strength * (s & 255) + inv * (d & 255), ALPHA_UNIT);
+        const g = roundDiv(strength * ((s >>> 8) & 255) + inv * ((d >>> 8) & 255), ALPHA_UNIT);
+        const b = roundDiv(strength * ((s >>> 16) & 255) + inv * ((d >>> 16) & 255), ALPHA_UNIT);
+        result = 0xff000000 | r | (g << 8) | (b << 16);
+        dest[j] = result;
+      } else {
+        blendAt(dst, j * 4, s & 255, (s >>> 8) & 255, (s >>> 16) & 255, a, opacity, "normal");
+        result = dest[j];
+      }
+      previous = s; background = d;
+    }
+  }
+}
+
 function blendView(
   dst: Pixels, { pixels, start, stride, swap }: PixelView, rowBytes: number,
   opacity: number, mode: BlendMode, mask?: Uint8Array,
 ): void {
   if (opacity === 0 || rowBytes === 0) return;
-  if (opacity === 100 && mode === "normal" && !swap && !mask) {
-    if (lowByteFirst && pixels instanceof Uint8ClampedArray && rowBytes >= 128 &&
+  if (mode === "normal" && !swap && !mask) {
+    if (lowByteFirst && pixels instanceof Uint8ClampedArray &&
         ((dst.byteOffset | pixels.byteOffset | start | stride | rowBytes) & 3) === 0) {
-      normalWords(dst, pixels as Pixels, start, stride, rowBytes);
+      if (opacity === 100) normalWords(dst, pixels as Pixels, start, stride, rowBytes);
+      else normalWordsOpacity(dst, pixels as Pixels, start, stride, rowBytes, opacity);
       return;
     }
-    // Normal over an opaque backdrop is a byte interpolation with denominator 255.
-    for (let row = 0; row < dst.length; row += rowBytes, start += stride) {
-      for (let to = row, from = start; to < row + rowBytes; to += 4, from += 4) {
-        const a = pixels[from + 3];
-        if (a === 0) continue;
-        const r = pixels[from];
-        const g = pixels[from + 1];
-        const b = pixels[from + 2];
-        if (a === 255) {
-          dst[to] = r;
-          dst[to + 1] = g;
-          dst[to + 2] = b;
-          dst[to + 3] = 255;
-        } else if (dst[to + 3] === 255) {
-          const remaining = 255 - a;
-          dst[to] = roundDiv(a * r + remaining * dst[to], 255);
-          dst[to + 1] = roundDiv(a * g + remaining * dst[to + 1], 255);
-          dst[to + 2] = roundDiv(a * b + remaining * dst[to + 2], 255);
-        } else {
-          blendAt(dst, to, r, g, b, a, opacity, mode);
+    if (opacity === 100) {
+      // Normal over an opaque backdrop is a byte interpolation with denominator 255.
+      for (let row = 0; row < dst.length; row += rowBytes, start += stride) {
+        for (let to = row, from = start; to < row + rowBytes; to += 4, from += 4) {
+          const a = pixels[from + 3];
+          if (a === 0) continue;
+          const r = pixels[from];
+          const g = pixels[from + 1];
+          const b = pixels[from + 2];
+          if (a === 255) {
+            dst[to] = r;
+            dst[to + 1] = g;
+            dst[to + 2] = b;
+            dst[to + 3] = 255;
+          } else if (dst[to + 3] === 255) {
+            const remaining = 255 - a;
+            dst[to] = roundDiv(a * r + remaining * dst[to], 255);
+            dst[to + 1] = roundDiv(a * g + remaining * dst[to + 1], 255);
+            dst[to + 2] = roundDiv(a * b + remaining * dst[to + 2], 255);
+          } else {
+            blendAt(dst, to, r, g, b, a, opacity, mode);
+          }
         }
       }
+      return;
     }
-    return;
   }
   for (let row = 0; row < dst.length; row += rowBytes, start += stride) {
     for (let to = row, from = start; to < row + rowBytes; to += 4, from += 4) {
-      const matte = mask ? mask[to / 4] : 255;
+      const matte = mask ? mask[to >>> 2] : 255;
       let a = pixels[from + 3];
       if (a === 0 || matte === 0) continue;
       let r = pixels[from];
@@ -846,6 +892,10 @@ export function prepareStrokeComposite(
   const results = new WeakSet<StrokeComposite>([base]);
 
   function session(current: PixelDocument, base: StrokeComposite): StrokeCompositor {
+    // Ping-pong scratch buffers eliminate 4-8 MiB/RAF allocations during continuous strokes.
+    // Rebase creates a fresh session, so any committed pixels remain immutable.
+    let scratch: [Pixels, Pixels] | null = null;
+    let turn = 0;
     return {
       base,
       render(pixels, previous = base, sourceDirty) {
@@ -860,7 +910,26 @@ export function prepareStrokeComposite(
         }
         const bounds = sourceDirty ? clippedRect(canvas, sourceDirty) : canvas;
         const regions = strokeRegions(previous.source, pixels, canvas, bounds, writeHalo);
-        const output = regions.length > 0 ? previous.pixels.slice() : previous.pixels;
+        let output: Pixels;
+        if (regions.length > 0) {
+          if (!scratch) {
+            scratch = [new Uint8ClampedArray(previous.pixels.length), new Uint8ClampedArray(previous.pixels.length)];
+          }
+          let candidate = scratch[turn];
+          turn ^= 1;
+          if (candidate === previous.pixels || candidate === base.pixels) {
+            candidate = scratch[turn];
+            turn ^= 1;
+          }
+          if (candidate === previous.pixels || candidate === base.pixels) {
+            output = previous.pixels.slice();
+          } else {
+            candidate.set(previous.pixels);
+            output = candidate;
+          }
+        } else {
+          output = previous.pixels;
+        }
         for (const region of regions) {
           const read = padBounds(region, canvas, readHalo);
           const patch = renderBounds(current, frameIndex, options, read, plan.children, { capture: false, plan, replacement: pixels });

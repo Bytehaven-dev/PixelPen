@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io;
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -41,7 +42,7 @@ pub(super) enum Review {
 }
 
 impl ExportMode {
-    fn is_preview(&self) -> bool {
+    pub(super) fn is_preview(&self) -> bool {
         matches!(self, Self::Preview | Self::Reviewed(Review::SyncPreview))
     }
 
@@ -124,6 +125,62 @@ pub(crate) fn macro_output_version(path: &Path) -> FileResult<Option<String>> {
     }
 }
 
+/// Buffers staged writes and computes the sequential `DefaultHasher` digest
+/// inline so `publish_checked` does not re-read temporary files from disk.
+/// Writers that seek backward (such as animated WebP patching RIFF headers)
+/// invalidate the streaming digest and fall back to reading the staged file.
+struct StagedWriter<W: Write + Seek> {
+    inner: BufWriter<W>,
+    hash: DefaultHasher,
+    position: u64,
+    length: u64,
+    sequential: bool,
+}
+
+impl<W: Write + Seek> StagedWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner: BufWriter::with_capacity(64 * 1024, inner),
+            hash: DefaultHasher::new(),
+            position: 0,
+            length: 0,
+            sequential: true,
+        }
+    }
+
+    fn finish(mut self) -> io::Result<Option<u64>> {
+        self.inner.flush()?;
+        Ok(self.sequential.then(|| self.hash.finish()))
+    }
+}
+
+impl<W: Write + Seek> Write for StagedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        if self.sequential {
+            self.hash.write(&buf[..written]);
+        }
+        self.position += written as u64;
+        self.length = self.length.max(self.position);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Write + Seek> Seek for StagedWriter<W> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next = self.inner.seek(pos)?;
+        if next != self.position {
+            self.sequential = false;
+        }
+        self.position = next;
+        Ok(next)
+    }
+}
+
 pub(crate) struct ExportBatch {
     pub(super) directory: PathBuf,
     // SpriteFrames publishes the ownership record and its resources together.
@@ -137,10 +194,15 @@ pub(crate) struct ExportBatch {
     pub(super) range: (usize, usize),
     pub(super) outputs: Vec<PlannedOutput>,
     pub(super) pending: Vec<TempPath>,
+    staged_hashes: Vec<Option<u64>>,
     pub(super) unity_dependencies: crate::exporters::unity::prefab::Dependencies,
 }
 
 impl ExportBatch {
+    pub(crate) fn is_preview(&self) -> bool {
+        self.mode.is_preview()
+    }
+
     /// Sprite, material and font reviews must use the same native keys even
     /// for new files, where there is no file identity to compare yet.
     pub(super) fn plan(directory: PathBuf, mode: ExportMode, range: (usize, usize)) -> FileResult<Self> {
@@ -159,7 +221,7 @@ impl ExportBatch {
         let sensitive = case_sensitive(&directory);
         Self { directory, pin_versions: false, review_directory: None, mode, range, sensitive,
             names: HashMap::new(), identities: HashMap::new(), outputs: Vec::new(),
-            pending: Vec::new(), unity_dependencies: HashMap::new() }
+            pending: Vec::new(), staged_hashes: Vec::new(), unity_dependencies: HashMap::new() }
     }
 
     pub(crate) fn stage(
@@ -229,14 +291,19 @@ impl ExportBatch {
         }
         let mut temp = NamedTempFile::new_in(&self.directory)
             .map_err(|error| io_kind(&error).caused_by(format!("Could not stage {}: {error}", path.display()), error))?;
-        write(&mut crate::project_io::operation::Checked(temp.as_file_mut()))
+        let mut writer = StagedWriter::new(crate::project_io::operation::Checked(temp.as_file_mut()));
+        write(&mut writer)
             .map_err(|error| error.at_path(path))?;
+        let staged_hash = writer
+            .finish()
+            .map_err(|error| io_kind(&error).caused_by(format!("Could not flush {}: {error}", path.display()), error))?;
         crate::project_io::checkpoint()?;
         temp.as_file()
             .sync_all()
             .map_err(|error| io_kind(&error).caused_by(format!("Could not flush {}: {error}", path.display()), error))?;
         self.outputs.push(output);
         self.pending.push(temp.into_temp_path());
+        self.staged_hashes.push(staged_hash);
         Ok(())
     }
 
@@ -319,8 +386,8 @@ impl ExportBatch {
             })
             .collect::<Result<_, _>>()?;
         // The final file has no later publish that could trigger a rollback.
-        let versions = self.pending.iter().take(self.pending.len().saturating_sub(1))
-            .map(|temp| PublishedVersion::read(temp)
+        let versions = self.pending.iter().zip(&self.staged_hashes).take(self.pending.len().saturating_sub(1))
+            .map(|(temp, &hash)| PublishedVersion::read_with_hash(temp, hash)
                 .map_err(|err| io_kind(&err).caused_by(format!("无法核对临时文件 / Could not verify staged output: {err}"), err)))
             .collect::<Result<Vec<_>, _>>()?;
         // A failed earlier step or a concurrent Unity import must never leave a
@@ -408,12 +475,18 @@ pub(crate) struct MacroBatch {
 }
 
 impl MacroBatch {
-    pub(crate) fn stage(project: &Project, profile: &ExportProfile, profile_index: usize, source: Option<&Path>,
-        planned_meta: &mut HashMap<PathBuf, String>) -> FileResult<Self> {
+    pub(crate) fn stage(
+        project: &Project,
+        profile: &ExportProfile,
+        profile_index: usize,
+        source: Option<&Path>,
+        planned_meta: &mut HashMap<PathBuf, String>,
+        cache: Option<&crate::atlas::RenderCache>,
+    ) -> FileResult<Self> {
         let start = Instant::now();
         let (directory, _) = profile_location(&project.manifest, profile, source)?;
         let mode = ExportMode::Staged(directory_key(&directory)?, std::mem::take(planned_meta));
-        let mut batch = prepare_batch(project, profile, source, &ExportOptions::default(), mode, None)?;
+        let mut batch = prepare_batch(project, profile, source, &ExportOptions::default(), mode, cache)?;
         if let ExportMode::Staged(_, created) = &mut batch.mode {
             *planned_meta = std::mem::take(created);
         }

@@ -1,12 +1,10 @@
 import type { Result } from "../core/errors";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { ArrowUpRight, Ellipsis, FileImage, FilePlus2, FolderOpen, History, LayoutGrid, List, Pin } from "lucide-react";
 import fox from "../../docs/samples/fox.png";
-import foxMotion from "../../docs/samples/fox.gif";
 import harbor from "../../docs/samples/harbor.png";
-import harborMotion from "../../docs/samples/harbor.gif";
 import potion from "../../docs/samples/potion.png";
-import potionMotion from "../../docs/samples/potion.gif";
 import { sampleNames } from "../core/sampleNames";
 import { recentProjectThumbnail } from "../core/bridge";
 import type { ProjectThumbnail, RecoverySnapshot, SampleKind } from "../core/bridge";
@@ -22,6 +20,7 @@ import { SegmentedControl } from "./ui/Controls";
 import { TemplateCard } from "./ui/TemplateCard";
 
 export type ProjectHomeProps = {
+  welcome?: ReactNode;
   recentFiles: RecentFile[];
   pending: readonly RecoverySnapshot[];
   onRecover: () => void;
@@ -70,20 +69,50 @@ function useRecentThumbnails(files: RecentFile[], enabled: boolean) {
   return { thumbnails, listRef };
 }
 
-function SampleGallery({ onSample, onError }: Pick<ProjectHomeProps, "onSample" | "onError">) {
+// A gallery reopened mid-import can await the same request as the original one.
+const sampleMotionCache = new Map<SampleKind, Promise<string | null>>();
+const sampleMotionLoaders: Record<SampleKind, () => Promise<{ default: string }>> = {
+  harbor: () => import("../../docs/samples/harbor.gif"),
+  fox: () => import("../../docs/samples/fox.gif"),
+  potion: () => import("../../docs/samples/potion.gif"),
+};
+
+function loadSampleMotion(id: SampleKind) {
+  const cached = sampleMotionCache.get(id);
+  if (cached) return cached;
+  const motion = sampleMotionLoaders[id]().then(mod => mod.default).catch(error => {
+    sampleMotionCache.delete(id);
+    recordDiagnostic("home.sampleMotion", error, null);
+    return null;
+  });
+  sampleMotionCache.set(id, motion);
+  return motion;
+}
+
+const SampleGallery = memo(function SampleGallery({ onSample, onError }: Pick<ProjectHomeProps, "onSample" | "onError">) {
   const [playing, setPlaying] = useState<SampleKind | null>(null);
+  const [motions, setMotions] = useState<Partial<Record<SampleKind, string>>>({});
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!playing || motions[playing]) return;
+    let cancelled = false;
+    void loadSampleMotion(playing).then(src => {
+      if (!cancelled && src) setMotions(prev => ({ ...prev, [playing]: src }));
+    });
+    return () => { cancelled = true; };
+  }, [playing, motions]);
   const demos = [
-    ["harbor", harbor, harborMotion, label(...sampleNames.harbor), label("8 帧海景 · 昼夜换色", "8 frames · Day and night")],
-    ["fox", fox, foxMotion, label(...sampleNames.fox), label("6 帧动画 · 四色围巾", "6 frames · 4 scarf styles")],
-    ["potion", potion, potionMotion, label(...sampleNames.potion), label("32×32 · 星芯自发光", "32×32 · Emissive star")],
+    ["harbor", harbor, label(...sampleNames.harbor), label("8 帧海景 · 昼夜换色", "8 frames · Day and night")],
+    ["fox", fox, label(...sampleNames.fox), label("6 帧动画 · 四色围巾", "6 frames · 4 scarf styles")],
+    ["potion", potion, label(...sampleNames.potion), label("32×32 · 星芯自发光", "32×32 · Emissive star")],
   ] as const;
   const preview = (id: SampleKind) => {
-    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) setPlaying(id);
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    setPlaying(id);
   };
   const copyHint = label("打开可编辑副本", "Open an editable copy");
   return <div className="sample-gallery" aria-busy={busy}>
-    {demos.map(([id, still, motion, name, caption]) => (
+    {demos.map(([id, still, name, caption]) => (
       <button key={id} type="button" className={"sample-card sample-" + id} disabled={busy}
         onMouseEnter={() => preview(id)} onFocus={() => preview(id)} onBlur={() => setPlaying(null)} onMouseLeave={() => setPlaying(null)}
         onClick={() => {
@@ -93,14 +122,14 @@ function SampleGallery({ onSample, onError }: Pick<ProjectHomeProps, "onSample" 
           }).catch(onError).finally(() => setBusy(false));
         }}
         data-tip={copyHint} aria-description={copyHint}>
-        <span className="sample-image"><img alt="" draggable={false} src={playing === id ? motion : still} /></span>
+        <span className="sample-image"><img alt="" draggable={false} src={(playing === id && motions[id]) || still} /></span>
         <span className="sample-caption"><strong>{name}</strong><small>{caption}</small><ArrowUpRight size={15} aria-hidden /></span>
       </button>
     ))}
   </div>;
-}
+});
 
-function RecentProject({ file, folder, view, thumbnail, hasSnapshot, runtime, onOpenRecent, onRecentActions }:
+const RecentProject = memo(function RecentProject({ file, folder, view, thumbnail, hasSnapshot, runtime, onOpenRecent, onRecentActions }:
   Pick<ProjectHomeProps, "runtime" | "onOpenRecent" | "onRecentActions"> & {
     file: RecentFile; folder?: string; view: RecentView; thumbnail?: ProjectThumbnail | null; hasSnapshot: boolean;
   }) {
@@ -137,9 +166,9 @@ function RecentProject({ file, folder, view, thumbnail, hasSnapshot, runtime, on
     <button type="button" className="recent-actions pp-icon" aria-label={label("管理最近项目 · ", "Recent options · ") + name}
       aria-description={path} onClick={e => onRecentActions(e.currentTarget, file)}><Ellipsis size={16} /></button>
   </div>;
-}
+});
 
-export function ProjectHome({ recentFiles, pending, onRecover, runtime, shortcut, onNew, onOpen, onOpenRecent, onRecentActions, onTemplate, ...gallery }: ProjectHomeProps) {
+export function ProjectHome({ welcome, recentFiles, pending, onRecover, runtime, shortcut, onNew, onOpen, onOpenRecent, onRecentActions, onTemplate, ...gallery }: ProjectHomeProps) {
   const [showSamples, setShowSamples] = useState(false);
   const [view, setView] = useState<RecentView>(() => {
     try { return localStorage.getItem(viewKey) === "list" ? "list" : "grid"; }
@@ -178,6 +207,7 @@ export function ProjectHome({ recentFiles, pending, onRecover, runtime, shortcut
         </div>
       </section>
 
+      {welcome}
       <section className="project-home-recent" aria-labelledby="project-home-recent-title">
         <div className="project-home-recent-head">
           <h2 id="project-home-recent-title">{showRecent ? label("最近项目", "Recent projects") : label("示例工程", "Sample projects")}</h2>

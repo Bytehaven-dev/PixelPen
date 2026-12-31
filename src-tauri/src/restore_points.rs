@@ -12,7 +12,7 @@ use tauri::{
 
 use crate::{
     project_io::{
-        CommandError, FileResult, atomic_write, copy_request_body, decode_project_packet,
+        CommandError, FileResult, Kind, atomic_write, copy_request_body, decode_project_packet,
         project_response, read_project, run_file, write_project_archive,
     },
     recovery::{directory, modified_ms},
@@ -64,11 +64,11 @@ fn save_info(dir: &Path, info: &mut PointInfo) -> FileResult<()> {
         || info.label.chars().count() > 64
         || info.label.chars().any(char::is_control)
     {
-        return Err("还原点名称须为 1 到 64 个字符。".into());
+        return Err(Kind::InvalidInput.error("还原点名称须为 1 到 64 个字符。"));
     }
     let data = serde_json::to_vec(info)?;
     if data.len() as u64 > MAX_INFO {
-        return Err("还原点信息过长。".into());
+        return Err(Kind::Limit.error("还原点信息过长。"));
     }
     atomic_write(&dir.join(INFO), |out| {
         use std::io::Write;
@@ -80,16 +80,24 @@ fn save_info(dir: &Path, info: &mut PointInfo) -> FileResult<()> {
 fn read_info(dir: &Path) -> FileResult<PointInfo> {
     let path = dir.join(INFO);
     let meta = fs::symlink_metadata(&path)?;
-    if !meta.is_file() || meta.len() > MAX_INFO {
-        return Err("还原点信息无效。".into());
+    if !meta.is_file() {
+        return Err(Kind::CorruptInput.error("还原点信息无效。"));
     }
-    Ok(serde_json::from_reader(File::open(path)?.take(MAX_INFO))?)
+    if meta.len() > MAX_INFO {
+        return Err(Kind::Limit.error("还原点信息无效。"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    File::open(path)?.take(MAX_INFO + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INFO {
+        return Err(Kind::Limit.error("还原点信息无效。"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn describe(dir: &Path, id: String) -> FileResult<RestorePoint> {
     let meta = fs::symlink_metadata(dir.join(ARCHIVE))?;
     if !meta.is_file() {
-        return Err("还原点文件无效。".into());
+        return Err(Kind::CorruptProject.error("还原点文件无效。"));
     }
     // Damaged display metadata must not hide a usable archive.
     let info = read_info(dir).unwrap_or_else(|_| PointInfo {
@@ -117,13 +125,23 @@ fn create(root: &Path, packet: &[u8]) -> FileResult<RestorePoint> {
     let dir = staging.path();
     let id = dir
         .file_name()
-        .unwrap()
+        .ok_or_else(|| Kind::Internal.error("无法创建还原点目录。"))?
         .to_string_lossy()
         .replacen("stage-", "point-", 1);
     save_info(dir, &mut info)?;
     write_project_archive(&dir.join(ARCHIVE), &project)?;
-    let result = describe(dir, id)?;
+    let meta = fs::symlink_metadata(dir.join(ARCHIVE))?;
+    if !meta.is_file() {
+        return Err(Kind::CorruptProject.error("还原点文件无效。"));
+    }
+    let result = RestorePoint {
+        id,
+        created_at_ms: modified_ms(&meta)?,
+        bytes: meta.len(),
+        info,
+    };
     fs::rename(dir, root.join(&result.id))?;
+    let _ = staging.keep();
     Ok(result)
 }
 
@@ -157,7 +175,18 @@ fn load(root: &Path, id: &str) -> FileResult<Project> {
 
 fn rename(root: &Path, id: &str, label: String) -> FileResult<()> {
     let dir = point_dir(root, id)?;
-    let mut info = read_info(&dir).unwrap_or_default();
+    let mut info = match read_info(&dir) {
+        Ok(info) => info,
+        Err(error)
+            if matches!(
+                error.kind,
+                Kind::FileMissing | Kind::CorruptInput | Kind::InvalidArgs | Kind::Limit
+            ) =>
+        {
+            PointInfo::default()
+        }
+        Err(error) => return Err(error),
+    };
     info.label = label;
     save_info(&dir, &mut info)
 }

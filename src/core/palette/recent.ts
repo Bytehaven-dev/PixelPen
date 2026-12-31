@@ -1,3 +1,4 @@
+import { recordDiagnostic } from "../diagnostics";
 import { formatColor, parseColor, tryParseColor } from "./color";
 import { defaultPicker } from "./eyedropper";
 import type { PickerOptions } from "./eyedropper";
@@ -22,7 +23,7 @@ export function readColorPreferences(raw: string | null): ColorPreferences {
   const defaults = { recent: [], favorites: [], picker: defaultPicker };
   if (!raw) return defaults;
   let data;
-  try { data = JSON.parse(raw); } catch { return defaults; }
+  try { data = JSON.parse(raw); } catch (error) { recordDiagnostic("color.preferencesParse", error, null); return defaults; }
   if (!data || typeof data !== "object") return defaults;
   return { recent: readColors(data.recent, 12), favorites: readColors(data.favorites), picker: {
     source: data.picker?.source === "layer" ? "layer" : "visible",

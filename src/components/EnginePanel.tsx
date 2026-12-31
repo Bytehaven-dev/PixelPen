@@ -1,7 +1,8 @@
 
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { flushSync } from "react-dom";
+import { OverlayBoundary, retryableLazy as lazy } from "./PanelBoundary";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Box, Crosshair, Eye, EyeOff, Film, Flag, Grid2X2, MapPin, Paperclip, Plus, RefreshCw, Settings2, Trash2 } from "lucide-react";
 import { SegmentedControl, ToggleSwitch, VisualSelect } from "./ui/Controls";
@@ -458,10 +459,10 @@ export function EnginePanel(props: EnginePanelProps) {
           onClick={() => { props.onBeginFrameEdit?.(); setCheckingButtons(true); }}>
           <Grid2X2 />{uiLabel("按钮多语言试排…", "Check button labels…")}
         </button>
-        {checkingButtons && frame && <Suspense fallback={null}>
+        {checkingButtons && frame && <OverlayBoundary close={() => setCheckingButtons(false)}>
           <ButtonFitDialog doc={doc} frameIndex={frameIndex} variantId={props.variantId}
             slice={slice} onClose={() => setCheckingButtons(false)} />
-        </Suspense>}
+        </OverlayBoundary>}
       </>}
     </section>
 

@@ -192,7 +192,8 @@ export function createRestore(ctx: RestoreContext) {
         }
       }
       for (const id of ids) if (id.startsWith("agent-")) forgetAgentArchive(id);
-      setRecoverySnapshots(previous => previous.filter(item => !ids.includes(item.docId) || !recoverySnapshots.includes(item)));
+      const discarded = new Set(ids);
+      setRecoverySnapshots(previous => previous.filter(item => !discarded.has(item.docId)));
       setModal(null);
       return errors;
     }
@@ -235,7 +236,9 @@ export function createRestore(ctx: RestoreContext) {
           patchTab(opened.id, item => restoreView(item, saved, earlier ? "snapshot" : "session"));
           if (saved.active) activeId = opened.id;
         }
-        if (!keepSource) setRecoverySnapshots(previous => previous.filter(row => row !== snapshot));
+        if (!keepSource) {
+          setRecoverySnapshots(previous => previous.filter(row => row.docId !== snapshot.docId || row.path !== snapshot.path));
+        }
         if (recoveredName !== undefined) tell(label("已恢复为未保存副本 · ", "Recovered as an unsaved copy · ") + recoveredName);
       } catch (error) {
         failed(error);
@@ -428,6 +431,8 @@ export function createCloseFlow(ctx: CloseContext) {
       return true;
     }
     if (changed()) return false;
+    // endQuit (in the caller's finally block) owns clearing finalizing so it can
+    // tell whether archive removal had suspended recoveryTick and resume backups.
     closeState.current.finalizing = true;
     setFinalizing(true);
     // A cancelled quit must keep the whole recovery history, including older

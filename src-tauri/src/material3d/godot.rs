@@ -162,11 +162,11 @@ pub(super) fn files(input: &MaterialInput<'_>) -> FileResult<EnginePackage> {
         None => [None; 4],
     };
 
-    let maps = [input.base, input.normal, input.orm, input.emission];
     // Godot can assign import UIDs before it resaves the .tres. Check the
     // effective IDs across both existing and recovered sidecars.
     let mut seen = HashSet::new();
-    for (((kind, _), pixels), uid) in MAPS.into_iter().zip(maps).zip(uids) {
+    let mut png_slots = Vec::with_capacity(4);
+    for ((kind, _), uid) in MAPS.into_iter().zip(uids) {
         let png = format!("{}_{kind}.png", input.name);
         let settings = format!("{png}.import");
         let path = input.directory.join(&settings);
@@ -195,7 +195,13 @@ pub(super) fn files(input: &MaterialInput<'_>) -> FileResult<EnginePackage> {
         if let Some(text) = saved_settings {
             package.retained.push((path, text));
         }
-        package.outputs.push((png, input.png(pixels)?));
+        let slot = package.outputs.len();
+        package.outputs.push((png, Vec::new()));
+        png_slots.push(slot);
+    }
+    let encoded = input.encode_maps([input.base, input.normal, input.orm, input.emission])?;
+    for (slot, png) in png_slots.into_iter().zip(encoded) {
+        package.outputs[slot].1 = png;
     }
     if let Some(text) = saved {
         package.retained.push((path, text));

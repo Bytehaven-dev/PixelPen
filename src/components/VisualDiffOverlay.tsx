@@ -8,7 +8,7 @@ import type { HistorySnapshot } from "../core/history";
 import { Dialog, label } from "../ui";
 import { firstReviewFrame, pairFrames, reviewPixels } from "../core/agentCompare";
 import type { AgentReview } from "../core/agentCompare";
-import { SegmentedControl } from "./ui/Controls";
+import { SegmentedControl, VisualSelect } from "./ui/Controls";
 
 export type VisualDiffMode = "wipe" | "diff" | "blend";
 
@@ -30,7 +30,7 @@ function drawRgbaToCanvas(canvas: HTMLCanvasElement | null, pixels: Pixels, widt
   canvas.height = height;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
-  ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0);
+  ctx.putImageData(new ImageData(pixels, width, height), 0, 0);
 }
 
 /**
@@ -256,10 +256,9 @@ export default function CompareArtwork({ tab, review, showAgent, variant, onClos
   return <VisualDiffOverlay open width={width} height={height} beforePixels={left} afterPixels={right}
     beforeLabel={before} afterLabel={after} onClose={onClose}
     frameControls={<div className="pp-agent-compare">
-      <select aria-label={label("对比来源", "Comparison source")}
-        title={snapshot || agent ? label("保留至关闭该标签", "Kept until the tab closes") : name} value={id} onChange={e => setSourceId(e.target.value)}>
-        {sources.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
-      </select>
+      <VisualSelect ariaLabel={label("对比来源", "Comparison source")} size="xs" value={id}
+        onChange={setSourceId}
+        options={sources.map(option => ({ value: option.id, label: option.name }))} />
       <strong title={[before, after, details].filter(Boolean).join(" · ")}>
         {id === "blank" ? after : leftIndex === rightIndex ? frameTitle(leftIndex) : frameTitle(leftIndex) + " → " + frameTitle(rightIndex)}
         {details && <span> · {details}</span>}
@@ -267,11 +266,12 @@ export default function CompareArtwork({ tab, review, showAgent, variant, onClos
       {agent && <>
         <button type="button" className="pp-icon" disabled={!cursor} onClick={() => setSelected({ review: agent, index: cursor - 1 })}
           aria-label={label("上一帧", "Previous frame")}><ChevronLeft size={15} /></button>
-        <select value={cursor} aria-label={label("选择对比帧", "Compare frame")}
-          onChange={e => setSelected({ review: agent, index: Number(e.target.value) })}>
-          {pairs.map((item, i) => <option key={item.id} value={i}>{frameTitle(item.after < 0 ? item.before : item.after)}
-            {item.before < 0 ? " +" : item.after < 0 ? " −" : ""}</option>)}
-        </select>
+        <VisualSelect ariaLabel={label("选择对比帧", "Compare frame")} size="xs" value={String(cursor)}
+          onChange={value => setSelected({ review: agent, index: Number(value) })}
+          options={pairs.map((item, i) => ({
+            value: String(i),
+            label: frameTitle(item.after < 0 ? item.before : item.after) + (item.before < 0 ? " +" : item.after < 0 ? " −" : ""),
+          }))} />
         <button type="button" className="pp-icon" disabled={cursor + 1 === pairs.length} onClick={() => setSelected({ review: agent, index: cursor + 1 })}
           aria-label={label("下一帧", "Next frame")}><ChevronRight size={15} /></button>
       </>}

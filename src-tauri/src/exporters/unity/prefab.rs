@@ -18,9 +18,7 @@ const LICENSE: &str = include_str!("../../../../plugins/unity/com.pixelpen.impor
 /// punctuation or non-Latin characters. The GUID namespaces same-named files
 /// in different folders so they can coexist in a single Unity assembly.
 fn class_name(stem: &str) -> String {
-    let hash = stem.bytes().fold(0xcbf29ce484222325u64, |hash, b| {
-        (hash ^ u64::from(b)).wrapping_mul(0x100000001b3)
-    });
+    let hash = crate::exporters::fnv1a64(stem.as_bytes());
     format!("PixelPenSprite_{hash:016x}")
 }
 
@@ -393,7 +391,7 @@ fn importer(file: &str, role: Option<TextureRole>) -> String {
 }
 
 fn quoted(text: &str) -> String {
-    serde_json::to_string(text).unwrap()
+    crate::exporters::json_string(text)
 }
 
 fn material_text(

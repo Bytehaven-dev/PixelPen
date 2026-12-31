@@ -1,4 +1,5 @@
 import type { Tool } from "../../shortcuts";
+import { recordDiagnostic } from "../diagnostics";
 import { editorErrorMessage } from "../editorErrorMessages";
 import { AppError, type Result } from "../errors";
 import { projectError } from "../projectErrors";
@@ -11,6 +12,7 @@ import type { PressureCurve } from "./pressure";
 export type Stabilizer = "off" | "low" | "medium" | "high";
 export type BrushSettings = {
   width: number; shape: BrushShape; perfect: boolean; cleanup: boolean; stabilizer: Stabilizer;
+  hardness: number; opacity: number;
   pattern: DitherPattern; dual: boolean; shadeMode: "auto" | "ramp" | "replace"; shadeStrength: number;
   shadeDirection: "lighten" | "darken"; ramp: string;
   tolerance: number; contiguous: boolean; sampleMerged: boolean; diagonal: boolean; closeGap: number; regionOffset: number;
@@ -23,6 +25,7 @@ export type BrushSettings = {
 
 export const initialBrush: BrushSettings = {
   width: 1, shape: "square", perfect: false, cleanup: false, stabilizer: "off",
+  hardness: 100, opacity: 100,
   pattern: { kind: "bayer4" }, dual: false, shadeMode: "auto", shadeDirection: "lighten",
   shadeStrength: 12, ramp: "", tolerance: 0, contiguous: true, sampleMerged: false,
   diagonal: false, closeGap: 0, regionOffset: 0,
@@ -31,7 +34,12 @@ export const initialBrush: BrushSettings = {
   curveDegree: 2, sprayRadius: 4, sprayDensity: 35, stampTint: "original", stampSpacing: 1, stampRandom: false,
 };
 
-const freehand = ["pencil", "eraser", "dither", "shade", "spray", "jumble"] as const;
+const roundBrush: BrushSettings = { ...initialBrush, width: 8, shape: "circle" };
+export function defaultBrushForTool(tool: Tool): BrushSettings {
+  return tool === "brush" ? roundBrush : initialBrush;
+}
+
+const freehand = ["pencil", "brush", "eraser", "dither", "shade", "spray", "jumble"] as const;
 export type FreehandTool = typeof freehand[number];
 export function isFreehand(tool: Tool): tool is FreehandTool {
   return freehand.some((name) => tool === name);
@@ -44,7 +52,7 @@ export type BrushLibrary = {
   customDither?: Extract<DitherPattern, { kind: "custom" }>;
 };
 function builtin(id: string, name: string, english: string, tool: FreehandTool, options: Partial<BrushSettings>): BrushPreset {
-  return { id, name, english, tool, brush: { ...initialBrush, ...options } };
+  return { id, name, english, tool, brush: { ...defaultBrushForTool(tool), ...options } };
 }
 export const builtins = [
   builtin("fine", "精细勾线笔", "Fine liner", "pencil", { perfect: true }),
@@ -57,7 +65,7 @@ export const builtins = [
 ];
 
 export function changeToolBrush(library: BrushLibrary, tool: Tool, patch: Partial<BrushSettings>): BrushLibrary {
-  const brush = { ...(library.tools[tool] ?? initialBrush), ...patch };
+  const brush = { ...(library.tools[tool] ?? defaultBrushForTool(tool)), ...patch };
   return { ...library, tools: { ...library.tools, [tool]: brush },
     ...(tool === "dither" && brush.pattern.kind === "custom" ? { customDither: brush.pattern } : {}) };
 }
@@ -103,6 +111,7 @@ function validPattern(value: unknown) {
 }
 const validators: Record<keyof BrushSettings, (v: unknown) => boolean> = {
   width: integer(1, 32), shape: choice("square", "circle"), perfect: bool, cleanup: bool,
+  hardness: integer(0, 100), opacity: integer(0, 100),
   stabilizer: choice("off", "low", "medium", "high"), pattern: validPattern, dual: bool,
   shadeMode: choice("auto", "ramp", "replace"), shadeDirection: choice("lighten", "darken"),
   shadeStrength: integer(1, 100), ramp: (v) => typeof v === "string" && v.length <= 8192,
@@ -125,6 +134,11 @@ const fieldMessages: Partial<Record<keyof BrushSettings, string>> = {
 export function validateBrushSettings(tool: Tool, brush: BrushSettings): Result<void> {
   for (const key of Object.keys(validators) as (keyof BrushSettings)[]) {
     if (validators[key](brush[key])) continue;
+    if (key === "hardness") return { ok: false, error: projectError("INVALID_INPUT",
+      "请将笔刷硬度设为 0 到 100 之间的整数。", "Set brush hardness to a whole number from 0 to 100.") };
+    if (key === "opacity") return { ok: false, error: tool === "eraser"
+      ? projectError("INVALID_INPUT", "请将擦除强度设为 0 到 100 之间的整数。", "Set eraser strength to a whole number from 0 to 100.")
+      : projectError("INVALID_INPUT", "请将笔刷不透明度设为 0 到 100 之间的整数。", "Set brush opacity to a whole number from 0 to 100.") };
     if (key === "gradientMidpoint") return { ok: false, error: projectError("INVALID_INPUT",
       "请将渐变中点设为 1% 到 99% 之间的整数。", "Set the gradient midpoint to a whole percentage from 1% to 99%.") };
     if (key === "shadeStrength") return { ok: false, error: projectError("INVALID_INPUT",
@@ -148,8 +162,8 @@ export function validateBrushSettings(tool: Tool, brush: BrushSettings): Result<
   return { ok: true, value: undefined };
 }
 
-function readBrush(data: Record<string, unknown>): BrushSettings {
-  const brush = { ...initialBrush };
+function readBrush(tool: Tool, data: Record<string, unknown>): BrushSettings {
+  const brush = { ...defaultBrushForTool(tool) };
   for (const [key, valid] of Object.entries(validators)) {
     if (valid(data[key])) Object.assign(brush, { [key]: data[key] });
   }
@@ -161,12 +175,12 @@ export function readBrushLibrary(raw: string | null): BrushLibrary {
   const library: BrushLibrary = { tools: {}, saved: [], recent: [], favorites: [] };
   if (!raw) return library;
   let data: unknown;
-  try { data = JSON.parse(raw); } catch { return library; }
+  try { data = JSON.parse(raw); } catch (error) { recordDiagnostic("brush.libraryParse", error, null); return library; }
   if (!record(data)) return library;
   if (record(data.tools)) {
     for (const tool of remembered) {
       const entry = data.tools[tool];
-      if (record(entry)) library.tools[tool] = readBrush(entry);
+      if (record(entry)) library.tools[tool] = readBrush(tool, entry);
     }
   }
   const pattern = library.tools.dither?.pattern;
@@ -182,7 +196,7 @@ export function readBrushLibrary(raw: string | null): BrushLibrary {
       const tool = freehand.find((name) => name === item.tool);
       if (!tool) continue;
       ids.add(item.id);
-      library.saved.push({ id: item.id, name: item.name.trim().slice(0, 40), tool, brush: readBrush(item.brush) });
+      library.saved.push({ id: item.id, name: item.name.trim().slice(0, 40), tool, brush: readBrush(tool, item.brush) });
     }
   }
   const known = (list: unknown): string[] => Array.isArray(list) ? [...new Set(list.filter((id) => ids.has(id)))] : [];

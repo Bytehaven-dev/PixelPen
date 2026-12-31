@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { isTauri, invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { ask, save } from "@tauri-apps/plugin-dialog";
 import {
   Box, Boxes, Download, FlipHorizontal2, FlipVertical2, FolderOpen, Focus, Grid2x2, MousePointer2,
@@ -11,14 +11,15 @@ import { ScrubNumber, SegmentedControl, VisualSelect } from "./ui/Controls";
 import { applyModelEdit, editModelFace, modelPrimitive, modelRepeats, setModelUV } from "../core/material3d/modelGeometry";
 import type { ModelGrid, ModelPixel, ModelShape, ModelSurface, ModelUVEdit } from "../core/material3d/modelGeometry";
 import { tryExportModelGLB, tryLoadModelGLB, MAX_MODEL_BYTES, ModelFileError } from "../core/material3d/modelGlb";
+import { modelMaterial } from "../core/material3d/modelMaterial";
 import { prepareMaterial } from "../core/material3d/preparation";
 import { toAppError } from "../core/errors";
 import { recordDiagnostic } from "../core/diagnostics";
 import { toUserMessage } from "../core/errorMessages";
 import { modelPixel, modelPixelFaces, modelStroke } from "../core/material3d/modelPaint";
 import type { ModelHit } from "../core/material3d/modelPaint";
-import { createModelRenderer, modelMaterial } from "../core/material3d/modelRenderer";
-import type { ModelFilter, ModelInspection } from "../core/material3d/modelRenderer";
+import { createModelRenderer } from "../core/material3d/webglRenderer";
+import type { ModelFilter, ModelInspection } from "../core/material3d/webglRenderer";
 import type { Material3DChannel, Material3DMaps } from "../core/material3d/types";
 import "./material3d-view.css";
 import { modelGridKey, trackModelChanges } from "../core/material3d/workspace";
@@ -42,7 +43,7 @@ type Location = { pixel: ModelPixel; face: number | null; others: number[] };
 type Gesture = {
   pointer: number; tool: Tool | "pan"; x: number; y: number; moved: boolean;
   stroke?: ReturnType<typeof modelStroke> & { commit: Material3DViewProps["onPaint"] };
-  last?: ModelHit; path: ModelPixel[];
+  last?: ModelHit; tracePoints: string;
 };
 type Session = {
   key: number; shape: ModelShape; entries: Map<ModelShape, ModelEntry>; grid: string;
@@ -111,6 +112,7 @@ function ModelView({ maps, atlas, tileSize, tile, channel, paintKey = maps, onPa
   const active = useRef(false);
   const fileJob = useRef<AbortController | null>(null);
   const currentMaps = useRef(maps);
+  const lastThumbBase = useRef<Uint8ClampedArray | null>(null);
   const facesAt = useRef<ReturnType<typeof modelPixelFaces> | null>(null);
   const errors = useRef(onError);
   errors.current = onError;
@@ -160,8 +162,11 @@ function ModelView({ maps, atlas, tileSize, tile, channel, paintKey = maps, onPa
   useLayoutEffect(() => {
     currentMaps.current = maps;
     renderer.current?.textures(maps, atlas ? tileSize : 0, filter);
-    const image = thumb.current?.getContext("2d");
-    image?.putImageData(new ImageData(maps.base, width, height), 0, 0);
+    if (lastThumbBase.current !== maps.base) {
+      lastThumbBase.current = maps.base;
+      const image = thumb.current?.getContext("2d");
+      image?.putImageData(new ImageData(maps.base, width, height), 0, 0);
+    }
   }, [maps, atlas, tileSize, filter, width, height]);
   useLayoutEffect(() => { renderer.current?.inspect(inspection); }, [inspection]);
   useLayoutEffect(() => {
@@ -320,7 +325,7 @@ function ModelView({ maps, atlas, tileSize, tile, channel, paintKey = maps, onPa
     el.setPointerCapture(event.pointerId);
     const mode = event.button === 1 ? "pan" : event.button === 2 || event.altKey ? "orbit" : event.shiftKey ? "light" : tool;
     const x = event.clientX - rect.left, y = event.clientY - rect.top;
-    const g: Gesture = { pointer: event.pointerId, tool: mode, x, y, moved: false, path: [] };
+    const g: Gesture = { pointer: event.pointerId, tool: mode, x, y, moved: false, tracePoints: "" };
     drag.current = g;
     setNote(""); setBlocked(false);
     if (mode === "paint") {
@@ -361,9 +366,8 @@ function ModelView({ maps, atlas, tileSize, tile, channel, paintKey = maps, onPa
       const steps = Math.min(2048, Math.ceil(Math.hypot(dx, dy)));
       for (let i = 1; i <= steps && drag.current; i++) sample(g, g.x+dx*i/steps, g.y+dy*i/steps);
       if (!drag.current) return;
-      if (!g.path.length) g.path.push({ x: g.x, y: g.y });
-      g.path.push({ x, y });
-      trace.current?.setAttribute("points", g.path.map(point => point.x + "," + point.y).join(" "));
+      g.tracePoints = g.tracePoints ? g.tracePoints + " " + x + "," + y : g.x + "," + g.y + " " + x + "," + y;
+      trace.current?.setAttribute("points", g.tracePoints);
     }
     g.x = x; g.y = y;
   }

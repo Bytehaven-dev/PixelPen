@@ -1,7 +1,7 @@
+import { recordDiagnostic } from "./diagnostics";
 import { AppError, toAppError, type Result } from "./errors";
 import { getLocale } from "./i18n";
 import { onWorkerMessageError } from "./workerEvents";
-import { lintDocument } from "./lint";
 import type { FileLintFindings, LintRules } from "./lint";
 import { getMaterialMaps, referencedCelIds } from "./types";
 import type { PixelDocument, Pixels } from "./types";
@@ -77,16 +77,19 @@ export async function tryRunDocumentLint(
     return { ok: false, error: new AppError("INTERNAL", english
       ? "Project check failed. Please retry." : "工程检查失败，请重试。", { cause }) } as const;
   };
-  const local = (): Result<FileLintFindings> => ({ ok: true, value: lintDocument(doc, rules, path, synced) });
+  const local = async (): Promise<Result<FileLintFindings>> => {
+    const { lintDocument } = await import("./lint");
+    return { ok: true, value: lintDocument(doc, rules, path, synced) };
+  };
   if (signal?.aborted) return cancelled();
   let worker: Worker;
   let copied;
   try {
-    if (typeof Worker === "undefined" || !needsWorker(doc, rules)) return local();
+    if (typeof Worker === "undefined" || !needsWorker(doc, rules)) return await local();
     copied = await copyInspectionSnapshot(doc, signal);
     if (!copied || signal?.aborted) return cancelled();
     try { worker = new Worker(new URL("./lint.worker.ts", import.meta.url), { type: "module" }); }
-    catch { return signal?.aborted ? cancelled() : local(); }
+    catch (error) { recordDiagnostic("lint.workerSpawn", error, null); return signal?.aborted ? cancelled() : await local(); }
   } catch (cause) { return signal?.aborted ? cancelled() : failed(cause); }
   const { snapshot, transfer } = copied;
   let timeout: ReturnType<typeof setTimeout> | undefined;

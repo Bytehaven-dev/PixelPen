@@ -1,7 +1,7 @@
-import { useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import type { Ref } from "react";
-import { ArrowRight, ChevronLeft, ChevronRight, CircleOff, Download, Folder, FolderOpen, Package, Play, Plus, Power, Save, Trash2, Upload, X } from "lucide-react";
-import { SearchField } from "../ui";
+import { ArrowRight, ChevronLeft, ChevronRight, CircleOff, Download, Folder, FolderOpen, Package, Play, Plus, Power, Save, Trash2, Upload } from "lucide-react";
+import { Dialog, SearchField } from "../ui";
 import { Artwork, FrameThumbnail } from "../Artwork";
 import { tryRunMacro } from "../core/bridge";
 import type { FolderMacroEntry, MacroDef, MacroStep } from "../core/bridge";
@@ -81,7 +81,6 @@ export function MacroDialog({
   onOrganizeAssets, onSaveFile, onReviewFolder, onClose, closeRequest, locale,
 }: MacroDialogProps) {
   const t: Translate = (zh, en) => locale === "en-US" ? en : zh;
-  const dialog = useRef<HTMLDialogElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const batchButton = useRef<HTMLButtonElement>(null);
   const job = useRef(false);
@@ -109,11 +108,7 @@ export function MacroDialog({
   const names = macroStepNames(t);
   const stepCount = (n: number) => t(`${n} 步`, `${n} ${n === 1 ? "step" : "steps"}`);
 
-  useLayoutEffect(() => {
-    const element = dialog.current!;
-    element.showModal();
-    return () => { folderJob.current?.abort(); normalJob.current?.abort(); element.close(); };
-  }, []);
+  useEffect(() => () => { folderJob.current?.abort(); normalJob.current?.abort(); }, []);
 
   useLayoutEffect(() => {
     const steps = draft.steps;
@@ -346,12 +341,8 @@ export function MacroDialog({
     </section>;
   }
 
-  return <dialog ref={dialog} className="dialog pp-dialog pp-macro" aria-labelledby="macro-title" data-shortcuts-local
-    onCancel={(event) => { event.preventDefault(); close(); }}>
-    <div className="pp-panel-head">
-      <h2 id="macro-title"><Package size={17} />{t("动作扩展库", "Action library")}</h2>
-      <button type="button" className="pp-icon" disabled={busy} aria-label={closeLabel} onClick={close}><X /></button>
-    </div>
+  return <Dialog className="pp-dialog pp-macro" icon={Package} title={t("动作扩展库", "Action library")}
+    close={close} closeDisabled={busy} closeLabel={closeLabel} localShortcuts>
     {folderReview ? <FolderMacroReview {...folderReview} t={t} modifies={!!transforms.steps.length} exportsFiles={hasExport} normals={hasNormals}
       onCancel={() => setFolderReview(undefined)} onConfirm={(selected) => {
         setFolderReview(undefined);
@@ -462,7 +453,7 @@ export function MacroDialog({
       </>}
     </div>
     </>}
-  </dialog>;
+  </Dialog>;
 }
 
 export default MacroDialog;

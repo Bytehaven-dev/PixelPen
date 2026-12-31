@@ -2,7 +2,7 @@
 .material-tools {
   display: flex; align-items: center; flex: none; gap: 2px; white-space: nowrap;
 }
-.material-tools > button:not(.icon-button) {
+.material-tools > button {
   display: inline-flex; align-items: center; justify-content: center; gap: 3px;
   min-width: 0; height: var(--control-sm); padding-inline: 4px;
 }
@@ -19,31 +19,18 @@
 .material-target em { display: inline-flex; align-items: center; gap: 3px; font-style: normal; color: var(--warning); }
 .material-target :is(.material-glyph, .material-summary), .material-target em svg { display: none; }
 .material-caret { opacity: .8; flex: none; }
-.controls.is-horizontal[data-material] { gap: var(--space-xs); }
+.controls.is-horizontal[data-material] { column-gap: var(--space-xs); }
 .controls.is-horizontal[data-material] .controls-head { padding-inline-end: var(--space-xs); }
 .controls.is-horizontal[data-material] .zoom-controls { gap: 2px; padding-inline-start: var(--space-xs); }
 .controls.is-horizontal[data-material] .zoom-select { min-width: 56px; padding-inline: 4px; }
 
-/* Make room inside the existing 948px brush bar before resorting to paging. */
+/* Leave the active target and zoom outside the brush page. */
 .controls.is-horizontal[data-material][data-brush] .controls-tool-select {
   width: auto; padding-inline: 2px; gap: 2px;
 }
 .controls.is-horizontal[data-material][data-brush] .control-fields { gap: var(--space-xs); }
 .controls.is-horizontal[data-material][data-brush] .control-fields :is(.pp-select, .pp-chip) {
   padding-inline: var(--space-xs); gap: 3px;
-}
-.controls.is-horizontal[data-material][data-brush]:lang(en) :is(.brush-trigger, .brush-clean) span,
-.controls.is-horizontal[data-material="normal"][data-brush] .pp-chip:has(svg) span,
-.controls.is-horizontal[data-material="normal"][data-brush]:lang(en) .material-display :is(span, .material-caret),
-.controls.is-horizontal[data-material="normal"][data-brush]:lang(en) .pp-scrub-handle:has(svg) .pp-scrub-label { display: none; }
-@container brush-bar (max-width: 890px) {
-  .controls[data-material] .brush-trigger span,
-  .controls[data-material="normal"] .pp-scrub-handle:has(svg) .pp-scrub-label { display: none; }
-}
-@container brush-bar (max-width: 860px) {
-  .controls[data-material]:lang(en) .pp-chip:has(svg) span,
-  .controls[data-material] .brush-clean span,
-  .controls[data-material="normal"] .material-display span { display: none; }
 }
 @container canvas-stage (max-width: 930px) {
   .is-horizontal .material-target em span { display: none; }
@@ -54,7 +41,6 @@
   .is-horizontal .material-tools :is(.material-display, .material-brush) { width: 26px; }
 }
 @container canvas-stage (max-width: 610px) {
-  .is-horizontal .material-tools .material-open { display: none; }
   .controls.is-horizontal[data-material] .controls-head:has(.controls-tool-select) { position: relative; }
   .controls.is-horizontal[data-material] .controls-tool-badge:has(+ .controls-tool-select) {
     display: inline-flex; position: absolute; left: 2px; pointer-events: none; z-index: 1;
@@ -63,17 +49,17 @@
   .controls.is-horizontal[data-material] .controls-tool-select .pp-select-value { display: none; }
 }
 @container canvas-stage (max-width: 475px) {
-  .is-horizontal .material-tools > :is(.material-display, .material-brush):not(.icon-button) { display: none; }
+  .is-horizontal .material-tools > :is(.material-display, .material-brush) { display: none; }
   .is-horizontal .material-target .material-summary { display: block; }
   .controls.is-horizontal[data-material] .material-target { padding-inline: 3px; }
 }
-@container canvas-stage (max-width: 385px) {
+@container canvas-stage (max-width: 420px) {
   .is-horizontal .material-target > span, .is-horizontal .material-target :is(.material-caret, .material-summary) { display: none; }
   .is-horizontal .material-target .material-glyph { display: block; }
 }
 /* Reopening the inspector at the minimum window size leaves a 220px stage. */
 @container canvas-stage (max-width: 310px) {
-  .controls.is-horizontal[data-material] { gap: 2px; }
+  .controls.is-horizontal[data-material] { column-gap: 2px; }
   .controls.is-horizontal[data-material] :is(.controls-head, .zoom-controls) { padding: 0; border: 0; }
   .controls.is-horizontal[data-material] .zoom-select { min-width: 0; padding-inline: 2px; }
   .controls.is-horizontal[data-material] .zoom-select svg { display: none; }
@@ -83,18 +69,21 @@
   .is-horizontal .material-target em svg { width: 9px; height: 9px; }
   .controls.is-horizontal[data-material] .control-pages > .icon-button { width: 18px; }
   .controls.is-horizontal[data-material] .pp-scrub { padding-inline: 2px; gap: 2px; }
-  .controls.is-horizontal[data-material][data-brush] .pp-scrub-unit { display: none; }
+  .controls.is-horizontal[data-material][data-brush] .material-target {
+    flex-wrap: nowrap; width: auto; padding-inline: 1px;
+  }
+  .controls.is-horizontal[data-material][data-brush] .material-target b { flex: none; }
 }
 
 .controls.is-vertical .material-tools {
-  display: grid; grid-template-columns: minmax(0, 1fr) 26px; gap: 3px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px;
 }
-.is-vertical .material-tools .material-open { grid-area: 1 / 2; width: 100%; }
-.is-vertical .material-tools .material-target { padding-inline: 3px; }
+.is-vertical .material-tools .material-target { grid-column: 1 / -1; padding-inline: 3px; }
+.is-vertical .material-tools .material-display { width: 26px; }
 .is-vertical .material-target em span, .is-vertical .material-display :is(span, .material-caret) { display: none; }
 .is-vertical .material-target em svg { display: block; }
 @container canvas-stage (max-height: 340px) {
-  .is-vertical .material-tools > :is(.material-display, .material-brush):not(.icon-button) { display: none; }
+  .is-vertical .material-tools > :is(.material-display, .material-brush) { display: none; }
 }
 @container canvas-stage (max-height: 210px) {
   .controls.is-vertical[data-material] {
@@ -103,7 +92,7 @@
   }
   .controls.is-vertical[data-material] :is(.control-fields, .zoom-controls) { grid-column: 1 / -1; }
   .controls.is-vertical[data-material] .controls-head { gap: 0; }
-  .controls.is-vertical[data-material] .controls-tool-title, .is-vertical .material-tools .material-open,
+  .controls.is-vertical[data-material] .controls-tool-title,
   .is-vertical .material-target .material-caret,
   .controls.is-vertical[data-material] .controls-tool-select .pp-select-value { display: none; }
   .controls.is-vertical[data-material] .controls-tool-select { padding: 0; }

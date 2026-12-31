@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Check, Copy, Pencil, Pin, Scan } from "lucide-react";
+import { Check, Pencil, Pin, Scan } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { tabTitle } from "../native";
-import { Dialog, IconButton, label } from "../ui";
+import { IconButton, label } from "../ui";
 import { agentDisplay, agentFailure, agentWriteRejection, decodeStrokes, drawingDuration, isAgentInterruption,
   startDrawing, streamDrawing, STREAM_IDLE_MS } from "../core/agentDrawing";
 export type { AgentDisplay } from "../core/agentDrawing";
@@ -411,23 +411,6 @@ export function agentHandoff(item: DocTab, readOnly: boolean, lockedTabs: Readon
     label("多笔由一个协调者顺序写同一条流。begin 加 brushes 数组，不带 ops。每笔指定 id、简短任务名 name、frame、layer，同帧同层用不相交的 bounds={x,y,w,h}。范围内发 batches=[{brushId,ops}]，组内像素操作省略 frame、layer。换任务首组发 {brushId,name,ops}，保持 ID 和范围。跳过 stopped 的笔，保留已画内容。用下一序号 finish，等待整组审阅。按 brushes[].applied 核对采用结果，opCount 只计已接收指令，未采用的笔不要自动重画。",
       "For multiple brushes, one coordinator writes a single stream in order. Add brushes to begin without ops. Give each an id, short task name, frame and layer. Use disjoint bounds={x,y,w,h} on the same frame and layer. Send batches=[{brushId,ops}] within scope. Omit frame and layer from raster ops. For a new task send {brushId,name,ops} with its first strokes, keeping ID and scope. Skip stopped brushes and keep their work. Finish with the next sequence and await group review. Check brushes[].applied. opCount counts received operations. Never automatically redraw excluded brushes."),
   ].join("\n");
-}
-
-export function AgentCopyDialog({ text, shortcut, close }: { text: string; shortcut: string; close: () => void }) {
-  const field = useRef<HTMLTextAreaElement>(null);
-  return <Dialog title={label("手动复制", "Copy manually")} icon={Copy} close={close} className="pp-agent-copy">
-    <div className="dialog-form">
-      <label>{label(`剪贴板不可用，请按 ${shortcut} 复制全文。`, `Clipboard unavailable. Press ${shortcut} to copy all text.`)}
-        <textarea ref={field} data-initial-focus readOnly spellCheck={false} value={text} />
-      </label>
-      <div className="dialog-footer">
-        <button type="button" className="secondary" onClick={() => { field.current?.focus(); field.current?.select(); }}>
-          {label("全选", "Select all")}
-        </button>
-        <button type="button" className="primary" onClick={close}>{label("完成", "Done")}</button>
-      </div>
-    </div>
-  </Dialog>;
 }
 
 const idleProgress = () => 0;

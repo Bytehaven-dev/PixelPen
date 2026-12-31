@@ -3,8 +3,9 @@ import type { PointerEvent as ReactPointerEvent } from "react";
 import { ClipboardPaste, FlipHorizontal2, FolderOpen, Minus, Pipette, Plus, X } from "lucide-react";
 import { decodeLocalImage } from "../Artwork";
 import { readBinaryFile } from "../core/bridge";
+import { intersectRects } from "../core/drawing/geometry";
 import { sampleHex } from "../core/palette/eyedropper";
-import type { Pixels, Rect } from "../core/types";
+import type { Pixels, Point, Rect } from "../core/types";
 import type { ControlBarPosition } from "../core/settings";
 import { canvasArea, canvasMargins } from "./canvasGeometry";
 import { observeCanvasSize } from "./useCanvasLayout";
@@ -17,6 +18,9 @@ export type ReferenceBoardProps = {
   readNativeImage?: () => Promise<ClipboardImage>;
   nativeDrop?: React.Ref<(path: string) => void>;
   copiedImage: () => ClipboardImage | null;
+  presetImage?: (RefImageData & { id: string; cellSize: number }) | null;
+  presetCell?: Point;
+  onPresetViewChange?: (view: "original" | "mirrored" | null) => void;
 };
 
 type ClipboardImage = {
@@ -36,7 +40,7 @@ function containBoard(rect: Rect, area: Rect): Rect {
     y: Math.max(area.y, Math.min(rect.y, area.y + area.h - h)) };
 }
 
-function referenceLayout(stage: HTMLElement, grid: HTMLElement) {
+function referenceLayout(stage: HTMLElement, grid: HTMLElement, preferred: Rect | null) {
   const origin = stage.getBoundingClientRect();
   function bounds(element: Element): Rect {
     const r = element.getBoundingClientRect();
@@ -46,12 +50,34 @@ function referenceLayout(stage: HTMLElement, grid: HTMLElement) {
   const work = canvasArea(grid.clientWidth, grid.clientHeight, stage.dataset.splitDock ? undefined : dock);
   const aux = grid.querySelector(".pp-split-area");
   const split = aux && bounds(aux);
-  const x = grid.offsetLeft + work.x + 4;
+  const viewport = grid.querySelector<HTMLElement>(".canvas-viewport");
+  const lesson = stage.hasAttribute("data-heart-reference");
+  const inset = viewport && lesson && !stage.dataset.splitDock
+    ? grid.clientWidth - viewport.offsetWidth : 0;
+  // The ruler is inside the viewport. A reserved strip on its left starts at the grid edge.
+  const x = grid.offsetLeft + (inset > 0 && dock !== "left" ? 0 : work.x) + 4;
   // Keep the two toolbars and ruler reachable.
   const top = Math.max(grid.offsetTop + work.y, split?.y ?? 0);
   const bottom = grid.offsetTop + work.y + work.h - 4;
   const y = Math.min(top + 4, bottom - 74);
-  const area = { x, y, w: work.w - 8, h: bottom - y };
+  const area = { x, y, w: grid.offsetLeft + work.x + work.w - 4 - x, h: bottom - y };
+  if (preferred) {
+    // A resize can put an old drag over the lesson or the divider. Use the
+    // automatic position temporarily and restore the drag when it fits again.
+    const placement = containBoard(preferred, area);
+    const blocked = (lesson || split) && [...grid.querySelectorAll(".sprite-board, .ruler-band, .split-divider")].some(el => {
+      const overlap = intersectRects(placement, bounds(el));
+      return overlap.w > 0 && overlap.h > 0;
+    });
+    if (!blocked) return { area, placement };
+  }
+  if (inset > 0) {
+    const w = Math.min(inset - 8, 200);
+    const h = Math.min(w + (w < 176 ? 84 : 72), area.h);
+    const left = dock === "left" ? area.x + area.w - w : area.x;
+    const placement = containBoard({ x: left, y: area.y + Math.round((area.h - h) / 2), w, h }, area);
+    return { area, placement };
+  }
   const main = split ? { ...area, w: split.x - x - 10 } : area;
   const side = split && { ...area, x: split.x + 4, w: split.w - 8 };
   const artwork = grid.querySelector(".sprite-board");
@@ -72,15 +98,17 @@ function referenceLayout(stage: HTMLElement, grid: HTMLElement) {
   const space = fits(initialBoard.w, initialBoard.h) ?? fits(minWidth, minHeight)
     ?? fits(compactWidth, compactHeight) ?? (frame && !side && fits(56, 160));
   if (space) return { area, placement: containBoard(initialBoard, space) };
-  // If overlap is unavoidable, prefer the auxiliary pane and minimize the footprint.
-  const fallback = side && side.w >= compactWidth ? side : main.w >= minWidth ? main : area;
-  const placement = containBoard({ ...fallback, w: minWidth, h: minHeight }, fallback);
+  // When neither pane has a free margin, use the auxiliary pane's tiny layout.
+  const fallback = side ?? main;
+  const h = side && side.w < compactWidth ? initialBoard.h : minHeight;
+  const placement = containBoard({ ...fallback, w: minWidth, h }, fallback);
   if (frame && fallback === main) placement.y += (fallback.h - placement.h) / 2;
   return { area, placement };
 }
 
-export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, nativeDrop, copiedImage }: ReferenceBoardProps) {
-  const [image, setImage] = useState<RefImageData | null>(null);
+export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, nativeDrop, copiedImage, presetImage, presetCell, onPresetViewChange }: ReferenceBoardProps) {
+  const [loaded, setLoaded] = useState<RefImageData | null>(null);
+  const image = loaded ?? presetImage;
   const [box, setBox] = useState(initialBoard);
   const limits = useRef(initialBoard);
   const preferred = useRef<Rect | null>(null);
@@ -103,10 +131,8 @@ export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, na
     const grid = stage?.querySelector<HTMLElement>(".drawing-layout");
     if (!open || !stage || !grid) return;
     const measure = () => {
-      const { area, placement } = referenceLayout(stage, grid);
+      const { area, placement: next } = referenceLayout(stage, grid, preferred.current);
       limits.current = area;
-      // Keep the user's chosen overlap. A temporary resize never overwrites it.
-      const next = preferred.current ? containBoard(preferred.current, area) : placement;
       setBox(old => old.x === next.x && old.y === next.y && old.w === next.w && old.h === next.h ? old : next);
     };
     let stop: (() => void) | undefined;
@@ -118,26 +144,43 @@ export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, na
     // Only layout changes matter here. Pointer and transform updates stay local.
     const changes = new MutationObserver(watch);
     changes.observe(grid, { childList: true });
-    changes.observe(stage, { attributes: true, subtree: true, attributeFilter: ["data-dock", "data-split-dock"] });
+    changes.observe(stage, { attributes: true, subtree: true, attributeFilter: ["data-dock", "data-split-dock", "data-heart-reference"] });
     watch();
     return () => { changes.disconnect(); stop?.(); };
   }, [open]);
 
   useLayoutEffect(() => {
-    if (open && !document.querySelector("dialog[open], [aria-modal=true]") &&
+    if (open && !presetImage && !document.querySelector("dialog[open], [aria-modal=true]") &&
         !document.activeElement?.closest("input, textarea, [contenteditable=true], [role=textbox]")) {
       board.current?.focus({ preventScroll: true });
     }
     return () => { request.current++; };
   }, [open]);
 
-  useEffect(() => {
+  const showingPreset = open && !!presetImage && !loaded;
+  useLayoutEffect(() => {
+    if (!showingPreset || !onPresetViewChange) return;
+    onPresetViewChange(flipH ? "mirrored" : "original");
+    return () => onPresetViewChange(null);
+  }, [showingPreset, flipH, onPresetViewChange]);
+
+  const hintX = presetCell?.x, hintY = presetCell?.y;
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !image) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(image.pixels), image.width, image.height), 0, 0);
-  }, [image, open]);
+    ctx.putImageData(new ImageData(image.pixels, image.width, image.height), 0, 0);
+    // Paint the cue only on the display canvas. Alt+click still samples the original ink.
+    if (image === presetImage && hintX != null && hintY != null) {
+      const size = presetImage.cellSize;
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "#FFFFFF";
+      ctx.strokeRect(hintX * size + 2, hintY * size + 2, size - 4, size - 4);
+      ctx.strokeStyle = "#0969D4";
+      ctx.strokeRect(hintX * size, hintY * size, size, size);
+    }
+  }, [image, open, presetImage, hintX, hintY]);
 
   useLayoutEffect(() => {
     const body = bodyRef.current, canvas = canvasRef.current;
@@ -184,7 +227,7 @@ export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, na
         setError(label("剪贴板中未找到图片。", "No image found in clipboard."));
         return;
       }
-      setImage({ name, width: decoded.width, height: decoded.height, pixels: decoded.pixels });
+      setLoaded({ name, width: decoded.width, height: decoded.height, pixels: decoded.pixels });
       setZoom(1);
     } catch (err) {
       if (id === request.current) setError(err instanceof Error ? err.message : label("无法读取图片。", "Could not read image."));
@@ -279,7 +322,7 @@ export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, na
       tabIndex={0}
       data-shortcuts-local
       className="ref-board"
-      data-compact={box.w < 176 || undefined}
+      data-compact={box.w < (presetImage ? 216 : 176) || undefined}
       data-tiny={box.w < compactWidth || undefined}
       aria-label={label("悬浮参考图板", "Floating reference board")}
       style={{ left: box.x, top: box.y, width: box.w, height: box.h, opacity: opacity / 100 }}
@@ -329,9 +372,13 @@ export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, na
         onPointerCancel={endDrag}
         onLostPointerCapture={endDrag}
       >
-        <span className="ref-board-title pp-ellipsis">
+        {loaded && presetImage ? <button type="button" className="ref-board-title pp-ellipsis"
+          onPointerDown={event => event.stopPropagation()}
+          onClick={() => { request.current++; setLoaded(null); setZoom(1); setError(null); }}>
+          {label("恢复跟练图", "Restore guide")}
+        </button> : <span className="ref-board-title pp-ellipsis">
           {image ? image.name : label("参考图板", "Reference")}
-        </span>
+        </span>}
         {pickedHint && box.w >= minWidth && <span className="ref-board-picked mono">{pickedHint}</span>}
         <div className="ref-board-actions" onPointerDown={(e) => e.stopPropagation()}>
           <button type="button" className="icon-button" data-tip={label("打开图片", "Open image")} aria-label={label("打开图片", "Open image")} onClick={() => fileRef.current?.click()}>

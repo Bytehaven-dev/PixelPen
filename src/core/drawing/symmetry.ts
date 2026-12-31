@@ -78,14 +78,19 @@ export function createSymmetryProjector<T>(
     const transforms = radialCopies(width, height, options, normalInvertY);
     // Give mathematical half-pixel ties a consistent direction across quadrants.
     const roundPixel = (coordinate: number) => Math.round(coordinate + 1e-9) + 0;
+    const seen = new Set<number>();
+    const scratchPoint = { x: 0, y: 0 };
     return (x, y, sample) => {
-      const point = { x, y };
-      const seen = new Set<string>();
+      scratchPoint.x = x;
+      scratchPoint.y = y;
+      seen.clear();
       for (const { project, orient } of transforms) {
-        const projected = project(point);
+        const projected = project(scratchPoint);
         const px = roundPixel(projected.x);
         const py = roundPixel(projected.y);
-        const key = `${wrapX ? mod(px, width) : px},${wrapY ? mod(py, height) : py}`;
+        const kx = wrapX ? mod(px, width) : px;
+        const ky = wrapY ? mod(py, height) : py;
+        const key = (ky + 65536) * 131072 + (kx + 65536);
         if (seen.has(key)) continue;
         seen.add(key);
         visit(px, py, sample, orient);

@@ -8,7 +8,7 @@ use std::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{Rgba, RgbaImage};
 
-use crate::atlas::{pack_indexed_tiles, Size, TileSheet};
+use crate::atlas::{indexed_tiles_layout, pack_indexed_tiles, scaled_size, Size, TileSheet};
 use crate::schema::{
     AutoTileMode, ExportProfile, ExportTarget, Frame, Layer, LayerKind, Project, TileCollision,
     TileEntry, Tileset, TILE_FLIP_H, TILE_FLIP_V, TILE_INDEX_MASK, TILE_ROT_90,
@@ -18,7 +18,7 @@ use crate::sync::ExportBatch;
 use super::{
     godot::{quoted, resource_path},
     ldtk, media,
-    tiled::{validate_tile_grid, write_wang, xml_attribute as xml, PEERS},
+    tiled::{validate_tile_grid, validate_tile_grid_dims, write_wang, xml_attribute as xml, PEERS},
     under_layer,
 };
 
@@ -115,9 +115,9 @@ impl MapSet<'_> {
         ))
     }
 
-    pub fn pixels<P: AsRef<[u8]>>(
+    pub fn pixels<P: AsRef<[u8]>, T: AsRef<[u32]>>(
         &self,
-        project: &Project<P>,
+        project: &Project<P, T>,
         tile: MapTile<'_>,
     ) -> FileResult<RgbaImage> {
         let (w, h) = (self.set.tile_w, self.set.tile_h);
@@ -181,8 +181,8 @@ pub struct MapExport<'a> {
 }
 
 impl<'a> MapExport<'a> {
-    pub fn new<P: AsRef<[u8]>>(
-        project: &'a Project<P>,
+    pub fn new<P: AsRef<[u8]>, T: AsRef<[u32]>>(
+        project: &'a Project<P, T>,
         profile: &ExportProfile,
         base: &'a str,
         index: usize,
@@ -411,8 +411,8 @@ impl<'a> MapExport<'a> {
         Ok(max)
     }
 
-    pub(super) fn stage_rasters<P: AsRef<[u8]>>(
-        &self, batch: &mut ExportBatch, project: &Project<P>,
+    pub(super) fn stage_rasters<P: AsRef<[u8]>, T: AsRef<[u32]>>(
+        &self, batch: &mut ExportBatch, project: &Project<P, T>,
     ) -> FileResult<()> {
         for layer in &self.layers {
             let MapContent::Raster { id, ref file } = layer.content else { continue };
@@ -440,14 +440,42 @@ impl<'a> MapExport<'a> {
         Ok(())
     }
 
-    pub(crate) fn stage<P: AsRef<[u8]>>(
+    pub(crate) fn stage<P: AsRef<[u8]>, T: AsRef<[u32]>>(
         &self,
         batch: &mut ExportBatch,
-        project: &Project<P>,
+        project: &Project<P, T>,
         profile: &ExportProfile,
     ) -> FileResult<()> {
         if self.target == ExportTarget::LdtkJson {
             return ldtk::stage(self, batch, project, profile);
+        }
+        if batch.is_preview() {
+            let options = &profile.packing_options;
+            for set in &self.sets {
+                let input_cell = Size {
+                    w: set.set.tile_w,
+                    h: set.set.tile_h,
+                };
+                let count = set.tiles.len() as u32;
+                let (sheet_size, columns) = indexed_tiles_layout(input_cell, count, options)
+                    .map_err(|msg| Kind::Limit.error(msg))?;
+                if self.target == ExportTarget::TiledTmx {
+                    let cell = scaled_size(input_cell.w, input_cell.h, options.scale)
+                        .map_err(|msg| Kind::InvalidInput.error(msg))?;
+                    validate_tile_grid_dims(
+                        cell,
+                        sheet_size,
+                        count.max(1),
+                        columns,
+                        options.extrude,
+                        options.padding + options.extrude * 2,
+                    )?;
+                }
+                batch.stage(&set.image, Some([sheet_size.w, sheet_size.h]), |_| Ok(()))?;
+                batch.stage(&set.descriptor, None, |_| Ok(()))?;
+            }
+            self.stage_rasters(batch, project)?;
+            return batch.stage(&self.primary, None, |_| Ok(()));
         }
         let mut columns = Vec::with_capacity(self.sets.len());
         for set in &self.sets {
@@ -641,8 +669,8 @@ impl<'a> MapExport<'a> {
     }
 }
 
-fn map_cells<'a, P>(
-    project: &'a Project<P>,
+fn map_cells<'a, P, T: AsRef<[u32]>>(
+    project: &'a Project<P, T>,
     frame: &Frame,
     layer: &Layer,
     set: &Tileset,
@@ -653,6 +681,7 @@ fn map_cells<'a, P>(
     let cells = project
         .tilemap_store
         .get(id)
+        .map(AsRef::as_ref)
         .ok_or_else(|| Kind::CorruptProject.error("瓦片图层缺少索引缓冲。"))?;
     let layout =
         project.manifest.width.div_ceil(set.tile_w) * project.manifest.height.div_ceil(set.tile_h);

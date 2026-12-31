@@ -1,3 +1,4 @@
+import { recordDiagnostic } from "./diagnostics";
 import { defaultExportBase, exportFormat } from "./exportProfile";
 import { AppError, type Result } from "./errors";
 import { spriteBaseView } from "./material3d/maps";
@@ -67,8 +68,9 @@ export async function reviewSyncProfiles(doc: PixelDocument, path: string | null
         const output = outputs.get(outputKey(file, path)) ?? (file.identity && outputs.get(file.identity));
         if (output) matches.set(output, [...(matches.get(output) ?? []), profile.name]);
       }
-    } catch {
+    } catch (error) {
       // Permit an explicit one-off even when a saved preset cannot be planned.
+      recordDiagnostic("sync.profileReview", error, null);
       unverified.push(profile.name);
     }
   }

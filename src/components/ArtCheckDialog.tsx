@@ -8,7 +8,7 @@ import { recordDiagnostic } from "../core/diagnostics";
 import type { PixelDocument, Point } from "../core/types";
 import { formatColor, readColor } from "../core/palette/color";
 import { Dialog, label } from "../ui";
-import { SegmentedControl } from "./ui/Controls";
+import { SegmentedControl, VisualSelect } from "./ui/Controls";
 import "./artCheck.css";
 
 type Props = {
@@ -66,13 +66,14 @@ function IssueNavigator({ doc, variant, frame, issue, jump }: Pick<Props, "doc" 
   }
   const count = doc.frames.length;
   return <div className="ac-scan">
-    {hits?.length ? <select aria-label={label("问题帧", "Frames with issues")} value={hits.includes(frame) ? frame : ""}
-      onChange={event => jump(Number(event.currentTarget.value))}>
-      {!hits.includes(frame) && <option value="" disabled>{label(`命中 ${hits.length} 帧`, `${hits.length} matching`)}</option>}
-      {hits.map((index, i) => <option key={index} value={index}>
-        {label(`第 ${index + 1} 帧`, `Frame ${index + 1}`)} · {i + 1}/{hits.length}
-      </option>)}
-    </select> : <span role="status">
+    {hits?.length ? <VisualSelect ariaLabel={label("问题帧", "Frames with issues")} size="xs"
+      value={hits.includes(frame) ? String(frame) : ""}
+      placeholder={label(`命中 ${hits.length} 帧`, `${hits.length} matching`)}
+      onChange={value => jump(Number(value))}
+      options={hits.map((index, i) => ({
+        value: String(index),
+        label: `${label(`第 ${index + 1} 帧`, `Frame ${index + 1}`)} · ${i + 1}/${hits.length}`,
+      }))} /> : <span role="status">
       {!issue ? label("先选检查项", "Select a check")
         : scanning ? label(`已查 ${status}/${count} 帧`, `Scanned ${status}/${count}`)
         : status === "cancelled" ? label("已取消扫描", "Scan cancelled")
@@ -166,10 +167,9 @@ export default function ArtCheckDialog({ doc, initialFrame, variant, onClose, on
             options={[{ value: "color", label: label("原色", "Color") }, { value: "silhouette", label: label("剪影", "Silhouette") },
               { value: "gray", label: label("灰度", "Grayscale") }]} onChange={setView} />
           <button type="button" className="pp-icon" aria-label={label("切换深浅背景", "Toggle background")} onClick={() => setDark(!dark)}><Sun size={15} /></button>
-          <select aria-label={label("检查缩放", "Inspection zoom")} value={zoom} onChange={event => setZoom(Number(event.target.value))}>
-            <option value={0}>{label("适应", "Fit")}</option>
-            {[1, 2, 4, 8, 16, 32].map(n => <option key={n} value={n}>{n}×</option>)}
-          </select>
+          <VisualSelect ariaLabel={label("检查缩放", "Inspection zoom")} size="xs" value={String(zoom)}
+            onChange={value => setZoom(Number(value))}
+            options={[{ value: "0", label: label("适应", "Fit") }, ...[1, 2, 4, 8, 16, 32].map(n => ({ value: String(n), label: `${n}×` }))]} />
         </div>
         <div ref={stage} className={"ac-stage" + (dark ? " dark" : "")}>
           <div className="ac-image" style={{ width: width * scale, height: height * scale }}>

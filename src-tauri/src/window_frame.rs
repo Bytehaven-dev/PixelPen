@@ -217,12 +217,12 @@ mod win32 {
         ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, GetWindowLongPtrW,
-        IsWindowVisible, IsZoomed, PostMessageW, RegisterClassExW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
+        GetWindowLongPtrW, IsWindowVisible, IsZoomed, PostMessageW, RegisterClassExW,
         SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWL_STYLE,
         GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTMAXBUTTON, HTRIGHT,
         HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_TOP, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
-        SC_RESTORE, SM_CXFRAME, SM_CXSIZEFRAME, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SC_RESTORE, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
         WM_APP, WM_CREATE, WM_DPICHANGED, WM_ENABLE, WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCDESTROY,
         WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
@@ -266,12 +266,36 @@ mod win32 {
     struct SnapOverlayData {
         parent: HWND,
         window: Option<tauri::WebviewWindow>,
-        hover: bool,
-        active: bool,
+        hover: Cell<bool>,
+        active: Cell<bool>,
     }
 
     struct TopStripData {
         parent: HWND,
+    }
+
+    /// Guard FFI window procedures so a Rust panic never unwinds across Win32.
+    fn guard_wndproc(fallback: LRESULT, work: impl FnOnce() -> LRESULT) -> LRESULT {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(result) => result,
+            Err(_) => {
+                crate::diagnostics::record("window_frame.wndproc.panic");
+                fallback
+            }
+        }
+    }
+
+    /// Transfer Box ownership into `WM_CREATE` via a stack slot so a failure
+    /// either before `WM_CREATE` (slot still `Some`) or after `WM_CREATE`
+    /// (`WM_NCDESTROY` already freed it) never leaks or double-frees.
+    unsafe fn take_create_box<T>(lparam: LPARAM) -> *mut T {
+        let cs = unsafe { &*(lparam as *const CREATESTRUCTW) };
+        let slot = cs.lpCreateParams as *mut Option<Box<T>>;
+        if slot.is_null() {
+            return null_mut();
+        }
+        unsafe { (*slot).take() }
+            .map_or(null_mut(), Box::into_raw)
     }
 
     #[repr(C)]
@@ -382,8 +406,8 @@ mod win32 {
     fn corner_resize_width(hwnd: HWND) -> i32 {
         let dpi = hwnd_dpi(hwnd);
         let frame_x = unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) };
-        let size_x = unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) };
-        (frame_x + size_x).max(8)
+        let padded_x = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
+        (frame_x + padded_x).max(8)
     }
 
     fn register_classes() {
@@ -456,9 +480,11 @@ mod win32 {
         }
     }
 
-    fn sync_snap_overlay(parent: HWND, data: &ParentSubclassData) {
+    /// Returns `true` when `sync_top_strip` was already refreshed as part of
+    /// keeping the resize strip stacked above the maximize overlay.
+    fn sync_snap_overlay(parent: HWND, data: &ParentSubclassData) -> bool {
         if data.snap_hwnd.is_null() {
-            return;
+            return false;
         }
         let logical = data.snap_logical.get();
         let enabled = unsafe { IsWindowEnabled(parent) != 0 } && !is_fullscreen_style(parent);
@@ -467,12 +493,12 @@ mod win32 {
             unsafe {
                 ShowWindow(data.snap_hwnd, SW_HIDE);
             }
-            return;
+            return false;
         };
 
         let mut client = unsafe { std::mem::zeroed::<RECT>() };
         if unsafe { GetClientRect(parent, &mut client) } == 0 {
-            return;
+            return false;
         }
         let client_width = client.right - client.left;
         let client_height = client.bottom - client.top;
@@ -490,7 +516,7 @@ mod win32 {
             unsafe {
                 ShowWindow(data.snap_hwnd, SW_HIDE);
             }
-            return;
+            return false;
         };
 
         data.snap_physical.set(Some(physical));
@@ -507,6 +533,7 @@ mod win32 {
         }
         // Keep the thin top resize strip above the button strip when restored.
         sync_top_strip(parent, data.strip_hwnd);
+        true
     }
 
     pub fn setup_main_window(window: &tauri::WebviewWindow, light: bool) {
@@ -554,7 +581,7 @@ mod win32 {
         register_classes();
         let instance = unsafe { GetModuleHandleW(null()) };
 
-        let strip_data = Box::into_raw(Box::new(TopStripData { parent: hwnd }));
+        let mut strip_slot = Some(Box::new(TopStripData { parent: hwnd }));
         let strip_hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
@@ -568,19 +595,17 @@ mod win32 {
                 hwnd,
                 null_mut(),
                 instance,
-                strip_data.cast(),
+                (&raw mut strip_slot).cast(),
             )
         };
-        if strip_hwnd.is_null() {
-            unsafe { drop(Box::from_raw(strip_data)) };
-        }
+        drop(strip_slot);
 
         let snap_hwnd = if win11 {
-            let snap_data = Box::into_raw(Box::new(SnapOverlayData {
+            let mut snap_slot = Some(Box::new(SnapOverlayData {
                 parent: hwnd,
                 window: Some(window.clone()),
-                hover: false,
-                active: false,
+                hover: Cell::new(false),
+                active: Cell::new(false),
             }));
             let child = unsafe {
                 CreateWindowExW(
@@ -595,12 +620,10 @@ mod win32 {
                     hwnd,
                     null_mut(),
                     instance,
-                    snap_data.cast(),
+                    (&raw mut snap_slot).cast(),
                 )
             };
-            if child.is_null() {
-                unsafe { drop(Box::from_raw(snap_data)) };
-            }
+            drop(snap_slot);
             child
         } else {
             null_mut()
@@ -622,7 +645,15 @@ mod win32 {
             )
         };
         if ok == 0 {
-            unsafe { drop(Box::from_raw(subclass_data)) };
+            unsafe {
+                drop(Box::from_raw(subclass_data));
+                if !snap_hwnd.is_null() {
+                    DestroyWindow(snap_hwnd);
+                }
+                if !strip_hwnd.is_null() {
+                    DestroyWindow(strip_hwnd);
+                }
+            }
             return;
         }
 
@@ -654,14 +685,9 @@ mod win32 {
                     return;
                 };
                 let hwnd = handle.0 as HWND;
-                let boxed = rect.map(|value| Box::into_raw(Box::new(value)) as LPARAM);
+                let ptr = rect.as_ref().map_or(0, |value| std::ptr::from_ref(value) as LPARAM);
                 unsafe {
-                    SendMessageW(
-                        hwnd,
-                        WM_APP_UPDATE_SNAP_RECT,
-                        usize::from(rect.is_some()),
-                        boxed.unwrap_or(0),
-                    );
+                    SendMessageW(hwnd, WM_APP_UPDATE_SNAP_RECT, usize::from(rect.is_some()), ptr);
                 }
             })
             .map_err(|err| err.to_string())?;
@@ -676,121 +702,135 @@ mod win32 {
         _uid_subclass: usize,
         dw_ref_data: usize,
     ) -> LRESULT {
-        let data_ptr = dw_ref_data as *mut ParentSubclassData;
-        if data_ptr.is_null() {
-            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-        }
-        let data = unsafe { &*data_ptr };
-
-        match msg {
-            WM_NCCALCSIZE if wparam != 0 => {
-                if is_fullscreen_style(hwnd) {
-                    return 0;
-                }
-                let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
-                if unsafe { IsZoomed(hwnd) != 0 } {
-                    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-                    let mut info = MONITORINFO {
-                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                        rcMonitor: unsafe { std::mem::zeroed() },
-                        rcWork: unsafe { std::mem::zeroed() },
-                        dwFlags: 0,
-                    };
-                    if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
-                        let autohide = AutoHideEdges {
-                            left: has_autohide_bar(ABE_LEFT, info.rcMonitor),
-                            top: has_autohide_bar(ABE_TOP, info.rcMonitor),
-                            right: has_autohide_bar(ABE_RIGHT, info.rcMonitor),
-                            bottom: has_autohide_bar(ABE_BOTTOM, info.rcMonitor),
-                        };
-                        let work = compute_maximized_work_rect(
-                            rect_from_win32(info.rcMonitor),
-                            rect_from_win32(info.rcWork),
-                            autohide,
-                        );
-                        params.rgrc[0] = win32_from_rect(work);
-                    }
-                    return 0;
-                }
-
-                let proposed_top = params.rgrc[0].top;
-                let _ = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-                let default_calc = rect_from_win32(params.rgrc[0]);
-                let adjusted = compute_restored_client_rect(
-                    proposed_top,
-                    default_calc,
-                    is_windows_11(),
-                    hwnd_dpi(hwnd),
-                );
-                params.rgrc[0] = win32_from_rect(adjusted);
-                return 0;
+        guard_wndproc(0, || {
+            let data_ptr = dw_ref_data as *mut ParentSubclassData;
+            if data_ptr.is_null() {
+                return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             }
+            let data = unsafe { &*data_ptr };
 
-            WM_NCHITTEST => {
-                if let Some(overlay_rect) = data.snap_physical.get() {
-                    if !data.snap_hwnd.is_null() && unsafe { IsWindowVisible(data.snap_hwnd) != 0 }
-                    {
-                        let mut pt = POINT {
-                            x: get_x_lparam(lparam),
-                            y: get_y_lparam(lparam),
+            match msg {
+                WM_NCCALCSIZE if wparam != 0 => {
+                    if is_fullscreen_style(hwnd) {
+                        return 0;
+                    }
+                    let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+                    if unsafe { IsZoomed(hwnd) != 0 } {
+                        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                        let mut info = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            rcMonitor: unsafe { std::mem::zeroed() },
+                            rcWork: unsafe { std::mem::zeroed() },
+                            dwFlags: 0,
                         };
-                        if unsafe { ScreenToClient(hwnd, &mut pt) } != 0
-                            && pt.x >= overlay_rect.left
-                            && pt.x < overlay_rect.right
-                            && pt.y >= overlay_rect.top
-                            && pt.y < overlay_rect.bottom
+                        if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+                            let autohide = AutoHideEdges {
+                                left: info.rcWork.left == info.rcMonitor.left
+                                    && has_autohide_bar(ABE_LEFT, info.rcMonitor),
+                                top: info.rcWork.top == info.rcMonitor.top
+                                    && has_autohide_bar(ABE_TOP, info.rcMonitor),
+                                right: info.rcWork.right == info.rcMonitor.right
+                                    && has_autohide_bar(ABE_RIGHT, info.rcMonitor),
+                                bottom: info.rcWork.bottom == info.rcMonitor.bottom
+                                    && has_autohide_bar(ABE_BOTTOM, info.rcMonitor),
+                            };
+                            let work = compute_maximized_work_rect(
+                                rect_from_win32(info.rcMonitor),
+                                rect_from_win32(info.rcWork),
+                                autohide,
+                            );
+                            params.rgrc[0] = win32_from_rect(work);
+                        }
+                        return 0;
+                    }
+
+                    let proposed_top = params.rgrc[0].top;
+                    let _ = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                    let default_calc = rect_from_win32(params.rgrc[0]);
+                    let adjusted = compute_restored_client_rect(
+                        proposed_top,
+                        default_calc,
+                        is_windows_11(),
+                        hwnd_dpi(hwnd),
+                    );
+                    params.rgrc[0] = win32_from_rect(adjusted);
+                    return 0;
+                }
+
+                WM_NCHITTEST => {
+                    if let Some(overlay_rect) = data.snap_physical.get() {
+                        if !data.snap_hwnd.is_null() && unsafe { IsWindowVisible(data.snap_hwnd) != 0 }
                         {
-                            return HTMAXBUTTON as LRESULT;
+                            let mut pt = POINT {
+                                x: get_x_lparam(lparam),
+                                y: get_y_lparam(lparam),
+                            };
+                            if unsafe { ScreenToClient(hwnd, &mut pt) } != 0
+                                && pt.x >= overlay_rect.left
+                                && pt.x < overlay_rect.right
+                                && pt.y >= overlay_rect.top
+                                && pt.y < overlay_rect.bottom
+                            {
+                                return HTMAXBUTTON as LRESULT;
+                            }
                         }
                     }
                 }
-            }
 
-            WM_APP_UPDATE_SNAP_RECT => {
-                let next = if wparam != 0 && lparam != 0 {
-                    let rect = unsafe { Box::from_raw(lparam as *mut SnapOverlayRect) };
-                    Some(*rect)
-                } else {
-                    None
-                };
-                data.snap_logical.set(next);
-                sync_snap_overlay(hwnd, data);
-                return 0;
-            }
-
-            WM_SIZE | WM_DPICHANGED | WM_ENABLE => {
-                let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-                sync_snap_overlay(hwnd, data);
-                sync_top_strip(hwnd, data.strip_hwnd);
-                return result;
-            }
-
-            WM_NCDESTROY => {
-                let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-                unsafe {
-                    let _ = RemoveWindowSubclass(hwnd, Some(main_subclass_proc), SUBCLASS_ID);
-                    drop(Box::from_raw(data_ptr));
+                WM_APP_UPDATE_SNAP_RECT => {
+                    let next = if wparam != 0 && lparam != 0 {
+                        Some(unsafe { *(lparam as *const SnapOverlayRect) })
+                    } else {
+                        None
+                    };
+                    data.snap_logical.set(next);
+                    sync_snap_overlay(hwnd, data);
+                    return 0;
                 }
-                return result;
+
+                WM_SIZE | WM_DPICHANGED | WM_ENABLE => {
+                    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                    if !sync_snap_overlay(hwnd, data) {
+                        sync_top_strip(hwnd, data.strip_hwnd);
+                    }
+                    return result;
+                }
+
+                WM_NCDESTROY => {
+                    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                    unsafe {
+                        let _ = RemoveWindowSubclass(hwnd, Some(main_subclass_proc), SUBCLASS_ID);
+                        drop(Box::from_raw(data_ptr));
+                    }
+                    return result;
+                }
+
+                _ => {}
             }
 
-            _ => {}
-        }
-
-        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        })
     }
 
-    fn emit_max_state(state: &mut SnapOverlayData, hover: bool, active: bool) {
-        if state.hover == hover && state.active == active {
-            return;
+    fn update_max_state(
+        state: &SnapOverlayData,
+        hover: bool,
+        active: bool,
+    ) -> Option<(tauri::WebviewWindow, MaxButtonStatePayload)> {
+        if state.hover.get() == hover && state.active.get() == active {
+            return None;
         }
-        state.hover = hover;
-        state.active = active;
-        if let Some(window) = &state.window {
-            let _ = window.emit(
-                "pixelpen://max-button-state",
-                MaxButtonStatePayload { hover, active },
-            );
+        state.hover.set(hover);
+        state.active.set(active);
+        state
+            .window
+            .clone()
+            .map(|window| (window, MaxButtonStatePayload { hover, active }))
+    }
+
+    fn emit_max_state(pending: Option<(tauri::WebviewWindow, MaxButtonStatePayload)>) {
+        if let Some((window, payload)) = pending {
+            let _ = window.emit("pixelpen://max-button-state", payload);
         }
     }
 
@@ -800,10 +840,10 @@ mod win32 {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        match msg {
+        guard_wndproc(0, || match msg {
             WM_CREATE => {
-                let cs = unsafe { &*(lparam as *const CREATESTRUCTW) };
-                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize) };
+                let data_ptr = unsafe { take_create_box::<SnapOverlayData>(lparam) };
+                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, data_ptr as isize) };
                 0
             }
             WM_ERASEBKGND => 1,
@@ -813,8 +853,8 @@ mod win32 {
             }
             WM_NCHITTEST => {
                 let data_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SnapOverlayData;
-                if let Some(data) = unsafe { data_ptr.as_ref() } {
-                    if unsafe { IsWindowEnabled(data.parent) == 0 } {
+                if let Some(parent) = unsafe { data_ptr.as_ref() }.map(|data| data.parent) {
+                    if unsafe { IsWindowEnabled(parent) == 0 } {
                         return HTTRANSPARENT as LRESULT;
                     }
                     return HTMAXBUTTON as LRESULT;
@@ -823,34 +863,39 @@ mod win32 {
             }
             WM_NCMOUSEMOVE => {
                 let data_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SnapOverlayData;
-                if let Some(data) = unsafe { data_ptr.as_mut() } {
-                    if !data.hover {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE | TME_NONCLIENT,
-                            hwndTrack: hwnd,
-                            dwHoverTime: HOVER_DEFAULT,
-                        };
-                        unsafe { TrackMouseEvent(&mut tme) };
-                    }
-                    emit_max_state(data, true, data.active);
+                let (need_track, pending) = if let Some(data) = unsafe { data_ptr.as_ref() } {
+                    let need_track = !data.hover.get();
+                    let pending = update_max_state(data, true, data.active.get());
+                    (need_track, pending)
+                } else {
+                    (false, None)
+                };
+                if need_track {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE | TME_NONCLIENT,
+                        hwndTrack: hwnd,
+                        dwHoverTime: HOVER_DEFAULT,
+                    };
+                    unsafe { TrackMouseEvent(&mut tme) };
                 }
+                emit_max_state(pending);
                 0
             }
             WM_NCMOUSELEAVE => {
                 let data_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SnapOverlayData;
-                if let Some(data) = unsafe { data_ptr.as_mut() } {
-                    emit_max_state(data, false, false);
-                }
+                let pending = unsafe { data_ptr.as_ref() }
+                    .and_then(|data| update_max_state(data, false, false));
+                emit_max_state(pending);
                 0
             }
             WM_NCLBUTTONDOWN => {
                 if wparam == HTMAXBUTTON as usize {
                     let data_ptr =
                         unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SnapOverlayData;
-                    if let Some(data) = unsafe { data_ptr.as_mut() } {
-                        emit_max_state(data, true, true);
-                    }
+                    let pending = unsafe { data_ptr.as_ref() }
+                        .and_then(|data| update_max_state(data, true, true));
+                    emit_max_state(pending);
                     return 0;
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -859,17 +904,21 @@ mod win32 {
                 if wparam == HTMAXBUTTON as usize {
                     let data_ptr =
                         unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SnapOverlayData;
-                    if let Some(data) = unsafe { data_ptr.as_mut() } {
-                        let was_active = data.active;
-                        emit_max_state(data, data.hover, false);
-                        if was_active {
-                            let cmd = if unsafe { IsZoomed(data.parent) != 0 } {
-                                SC_RESTORE
-                            } else {
-                                SC_MAXIMIZE
-                            };
-                            unsafe { PostMessageW(data.parent, WM_SYSCOMMAND, cmd as usize, 0) };
-                        }
+                    let (pending, parent) = if let Some(data) = unsafe { data_ptr.as_ref() } {
+                        let was_active = data.active.get();
+                        let pending = update_max_state(data, data.hover.get(), false);
+                        (pending, was_active.then_some(data.parent))
+                    } else {
+                        (None, None)
+                    };
+                    emit_max_state(pending);
+                    if let Some(parent) = parent {
+                        let cmd = if unsafe { IsZoomed(parent) != 0 } {
+                            SC_RESTORE
+                        } else {
+                            SC_MAXIMIZE
+                        };
+                        unsafe { PostMessageW(parent, WM_SYSCOMMAND, cmd as usize, 0) };
                     }
                     return 0;
                 }
@@ -877,8 +926,8 @@ mod win32 {
             }
             WM_NCRBUTTONUP => {
                 let data_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SnapOverlayData;
-                if let Some(data) = unsafe { data_ptr.as_ref() } {
-                    unsafe { PostMessageW(data.parent, WM_NCRBUTTONUP, wparam, lparam) };
+                if let Some(parent) = unsafe { data_ptr.as_ref() }.map(|data| data.parent) {
+                    unsafe { PostMessageW(parent, WM_NCRBUTTONUP, wparam, lparam) };
                     return 0;
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -895,7 +944,7 @@ mod win32 {
                 0
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-        }
+        })
     }
 
     unsafe extern "system" fn top_strip_proc(
@@ -904,10 +953,10 @@ mod win32 {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        match msg {
+        guard_wndproc(0, || match msg {
             WM_CREATE => {
-                let cs = unsafe { &*(lparam as *const CREATESTRUCTW) };
-                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize) };
+                let data_ptr = unsafe { take_create_box::<TopStripData>(lparam) };
+                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, data_ptr as isize) };
                 0
             }
             WM_ERASEBKGND => 1,
@@ -917,10 +966,10 @@ mod win32 {
             }
             WM_NCHITTEST => {
                 let data_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TopStripData;
-                let Some(data) = (unsafe { data_ptr.as_ref() }) else {
+                let Some(parent) = (unsafe { data_ptr.as_ref() }).map(|data| data.parent) else {
                     return HTTRANSPARENT as LRESULT;
                 };
-                if unsafe { IsZoomed(data.parent) != 0 || IsWindowEnabled(data.parent) == 0 } {
+                if unsafe { IsZoomed(parent) != 0 || IsWindowEnabled(parent) == 0 } {
                     return HTTRANSPARENT as LRESULT;
                 }
                 let mut pt = POINT {
@@ -934,7 +983,7 @@ mod win32 {
                 }
                 let width = rect.right - rect.left;
                 let height = rect.bottom - rect.top;
-                let corner_x = corner_resize_width(data.parent);
+                let corner_x = corner_resize_width(parent);
                 match top_resize_hit_test(pt.x, pt.y, width, corner_x, height) {
                     Some(TopEdgeHit::TopLeft) => HTTOPLEFT as LRESULT,
                     Some(TopEdgeHit::Top) => HTTOP as LRESULT,
@@ -944,7 +993,7 @@ mod win32 {
             }
             WM_NCLBUTTONDOWN => {
                 let data_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TopStripData;
-                if let Some(data) = unsafe { data_ptr.as_ref() } {
+                if let Some(parent) = unsafe { data_ptr.as_ref() }.map(|data| data.parent) {
                     let hit = wparam as u32;
                     if hit == HTTOP
                         || hit == HTTOPLEFT
@@ -955,7 +1004,7 @@ mod win32 {
                         || hit == HTBOTTOMLEFT
                         || hit == HTBOTTOMRIGHT
                     {
-                        unsafe { PostMessageW(data.parent, WM_NCLBUTTONDOWN, wparam, lparam) };
+                        unsafe { PostMessageW(parent, WM_NCLBUTTONDOWN, wparam, lparam) };
                         return 0;
                     }
                 }
@@ -972,7 +1021,7 @@ mod win32 {
                 0
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-        }
+        })
     }
 
     #[cfg(test)]
@@ -1025,7 +1074,7 @@ mod win32 {
             assert!(!parent.is_null());
             let _guard = TestHwnd(parent);
 
-            let strip_data = Box::into_raw(Box::new(TopStripData { parent }));
+            let mut strip_slot = Some(Box::new(TopStripData { parent }));
             let strip_hwnd = unsafe {
                 CreateWindowExW(
                     WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
@@ -1039,16 +1088,17 @@ mod win32 {
                     parent,
                     null_mut(),
                     instance,
-                    strip_data.cast(),
+                    (&raw mut strip_slot).cast(),
                 )
             };
             assert!(!strip_hwnd.is_null());
+            assert!(strip_slot.is_none());
 
-            let snap_data = Box::into_raw(Box::new(SnapOverlayData {
+            let mut snap_slot = Some(Box::new(SnapOverlayData {
                 parent,
                 window: None,
-                hover: false,
-                active: false,
+                hover: Cell::new(false),
+                active: Cell::new(false),
             }));
             let snap_hwnd = unsafe {
                 CreateWindowExW(
@@ -1063,10 +1113,11 @@ mod win32 {
                     parent,
                     null_mut(),
                     instance,
-                    snap_data.cast(),
+                    (&raw mut snap_slot).cast(),
                 )
             };
             assert!(!snap_hwnd.is_null());
+            assert!(snap_slot.is_none());
 
             let subclass_data = Box::into_raw(Box::new(ParentSubclassData {
                 strip_hwnd,

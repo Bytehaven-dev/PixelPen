@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { computeSplashDockTransform } from "../core/onboarding";
-import type { SplashDockTransform } from "../core/onboarding";
+import { computeSplashDockTransform } from "../core/splashMath";
+import type { SplashDockTransform } from "../core/splashMath";
 import { label } from "../ui";
 
 export type StartupSplashProps = {

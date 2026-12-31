@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use image::{imageops, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tauri::ipc::{InvokeBody, Request, Response};
 use tempfile::NamedTempFile;
@@ -229,6 +229,40 @@ fn open_archive<R: Read + Seek>(reader: R) -> FileResult<ZipArchive<R>> {
     })
 }
 
+fn read_manifest_bytes(archive: &mut ZipArchive<impl Read + Seek>) -> FileResult<Vec<u8>> {
+    let entry = archive.by_name("project.json").map_err(|source| {
+        let message = match source {
+            ZipError::FileNotFound => "工程压缩包缺少描述文件 project.json。",
+            _ => "无法读取工程描述文件 project.json。",
+        };
+        archive_error(message, source)
+    })?;
+    if entry.size() > MAX_MANIFEST_BYTES as u64 {
+        return Err(Kind::Limit.error("工程描述文件过大。"));
+    }
+    let mut data = Vec::with_capacity(entry.size().min(256 * 1024) as usize);
+    operation::Checked(entry)
+        .take(MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|source| {
+            read_entry_error("无法读取工程描述文件 project.json。", source)
+        })?;
+    if data.len() > MAX_MANIFEST_BYTES {
+        return Err(Kind::Limit.error("工程描述文件过大。"));
+    }
+    Ok(data)
+}
+
+fn check_archive_format(format: &str, version: u32) -> FileResult<u32> {
+    if format != PROJECT_FORMAT {
+        return Err(Kind::Unsupported.error("无法识别此工程格式，请选择有效的 .pxp 文件。"));
+    }
+    if !matches!(version, PROJECT_VERSION | EXTENDED_ARCHIVE_VERSION) {
+        return Err(Kind::Unsupported.error("无法识别此 .pxp 工程版本。"));
+    }
+    Ok(version)
+}
+
 fn archive_header(archive: &mut ZipArchive<impl Read + Seek>) -> FileResult<(Vec<u8>, u32)> {
     #[derive(Deserialize)]
     struct VersionHeader {
@@ -236,65 +270,69 @@ fn archive_header(archive: &mut ZipArchive<impl Read + Seek>) -> FileResult<(Vec
         version: u32,
     }
 
-    let manifest_bytes = {
-        let entry = archive.by_name("project.json").map_err(|source| {
-            let message = match source {
-                ZipError::FileNotFound => "工程压缩包缺少描述文件 project.json。",
-                _ => "无法读取工程描述文件 project.json。",
-            };
-            archive_error(message, source)
-        })?;
-        if entry.size() > MAX_MANIFEST_BYTES as u64 {
-            return Err(Kind::Limit.error("工程描述文件过大。"));
-        }
-        let mut data = Vec::with_capacity(entry.size() as usize);
-        operation::Checked(entry)
-            .take(MAX_MANIFEST_BYTES as u64 + 1)
-            .read_to_end(&mut data)
-            .map_err(|source| {
-                read_entry_error("无法读取工程描述文件 project.json。", source)
-            })?;
-        if data.len() > MAX_MANIFEST_BYTES {
-            return Err(Kind::Limit.error("工程描述文件过大。"));
-        }
-        data
-    };
+    let manifest_bytes = read_manifest_bytes(archive)?;
     let header: VersionHeader = parse_manifest(&manifest_bytes)?;
-    if header.format != PROJECT_FORMAT {
-        return Err(Kind::Unsupported.error("无法识别此工程格式，请选择有效的 .pxp 文件。"));
+    let version = check_archive_format(&header.format, header.version)?;
+    Ok((manifest_bytes, version))
+}
+
+fn parse_and_normalize_manifest(
+    archive: &mut ZipArchive<impl Read + Seek>,
+) -> FileResult<(ProjectManifest, u32)> {
+    #[derive(Deserialize)]
+    struct VersionHeader {
+        format: String,
+        version: u32,
     }
-    if !matches!(header.version, PROJECT_VERSION | EXTENDED_ARCHIVE_VERSION) {
-        return Err(Kind::Unsupported.error("无法识别此 .pxp 工程版本。"));
+
+    let manifest_bytes = read_manifest_bytes(archive)?;
+    let mut manifest: ProjectManifest = match parse_manifest(&manifest_bytes) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            if let Ok(header) = parse_manifest::<VersionHeader>(&manifest_bytes) {
+                check_archive_format(&header.format, header.version)?;
+            }
+            return Err(RejectedManifest { bytes: manifest_bytes, error }.into());
+        }
+    };
+    let version = check_archive_format(&manifest.format, manifest.version)?;
+    // Both archive versions decode into the same validated editor/IPC manifest.
+    manifest.version = PROJECT_VERSION;
+    // Earlier setTags versions accepted duplicate IDs. Keep every clip and
+    // give ambiguous IDs a stable replacement without stealing a later ID.
+    let needs_tag_repair = {
+        let mut seen = std::collections::HashSet::with_capacity(manifest.tags.len());
+        manifest
+            .tags
+            .iter()
+            .any(|tag| tag.id.trim().is_empty() || !seen.insert(tag.id.as_str()))
+    };
+    if needs_tag_repair {
+        let mut reserved: std::collections::HashSet<_> =
+            manifest.tags.iter().map(|t| t.id.clone()).collect();
+        let mut seen = std::collections::HashSet::with_capacity(manifest.tags.len());
+        let mut serial = 0;
+        for tag in &mut manifest.tags {
+            if tag.id.trim().is_empty() || !seen.insert(tag.id.clone()) {
+                loop {
+                    serial += 1;
+                    let id = format!("legacy-tag-{serial}");
+                    if reserved.insert(id.clone()) {
+                        tag.id = id;
+                        break;
+                    }
+                }
+            }
+        }
     }
-    Ok((manifest_bytes, header.version))
+    Ok((manifest, version))
 }
 
 // The normalized editor manifest and the version actually read from this
 // archive have different lifetimes. Keep the latter out of editable state.
 fn read_project_archive(reader: impl Read + Seek) -> FileResult<(Project, u32)> {
     let mut archive = open_archive(reader)?;
-    let (manifest_bytes, version) = archive_header(&mut archive)?;
-    let mut manifest: ProjectManifest = parse_manifest(&manifest_bytes)
-        .map_err(|error| RejectedManifest { bytes: manifest_bytes, error })?;
-    // Both archive versions decode into the same validated editor/IPC manifest.
-    manifest.version = PROJECT_VERSION;
-    // Earlier setTags versions accepted duplicate IDs. Keep every clip and
-    // give ambiguous IDs a stable replacement without stealing a later ID.
-    let mut reserved: std::collections::HashSet<_> = manifest.tags.iter().map(|t| t.id.clone()).collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut serial = 0;
-    for tag in &mut manifest.tags {
-        if tag.id.trim().is_empty() || !seen.insert(tag.id.clone()) {
-            loop {
-                serial += 1;
-                let id = format!("legacy-tag-{serial}");
-                if reserved.insert(id.clone()) {
-                    tag.id = id;
-                    break;
-                }
-            }
-        }
-    }
+    let (manifest, version) = parse_and_normalize_manifest(&mut archive)?;
     Ok((read_linked_project(&mut archive, manifest)?, version))
 }
 
@@ -350,26 +388,52 @@ pub fn import_png(path: &Path, cell_size: Option<(u32, u32)>) -> FileResult<Proj
     let layer_id = "lyr_0";
     let mut cel_store = BTreeMap::new();
     let mut frames = Vec::with_capacity(frame_count as usize);
-    for frame in 0..frame_count as u32 {
-        let x = frame % columns * width;
-        let y = frame / columns * height;
-        let pixels = imageops::crop_imm(&image, x, y, width, height)
-            .to_image()
-            .into_raw();
+    if frame_count == 1 && cell_size.is_none() {
+        let pixels = image.into_raw();
         let mut cels = BTreeMap::new();
-        // A missing Cel reconstructs transparent black. Keep RGB at alpha zero.
         if pixels.iter().any(|&byte| byte != 0) {
-            let id = format!("cel_{frame}_0");
+            let id = "cel_0_0".to_owned();
             cels.insert(layer_id.into(), id.clone());
             cel_store.insert(id, pixels);
         }
         frames.push(Frame {
-            id: format!("frm_{frame}"),
+            id: "frm_0".into(),
             duration_ms: 125,
             cels,
             events: Vec::new(),
             marker: None,
         });
+    } else {
+        let raw = image.as_raw();
+        let sheet_stride = sheet_w as usize * 4;
+        let row_bytes = width as usize * 4;
+        for frame in 0..frame_count as u32 {
+            let x = (frame % columns * width) as usize * 4;
+            let y0 = (frame / columns * height) as usize;
+            let non_empty = (0..height as usize).any(|row| {
+                let start = (y0 + row) * sheet_stride + x;
+                raw[start..start + row_bytes].iter().any(|&byte| byte != 0)
+            });
+            let mut cels = BTreeMap::new();
+            // A missing Cel reconstructs transparent black. Keep RGB at alpha zero.
+            if non_empty {
+                let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+                for row in 0..height as usize {
+                    let start = (y0 + row) * sheet_stride + x;
+                    pixels.extend_from_slice(&raw[start..start + row_bytes]);
+                }
+                let id = format!("cel_{frame}_0");
+                cels.insert(layer_id.into(), id.clone());
+                cel_store.insert(id, pixels);
+            }
+            frames.push(Frame {
+                id: format!("frm_{frame}"),
+                duration_ms: 125,
+                cels,
+                events: Vec::new(),
+                marker: None,
+            });
+        }
     }
     let manifest = ProjectManifest {
         format: PROJECT_FORMAT.into(),
@@ -427,15 +491,19 @@ pub(crate) fn file_time_ns(time: std::time::SystemTime) -> i128 {
     }
 }
 
+fn file_stamp(metadata: &std::fs::Metadata) -> FileResult<String> {
+    let modified = file_time_ns(metadata.modified()?);
+    // Keep sub-millisecond precision across the JSON bridge.
+    Ok(format!("{modified}-{}", metadata.len()))
+}
+
 fn metadata_version(path: &Path) -> FileResult<String> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FILE_MISSING.to_owned()),
         Err(e) => return Err(e.into()),
     };
-    let modified = file_time_ns(metadata.modified()?);
-    // Keep sub-millisecond precision across the JSON bridge.
-    Ok(format!("{modified}-{}", metadata.len()))
+    file_stamp(&metadata)
 }
 
 // A file copied back from a backup can have the exact same time and length.
@@ -618,7 +686,37 @@ fn atomic_write_checked(
     expected: Option<&str>,
     write: impl FnOnce(&mut File) -> FileResult<()>,
 ) -> FileResult<()> {
-    write_target(path, expected, false, None, write)
+    write_target(path, expected, false, None, write).map(|_| ())
+}
+
+fn persist_with_retry(mut temp: NamedTempFile, path: &Path) -> FileResult<File> {
+    #[cfg(windows)]
+    let mut delays_ms = [2u64, 5, 12, 25, 50].into_iter();
+    loop {
+        match temp.persist(path) {
+            Ok(file) => return Ok(file),
+            #[cfg(windows)]
+            Err(error) if matches!(error.error.raw_os_error(), Some(5 | 32)) => {
+                let Some(ms) = delays_ms.next() else {
+                    return Err(error.into());
+                };
+                temp = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn archive_upgrade_conflict(manifest: &ProjectManifest) -> AppError {
+    let features = manifest.v2_features().collect::<Vec<_>>();
+    Kind::Conflict.caused_by(
+        format!(
+            "需升级至 PXP v2，请另存副本或在编辑器中确认。 / PXP v2 required. Save a copy or confirm in the editor. · {}",
+            features.join(", ")
+        ),
+        error::ArchiveUpgrade(features),
+    )
 }
 
 fn write_target(
@@ -627,7 +725,7 @@ fn write_target(
     stage: bool,
     review_upgrade: Option<&ProjectManifest>,
     write: impl FnOnce(&mut File) -> FileResult<()>,
-) -> FileResult<()> {
+) -> FileResult<String> {
     // Fail fast on a missing/replaced target. Pay for one full comparison
     // immediately before publication, including when only the bytes changed.
     let initial = if let Some(version) = expected {
@@ -639,6 +737,25 @@ fn write_target(
     } else {
         None
     };
+    // Avoid compressing and fsyncing a large archive when an unapproved v1 -> v2
+    // upgrade can already be rejected against the unchanged destination.
+    if let (Some(manifest), Some((stamp, version))) = (review_upgrade, initial.as_ref())
+        && *version != FILE_MISSING
+    {
+        let mut file = open_versioned_file(path)?;
+        let before = publication_stamp(&file)?;
+        let archive = {
+            let mut zip = open_archive(BufReader::new(&mut file))?;
+            archive_header(&mut zip).map(|(_, ver)| ver)
+        };
+        let actual = read_project_version(path, stamp, &mut file)?;
+        if actual != *version || publication_stamp(&open_versioned_file(path)?)? != before {
+            return Err(Kind::FileChanged.error(FILE_CHANGED));
+        }
+        if archive? == PROJECT_VERSION {
+            return Err(archive_upgrade_conflict(manifest));
+        }
+    }
     let folder = path
         .parent()
         .filter(|part| !part.as_os_str().is_empty())
@@ -653,25 +770,28 @@ fn write_target(
         // The pair's actual no-clobber publish owns its single commit.
         checkpoint()?;
         let publication = (!stage).then(claim_publication).transpose()?;
-        temp.persist(path)?;
+        let file = persist_with_retry(temp, path)?;
         if let Some(publication) = publication {
             publication.committed("file", [path]);
         }
-        return Ok(());
+        return file_stamp(&file.metadata()?);
     };
     if version == FILE_MISSING {
         if metadata_version(path)? != FILE_MISSING {
             return Err(Kind::FileChanged.error(FILE_CHANGED));
         }
         let publication = claim_publication()?;
-        if let Err(error) = temp.persist_noclobber(path) {
-            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
-                return Err(Kind::FileChanged.caused_by(FILE_CHANGED, error.error));
+        let file = match temp.persist_noclobber(path) {
+            Ok(file) => file,
+            Err(error) => {
+                if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(Kind::FileChanged.caused_by(FILE_CHANGED, error.error));
+                }
+                return Err(error.error.into());
             }
-            return Err(error.error.into());
-        }
+        };
         publication.committed("project", [path]);
-        return Ok(());
+        return file_stamp(&file.metadata()?);
     }
 
     let _publishing = lock_publication(path)?;
@@ -702,18 +822,15 @@ fn write_target(
                 return Err(Kind::FileChanged.error(FILE_CHANGED));
             }
             if let (Some(manifest), Some(PROJECT_VERSION)) = (review_upgrade, archive.transpose()?) {
-                let features = manifest.v2_features().collect::<Vec<_>>();
-                return Err(Kind::Conflict.caused_by(
-                    format!("需升级至 PXP v2，请另存副本或在编辑器中确认。 / PXP v2 required. Save a copy or confirm in the editor. · {}", features.join(", ")),
-                    error::ArchiveUpgrade(features),
-                ));
+                return Err(archive_upgrade_conflict(manifest));
             }
         }
         let publication = claim_publication()?;
         match temp.persist(path) {
-            Ok(_) => {
+            Ok(file) => {
+                let saved_stamp = file_stamp(&file.metadata()?);
                 publication.committed("project", [path]);
-                return Ok(());
+                return saved_stamp;
             }
             // A concurrent reader can temporarily prevent MoveFileEx. Do not
             // convert genuine permission failures to version conflicts.
@@ -813,12 +930,29 @@ impl<'a> ProjectTarget<'a> {
     }
 
     pub(crate) fn open(path: &'a Path) -> FileResult<(Project, Self)> {
-        let target = Self::capture(path)?;
-        if target.version == FILE_MISSING {
-            return Err(Kind::FileMissing.error(FILE_MISSING));
+        if !has_extension(path, PROJECT_EXTENSION) {
+            return Err(Kind::Unsupported.error("工程文件扩展名须为 .pxp。"));
         }
-        let project = open_project(path)?;
-        target.verify()?;
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Kind::FileMissing.error(FILE_MISSING));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let before = publication_stamp(&file)?;
+        let stamp = file_stamp(&file.metadata()?)?;
+        let content = project_fingerprint(&mut file)?;
+        file.rewind()?;
+        let (project, _) = read_project_archive(BufReader::new(&mut file))?;
+        let after = open_versioned_file(path)?;
+        if publication_stamp(&after)? != before || metadata_version(path)? != stamp {
+            return Err(Kind::FileChanged.error(FILE_CHANGED));
+        }
+        let target = Self {
+            path,
+            version: project_version(&stamp, Some(content)),
+        };
         Ok((project, target))
     }
 
@@ -852,7 +986,8 @@ impl<'a> ProjectTarget<'a> {
     }
 
     pub(crate) fn write<P: AsRef<[u8]>>(&self, project: &Project<P>) -> FileResult<()> {
-        write_checked_archive(self.path, project, Some(&self.version), None, false)
+        write_checked_archive(self.path, project, Some(&self.version), None, false, false)
+            .map(|_| ())
             .map_err(|err| err.at_path(self.path))
     }
 }
@@ -903,7 +1038,7 @@ pub(crate) fn write_archive_with_fingerprint<P: AsRef<[u8]>>(
     project: &Project<P>,
 ) -> FileResult<u64> {
     let mut digest = 0;
-    write_checked_archive(path, project, None, Some(&mut digest), false)?;
+    write_checked_archive(path, project, None, Some(&mut digest), false, true)?;
     Ok(digest)
 }
 
@@ -913,20 +1048,26 @@ fn write_checked_archive<P: AsRef<[u8]>>(
     expected: Option<&str>,
     saved_content: Option<&mut u64>,
     allow_upgrade: bool,
-) -> FileResult<()> {
+    fast_compression: bool,
+) -> FileResult<String> {
     let layout = validate_project_buffers(project)?;
-    let mut header = project.manifest.clone().with_material_maps();
-    header.version = header.archive_version();
-    let manifest = serde_json::to_vec(&header)?;
+    let archive_ver = project.manifest.archive_version();
+    let manifest = serialize_manifest(&project.manifest, archive_ver)?;
     if manifest.len() > MAX_MANIFEST_BYTES {
         return Err(Kind::Limit.error("工程描述文件过大。"));
     }
-    let review = (!allow_upgrade && header.version == EXTENDED_ARCHIVE_VERSION).then_some(&header);
+    let review = (!allow_upgrade && archive_ver == EXTENDED_ARCHIVE_VERSION).then_some(&project.manifest);
     write_target(path, expected, expected.is_none(), review, |output| {
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        if fast_compression {
+            options = options.compression_level(Some(1));
+        }
         // Write sequentially (data descriptors instead of patching local headers)
         // so the writer can fingerprint the exact staged bytes on the way out.
-        let mut archive = ZipWriter::new_stream(HashingWriter::new(BufWriter::new(output)));
+        let mut archive = ZipWriter::new_stream(BufWriter::with_capacity(
+            64 * 1024,
+            HashingWriter::new(output),
+        ));
         archive.start_file("project.json", options)?;
         let encode = |archive: &mut dyn Write, bytes: &[u8]| -> FileResult<()> {
             for block in bytes.chunks(128 * 1024) {
@@ -940,19 +1081,27 @@ fn write_checked_archive<P: AsRef<[u8]>>(
             archive.start_file(cel_path(id, location), options)?;
             encode(&mut archive, project.cel_store[id].as_ref())?;
         }
+        let mut tile_chunk = [0u8; 4096];
         for &id in layout.tilemaps.keys() {
             archive.start_file(tilemap_path(id), options)?;
-            let bytes: Vec<_> = project.tilemap_store[id]
-                .iter()
-                .flat_map(|cell| cell.to_le_bytes())
-                .collect();
-            encode(&mut archive, &bytes)?;
+            for cells in project.tilemap_store[id].chunks(tile_chunk.len() / 4) {
+                checkpoint()?;
+                for (dst, &cell) in tile_chunk.chunks_exact_mut(4).zip(cells) {
+                    dst.copy_from_slice(&cell.to_le_bytes());
+                }
+                archive.write_all(&tile_chunk[..cells.len() * 4])?;
+            }
         }
         for &id in layout.tile_pixels.keys() {
             archive.start_file(tile_pixels_path(id), options)?;
             encode(&mut archive, project.tile_pixel_store[id].as_ref())?;
         }
-        let (_, content) = archive.finish()?.into_inner().finish()?;
+        let hashing = archive
+            .finish()?
+            .into_inner()
+            .into_inner()
+            .map_err(|err| err.into_error())?;
+        let (_, content) = hashing.finish()?;
         if let Some(saved) = saved_content {
             // Fingerprint our staged bytes. Reading the destination after the
             // rename could silently adopt the next writer's file as our own.
@@ -960,6 +1109,15 @@ fn write_checked_archive<P: AsRef<[u8]>>(
         }
         Ok(())
     })
+}
+
+fn serialize_manifest(manifest: &ProjectManifest, version: u32) -> FileResult<Vec<u8>> {
+    if manifest.version == version && manifest.material_maps.is_some() {
+        return Ok(serde_json::to_vec(manifest)?);
+    }
+    let mut header = manifest.clone().with_material_maps();
+    header.version = version;
+    Ok(serde_json::to_vec(&header)?)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1002,8 +1160,11 @@ pub(crate) fn encode_packet<P: AsRef<[u8]>>(
     clipped_frames: BTreeMap<usize, Vec<usize>>,
 ) -> FileResult<Vec<u8>> {
     let layout = validate_project_buffers(project)?;
+    let normalized = (project.manifest.material_maps.is_none())
+        .then(|| project.manifest.clone().with_material_maps());
+    let manifest_ref = normalized.as_ref().unwrap_or(&project.manifest);
     let header = serde_json::to_vec(&PacketHeader {
-        manifest: project.manifest.clone().with_material_maps(),
+        manifest: manifest_ref,
         destination,
         macro_def: None,
         disk_version,
@@ -1122,11 +1283,15 @@ pub(crate) fn unpack_snapshot_stream(bytes: Vec<u8>) -> FileResult<Vec<u8>> {
     if !bytes.starts_with(&[0x1f, 0x8b]) {
         return Ok(bytes);
     }
+    let limit = MAX_PACKET_BYTES as u64 * 2 + 64;
     let mut packet = Vec::new();
     flate2::read::GzDecoder::new(bytes.as_slice())
-        .take(MAX_PACKET_BYTES as u64 * 2 + 64)
+        .take(limit + 1)
         .read_to_end(&mut packet)
         .map_err(|source| Kind::CorruptProject.caused_by(source.to_string(), source))?;
+    if packet.len() as u64 > limit {
+        return Err(Kind::Limit.error("Agent 工程快照过大。"));
+    }
     Ok(packet)
 }
 
@@ -1196,6 +1361,153 @@ pub(crate) fn project_response<P: AsRef<[u8]>>(project: &Project<P>) -> FileResu
     Ok(Response::new(encode_project_packet(project, None)?))
 }
 
+/// Opens a `.pxp` archive and parses/validates `project.json` without inflating
+/// cel buffers upfront. Callers can load a single frame for previews or inflate
+/// all remaining buffers from the same open archive when needed.
+pub(crate) struct LazyPxp {
+    archive: ZipArchive<BufReader<File>>,
+    pub(crate) project: Project,
+    loaded_all: bool,
+}
+
+impl LazyPxp {
+    pub(crate) fn open(path: &Path) -> FileResult<Self> {
+        checkpoint()?;
+        let mut archive = open_archive(BufReader::new(File::open(path)?))?;
+        let (manifest, _version) = parse_and_normalize_manifest(&mut archive)?;
+        let manifest = manifest.with_material_maps();
+        if let Err(message) = manifest.validated_buffers() {
+            return Err(ManifestValidationError {
+                message,
+                frame_count: manifest.frames.len(),
+                sockets: manifest.metadata.sockets,
+            }
+            .into());
+        }
+        Ok(Self {
+            archive,
+            project: Project {
+                manifest,
+                cel_store: BTreeMap::new(),
+                tilemap_store: BTreeMap::new(),
+                tile_pixel_store: BTreeMap::new(),
+            },
+            loaded_all: false,
+        })
+    }
+
+    pub(crate) fn load_frame(&mut self, frame_index: usize) -> FileResult<()> {
+        use crate::schema::LayerKind;
+
+        if self.loaded_all {
+            return Ok(());
+        }
+        let layout = self
+            .project
+            .manifest
+            .validated_buffers()
+            .map_err(|msg| Kind::CorruptProject.error(msg))?;
+        let frame = self
+            .project
+            .manifest
+            .frames
+            .get(frame_index)
+            .ok_or_else(|| Kind::CorruptProject.error("帧索引无效。"))?;
+        let mut tile_cels_needed: Vec<(&str, crate::schema::BufferSize)> = Vec::new();
+        for layer in &self.project.manifest.layers {
+            let Some(cel_id) = frame.cels.get(&layer.id) else {
+                continue;
+            };
+            // Raster and tilemap Cels have independent ID namespaces in the archive.
+            if layer.kind == LayerKind::Raster
+                && let Some(&(size, location)) = layout.cels.get(cel_id.as_str())
+            {
+                if !self.project.cel_store.contains_key(cel_id) {
+                    let pixels =
+                        read_cel(&mut self.archive, &cel_path(cel_id, location), size.bytes())?;
+                    self.project.cel_store.insert(cel_id.clone(), pixels);
+                }
+            } else if layer.kind == LayerKind::Tilemap
+                && let Some(map) = layout.tilemaps.get(cel_id.as_str())
+            {
+                let cells = if let Some(existing) = self.project.tilemap_store.get(cel_id) {
+                    existing
+                } else {
+                    let path = tilemap_path(cel_id);
+                    let cells =
+                        decode_tilemap(&read_cel(&mut self.archive, &path, map.size.bytes())?);
+                    layout
+                        .validate_tilemap(cel_id, &cells)
+                        .map_err(|error| Kind::CorruptProject.error(format!("{error} · {path}")))?;
+                    self.project.tilemap_store.entry(cel_id.clone()).or_insert(cells)
+                };
+                if let Some(ts_id) = layer.tileset_id.as_deref()
+                    && let Some(tileset) = self.project.manifest.tilesets.iter().find(|t| t.id == ts_id)
+                {
+                    let mut used_indices = std::collections::HashSet::new();
+                    for &cell in cells {
+                        let idx = cell & crate::schema::TILE_INDEX_MASK;
+                        if idx != 0 {
+                            used_indices.insert(idx);
+                        }
+                    }
+                    for tile in &tileset.tiles {
+                        if used_indices.contains(&tile.index)
+                            && !self.project.tile_pixel_store.contains_key(&tile.cel_id)
+                            && let Some(&size) = layout.tile_pixels.get(tile.cel_id.as_str())
+                        {
+                            tile_cels_needed.push((tile.cel_id.as_str(), size));
+                        }
+                    }
+                }
+            }
+        }
+        for (id, size) in tile_cels_needed {
+            if !self.project.tile_pixel_store.contains_key(id) {
+                let pixels = read_cel(&mut self.archive, &tile_pixels_path(id), size.bytes())?;
+                self.project.tile_pixel_store.insert(id.into(), pixels);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_all(&mut self) -> FileResult<()> {
+        if self.loaded_all {
+            return Ok(());
+        }
+        let layout = self
+            .project
+            .manifest
+            .validated_buffers()
+            .map_err(|msg| Kind::CorruptProject.error(msg))?;
+        for (&id, &(size, location)) in &layout.cels {
+            if !self.project.cel_store.contains_key(id) {
+                let pixels = read_cel(&mut self.archive, &cel_path(id, location), size.bytes())?;
+                self.project.cel_store.insert(id.into(), pixels);
+            }
+        }
+        for (&id, map) in &layout.tilemaps {
+            if !self.project.tilemap_store.contains_key(id) {
+                let path = tilemap_path(id);
+                let cells =
+                    decode_tilemap(&read_cel(&mut self.archive, &path, map.size.bytes())?);
+                layout
+                    .validate_tilemap(id, &cells)
+                    .map_err(|error| Kind::CorruptProject.error(format!("{error} · {path}")))?;
+                self.project.tilemap_store.insert(id.into(), cells);
+            }
+        }
+        for (&id, &size) in &layout.tile_pixels {
+            if !self.project.tile_pixel_store.contains_key(id) {
+                let pixels = read_cel(&mut self.archive, &tile_pixels_path(id), size.bytes())?;
+                self.project.tile_pixel_store.insert(id.into(), pixels);
+            }
+        }
+        self.loaded_all = true;
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SaveTarget {
@@ -1214,10 +1526,20 @@ pub(crate) async fn inspect_project_target(path: PathBuf) -> Result<SaveTarget, 
 }
 
 #[tauri::command]
-pub(crate) fn launch_path() -> Option<PathBuf> {
-    std::env::args_os().skip(1).map(PathBuf::from).find(|path| {
-        path.is_file() && (has_extension(path, PROJECT_EXTENSION) || has_extension(path, "png"))
-    }).map(|path| project_path(&path).unwrap_or(path))
+pub(crate) async fn launch_path() -> Option<PathBuf> {
+    tauri::async_runtime::spawn_blocking(|| {
+        std::env::args_os()
+            .skip(1)
+            .map(PathBuf::from)
+            .find(|path| {
+                path.is_file()
+                    && (has_extension(path, PROJECT_EXTENSION) || has_extension(path, "png"))
+            })
+            .map(|path| project_path(&path).unwrap_or(path))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
@@ -1253,8 +1575,14 @@ fn save_file_packet(bytes: &[u8], allow_upgrade: bool) -> FileResult<String> {
     // Never turn a missing stamp into permission to overwrite an existing file.
     let expected = header.disk_version.as_deref().unwrap_or(FILE_MISSING);
     let mut content = 0;
-    write_checked_archive(path, &project, Some(expected), Some(&mut content), allow_upgrade)?;
-    let stamp = metadata_version(path)?;
+    let stamp = write_checked_archive(
+        path,
+        &project,
+        Some(expected),
+        Some(&mut content),
+        allow_upgrade,
+        false,
+    )?;
     if stamp == FILE_MISSING {
         return Err(Kind::FileChanged.error(FILE_CHANGED));
     }
@@ -1805,6 +2133,40 @@ mod tests {
             ("orphan".into(), vec![0; 4]),
         ]);
         (manifest, project)
+    }
+
+    #[test]
+    fn lazy_frame_loads_raster_and_tilemap_with_the_same_cel_id() {
+        let (_, mut project) = full_fixture();
+        let cells = project.tilemap_store.remove("MapA").unwrap();
+        project.tilemap_store.insert("Cel_linked".into(), cells);
+        for frame in &mut project.manifest.frames {
+            frame.cels.insert("map".into(), "Cel_linked".into());
+        }
+        project.manifest.frames[1].cels.remove("s");
+        project.tile_pixel_store.get_mut("zTile").unwrap()[3] = 255;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared-id.pxp");
+        write_project(&path, &project).unwrap();
+        let full = open_project(&path).unwrap();
+        let render = |doc: &Project, index| {
+            crate::blend::composite_frame(doc, index, Default::default()).unwrap()
+        };
+
+        let mut lazy = LazyPxp::open(&path).unwrap();
+        lazy.load_frame(0).unwrap();
+        assert_eq!(lazy.project.cel_store["Cel_linked"], full.cel_store["Cel_linked"]);
+        assert_eq!(lazy.project.tilemap_store, full.tilemap_store);
+        assert!(!lazy.project.tile_pixel_store.contains_key("A-tile"));
+        assert_eq!(render(&lazy.project, 0), render(&full, 0));
+        lazy.load_all().unwrap();
+        assert_eq!(lazy.project, full);
+
+        // The active frame only uses the map. Its namesake in frame 0 must stay lazy.
+        let mut active = LazyPxp::open(&path).unwrap();
+        active.load_frame(1).unwrap();
+        assert!(active.project.cel_store.is_empty());
+        assert_eq!(render(&active.project, 1), render(&full, 1));
     }
 
     #[test]

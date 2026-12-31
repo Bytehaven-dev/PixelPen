@@ -22,6 +22,9 @@ export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
+  worker: {
+    format: "es",
+  },
   build: {
     target: "es2022",
     rolldownOptions: {
@@ -31,10 +34,6 @@ export default defineConfig({
             {
               name: "react-runtime",
               test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
-            },
-            {
-              name: "icons",
-              test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
             },
             {
               name: "drawing",

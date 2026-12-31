@@ -99,6 +99,16 @@ fn classify(command: &str, exe: &str) -> Entry {
     }
 }
 
+pub(super) fn refers_to_pixelpen_exe(path: &str, exe: &str) -> bool {
+    let file = path
+        .trim()
+        .trim_matches(['"', '\''])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    path == exe || file.eq_ignore_ascii_case("pixelpen") || file.eq_ignore_ascii_case("pixelpen.exe")
+}
+
 // A standard stdio command must not compete with a different launcher or HTTP settings.
 fn alternate_launch_field(key: &str) -> bool {
     matches!(
@@ -130,25 +140,20 @@ struct Target {
 }
 
 impl Target {
-    fn inspect(&self, original: &str, exe: &str) -> Entry {
+    fn inspect_with_previous(&self, original: &str, exe: &str) -> (Entry, Option<String>) {
         if self.ambiguous {
-            return Entry::Unsupported;
+            return (Entry::Unsupported, None);
         }
         let text = original.strip_prefix('\u{feff}').unwrap_or(original);
         match self.client {
-            Client::Codex => codex::inspect(text, exe),
-            Client::Antigravity => antigravity::inspect(text, exe),
-            Client::DshDesktop | Client::DshWeb => dsh::inspect(text, exe),
+            Client::Codex => codex::inspect_with_previous(text, exe),
+            Client::Antigravity => antigravity::inspect_with_previous(text, exe),
+            Client::DshDesktop | Client::DshWeb => dsh::inspect_with_previous(text, exe),
         }
     }
 
-    fn previous_command(&self, original: &str, exe: &str) -> Option<String> {
-        let text = original.strip_prefix('\u{feff}').unwrap_or(original);
-        match self.client {
-            Client::Codex => codex::previous_command(text, exe),
-            Client::Antigravity => antigravity::previous_command(text, exe),
-            Client::DshDesktop | Client::DshWeb => dsh::previous_command(text, exe),
-        }
+    fn inspect(&self, original: &str, exe: &str) -> Entry {
+        self.inspect_with_previous(original, exe).0
     }
 
     fn updated(&self, original: &str, exe: &str) -> Result<String, Failure> {
@@ -318,25 +323,20 @@ impl Registry {
         )
     }
 
-    fn info(&self, target: &Target, exe: &str) -> ClientInfo {
-        let input = if discovery::local_root(&target.path) {
-            storage::read(&target.path)
-        } else {
-            Err(Failure::UnsafeFile)
-        };
+    fn info_from_read(
+        &self,
+        target: &Target,
+        exe: &str,
+        input: Result<Option<storage::Snapshot>, Failure>,
+    ) -> ClientInfo {
         let has_config = matches!(input, Ok(Some(_)));
-        let entry = match input.as_ref() {
-            Ok(file) => target.inspect(file.as_ref().map_or("", |s| &s.text), exe),
-            Err(Failure::UnsafeFile) => Entry::Unsupported,
-            Err(_) => Entry::Inaccessible,
+        let (entry, previous_command) = match input.as_ref() {
+            Ok(file) => target.inspect_with_previous(file.as_ref().map_or("", |s| &s.text), exe),
+            Err(Failure::UnsafeFile) => (Entry::Unsupported, None),
+            Err(_) => (Entry::Inaccessible, None),
         };
         let input = input.ok().flatten();
         let revision = self.revision(target, input.as_ref());
-        let previous_command = if entry == Entry::Outdated {
-            target.previous_command(input.as_ref().map_or("", |s| &s.text), exe)
-        } else {
-            None
-        };
         let can_undo = has_config
             && self
                 .undo
@@ -359,7 +359,19 @@ impl Registry {
         }
     }
 
-    fn change(&mut self, target: &Target, exe: &str, revision: &str, action: Action) -> Result<(), Failure> {
+    #[cfg(test)]
+    fn info(&self, target: &Target, exe: &str) -> ClientInfo {
+        let input = read_target(target);
+        self.info_from_read(target, exe, input)
+    }
+
+    fn change(
+        &mut self,
+        target: &Target,
+        exe: &str,
+        revision: &str,
+        action: Action,
+    ) -> Result<Option<storage::Snapshot>, Failure> {
         if !discovery::local_root(&target.path) || target.ambiguous {
             return Err(Failure::Blocked);
         }
@@ -375,7 +387,7 @@ impl Registry {
                     return Err(Failure::Blocked);
                 }
                 match target.inspect(original, exe) {
-                    Entry::Ready => return Ok(()),
+                    Entry::Ready => return Ok(input),
                     Entry::Missing | Entry::Outdated => {}
                     _ => return Err(Failure::Blocked),
                 }
@@ -384,6 +396,7 @@ impl Registry {
                 let revision = self.revision(target, published.as_ref());
                 self.undo
                     .insert(target.client, Undo::new(revision, before, &after));
+                Ok(published)
             }
             Action::Undo => {
                 let previous = self
@@ -391,15 +404,23 @@ impl Registry {
                     .get(&target.client)
                     .filter(|s| s.revision == revision && before.is_some())
                     .ok_or(Failure::Changed)?;
-                storage::publish(
+                let published = storage::publish(
                     &target.path,
                     input.as_ref(),
                     previous.restore(original).as_deref(),
                 )?;
                 self.undo.remove(&target.client);
+                Ok(published)
             }
         }
-        Ok(())
+    }
+}
+
+fn read_target(target: &Target) -> Result<Option<storage::Snapshot>, Failure> {
+    if discovery::local_root(&target.path) {
+        storage::read(&target.path)
+    } else {
+        Err(Failure::UnsafeFile)
     }
 }
 
@@ -428,21 +449,56 @@ pub(crate) struct ClientRegistry {
 
 type Catalog = Result<Vec<ClientInfo>, Failure>;
 
+fn lock_registry<'a, T>(
+    mutex: &'a Mutex<T>,
+    context: &'static str,
+) -> Result<std::sync::MutexGuard<'a, T>, Failure> {
+    mutex.lock().map_err(|_| {
+        crate::diagnostics::record(context);
+        Failure::Unavailable
+    })
+}
+
 async fn run(state: &ClientRegistry, change: Option<(Client, String, Action)>) -> Catalog {
     let shared = state.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (exe, targets) = locate()?;
-        let mut registry = shared.registry.lock().map_err(|_| Failure::Unavailable)?;
-        if let Some((id, revision, action)) = change {
+        let changed = if let Some((id, revision, action)) = change {
+            let mut registry = lock_registry(&shared.registry, "mcp_clients.registry.lock")?;
             let target = targets
                 .iter()
                 .find(|t| t.client == id)
                 .ok_or(Failure::Unavailable)?;
-            registry.change(target, &exe, &revision, action)?;
-            shared.checks.lock().map_err(|_| Failure::Unavailable)?.clear(id);
-        }
-        let mut rows = targets.iter().map(|t| registry.info(t, &exe)).collect::<Vec<_>>();
-        let mut checks = shared.checks.lock().map_err(|_| Failure::Unavailable)?;
+            let snapshot = registry.change(target, &exe, &revision, action)?;
+            drop(registry);
+            lock_registry(&shared.checks, "mcp_clients.checks.lock")?.clear(id);
+            Some((id, snapshot))
+        } else {
+            None
+        };
+        // Perform read-only disk reads outside the registry mutex so concurrent
+        // discovery/checks are never blocked on filesystem I/O.
+        let mut changed_snap = changed;
+        let reads: Vec<Result<Option<storage::Snapshot>, Failure>> = targets
+            .iter()
+            .map(|t| {
+                if let Some((id, _)) = &changed_snap
+                    && *id == t.client
+                    && let Some((_, snapshot)) = changed_snap.take()
+                {
+                    return Ok(snapshot);
+                }
+                read_target(t)
+            })
+            .collect();
+        let registry = lock_registry(&shared.registry, "mcp_clients.registry.lock")?;
+        let mut rows = targets
+            .iter()
+            .zip(reads)
+            .map(|(t, input)| registry.info_from_read(t, &exe, input))
+            .collect::<Vec<_>>();
+        drop(registry);
+        let mut checks = lock_registry(&shared.checks, "mcp_clients.checks.lock")?;
         for row in &mut rows {
             row.receipt = checks.receipt(row.client, &row.revision, row.entry);
         }
@@ -480,16 +536,19 @@ pub(crate) async fn begin_mcp_check(
             return Err(Failure::ProbeFailed);
         }
         let (exe, targets) = locate()?;
-        let registry = shared.registry.lock().map_err(|_| Failure::Unavailable)?;
         let target = targets
             .iter()
             .find(|t| t.client == client)
             .ok_or(Failure::Changed)?;
-        let current = registry.info(target, &exe);
+        let input = read_target(target);
+        let current = {
+            let registry = lock_registry(&shared.registry, "mcp_clients.registry.lock")?;
+            registry.info_from_read(target, &exe, input)
+        };
         if current.entry != Entry::Ready || current.revision != revision {
             return Err(Failure::Changed);
         }
-        let mut checks = shared.checks.lock().map_err(|_| Failure::Unavailable)?;
+        let mut checks = lock_registry(&shared.checks, "mcp_clients.checks.lock")?;
         Ok(checks.start(client, revision))
     })
     .await
@@ -500,10 +559,13 @@ pub(crate) fn observe(app: &tauri::AppHandle, id: &str, version: &str, family: &
     let Some(state) = app.try_state::<ClientRegistry>() else {
         return;
     };
-    let accepted = state
-        .checks
-        .lock()
-        .is_ok_and(|mut checks| checks.accept(id, version, family));
+    let accepted = match state.checks.lock() {
+        Ok(mut checks) => checks.accept(id, version, family),
+        Err(_) => {
+            crate::diagnostics::record("mcp_clients.checks.lock");
+            false
+        }
+    };
     if accepted {
         let _ = app.emit("pixelpen://mcp-client-check", ());
     }

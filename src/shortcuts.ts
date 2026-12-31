@@ -13,6 +13,7 @@ export const TOOLS = {
 } as const;
 
 const subtools = {
+  brush: ["画笔", "", "Brush", "pencil"],
   stamp: ["印章笔刷", "", "Stamp", "pencil"],
   gradient: ["像素渐变", "Shift+G", "Pixel gradient", "fill"],
   bezier: ["贝塞尔曲线", "Shift+L", "Bézier curve", "line"],
@@ -92,7 +93,7 @@ const commands = {
   cancel: ["取消当前交互", "Cancel interaction", "Escape"], enter: ["落位或播放", "Commit or play", "Enter"],
   previousFrame: ["上一帧", "Previous frame", ","], nextFrame: ["下一帧", "Next frame", "."],
   smallerBrush: ["减小笔宽", "Smaller brush", "["], largerBrush: ["增大笔宽", "Larger brush", "]"],
-  captureBrush: ["捕获印章笔刷", "Capture stamp", "Ctrl+B"],
+  captureBrush: ["框选印章", "Capture stamp", "Ctrl+B"],
   motionPath: ["运动轨迹", "Motion path", "A"],
   tileRotate: ["旋转瓦片刷", "Rotate tile stamp", "R"],
   tileFlipH: ["水平翻转瓦片刷", "Flip tile stamp horizontally", "F"],
@@ -202,6 +203,19 @@ export function displayChord(value: string) {
   return keys.map((key) => Object.hasOwn(displayNames, key) ? displayNames[key] : key[0].toUpperCase() + key.slice(1)).join("+");
 }
 
+export function shortcutLabelMap(bindings: ReadonlyMap<string, ShortcutId>): ReadonlyMap<ShortcutId, string> {
+  const byId = new Map<ShortcutId, string[]>();
+  for (const [key, id] of bindings) {
+    const list = byId.get(id);
+    const label = displayChord(key);
+    if (list) list.push(label);
+    else byId.set(id, [label]);
+  }
+  const labels = new Map<ShortcutId, string>();
+  for (const [id, list] of byId) labels.set(id, list.join(" / "));
+  return labels;
+}
+
 export function shortcutLabel(bindings: ReadonlyMap<string, ShortcutId>, command: ShortcutId) {
   return [...bindings].filter(([, id]) => command === id).map(([key]) => displayChord(key)).join(" / ");
 }
@@ -237,10 +251,11 @@ export function paletteShortcut(query: string, bindings: ReadonlyMap<string, Sho
 }
 
 export function shortcutSearchNames(bindings: ReadonlyMap<string, ShortcutId>) {
+  const labelsById = shortcutLabelMap(bindings);
   const names = new Map<string, readonly string[]>();
   for (const { id, zh, en } of definitions) {
     const labels = [zh, en];
-    const shortcut = shortcutLabel(bindings, id);
+    const shortcut = labelsById.get(id);
     if (shortcut) names.set(shortcut, labels);
     names.set(zh, labels);
     names.set(en, labels);
@@ -249,16 +264,14 @@ export function shortcutSearchNames(bindings: ReadonlyMap<string, ShortcutId>) {
 }
 
 export const defaultBindings = mergeShortcuts();
-export const KEY_HELP = [
-  ["Alt+点击", "临时取色"], ["Shift / Alt / Shift+Alt", "选区添加 / 减去 / 求交集"], ["Alt+点击眼睛", "图层独显"],
-] as const;
 
 export type ShortcutActions = Record<ShortcutCommand, () => void> & {
   blocked: () => boolean;
   available?: (id: ShortcutId) => boolean;
   floating: () => boolean; moving?: () => boolean;
   tool: Tool; selectTool: (tool: Tool) => number | undefined;
-  restoreAfterErase: (tool: Tool, choiceId: number) => void;
+  holdEraser: () => number | undefined;
+  releaseEraser: (choiceId: number, tap: boolean) => void;
   cancelPointer: () => boolean;
   pan: (held: boolean) => void;
   holdOnion: (held: boolean) => void;
@@ -289,7 +302,7 @@ export function installShortcuts(
   let panCode: string | undefined;
   let onionCode: string | undefined;
   let layerPick: { code: string; chord: string } | undefined;
-  let eraser: { code: string; start: number; previous: Tool; choiceId: number } | undefined;
+  let eraser: { code: string; start: number; choiceId: number } | undefined;
   const down = (event: KeyboardEvent) => {
     const actions = current();
     const element = event.target instanceof Element ? event.target : null;
@@ -355,12 +368,11 @@ export function installShortcuts(
     }
     event.preventDefault();
     if (event.repeat && !repeated.has(id)) return;
-    if (id.startsWith("tool.")) {
-      const previous = actions.tool;
-      const choiceId = actions.selectTool(id.slice(5) as Tool);
-      if (id === "tool.eraser" && previous !== "eraser" && choiceId !== undefined) {
-        eraser = { code: event.code || event.key, start: event.timeStamp, previous, choiceId };
-      }
+    if (id === "tool.eraser" && actions.tool !== "eraser") {
+      const choiceId = actions.holdEraser();
+      if (choiceId !== undefined) eraser = { code: event.code || event.key, start: event.timeStamp, choiceId };
+    } else if (id.startsWith("tool.")) {
+      actions.selectTool(id.slice(5) as Tool);
     } else actions[id as ShortcutCommand]();
   };
   const releasePan = () => {
@@ -387,7 +399,7 @@ export function installShortcuts(
     if (!eraser || event && (event.code || event.key) !== eraser.code) return;
     const held = eraser;
     eraser = undefined;
-    if (!event || event.timeStamp - held.start >= 250) current().restoreAfterErase(held.previous, held.choiceId);
+    current().releaseEraser(held.choiceId, !!event && event.timeStamp - held.start < 250);
   }
   const blur = () => { releasePan(); releaseOnion(); releaseLayerPick(); releaseEraser(); };
   const release = (event: KeyboardEvent) => {

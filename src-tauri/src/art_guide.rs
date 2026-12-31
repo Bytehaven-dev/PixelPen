@@ -79,14 +79,14 @@ pub fn lookup(topic: Option<&str>, lang: GuideLang) -> Option<(&'static str, &'s
 // FNV-1a over the embedded catalog. 0xff cannot appear in UTF-8, so even
 // adjacent keys and bodies with the same concatenation remain distinct.
 fn catalog_version(zh: &[(&str, &str)], en: &[(&str, &str)]) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
+    let mut hash = crate::exporters::FNV1A64_OFFSET;
     for (lang, topics) in [(GuideLang::Zh, zh), (GuideLang::En, en)] {
         for &(key, text) in topics {
             // Normalize only for versioning. Tools, resources and ZIPs share the original text.
             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
             for field in [lang.code(), key, normalized.as_str()] {
                 for byte in field.bytes().chain([0xff]) {
-                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                    hash = crate::exporters::fnv1a64_step(hash, byte);
                 }
             }
         }

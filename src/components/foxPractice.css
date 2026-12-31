@@ -1,71 +1,175 @@
-.pp-tour-card[data-step="start"] { background: var(--panel); }
-.pp-tour-card[data-step="start"] .pp-tour-head { justify-content: space-between; }
-.pp-tour-card[data-step="start"] .pp-tour-copy {
-  grid-template-columns: 64px minmax(0, 1fr);
+/* This row belongs to Home so none of the samples or templates sit behind it. */
+.pp-welcome-coach {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 5px 12px;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  background: linear-gradient(105deg, color-mix(in srgb, var(--accent) 8%, var(--panel)), var(--panel) 70%);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-md);
+  color: var(--text);
+  animation: pp-pane-fade 180ms var(--ease-crisp) backwards;
 }
-.pp-tour-card[data-step="start"] img { grid-row: span 2; image-rendering: pixelated; }
-.pp-tour-card[data-step="start"] [role="alert"] { grid-column: 1 / -1; }
-.pp-tour-card[data-step="start"] .pp-tour-actions { width: 100%; justify-content: space-between; flex-wrap: wrap; }
-.pp-tour-card[data-step="start"] .pp-tour-practice { min-height: var(--control-md); }
-.pp-tour-heart {
-  display: inline-flex;
-  align-items: center;
-  justify-self: start;
-  gap: 6px;
-  font-size: inherit;
+.pp-coach-copy { min-width: 0; }
+.pp-coach-copy strong { font-size: var(--font-heading); font-weight: var(--weight-heading); }
+.pp-coach-copy p, .pp-coach-error {
+  margin: 1px 0 0;
+  font-size: var(--font-control);
+  color: var(--muted);
 }
-.pp-tour-card[data-step="start"] .pp-tour-heart { grid-column: 2; }
-
-.shell:has(> .pp-practice-strip) {
-  grid-template-rows: var(--titlebar-h) auto minmax(0, 1fr) var(--status-h);
-}
-.pp-practice-strip, .pp-practice-guide {
+.pp-coach-error { grid-column: 1 / -1; color: var(--danger); }
+.pp-coach-actions, .pp-tour-choices, .pp-practice-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-width: 0;
+  gap: var(--space-sm);
+}
+.pp-coach-actions .secondary, .pp-tour-choices .secondary, .pp-tour-copy .pp-tour-heart {
+  min-height: var(--control-md);
+  font-size: var(--font-control);
+  gap: var(--space-sm);
+  padding-inline: 12px;
+}
+.pp-coach-actions .pp-coach-primary, .pp-tour-choices .pp-tour-continue {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+.pp-coach-actions .pp-coach-primary:not(:disabled):hover,
+.pp-tour-choices .pp-tour-continue:not(:disabled):hover { background: var(--accent-soft-hover); }
+.pp-tour-choices { flex-wrap: wrap; }
+.pp-tour-copy .pp-tour-heart { justify-self: start; }
+@container editor (width > 840px) {
+  .project-home-inner:has(> .pp-welcome-coach) {
+    row-gap: clamp(10px, 2vh, 18px);
+    .project-home-history, .sample-gallery, .project-home-template-grid {
+      height: clamp(244px, min(65vh - 44px, 100vh - 290px), 528px);
+    }
+  }
+}
+@container editor (max-width: 840px) {
+  .project-home-inner:has(> .pp-welcome-coach) {
+    grid-template-rows: auto auto minmax(128px, 1fr) auto;
+    row-gap: 10px;
+  }
+  @media (max-height: 700px) {
+    .project-home-inner:has(> .pp-welcome-coach) .project-home-template-grid .pp-template-card {
+      --template-icon: 32px;
+      grid-template-columns: auto minmax(0, 1fr);
+      text-align: left;
+      gap: 6px;
+      padding-block: 4px;
+    }
+  }
+  .pp-welcome-coach { padding: 6px 8px; column-gap: 8px; }
+  .pp-coach-actions .secondary { padding-inline: 8px; min-height: var(--control-sm); }
+  .pp-coach-copy p { display: none; }
+}
+@container editor (max-width: 595px) {
+  .pp-welcome-coach { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .pp-coach-copy { display: none; }
+  .pp-coach-actions { flex-wrap: wrap; }
+  .pp-coach-actions .secondary { flex: 1 1 auto; padding-inline: 5px; }
+}
+@container editor (max-width: 460px) {
+  .pp-coach-actions .secondary svg { display: none; }
+}
+
+/* Practice uses the editor's real tools and stays out of the drawing area. */
+.stage-shell[data-heart-reference]:not([data-split-dock]) > .drawing-layout > .canvas-viewport {
+  margin-left: clamp(136px, 25cqw, 208px);
+}
+.stage-shell[data-heart-reference]:not([data-split-dock]):has(> .controls[data-dock="right"]) > .drawing-layout > .canvas-viewport {
+  margin-left: 160px;
+}
+/* Keep the viewport's left ruler gutter aligned with the left dock. */
+.stage-shell[data-heart-reference]:not([data-split-dock]):has(> .controls[data-dock="left"]) > .drawing-layout > .canvas-viewport {
+  margin-left: 0;
+  margin-right: 160px;
+}
+.shell:has(> .pp-practice-strip) {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: var(--titlebar-h) auto minmax(0, 1fr) var(--status-h);
 }
 .pp-practice-strip {
-  padding: 5px 12px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 38px;
+  min-width: 0;
+  padding: 4px 12px;
+  background: color-mix(in srgb, var(--accent) 6%, var(--panel));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border-subtle));
   color: var(--text);
-  font-size: var(--font-heading);
+  font-size: var(--font-control);
   line-height: 1.4;
 }
-.pp-practice-guide .pp-tour-badge, .pp-practice-strip button { flex: none; }
-.pp-practice-strip .pp-tour-close { margin-inline-start: auto; }
-.pp-practice-strip .pp-tour-btn { display: inline-flex; align-items: center; gap: 5px; }
-.pp-heart-reference { flex: none; width: 66px; height: 66px; border-radius: var(--radius-sm); }
-.pp-heart-practice .pp-practice-guide { flex: 1; }
-.pp-heart-practice .pp-tour-btn svg { flex: none; }
-.pp-fox-practice[data-step="scarf"] ~ .workspace .palette-selectors > [role="combobox"]:last-of-type,
-.pp-fox-practice[data-step="play"] ~ .workspace .pp-timeline .pp-play {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+.pp-practice-guide, .pp-practice-steps {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 10px;
+}
+.pp-practice-steps {
+  flex: none;
+  white-space: nowrap;
+  animation: pp-pane-fade 160ms var(--ease-crisp);
+}
+.pp-practice-steps .mono {
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: var(--font-control);
+  font-variant-numeric: tabular-nums;
+}
+.pp-practice-steps strong { font-weight: var(--weight-heading); font-size: var(--font-heading); }
+.stage-shell[data-heart-reference] .ref-board-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pp-practice-hint { color: var(--text-soft); text-wrap: pretty; }
+.pp-practice-actions { flex: none; }
+.pp-practice-strip .pp-tour-btn {
+  gap: 5px;
+  height: var(--control-sm);
+  padding: 0 9px;
+  font-size: var(--font-control);
+}
+.pp-practice-ref.is-active {
+  border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-text);
 }
-@media (max-width: 680px) {
-  .pp-practice-strip { padding-inline: 7px; }
-  .pp-practice-strip, .pp-practice-guide { gap: 6px; }
-  .pp-heart-practice .pp-practice-guide { align-items: flex-start; flex-direction: column; gap: 2px; }
-  .pp-heart-practice .pp-tour-btn svg { display: none; }
+/* Export appears to the left so Play, Pause and Play all share a fixed target. */
+.pp-fox-practice .pp-practice-play { min-width: 7.5em; }
+.pp-practice-swatch {
+  width: 28px;
+  height: 28px;
+  padding: 3px;
+  background: var(--panel);
+  border: 1px solid var(--border-control);
 }
-@media (max-width: 440px) {
-  .pp-fox-practice[data-step="export"] .pp-practice-guide span { display: none; }
-  .pp-heart-reference { width: 55px; height: 55px; }
-  .pp-heart-practice { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; }
-  .pp-heart-practice .pp-heart-reference { grid-row: span 2; }
-  .pp-heart-practice .pp-practice-guide { display: contents; }
-  .pp-heart-practice .pp-tour-badge { justify-self: start; }
-  .pp-heart-practice .pp-practice-guide span { grid-area: 2 / 2 / 3 / -1; }
+.pp-practice-swatch span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
 }
-@media (max-width: 365px) {
-  .pp-tour-card[data-step="start"] .pp-tour-copy { grid-template-columns: minmax(0, 1fr); }
-  .pp-tour-card[data-step="start"] .pp-tour-heart { grid-column: 1; }
-  .pp-tour-card[data-step="start"] img, .pp-fox-practice .primary svg { display: none; }
-  .pp-fox-practice .primary { white-space: normal; flex: 0 1 auto; }
+.pp-practice-swatch:not(:disabled):hover,
+.pp-fox-practice[data-step="scarf"]:not([data-recovery]) ~ .workspace .palette-selectors > [role="combobox"]:last-of-type,
+.pp-fox-practice[data-step="play"]:not([data-recovery]) ~ .workspace .pp-timeline .pp-play {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+@media (max-width: 720px) {
+  .pp-practice-strip { padding-inline: 8px; gap: 6px; }
+  .pp-practice-guide, .pp-practice-steps { gap: 6px; }
+  .pp-practice-ref span { display: none; }
+  .pp-practice-strip .pp-tour-btn { padding-inline: 6px; }
+}
+@media (max-width: 600px) {
+  .pp-practice-steps strong { display: none; }
+  .pp-practice-actions { gap: 4px; }
 }

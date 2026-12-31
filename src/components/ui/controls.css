@@ -114,8 +114,10 @@
 }
 
 /* Toggle switch */
-.pp-switch {
-  display: inline-flex !important;
+.pp-switch,
+.dialog-form label.pp-switch,
+.controls label.pp-switch {
+  display: inline-flex;
   flex-direction: row;
   align-items: center;
   gap: 8px;
@@ -269,7 +271,7 @@
 }
 .pp-select-popover {
   position: fixed;
-  z-index: 65;
+  z-index: var(--z-popover);
   overflow: auto;
   padding: 5px;
   border: 1px solid var(--border-control);
@@ -425,18 +427,18 @@
 .pp-scrub.is-scrubbing .pp-scrub-handle {
   color: var(--accent-text);
 }
-.pp-scrub-input {
+.pp-scrub input.pp-scrub-input:is(input, input:focus, input:hover) {
   width: 44px;
   flex: 1 1 36px;
   min-width: 28px;
-  border: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  padding: 0 !important;
-  height: auto !important;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+  height: auto;
   text-align: right;
   color: var(--text);
-  outline: none !important;
+  outline: none;
   font-size: var(--font-control);
   line-height: var(--line-control);
 }
@@ -452,8 +454,10 @@
 }
 
 /* Progress slider */
-.pp-slider {
-  display: grid !important;
+.pp-slider,
+.dialog-form label.pp-slider,
+.controls label.pp-slider {
+  display: grid;
   gap: 5px;
   min-width: 0;
   color: var(--muted);
@@ -1009,7 +1013,7 @@
 /* Custom frosted Apple tooltip */
 .pp-tooltip {
   position: fixed;
-  z-index: 90;
+  z-index: var(--z-tooltip);
   display: inline-flex;
   align-items: center;
   gap: 6px;

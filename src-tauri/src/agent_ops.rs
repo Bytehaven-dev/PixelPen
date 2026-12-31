@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::atlas::parse_color;
 use crate::importers::{self, aseprite, gif, smart_slice};
-use crate::live_fx::apply_layer_live_fx;
+use crate::live_fx::apply_layer_live_fx_owned;
 use crate::macro_runner;
 use crate::project_io::{import_png, FileResult, Kind, PALETTE as DEFAULT_PALETTE};
 use crate::schema::{
@@ -18,7 +18,7 @@ use crate::schema::{
     ExportTarget, Frame, FrameEvent, GameMetadata, Layer, LayerKind, LayerSplit, LiveLayerFx,
     MacroDef, MacroStep, MetadataBox, OutlineMode, PackingLayout, PackingOptions, Pivot, Project,
     ProjectManifest, Rect, Slice9, Socket, SocketKeyframe, MAX_FRAMES, MAX_LAYERS, MAX_SIDE,
-    MAX_UNIQUE_CEL_PIXELS, PROJECT_FORMAT, PROJECT_VERSION,
+    MAX_UNIQUE_CEL_PIXELS, MIN_FRAME_MS, PROJECT_FORMAT, PROJECT_VERSION,
 };
 
 #[cfg(test)]
@@ -26,6 +26,13 @@ mod tests;
 mod brushes;
 pub(crate) use brushes::{BrushBatch, BrushSpec, MAX_BRUSHES, valid_brush_id, valid_brush_name, validate_brushes};
 mod frames;
+mod raster;
+pub use raster::{format_rgba, resolve_color};
+pub(crate) use raster::nearest_color;
+use raster::{
+    checked_extent, default_grid_char_index, draw_ellipse, draw_line, draw_rect, flood_fill,
+    paint_color, parse_hex_or_transparent, region_bounds,
+};
 mod resize;
 mod write_scope;
 pub(crate) use write_scope::WriteScope;
@@ -1097,12 +1104,12 @@ fn apply_one(
             frame,
             layer,
         } => {
-            let mut rules = Vec::with_capacity(mapping.len());
+            let mut rules: std::collections::HashMap<[u8; 4], [u8; 4]> =
+                std::collections::HashMap::with_capacity(mapping.len());
             for (from, to) in mapping {
-                rules.push((
-                    resolve_color(from, &project.manifest.palette)?,
-                    resolve_color(to, &project.manifest.palette)?,
-                ));
+                let src = resolve_color(from, &project.manifest.palette)?;
+                let dst = resolve_color(to, &project.manifest.palette)?;
+                rules.entry(src).or_insert(dst);
             }
             let (_, changed) = filter_cels(
                 project,
@@ -1113,13 +1120,11 @@ fn apply_one(
                 |buf, alpha_lock| {
                     let mut changed = 0;
                     for px in buf.chunks_exact_mut(4) {
-                        for &(from, to) in &rules {
-                            if px == from {
-                                if let Some(next) = paint_color(px, to, alpha_lock) {
-                                    px.copy_from_slice(&next);
-                                    changed += 1;
-                                }
-                                break;
+                        let key = [px[0], px[1], px[2], px[3]];
+                        if let Some(&to) = rules.get(&key) {
+                            if let Some(next) = paint_color(px, to, alpha_lock) {
+                                px.copy_from_slice(&next);
+                                changed += 1;
                             }
                         }
                     }
@@ -1134,16 +1139,19 @@ fn apply_one(
             layer,
             snap_alpha,
         } => {
+            let mut seen_rgb = std::collections::HashSet::new();
             let palette_rgb: Vec<[u8; 4]> = project
                 .manifest
                 .palette
                 .iter()
                 .filter_map(|hex| parse_color(hex).ok())
-                .filter(|c| c[3] > 0)
+                .filter(|c| c[3] > 0 && seen_rgb.insert([c[0], c[1], c[2]]))
                 .collect();
             if palette_rgb.is_empty() {
                 return Err(Kind::InvalidInput.error("工程调色板为空，无法执行量化。"));
             }
+            let mut nearest_cache: std::collections::HashMap<[u8; 3], [u8; 3]> =
+                std::collections::HashMap::new();
             let (_, changed) = filter_cels(
                 project,
                 *frame,
@@ -1162,7 +1170,11 @@ fn apply_one(
                             changed += 1;
                             continue;
                         }
-                        let nearest = nearest_color([px[0], px[1], px[2]], &palette_rgb);
+                        let rgb = [px[0], px[1], px[2]];
+                        let nearest = *nearest_cache.entry(rgb).or_insert_with(|| {
+                            let c = nearest_color(rgb, &palette_rgb);
+                            [c[0], c[1], c[2]]
+                        });
                         let target_alpha = if snap { 255 } else { px[3] };
                         let next = [nearest[0], nearest[1], nearest[2], target_alpha];
                         if px != next {
@@ -1263,6 +1275,17 @@ fn apply_one(
                 target.blend_mode = *bm;
             }
             if let Some(fx) = live_fx {
+                for effect in fx {
+                    if !effect.valid_parameters() {
+                        return Err(Kind::InvalidArgs.error("图层的实时特效参数无效。"));
+                    }
+                    let color = match effect {
+                        LiveLayerFx::Outline { color, .. }
+                        | LiveLayerFx::DropShadow { color, .. }
+                        | LiveLayerFx::ColorOverlay { color, .. } => color,
+                    };
+                    parse_color(color).map_err(|msg| Kind::InvalidArgs.error(msg))?;
+                }
                 target.live_fx = fx.clone();
             }
             Ok(format!("updateLayer -> {}", target.id))
@@ -1361,10 +1384,29 @@ fn apply_one(
             if project.manifest.layers.iter().any(|l| l.id == root_id) {
                 return Err(Kind::Conflict.error(format!("图层 ID 已存在：{root_id}")));
             }
+            let needed_cels = if *linked {
+                0
+            } else {
+                originals
+                    .iter()
+                    .filter(|l| l.kind == LayerKind::Raster)
+                    .map(|l| {
+                        project
+                            .manifest
+                            .frames
+                            .iter()
+                            .filter(|f| f.cels.contains_key(&l.id))
+                            .count()
+                    })
+                    .sum()
+            };
+            if needed_cels > 0 {
+                reserve_cels(project, needed_cels)?;
+            }
             let new_name = name.clone().unwrap_or_else(|| format!("{} copy", source.name));
             let mut created: Vec<Layer> = Vec::with_capacity(originals.len());
             let mut id_map: BTreeMap<String, String> = BTreeMap::new();
-            let mut pending_cels: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut pending_cels: Vec<(String, Vec<u8>)> = Vec::with_capacity(needed_cels);
             let mut frame_updates: Vec<(usize, String, String)> = Vec::new();
             for (index, original) in originals.iter().enumerate() {
                 let new_id = if index == 0 {
@@ -1406,9 +1448,6 @@ fn apply_one(
                 }
                 created.push(copy);
             }
-            if !pending_cels.is_empty() {
-                reserve_cels(project, pending_cels.len())?;
-            }
             for (cel_id, pixels) in pending_cels {
                 *pixels_modified += pixels.len() / 4;
                 project.cel_store.insert(cel_id, pixels);
@@ -1437,8 +1476,8 @@ fn apply_one(
                 .get_mut(*frame)
                 .ok_or_else(|| Kind::InvalidArgs.error("帧索引越界。"))?;
             if let Some(d) = duration_ms {
-                if *d == 0 {
-                    return Err(Kind::InvalidArgs.error("帧时长须大于 0 毫秒。"));
+                if !(MIN_FRAME_MS..=10000).contains(d) {
+                    return Err(Kind::InvalidArgs.error("帧时长须在 10 到 10000 毫秒之间。"));
                 }
                 target.duration_ms = *d;
             }
@@ -1511,6 +1550,7 @@ fn apply_one(
             wrap,
         } => {
             let (w, h) = (project.manifest.width as i32, project.manifest.height as i32);
+            let (wu, hu) = (w as usize, h as usize);
             *pixels_modified += edit_single_cel(
                 project,
                 *frame,
@@ -1519,22 +1559,29 @@ fn apply_one(
                 serial,
                 |_, _, src, _| {
                     let mut dst = vec![0u8; src.len()];
-                    for y in 0..h {
-                        for x in 0..w {
-                            let nx = if *wrap {
-                                (x + dx.rem_euclid(w)).rem_euclid(w)
-                            } else {
-                                x.saturating_add(*dx)
-                            };
-                            let ny = if *wrap {
-                                (y + dy.rem_euclid(h)).rem_euclid(h)
-                            } else {
-                                y.saturating_add(*dy)
-                            };
-                            if nx >= 0 && nx < w && ny >= 0 && ny < h {
-                                let s = ((y * w + x) * 4) as usize;
-                                let d = ((ny * w + nx) * 4) as usize;
-                                dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                    if *wrap {
+                        let ox = dx.rem_euclid(w) as usize;
+                        let oy = dy.rem_euclid(h) as usize;
+                        let row_bytes = wu * 4;
+                        let split = (wu - ox) * 4;
+                        for y in 0..hu {
+                            let ny = (y + oy) % hu;
+                            let s_row = &src[y * row_bytes..(y + 1) * row_bytes];
+                            let d_row = &mut dst[ny * row_bytes..(ny + 1) * row_bytes];
+                            d_row[ox * 4..].copy_from_slice(&s_row[..split]);
+                            d_row[..ox * 4].copy_from_slice(&s_row[split..]);
+                        }
+                    } else {
+                        let x_start = 0.max(-*dx);
+                        let x_end = w.min(w.saturating_sub(*dx));
+                        let y_start = 0.max(-*dy);
+                        let y_end = h.min(h.saturating_sub(*dy));
+                        if x_start < x_end && y_start < y_end {
+                            let copy_bytes = (x_end - x_start) as usize * 4;
+                            for y in y_start..y_end {
+                                let s = (y as usize * wu + x_start as usize) * 4;
+                                let d = ((y + *dy) as usize * wu + (x_start + *dx) as usize) * 4;
+                                dst[d..d + copy_bytes].copy_from_slice(&src[s..s + copy_bytes]);
                             }
                         }
                     }
@@ -1561,22 +1608,32 @@ fn apply_one(
                 layer.as_deref(),
                 RasterEdit::Shape,
                 serial,
-                |_, _, src, _| {
-                    let mut dst = vec![0u8; src.len()];
+                |_, _, buf, _| {
+                    if !*horizontal && !*vertical {
+                        return Ok(0);
+                    }
+                    let mut changed = 0usize;
+                    let total = w * h;
                     for y in 0..h {
                         let ny = if *vertical { h - 1 - y } else { y };
                         for x in 0..w {
                             let nx = if *horizontal { w - 1 - x } else { x };
-                            let s = (y * w + x) * 4;
-                            let d = (ny * w + nx) * 4;
-                            dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                            let i = y * w + x;
+                            let j = ny * w + nx;
+                            if i >= j || j >= total {
+                                continue;
+                            }
+                            let a = i * 4;
+                            let b = j * 4;
+                            let pa = [buf[a], buf[a + 1], buf[a + 2], buf[a + 3]];
+                            let pb = [buf[b], buf[b + 1], buf[b + 2], buf[b + 3]];
+                            if pa != pb {
+                                buf[a..a + 4].copy_from_slice(&pb);
+                                buf[b..b + 4].copy_from_slice(&pa);
+                                changed += 2;
+                            }
                         }
                     }
-                    let changed = src.chunks_exact(4)
-                        .zip(dst.chunks_exact(4))
-                        .filter(|(a, b)| a != b)
-                        .count();
-                    *src = dst;
                     Ok(changed)
                 },
             )?;
@@ -1658,13 +1715,30 @@ fn apply_one(
                 RasterEdit::Shape,
                 serial,
                 |_, _, src, _| {
+                    if turns == 2 {
+                        let total = w * h;
+                        let mut changed = 0usize;
+                        for i in 0..total / 2 {
+                            let j = total - 1 - i;
+                            let a = i * 4;
+                            let b = j * 4;
+                            let pa = [src[a], src[a + 1], src[a + 2], src[a + 3]];
+                            let pb = [src[b], src[b + 1], src[b + 2], src[b + 3]];
+                            if pa != pb {
+                                src[a..a + 4].copy_from_slice(&pb);
+                                src[b..b + 4].copy_from_slice(&pa);
+                                changed += 2;
+                            }
+                        }
+                        return Ok(changed);
+                    }
                     let mut dst = vec![0u8; src.len()];
                     for y in 0..h {
                         for x in 0..w {
-                            let (nx, ny) = match turns {
-                                1 => (h - 1 - y, x),
-                                2 => (w - 1 - x, h - 1 - y),
-                                _ => (y, w - 1 - x),
+                            let (nx, ny) = if turns == 1 {
+                                (h - 1 - y, x)
+                            } else {
+                                (y, w - 1 - x)
                             };
                             let s = (y * w + x) * 4;
                             let d = (ny * w + nx) * 4;
@@ -1701,40 +1775,54 @@ fn apply_one(
                 layer.as_deref(),
                 RasterEdit::Shape,
                 serial,
-                |_, _, src, _| {
-                    let mut dst = src.clone();
+                |_, _, buf, _| {
+                    let row_bytes = rw * 4;
+                    let mut orig = Vec::with_capacity(row_bytes * rh);
                     for py in ry..ry + rh {
-                        for px in rx..rx + rw {
-                            let d = (py * width + px) * 4;
-                            dst[d..d + 4].fill(0);
-                        }
+                        let off = (py * width + rx) * 4;
+                        orig.extend_from_slice(&buf[off..off + row_bytes]);
+                        buf[off..off + row_bytes].fill(0);
                     }
                     let (rw_i, rh_i) = (rw as i32, rh as i32);
-                    for py in 0..rh_i {
-                        for px in 0..rw_i {
-                            let nx = if *wrap {
-                                (px + dx.rem_euclid(rw_i)).rem_euclid(rw_i)
-                            } else {
-                                px.saturating_add(*dx)
-                            };
-                            let ny = if *wrap {
-                                (py + dy.rem_euclid(rh_i)).rem_euclid(rh_i)
-                            } else {
-                                py.saturating_add(*dy)
-                            };
-                            if nx >= 0 && nx < rw_i && ny >= 0 && ny < rh_i {
-                                let s = ((ry + py as usize) * width + (rx + px as usize)) * 4;
-                                let d = ((ry + ny as usize) * width + (rx + nx as usize)) * 4;
-                                dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                    if *wrap {
+                        let ox = dx.rem_euclid(rw_i) as usize;
+                        let oy = dy.rem_euclid(rh_i) as usize;
+                        let split = (rw - ox) * 4;
+                        for py in 0..rh {
+                            let ny = (py + oy) % rh;
+                            let s_row = &orig[py * row_bytes..(py + 1) * row_bytes];
+                            let dst_off = ((ry + ny) * width + rx) * 4;
+                            let d_row = &mut buf[dst_off..dst_off + row_bytes];
+                            d_row[ox * 4..].copy_from_slice(&s_row[..split]);
+                            d_row[..ox * 4].copy_from_slice(&s_row[split..]);
+                        }
+                    } else {
+                        let x_start = 0.max(-*dx);
+                        let x_end = rw_i.min(rw_i.saturating_sub(*dx));
+                        let y_start = 0.max(-*dy);
+                        let y_end = rh_i.min(rh_i.saturating_sub(*dy));
+                        if x_start < x_end && y_start < y_end {
+                            let copy_bytes = (x_end - x_start) as usize * 4;
+                            for py in y_start..y_end {
+                                let s = (py as usize * rw + x_start as usize) * 4;
+                                let d = ((ry + (py + *dy) as usize) * width
+                                    + (rx + (x_start + *dx) as usize))
+                                    * 4;
+                                buf[d..d + copy_bytes].copy_from_slice(&orig[s..s + copy_bytes]);
                             }
                         }
                     }
-                    let changed = src
-                        .chunks_exact(4)
-                        .zip(dst.chunks_exact(4))
-                        .filter(|(a, b)| a != b)
-                        .count();
-                    *src = dst;
+                    let mut changed = 0usize;
+                    for py in 0..rh {
+                        let s_row = &orig[py * row_bytes..(py + 1) * row_bytes];
+                        let d_off = ((ry + py) * width + rx) * 4;
+                        let d_row = &buf[d_off..d_off + row_bytes];
+                        changed += s_row
+                            .chunks_exact(4)
+                            .zip(d_row.chunks_exact(4))
+                            .filter(|(a, b)| a != b)
+                            .count();
+                    }
                     Ok(changed)
                 },
             )?;
@@ -1761,23 +1849,28 @@ fn apply_one(
                 layer.as_deref(),
                 RasterEdit::Shape,
                 serial,
-                |_, _, src, _| {
-                    let mut dst = src.clone();
+                |_, _, buf, _| {
+                    let mut changed = 0usize;
                     for py in 0..rh {
+                        let ny = if *vertical { rh - 1 - py } else { py };
                         for px in 0..rw {
                             let nx = if *horizontal { rw - 1 - px } else { px };
-                            let ny = if *vertical { rh - 1 - py } else { py };
-                            let s = ((ry + py) * width + (rx + px)) * 4;
-                            let d = ((ry + ny) * width + (rx + nx)) * 4;
-                            dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                            let i = py * rw + px;
+                            let j = ny * rw + nx;
+                            if i >= j {
+                                continue;
+                            }
+                            let a = ((ry + py) * width + (rx + px)) * 4;
+                            let b = ((ry + ny) * width + (rx + nx)) * 4;
+                            let pa = [buf[a], buf[a + 1], buf[a + 2], buf[a + 3]];
+                            let pb = [buf[b], buf[b + 1], buf[b + 2], buf[b + 3]];
+                            if pa != pb {
+                                buf[a..a + 4].copy_from_slice(&pb);
+                                buf[b..b + 4].copy_from_slice(&pa);
+                                changed += 2;
+                            }
                         }
                     }
-                    let changed = src
-                        .chunks_exact(4)
-                        .zip(dst.chunks_exact(4))
-                        .filter(|(a, b)| a != b)
-                        .count();
-                    *src = dst;
                     Ok(changed)
                 },
             )?;
@@ -1816,12 +1909,11 @@ fn apply_one(
             let source = match project.manifest.frames[src_frame].cels.get(&src_lid) {
                 Some(cid) => {
                     let data = project.cel_store.get(cid).ok_or_else(|| Kind::CorruptProject.error("源 Cel 像素缺失。"))?;
-                    let mut out = Vec::with_capacity(rw * rh * 4);
+                    let row_bytes = rw * 4;
+                    let mut out = Vec::with_capacity(row_bytes * rh);
                     for py in ry..ry + rh {
-                        for px in rx..rx + rw {
-                            let o = (py * width + px) * 4;
-                            out.extend_from_slice(&data[o..o + 4]);
-                        }
+                        let o = (py * width + rx) * 4;
+                        out.extend_from_slice(&data[o..o + row_bytes]);
                     }
                     Some(out)
                 }
@@ -1922,20 +2014,6 @@ fn apply_one(
             Ok(format!("dropShadow -> {count} cels"))
         }
         AgentOp::Cleanup { max_island_size, frame, layer } => {
-            if frame.is_none() && layer.is_none() {
-                macro_runner::execute(
-                    project,
-                    &MacroDef {
-                        name: "agent-cleanup".into(),
-                        steps: vec![MacroStep::Cleanup {
-                            max_island_size: *max_island_size,
-                        }],
-                    },
-                    None,
-                    None,
-                )?;
-                return Ok(format!("cleanup -> maxIslandSize={max_island_size}"));
-            }
             if frame.is_some_and(|f| f >= project.manifest.frames.len()) {
                 return Err(Kind::InvalidArgs.error("cleanup 帧索引越界。"));
             }
@@ -1952,8 +2030,9 @@ fn apply_one(
                         .ok_or_else(|| Kind::CorruptProject.error("Cel 缓冲尺寸无效。"))?;
                     let result = macro_runner::cleanup(&image, limit);
                     let changed = image
-                        .pixels()
-                        .zip(result.pixels())
+                        .as_raw()
+                        .chunks_exact(4)
+                        .zip(result.as_raw().chunks_exact(4))
                         .filter(|(a, b)| a != b)
                         .count();
                     *raw = result.into_raw();
@@ -1961,7 +2040,11 @@ fn apply_one(
                 },
             )?;
             *pixels_modified += changed;
-            Ok(format!("cleanup -> maxIslandSize={limit} ({cels} cels)"))
+            if frame.is_none() && layer.is_none() {
+                Ok(format!("cleanup -> maxIslandSize={limit}"))
+            } else {
+                Ok(format!("cleanup -> maxIslandSize={limit} ({cels} cels)"))
+            }
         }
         AgentOp::AutoTrim { margin, layer } => {
             if layer.is_none() {
@@ -2102,12 +2185,18 @@ fn apply_one(
                 }),
             };
             let mut converted_keys = BTreeMap::new();
+            let frame_count = project.manifest.frames.len();
             for (frame_key, &kf) in keyframes {
                 let frame_idx: usize = frame_key
                     .parse()
                     .map_err(|source| Kind::InvalidArgs.caused_by(
                         format!("Socket 关键帧索引须为非负整数：{frame_key:?}"), source,
                     ))?;
+                if frame_idx >= frame_count {
+                    return Err(Kind::InvalidArgs.error(format!(
+                        "Socket 关键帧索引 {frame_idx} 越界（共 {frame_count} 帧）。"
+                    )));
+                }
                 converted_keys.insert(frame_idx, kf.to_schema()?);
             }
             let entry = Socket {
@@ -2204,76 +2293,6 @@ fn locate_by_id_or_name<T>(
     Err(Kind::InvalidInput.error(format!("找不到指定{label}。")))
 }
 
-fn default_grid_char_index(ch: char) -> Option<usize> {
-    match ch {
-        '0'..='9' => Some((ch as u8 - b'0') as usize),
-        'a'..='z' => Some(10 + (ch as u8 - b'a') as usize),
-        'A'..='Z' => Some(36 + (ch as u8 - b'A') as usize),
-        _ => None,
-    }
-}
-
-pub fn resolve_color(input: &str, palette: &[String]) -> FileResult<[u8; 4]> {
-    let trimmed = input.trim();
-    if trimmed.eq_ignore_ascii_case("transparent") || trimmed.eq_ignore_ascii_case("none") {
-        return Ok([0, 0, 0, 0]);
-    }
-    if let Some(rest) = trimmed.strip_prefix('@') {
-        let idx: usize = rest
-            .parse()
-            .map_err(|source| Kind::InvalidInput.caused_by(
-                format!("无效的调色板索引颜色：{trimmed:?}"), source,
-            ))?;
-        let hex = palette
-            .get(idx)
-            .ok_or_else(|| Kind::InvalidInput.error(format!("调色板索引 @{idx} 越界（共 {} 色）。", palette.len())))?;
-        return parse_hex_or_transparent(hex);
-    }
-    parse_hex_or_transparent(trimmed)
-}
-
-fn parse_hex_or_transparent(input: &str) -> FileResult<[u8; 4]> {
-    let trimmed = input.trim();
-    if trimmed.eq_ignore_ascii_case("transparent") || trimmed.eq_ignore_ascii_case("none") {
-        return Ok([0, 0, 0, 0]);
-    }
-    if let Some(hex) = trimmed.strip_prefix('#') {
-        if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let expand = |i: usize| -> FileResult<u8> {
-                let d = u8::from_str_radix(&hex[i..i + 1], 16)
-                    .map_err(|e| Kind::InvalidInput.caused_by(e.to_string(), e))?;
-                Ok((d << 4) | d)
-            };
-            return Ok([expand(0)?, expand(1)?, expand(2)?, 255]);
-        }
-    }
-    parse_color(trimmed).map_err(|msg| Kind::InvalidInput.error(msg))
-}
-
-pub fn format_rgba([r, g, b, a]: [u8; 4]) -> String {
-    if a == 255 {
-        format!("#{r:02x}{g:02x}{b:02x}")
-    } else {
-        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
-    }
-}
-
-pub(crate) fn nearest_color(rgb: [u8; 3], palette: &[[u8; 4]]) -> [u8; 4] {
-    let mut best = palette[0];
-    let mut best_dist = i64::MAX;
-    for &c in palette {
-        let dr = i64::from(rgb[0]) - i64::from(c[0]);
-        let dg = i64::from(rgb[1]) - i64::from(c[1]);
-        let db = i64::from(rgb[2]) - i64::from(c[2]);
-        let dist = dr * dr + dg * dg + db * db;
-        if dist < best_dist {
-            best_dist = dist;
-            best = c;
-        }
-    }
-    best
-}
-
 fn sanitize_id(raw: &str) -> FileResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -2363,6 +2382,37 @@ fn has_other_reference<P>(project: &Project<P>, id: &str) -> bool {
         .nth(1).is_some() || manifest.auxiliary_cel_ids().any(|cel| cel == id)
 }
 
+fn resolve_writable_raster_layer<P>(
+    project: &Project<P>,
+    layer: Option<&str>,
+    edit: RasterEdit,
+) -> FileResult<(String, bool)> {
+    let idx = if let Some(q) = layer {
+        find_layer_index(project, q)?
+    } else {
+        let active = project.manifest.active_layer;
+        if active >= project.manifest.layers.len() {
+            return Err(Kind::CorruptProject.error("当前图层不存在，请指定光栅图层 ID。"));
+        }
+        active
+    };
+    let node = &project.manifest.layers[idx];
+    if node.kind != LayerKind::Raster {
+        return Err(Kind::InvalidInput.error(if layer.is_some() {
+            format!("图层 {:?} 不是光栅图层。", node.name)
+        } else {
+            format!("当前图层 {:?} 不是光栅图层，请指定光栅图层 ID。", node.name)
+        }));
+    }
+    if project.manifest.layer_locked(node) {
+        return Err(Kind::Conflict.error(format!("图层 {:?} 或所在组已锁定。", node.name)));
+    }
+    if edit == RasterEdit::Shape && node.alpha_lock {
+        return Err(Kind::Conflict.error(format!("图层 {:?} 已锁定透明度，无法改变像素形状。", node.name)));
+    }
+    Ok((node.id.clone(), node.alpha_lock))
+}
+
 /// Private candidate buffers can be edited in place. Do not create a cel or
 /// detach a linked one until there is a real write (including alpha-lock skips).
 fn edit_single_cel<P: Clone + AsRef<[u8]> + From<Vec<u8>>>(
@@ -2377,12 +2427,15 @@ fn edit_single_cel<P: Clone + AsRef<[u8]> + From<Vec<u8>>>(
     if frame >= project.manifest.frames.len() {
         return Err(Kind::InvalidArgs.error(format!("帧索引 {frame} 越界（总帧数 {}）。", project.manifest.frames.len())));
     }
-    let layer = resolve_raster_layer_id(project, layer)?;
-    let alpha_lock = check_layer_writable(project, &layer, access)?;
+    let (layer, alpha_lock) = resolve_writable_raster_layer(project, layer, access)?;
+    let expected_len = project.manifest.cel_byte_len();
     let source = project.manifest.frames[frame].cels.get(&layer);
     let mut copy = if let Some(id) = source {
         let shared = has_other_reference(project, id);
         let pixels = project.cel_store.get_mut(id).ok_or_else(|| Kind::CorruptProject.error("找不到目标 Cel 像素。"))?;
+        if pixels.as_ref().len() != expected_len {
+            return Err(Kind::CorruptProject.error("Cel 像素缓冲尺寸与画布不符。"));
+        }
         if !shared {
             return edit(id, alpha_lock, pixels, &project.manifest.palette);
         }
@@ -2391,7 +2444,7 @@ fn edit_single_cel<P: Clone + AsRef<[u8]> + From<Vec<u8>>>(
         if project.manifest.width > MAX_SIDE || project.manifest.height > MAX_SIDE {
             return Err(Kind::Limit.error("光栅图层的画布尺寸超出上限。"));
         }
-        P::from(vec![0; project.manifest.cel_byte_len()])
+        P::from(vec![0; expected_len])
     };
     let id = unique_cel_id(project, "cel", serial);
     let count = edit(&id, alpha_lock, &mut copy, &project.manifest.palette)?;
@@ -2435,6 +2488,7 @@ fn apply_stroke<P: PaintBuffer>(
             mirror_y,
         } => {
             let (width, height) = (project.manifest.width as i32, project.manifest.height as i32);
+            let mut ascii_lut: [Option<Option<[u8; 4]>>; 128] = [None; 128];
             let mut legend_rgba: BTreeMap<char, Option<[u8; 4]>> = BTreeMap::new();
             for (k, v) in legend {
                 let mut chars = k.chars();
@@ -2446,7 +2500,11 @@ fn apply_stroke<P: PaintBuffer>(
                     Some(color_str) => Some(resolve_color(color_str, &project.manifest.palette)?),
                     None => None,
                 };
-                legend_rgba.insert(ch, mapped);
+                if (ch as u32) < 128 {
+                    ascii_lut[ch as usize] = Some(mapped);
+                } else {
+                    legend_rgba.insert(ch, mapped);
+                }
             }
             trace.set_mirror(*mirror_x, *mirror_y);
             let count = paint_cel(
@@ -2467,24 +2525,30 @@ fn apply_stroke<P: PaintBuffer>(
                             if px < 0 || px >= width {
                                 continue;
                             }
-                            let rgba_opt = if let Some(entry) = legend_rgba.get(&ch) {
-                                *entry
-                            } else if ch == '.' || ch == ' ' {
-                                if *clear_dot {
-                                    Some([0, 0, 0, 0])
+                            let rgba_opt = if (ch as u32) < 128 {
+                                if let Some(entry) = ascii_lut[ch as usize] {
+                                    entry
+                                } else if ch == '.' || ch == ' ' {
+                                    let mapped = clear_dot.then_some([0, 0, 0, 0]);
+                                    ascii_lut[ch as usize] = Some(mapped);
+                                    mapped
+                                } else if let Some(idx) = default_grid_char_index(ch) {
+                                    let hex = palette.get(idx).ok_or_else(|| {
+                                        Kind::InvalidInput.error(format!(
+                                            "drawGrid 字符 '{ch}' 对应调色板索引 {idx}，超出调色板长度 {}。",
+                                            palette.len()
+                                        ))
+                                    })?;
+                                    let rgba = parse_color(hex)?;
+                                    ascii_lut[ch as usize] = Some(Some(rgba));
+                                    Some(rgba)
                                 } else {
-                                    None
+                                    return Err(Kind::InvalidInput.error(format!(
+                                        "drawGrid 遇到未定义字符 '{ch}'，请在 legend 中映射或使用 0-9/a-z/A-Z。"
+                                    )));
                                 }
-                            } else if let Some(idx) = default_grid_char_index(ch) {
-                                let hex = palette.get(idx).ok_or_else(|| {
-                                    Kind::InvalidInput.error(format!(
-                                        "drawGrid 字符 '{ch}' 对应调色板索引 {idx}，超出调色板长度 {}。",
-                                        palette.len()
-                                    ))
-                                })?;
-                                let rgba = parse_color(hex)?;
-                                legend_rgba.insert(ch, Some(rgba));
-                                Some(rgba)
+                            } else if let Some(&entry) = legend_rgba.get(&ch) {
+                                entry
                             } else {
                                 return Err(Kind::InvalidInput.error(format!(
                                     "drawGrid 遇到未定义字符 '{ch}'，请在 legend 中映射或使用 0-9/a-z/A-Z。"
@@ -2519,9 +2583,17 @@ fn apply_stroke<P: PaintBuffer>(
                 trace,
                 |trace, buf, palette| {
                     let mut count = 0usize;
+                    let mut cache: std::collections::HashMap<&str, [u8; 4]> =
+                        std::collections::HashMap::new();
                     for pt in pixels {
                         if pt.x >= 0 && pt.x < width && pt.y >= 0 && pt.y < height {
-                            let rgba = resolve_color(&pt.color, palette)?;
+                            let rgba = if let Some(&cached) = cache.get(pt.color.as_str()) {
+                                cached
+                            } else {
+                                let parsed = resolve_color(&pt.color, palette)?;
+                                cache.insert(pt.color.as_str(), parsed);
+                                parsed
+                            };
                             count += trace.put_pixel(buf, width as u32, pt.x as u32, pt.y as u32, rgba);
                         }
                     }
@@ -2703,10 +2775,10 @@ fn paint_cel<P: PaintBuffer>(
 // batch. Limit temporary growth as well as validating the final manifest.
 fn reserve_cels<P: AsRef<[u8]>>(project: &mut Project<P>, additional: usize) -> FileResult<()> {
     let area = project.manifest.cel_byte_len() / 4;
-    if (project.cel_store.len() + additional).saturating_mul(area) > MAX_UNIQUE_CEL_PIXELS {
+    if project.cel_store.len().saturating_add(additional).saturating_mul(area) > MAX_UNIQUE_CEL_PIXELS {
         prune_unused_cels(project);
         let used = project.cel_store.values().map(|buf| buf.as_ref().len() / 4).sum::<usize>();
-        if used + additional * area > MAX_UNIQUE_CEL_PIXELS {
+        if used.saturating_add(additional.saturating_mul(area)) > MAX_UNIQUE_CEL_PIXELS {
             return Err(Kind::Limit.error("唯一 Cel 像素总数超出工程上限。"));
         }
     }
@@ -2799,23 +2871,19 @@ fn filter_fx(
 ) -> FileResult<(usize, usize)> {
     let (w, h) = (project.manifest.width, project.manifest.height);
     filter_cels(project, frame, layer, access, serial, |raw, _| {
-        let image = RgbaImage::from_raw(w, h, std::mem::take(raw)).ok_or_else(|| Kind::CorruptProject.error("Cel 缓冲尺寸无效。"))?;
-        let result = apply_layer_live_fx(&image, fx);
-        let changed = image.pixels().zip(result.pixels()).filter(|(a, b)| a != b).count();
-        *raw = result.into_raw();
+        let before = raw.clone();
+        let image = RgbaImage::from_raw(w, h, std::mem::take(raw))
+            .ok_or_else(|| Kind::CorruptProject.error("Cel 缓冲尺寸无效。"))?;
+        let result = apply_layer_live_fx_owned(image, fx);
+        let after = result.into_raw();
+        let changed = before
+            .chunks_exact(4)
+            .zip(after.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        *raw = after;
         Ok(changed)
     })
-}
-
-fn paint_color(pixel: &[u8], mut rgba: [u8; 4], alpha_lock: bool) -> Option<[u8; 4]> {
-    if alpha_lock {
-        // Both an empty destination and an erase must preserve hidden RGB too.
-        if pixel[3] == 0 || rgba[3] == 0 {
-            return None;
-        }
-        rgba[3] = pixel[3];
-    }
-    (pixel != rgba).then_some(rgba)
 }
 
 /// Only a desktop write requests a trace. Record the actual rasterizer's write order,
@@ -2848,7 +2916,7 @@ impl StrokeTrace {
         self
     }
 
-    fn allows(&self, x: u32, y: u32) -> bool {
+    pub(super) fn allows(&self, x: u32, y: u32) -> bool {
         self.scope.as_ref().is_none_or(|scope| scope.contains(x, y))
     }
 
@@ -2935,7 +3003,7 @@ impl StrokeTrace {
         }
     }
 
-    fn put_pixel(&mut self, buf: &mut [u8], width: u32, x: u32, y: u32, rgba: [u8; 4]) -> usize {
+    pub(super) fn put_pixel(&mut self, buf: &mut [u8], width: u32, x: u32, y: u32, rgba: [u8; 4]) -> usize {
         let mut count = self.write_pixel(buf, width, x, y, rgba);
         if let Some((mirror_x, mirror_y)) = self.mirror {
             let height = (buf.len() / (width as usize * 4)) as u32;
@@ -3033,190 +3101,6 @@ impl StrokeTrace {
         }
         Some(packet.to_string())
     }
-}
-
-fn checked_extent(value: u32) -> FileResult<i32> {
-    i32::try_from(value).map_err(|source| Kind::Limit.caused_by("绘图尺寸超出有效范围。", source))
-}
-
-/// Validate a region rect that must sit fully inside the canvas.
-fn region_bounds(project: &Project, x: i32, y: i32, w: u32, h: u32) -> FileResult<(usize, usize, usize, usize)> {
-    let (cw, ch) = (i64::from(project.manifest.width), i64::from(project.manifest.height));
-    let (rx, ry, rw, rh) = (i64::from(x), i64::from(y), i64::from(w), i64::from(h));
-    if rw <= 0 || rh <= 0 || rx < 0 || ry < 0 || rx + rw > cw || ry + rh > ch {
-        return Err(Kind::InvalidArgs.error(format!(
-            "区域 ({rx},{ry},{rw}×{rh}) 必须在 {cw}×{ch} 画布内。"
-        )));
-    }
-    Ok((rx as usize, ry as usize, rw as usize, rh as usize))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_rect(
-    trace: &mut StrokeTrace, buf: &mut [u8], width: i32, height: i32,
-    x: i32, y: i32, w: u32, h: u32, fill: bool, rgba: [u8; 4],
-) -> FileResult<usize> {
-    let right = x.saturating_add(checked_extent(w)?);
-    let bottom = y.saturating_add(checked_extent(h)?);
-    let mut count = 0;
-    for py in y.max(0)..bottom.min(height) {
-        for px in x.max(0)..right.min(width) {
-            // Clipping an outline must not introduce a new edge at the canvas border.
-            if fill || px == x || py == y || px + 1 == right || py + 1 == bottom {
-                count += trace.put_pixel(buf, width as u32, px as u32, py as u32, rgba);
-            }
-        }
-    }
-    Ok(count)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_line(
-    trace: &mut StrokeTrace,
-    buf: &mut [u8],
-    width: i32,
-    height: i32,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    thickness: i32,
-    rgba: [u8; 4],
-) -> usize {
-    // Jump directly to the visible steps of the original Bresenham line.
-    // Restarting at rounded clipped endpoints changes the pixel phase.
-    let (x0, y0) = (i64::from(x0), i64::from(y0));
-    let (dx, dy) = (i64::from(x1) - x0, i64::from(y1) - y0);
-    let (width, height, thickness) = (i64::from(width), i64::from(height), i64::from(thickness));
-    let steep = dy.abs() > dx.abs();
-    let (origin, delta, minor, limit) = if steep {
-        (y0, dy, dx.abs(), height)
-    } else {
-        (x0, dx, dy.abs(), width)
-    };
-    let major = delta.abs();
-    let half = thickness / 2;
-    let (lo, hi) = (half - thickness + 1, limit - 1 + half);
-    let (first, last) = if delta < 0 { (origin - hi, origin - lo) } else { (lo - origin, hi - origin) };
-    let mut count = 0usize;
-    for step in first.max(0)..=last.min(major) {
-        let offset = ((i128::from(step) * i128::from(minor) + i128::from(major / 2))
-            / i128::from(major.max(1))) as i64;
-        let (u, v) = if steep { (offset, step) } else { (step, offset) };
-        let left = x0 + u * dx.signum() - half;
-        let top = y0 + v * dy.signum() - half;
-        for py in top.max(0)..(top + thickness).min(height) {
-            for px in left.max(0)..(left + thickness).min(width) {
-                count += trace.put_pixel(buf, width as u32, px as u32, py as u32, rgba);
-            }
-        }
-    }
-    count
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_ellipse(
-    trace: &mut StrokeTrace,
-    buf: &mut [u8],
-    width: i32,
-    height: i32,
-    cx: i32,
-    cy: i32,
-    rx: i32,
-    ry: i32,
-    fill: bool,
-    rgba: [u8; 4],
-) -> usize {
-    if rx == 0 && ry == 0 {
-        if cx >= 0 && cx < width && cy >= 0 && cy < height {
-            return trace.put_pixel(buf, width as u32, cx as u32, cy as u32, rgba);
-        }
-        return 0;
-    }
-    let rx_f = rx.max(1) as f64;
-    let ry_f = ry.max(1) as f64;
-    let mut count = 0usize;
-    for py in cy.saturating_sub(ry).max(0)..=cy.saturating_add(ry).min(height - 1) {
-        for px in cx.saturating_sub(rx).max(0)..=cx.saturating_add(rx).min(width - 1) {
-            let nx = (f64::from(px) - f64::from(cx)) / rx_f;
-            let ny = (f64::from(py) - f64::from(cy)) / ry_f;
-            let d = nx * nx + ny * ny;
-            let inside = d <= 1.0 + 1e-6;
-            if !inside {
-                continue;
-            }
-            if !fill {
-                let neighbors_inside = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().all(|&(dx, dy)| {
-                    let bx = (f64::from(px + dx) - f64::from(cx)) / rx_f;
-                    let by = (f64::from(py + dy) - f64::from(cy)) / ry_f;
-                    bx * bx + by * by <= 1.0 + 1e-6
-                });
-                if neighbors_inside {
-                    continue;
-                }
-            }
-            count += trace.put_pixel(buf, width as u32, px as u32, py as u32, rgba);
-        }
-    }
-    count
-}
-
-fn flood_fill(
-    trace: &mut StrokeTrace,
-    buf: &mut [u8],
-    width: u32,
-    height: u32,
-    sx: u32,
-    sy: u32,
-    replacement: [u8; 4],
-) -> usize {
-    if !trace.allows(sx, sy) {
-        trace.clipped_writes += 1;
-        return 0;
-    }
-    let start_off = ((sy * width + sx) * 4) as usize;
-    let target = [
-        buf[start_off],
-        buf[start_off + 1],
-        buf[start_off + 2],
-        buf[start_off + 3],
-    ];
-    let Some(replacement) = paint_color(&target, replacement, trace.alpha_lock) else {
-        return 0;
-    };
-    let mut visited = vec![false; (width * height) as usize];
-    // A mirrored write can cover the only route to an unvisited pixel. Find
-    // the component on the untouched cel and keep its BFS order for playback.
-    let mut region = vec![sy * width + sx];
-    visited[(sy * width + sx) as usize] = true;
-    let mut cursor = 0;
-    while cursor < region.len() {
-        let index = region[cursor];
-        cursor += 1;
-        let (x, y) = (index % width, index / width);
-        for (nx, ny) in [
-            (x.wrapping_sub(1), y),
-            (x + 1, y),
-            (x, y.wrapping_sub(1)),
-            (x, y + 1),
-        ] {
-            if nx < width && ny < height {
-                let idx = (ny * width + nx) as usize;
-                if !visited[idx] {
-                    let off = idx * 4;
-                    // A protected gap must not connect two islands of the mask.
-                    if trace.brushes.as_ref().is_none_or(|b| b.contains(nx, ny))
-                        && trace.allows(nx, ny) && buf[off..off + 4] == target {
-                        visited[idx] = true;
-                        region.push(idx as u32);
-                    }
-                }
-            }
-        }
-    }
-    region.into_iter()
-        .map(|index| trace.put_pixel(buf, width, index % width, index / width, replacement))
-        .sum()
 }
 
 fn resize_canvas(

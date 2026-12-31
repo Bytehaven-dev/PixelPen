@@ -8,6 +8,7 @@ import { compositeFrame } from "../core/compositor";
 import { pixelWords } from "../core/drawing/pixels";
 import type { PixelDocument } from "../core/types";
 import { label as t } from "../ui";
+import { VisualSelect } from "./ui/Controls";
 
 export type ScopeReview = { after: PixelDocument; canSave: boolean };
 
@@ -172,9 +173,9 @@ function LayerReview({ grant, review }: ReviewProps) {
     </div>
     {frames.length > 1 && <label className="pp-approval-frame">
       {t("查看帧", "View frame")}
-      <select value={frame} onChange={e => setFrame(Number(e.target.value))}>
-        {frames.map(i => <option value={i} key={i}>{i + 1}</option>)}
-      </select>
+      <VisualSelect ariaLabel={t("查看帧", "View frame")} size="xs" value={String(frame)}
+        onChange={value => setFrame(Number(value))}
+        options={frames.map(i => ({ value: String(i), label: String(i + 1) }))} />
       {changes && <span>{(selected?.pixels ?? 0) + t(" 像素变化", selected?.pixels === 1 ? " changed pixel" : " changed pixels")}</span>}
     </label>}
     {changes ? <>

@@ -129,8 +129,12 @@ enum Lease {
 }
 
 impl RecoveryOwners {
+    fn lease_path(folder: &Path, doc_id: &str) -> FileResult<PathBuf> {
+        Ok(snapshot_path(folder, &doc_id.to_ascii_lowercase())?.with_extension("lease"))
+    }
+
     fn claim(&self, folder: &Path, doc_id: &str) -> FileResult<Lease> {
-        let key = snapshot_path(folder, doc_id)?.with_extension("lease");
+        let key = Self::lease_path(folder, doc_id)?;
         let mut held = checked_lock(self.0.lock(), "recovery.owners", LOCK_ERROR)?;
         if held.contains_key(&key) {
             return Ok(Lease::Held);
@@ -225,12 +229,13 @@ impl RecoveryOwners {
     }
 
     fn release(&self, folder: &Path, doc_id: &str) -> FileResult<()> {
-        let key = snapshot_path(folder, doc_id)?.with_extension("lease");
+        let key = Self::lease_path(folder, doc_id)?;
         let mut held = checked_lock(self.0.lock(), "recovery.owners", LOCK_ERROR)?;
-        // A leftover unlocked lease is harmless and will be reused next time.
-        if held.contains_key(&key) {
+        // Drop the locked handle before removing on Windows so the lease path
+        // is not left delete-pending; a leftover unlocked lease is harmless.
+        if let Some(file) = held.remove(&key) {
+            drop(file);
             let _ = fs::remove_file(&key);
-            held.remove(&key);
         }
         Ok(())
     }
@@ -257,7 +262,7 @@ fn publish(path: &Path, staging: tempfile::TempDir) -> FileResult<()> {
     let _inventory = checked_lock(INVENTORY.read(), "recovery.inventory.read", LOCK_ERROR)?;
     let next = staging.path().join("next");
     if !path.try_exists()? {
-        fs::rename(next, path)?;
+        transaction::rename_with_retry(&next, path)?;
         return Ok(());
     }
     // Keep the current file readable until the final atomic replace.
@@ -275,7 +280,7 @@ fn publish(path: &Path, staging: tempfile::TempDir) -> FileResult<()> {
             txn.rename(&previous, &oldest)?;
         }
         txn.rename(&old, &previous)?;
-        fs::rename(next, path)?;
+        transaction::rename_with_retry(&next, path)?;
         Ok(())
     })
 }

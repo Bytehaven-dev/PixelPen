@@ -10,6 +10,21 @@ export function bloomIssue(options: BloomOptions) {
   }
 }
 
+let bloomSource: Uint8Array | undefined;
+let bloomHoriz: Uint16Array | undefined;
+let bloomSums: Uint32Array | undefined;
+
+function scratchBloom(totalRgb: number, stride: number) {
+  if (!bloomSource || bloomSource.length < totalRgb) bloomSource = new Uint8Array(totalRgb);
+  if (!bloomHoriz || bloomHoriz.length < totalRgb) bloomHoriz = new Uint16Array(totalRgb);
+  if (!bloomSums || bloomSums.length < stride) bloomSums = new Uint32Array(stride);
+  return {
+    source: bloomSource.subarray(0, totalRgb),
+    horizontal: bloomHoriz.subarray(0, totalRgb),
+    sums: bloomSums.subarray(0, stride),
+  };
+}
+
 /** Add a separable box blur of premultiplied emission to a straight-alpha preview in place. */
 export function addEmissionBloom(
   output: Pixels, emission: Pixels, width: number, height: number, options: BloomOptions,
@@ -22,18 +37,20 @@ export function addEmissionBloom(
   const gain = Math.max(0, Math.min(4, options.intensity)) / (2 * radius + 1) ** 2;
   if (!radius || !gain) return;
   const stride = width * 3;
-  const source = new Uint8Array(stride * height);
+  const { source, horizontal, sums } = scratchBloom(stride * height, stride);
   let hasEmission = false;
   for (let i = 0, dst = 0; i < emission.length; i += 4, dst += 3) {
-    if (emission[i + 3] === 0) continue;
-    hasEmission = true;
     const alpha = emission[i + 3];
+    if (alpha === 0) {
+      source[dst] = 0; source[dst + 1] = 0; source[dst + 2] = 0;
+      continue;
+    }
+    hasEmission = true;
     source[dst] = (emission[i] * alpha + 127) / 255;
     source[dst + 1] = (emission[i + 1] * alpha + 127) / 255;
     source[dst + 2] = (emission[i + 2] * alpha + 127) / 255;
   }
   if (!hasEmission) return;
-  const horizontal = new Uint16Array(source.length);
   const initial = Math.min(width, radius + 1) * 3;
   for (let row = 0; row < source.length; row += stride) {
     let r = 0, g = 0, b = 0;
@@ -53,7 +70,7 @@ export function addEmissionBloom(
     }
   }
 
-  const sums = new Uint32Array(stride); // 255 × 17² can exceed a u16.
+  sums.fill(0); // 255 × 17² can exceed a u16.
   for (let y = 0; y < Math.min(height, radius + 1); y++) {
     const row = y * stride;
     for (let i = 0; i < stride; i++) sums[i] += horizontal[row + i];

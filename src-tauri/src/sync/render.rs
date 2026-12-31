@@ -28,8 +28,8 @@ struct Selection<'a> {
     last: usize,
 }
 
-pub(super) fn prepare_batch<P: AsRef<[u8]>>(
-    project: &Project<P>,
+pub(super) fn prepare_batch<P: AsRef<[u8]>, T: AsRef<[u32]>>(
+    project: &Project<P, T>,
     profile: &ExportProfile,
     project_path: Option<&Path>,
     options: &ExportOptions,
@@ -46,8 +46,8 @@ pub(super) fn prepare_batch<P: AsRef<[u8]>>(
     render_batch(project, profile, project_path, options, mode, cache)
 }
 
-fn render_batch<'a, P: AsRef<[u8]>>(
-    project: &'a Project<P>,
+fn render_batch<'a, P: AsRef<[u8]>, T: AsRef<[u32]>>(
+    project: &'a Project<P, T>,
     profile: &'a ExportProfile,
     project_path: Option<&Path>,
     options: &'a ExportOptions,
@@ -129,6 +129,9 @@ fn render_batch<'a, P: AsRef<[u8]>>(
             &branch.cels,
         );
     }
+    let lut = (!native_map(target) && options.palette_mode == PaletteMode::Lut)
+        .then(|| PaletteLut::new(manifest))
+        .transpose()?;
     let mut part_exports = Vec::new();
     for (variant, variant_label) in variants {
         let variant_base = append_suffix(&base, variant_label.as_deref());
@@ -169,9 +172,6 @@ fn render_batch<'a, P: AsRef<[u8]>>(
             } else {
                 renderer
             };
-            let lut = (options.palette_mode == PaletteMode::Lut)
-                .then(|| PaletteLut::new(manifest))
-                .transpose()?;
             match profile.target {
                 ExportTarget::GodotTileset | ExportTarget::TiledTsx => {
                     stage_tiles(
@@ -233,14 +233,21 @@ fn render_batch<'a, P: AsRef<[u8]>>(
                         }
                         builder.push_materials(index, image, materials).map_err(|msg| Kind::Limit.error(msg))?;
                     }
-                    let mut atlas = builder.finish().map_err(|message| {
+                    let mut atlas = if batch.mode.is_preview() {
+                        builder.finish_preview()
+                    } else {
+                        builder.finish()
+                    }
+                    .map_err(|message| {
                         if crate::project_io::operation::stopped() {
                             Kind::Cancelled.error(message)
                         } else {
                             Kind::Limit.error(message)
                         }
                     })?;
-                    adapt_engine_maps(profile, manifest, &mut atlas.normal_sheet, &mut atlas.specular_sheet);
+                    if !batch.mode.is_preview() {
+                        adapt_engine_maps(profile, manifest, &mut atlas.normal_sheet, &mut atlas.specular_sheet);
+                    }
                     let mut clips = clips(manifest, selection.first, selection.last, selection.tag);
                     if matches!(target, ExportTarget::GodotSpriteframes | ExportTarget::Unity2d) {
                         crate::exporters::expand_engine_repeats(
@@ -402,10 +409,10 @@ type AssetFingerprints = BTreeMap<String, String>;
 
 fn fingerprint(bytes: &[u8]) -> String {
     // Stable across platforms and CRLF conversion in a project checkout.
-    let mut hash = 0xcbf29ce484222325u64;
+    let mut hash = crate::exporters::FNV1A64_OFFSET;
     for (i, &b) in bytes.iter().enumerate() {
         if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') { continue; }
-        hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        hash = crate::exporters::fnv1a64_step(hash, b);
     }
     format!("fnv1a64:{hash:016x}")
 }
@@ -536,8 +543,9 @@ pub(super) fn engine_outputs_fresh(files: &[PathBuf]) -> bool {
                     && !unity::prefab::companion_names(base).iter().all(|name| check(name)) {
                     return false;
                 }
+                let Some(dir) = path.parent() else { return false };
                 if !unity::prefab::matches_preset(
-                    path.parent().unwrap(), base, names, record.normal_image.is_some(),
+                    dir, base, names, record.normal_image.is_some(),
                     record.emission_image.is_some(), record.specular_image.is_some(),
                 ) { return false; }
             }
@@ -614,15 +622,23 @@ fn stage_atlas(
     export: &SheetExport<'_>,
     lut: Option<&PaletteLut>,
 ) -> FileResult<()> {
-    batch.png(&export.image(), &export.atlas.sheet)?;
+    let sheet_size = export.atlas.size();
+    let stage_sheet = |batch: &mut ExportBatch, name: &str, image: &RgbaImage| -> FileResult<()> {
+        if batch.mode.is_preview() {
+            batch.stage(name, Some([sheet_size.w, sheet_size.h]), |_| Ok(()))
+        } else {
+            batch.png(name, image)
+        }
+    };
+    stage_sheet(batch, &export.image(), &export.atlas.sheet)?;
     if let (Some(name), Some(image)) = (export.normal_image(), &export.atlas.normal_sheet) {
-        batch.png(&name, image)?;
+        stage_sheet(batch, &name, image)?;
     }
     if let (Some(name), Some(image)) = (export.emission_image(), &export.atlas.emission_sheet) {
-        batch.png(&name, image)?;
+        stage_sheet(batch, &name, image)?;
     }
     if let (Some(name), Some(image)) = (export.specular_image(), &export.atlas.specular_sheet) {
-        batch.png(&name, image)?;
+        stage_sheet(batch, &name, image)?;
     }
     if let (Some(name), Some(lut)) = (export.lut_image(), lut) {
         batch.png(&name, lut.image())?;
@@ -708,12 +724,12 @@ fn stage_atlas(
     Ok(())
 }
 
-fn stage_tiles<P: AsRef<[u8]>>(
+fn stage_tiles<P: AsRef<[u8]>, T: AsRef<[u32]>>(
     batch: &mut ExportBatch,
     base: &str,
     profile: &ExportProfile,
     manifest: &ProjectManifest,
-    renderer: &FrameRenderer<'_, P>,
+    renderer: &FrameRenderer<'_, P, T>,
     frame: usize,
     lut: Option<&PaletteLut>,
 ) -> FileResult<()> {
@@ -777,52 +793,80 @@ fn stage_media_frame(
 ) -> FileResult<()> {
     batch.png(name, &media::scale(diffuse, scale)?)?;
     let stem = name.strip_suffix(".png").unwrap_or(name);
-    for (suffix, map) in materials.named() {
+    for (suffix, map) in materials.into_named() {
         if let Some(image) = map {
             batch.png(
                 &format!("{stem}_{suffix}.png"),
-                &media::scale(image.clone(), scale)?,
+                &media::scale(image, scale)?,
             )?;
         }
     }
     Ok(())
 }
 
-fn stage_sequence<P: AsRef<[u8]>>(
+fn stage_sequence<P: AsRef<[u8]>, T: AsRef<[u32]>>(
     batch: &mut ExportBatch,
     base: &str,
     manifest: &ProjectManifest,
     profile: &ExportProfile,
     selection: &Selection<'_>,
     tag_labels: &[String],
-    renderer: &FrameRenderer<'_, P>,
+    renderer: &FrameRenderer<'_, P, T>,
     lut: Option<&PaletteLut>,
 ) -> FileResult<()> {
     for index in selection.first..=selection.last {
         crate::project_io::checkpoint()?;
         batch.range = (index, index);
+        let tags = sequence_tags(manifest, index, selection.tag, tag_labels);
         let (mut diffuse, materials) = renderer.frame(index)?;
         if let Some(lut) = lut {
             lut.encode(&mut diffuse)?;
         }
         let diffuse = media::scale(diffuse, profile.packing_options.scale)?;
         let mut maps = Vec::new();
-        for (suffix, image) in materials.named() {
+        for (suffix, image) in materials.into_named() {
             if let Some(image) = image {
                 maps.push((
                     suffix,
-                    media::scale(image.clone(), profile.packing_options.scale)?,
+                    media::scale(image, profile.packing_options.scale)?,
                 ));
             }
         }
-        for tag in sequence_tags(manifest, index, selection.tag, tag_labels) {
-            let name = media::sequence_name(base, tag, index + 1);
-            batch.png(&name, &diffuse)?;
+        if tags.len() > 1 && !batch.mode.is_preview() {
+            // Overlapping tags share identical scaled frame pixels; encode once.
+            let mut diffuse_png = Vec::new();
+            media::write_png(&mut diffuse_png, &diffuse)?;
+            let diffuse_size = [diffuse.width(), diffuse.height()];
+            let mut map_pngs = Vec::with_capacity(maps.len());
             for (suffix, image) in &maps {
-                batch.png(
-                    &format!("{}_{suffix}.png", name.strip_suffix(".png").ok_or_else(|| Kind::Internal.error("Invalid PNG sequence name."))?),
-                    image,
-                )?;
+                let mut png = Vec::new();
+                media::write_png(&mut png, image)?;
+                map_pngs.push((*suffix, [image.width(), image.height()], png));
+            }
+            for tag in tags {
+                let name = media::sequence_name(base, tag, index + 1);
+                batch.stage(&name, Some(diffuse_size), |file| {
+                    file.write_all(&diffuse_png).map_err(Into::into)
+                })?;
+                let stem = name
+                    .strip_suffix(".png")
+                    .ok_or_else(|| Kind::Internal.error("Invalid PNG sequence name."))?;
+                for (suffix, size, png) in &map_pngs {
+                    batch.stage(&format!("{stem}_{suffix}.png"), Some(*size), |file| {
+                        file.write_all(png).map_err(Into::into)
+                    })?;
+                }
+            }
+        } else {
+            for tag in tags {
+                let name = media::sequence_name(base, tag, index + 1);
+                batch.png(&name, &diffuse)?;
+                let stem = name
+                    .strip_suffix(".png")
+                    .ok_or_else(|| Kind::Internal.error("Invalid PNG sequence name."))?;
+                for (suffix, image) in &maps {
+                    batch.png(&format!("{stem}_{suffix}.png"), image)?;
+                }
             }
         }
     }
@@ -838,13 +882,13 @@ fn stage_sequence<P: AsRef<[u8]>>(
     Ok(())
 }
 
-fn stage_animation<P: AsRef<[u8]>>(
+fn stage_animation<P: AsRef<[u8]>, T: AsRef<[u32]>>(
     batch: &mut ExportBatch,
     base: &str,
     manifest: &ProjectManifest,
     profile: &ExportProfile,
     selection: &Selection<'_>,
-    renderer: &FrameRenderer<'_, P>,
+    renderer: &FrameRenderer<'_, P, T>,
 ) -> FileResult<()> {
     let (order, plays) = if let Some(tag) = selection.tag {
         let mut clip = clips(manifest, selection.first, selection.last, Some(tag))
@@ -1189,14 +1233,23 @@ pub(super) fn output_paths<P: AsRef<[u8]>>(
     Ok(names.into_iter().map(|name| directory.join(name)).collect())
 }
 
-pub(crate) fn max_atlas_memory<P: AsRef<[u8]>>(project: &Project<P>) -> Result<u64, String> {
+pub(crate) fn max_atlas_memory_with_cache<P: AsRef<[u8]>>(
+    project: &Project<P>,
+    cache: &RenderCache,
+) -> Result<u64, String> {
     if let Some(view) = project.manifest.sprite_view() {
-        return measure_atlas_memory(&project.with_manifest(view));
+        // Sprite view alters visibility; use a dedicated cache so entries never
+        // alias the caller's un-filtered project cache.
+        let view_cache = RenderCache::default();
+        return measure_atlas_memory(&project.with_manifest(view), &view_cache);
     }
-    measure_atlas_memory(project)
+    measure_atlas_memory(project, cache)
 }
 
-fn measure_atlas_memory<P: AsRef<[u8]>>(project: &Project<P>) -> Result<u64, String> {
+fn measure_atlas_memory<P: AsRef<[u8]>, T: AsRef<[u32]>>(
+    project: &Project<P, T>,
+    cache: &RenderCache,
+) -> Result<u64, String> {
     use crate::schema::{EngineOptions, PackingLayout, PackingOptions};
 
     let default = ExportProfile {
@@ -1257,7 +1310,8 @@ fn measure_atlas_memory<P: AsRef<[u8]>>(project: &Project<P>) -> Result<u64, Str
             let renderer = match (selection.slot, selection.layer) {
                 (Some(slot), Some(item)) => FrameRenderer::slot_item(project, slot, item, None),
                 _ => FrameRenderer::new(project, selection.layer, None),
-            };
+            }
+            .with_cache(cache);
             if matches!(
                 profile.target,
                 ExportTarget::TiledTsx | ExportTarget::GodotTileset

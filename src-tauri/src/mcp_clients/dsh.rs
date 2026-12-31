@@ -116,20 +116,13 @@ fn reserved(name: &str) -> bool {
 }
 
 fn alias(m: &Fields, exe: &str) -> bool {
-    let refers = |s: &str| {
-        let file = s
-            .trim()
-            .trim_matches(['"', '\''])
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("");
-        s == exe || file.eq_ignore_ascii_case("pixelpen") || file.eq_ignore_ascii_case("pixelpen.exe")
-    };
     m.iter().any(|(key, value)| match value {
-        Node::Scalar(s, ..) if key.trim().eq_ignore_ascii_case("command") => refers(s),
-        Node::List(args) if key.trim().eq_ignore_ascii_case("args") => {
-            args.iter().any(|v| v.text().is_ok_and(refers))
+        Node::Scalar(s, ..) if key.trim().eq_ignore_ascii_case("command") => {
+            super::refers_to_pixelpen_exe(s, exe)
         }
+        Node::List(args) if key.trim().eq_ignore_ascii_case("args") => args
+            .iter()
+            .any(|v| v.text().is_ok_and(|s| super::refers_to_pixelpen_exe(s, exe))),
         _ => false,
     })
 }
@@ -315,19 +308,21 @@ fn plan(text: &str, exe: &str) -> Result<Edit, Entry> {
     }
 }
 
-pub(super) fn inspect(text: &str, exe: &str) -> Entry {
+pub(super) fn inspect_with_previous(text: &str, exe: &str) -> (Entry, Option<String>) {
     match plan(text, exe) {
-        Ok(Edit::Replace(..)) => Entry::Outdated,
-        Ok(_) => Entry::Missing,
-        Err(entry) => entry,
+        Ok(Edit::Replace(_, old)) => (Entry::Outdated, Some(old)),
+        Ok(_) => (Entry::Missing, None),
+        Err(entry) => (entry, None),
     }
 }
 
-pub(super) fn previous_command(text: &str, exe: &str) -> Option<String> {
-    match plan(text, exe).ok()? {
-        Edit::Replace(_, old) => Some(old),
-        _ => None,
-    }
+pub(super) fn inspect(text: &str, exe: &str) -> Entry {
+    inspect_with_previous(text, exe).0
+}
+
+#[cfg(test)]
+fn previous_command(text: &str, exe: &str) -> Option<String> {
+    inspect_with_previous(text, exe).1
 }
 
 pub(super) fn set(text: &str, exe: &str) -> Option<String> {

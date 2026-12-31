@@ -47,7 +47,9 @@ pub fn import_for_review(path: &Path) -> FileResult<Decoded> {
         return Err(Kind::Unsupported.error("请选择 .ase 或 .aseprite 工程。"));
     }
     let bytes = read_limited(path, MAX_IMPORT_BYTES)?;
-    decode(&bytes, file_name(path))
+    let document = parse(&bytes)?;
+    drop(bytes);
+    document.into_project(file_name(path))
 }
 
 struct Bytes<'a>(&'a [u8]);
@@ -179,6 +181,7 @@ fn effective_alpha(alpha: u8, opacity: u8) -> u8 {
 
 struct Import {
     header: Header,
+    decompressor: Decompress,
     layers: Vec<Layer>,
     ancestors: Vec<usize>,
     backgrounds: Vec<bool>,
@@ -193,7 +196,7 @@ struct Import {
     source_pixels: usize,
 }
 
-pub fn decode(bytes: &[u8], name: String) -> FileResult<Decoded> {
+fn parse(bytes: &[u8]) -> FileResult<Import> {
     if bytes.len() as u64 > MAX_IMPORT_BYTES {
         return Err(Kind::Limit.error("Aseprite 文件大小超出导入上限。"));
     }
@@ -202,6 +205,7 @@ pub fn decode(bytes: &[u8], name: String) -> FileResult<Decoded> {
     let mut document = Import {
         palettes: vec![vec![[0, 0, 0, 255]; header.colors]],
         header,
+        decompressor: Decompress::new(true),
         layers: Vec::new(),
         ancestors: Vec::new(),
         backgrounds: Vec::new(),
@@ -215,12 +219,18 @@ pub fn decode(bytes: &[u8], name: String) -> FileResult<Decoded> {
         source_pixels: 0,
     };
     for index in 0..document.header.frame_count {
+        crate::project_io::checkpoint()?;
         document.read_frame(&mut data, index)?;
     }
     if !data.0.is_empty() {
         return Err(Kind::CorruptInput.error("Aseprite 文件包含多余的帧数据。"));
     }
-    document.into_project(name)
+    Ok(document)
+}
+
+#[cfg(test)]
+pub fn decode(bytes: &[u8], name: String) -> FileResult<Decoded> {
+    parse(bytes)?.into_project(name)
 }
 
 impl Import {
@@ -405,15 +415,17 @@ impl Import {
                 let pixels = if kind == 0 {
                     data.take(bytes)?.to_vec()
                 } else {
+                    crate::project_io::checkpoint()?;
                     let mut pixels = vec![0; bytes + 1];
-                    let mut decoder = Decompress::new(true);
+                    self.decompressor.reset(true);
                     let encoded = data.take(data.0.len())?;
-                    let result = decoder
+                    let result = self
+                        .decompressor
                         .decompress(encoded, &mut pixels, FlushDecompress::Finish)
                         .map_err(|source| Kind::CorruptInput.caused_by("Aseprite Cel 的 Zlib 数据损坏。", source))?;
                     if result != Status::StreamEnd
-                        || decoder.total_out() != bytes as u64
-                        || decoder.total_in() != encoded.len() as u64
+                        || self.decompressor.total_out() != bytes as u64
+                        || self.decompressor.total_in() != encoded.len() as u64
                     {
                         return Err(Kind::CorruptInput.error("Aseprite Cel 的 Zlib 解压长度无效。"));
                     }
@@ -499,6 +511,7 @@ impl Import {
         let mut coverage = Coverage::new();
         let mut clipped_frames = BTreeMap::<usize, Vec<usize>>::new();
         for (&(frame, layer), cel) in &self.cels {
+            crate::project_io::checkpoint()?;
             let layer_info = project
                 .manifest
                 .layers
@@ -621,25 +634,97 @@ impl Import {
         else {
             return Err(Kind::CorruptInput.error("Aseprite Linked Cel 缺少图像。"));
         };
+        let src_w = usize::from(*width);
+        let canvas_w = self.header.width as usize;
+        let canvas_h = self.header.height as i32;
         let (left, top) = (i32::from(placement.left), i32::from(placement.top));
-        for y in 0..i32::from(*height) {
-            let dst_y = top + y;
-            if dst_y < 0 || dst_y >= self.header.height as i32 {
-                continue;
+        let start_x = 0.max(-left);
+        let end_x = i32::from(*width).min(self.header.width as i32 - left);
+        if start_x >= end_x {
+            return Ok(());
+        }
+        let start_y = 0.max(-top);
+        let end_y = i32::from(*height).min(canvas_h - top);
+        if start_y >= end_y {
+            return Ok(());
+        }
+        let span = (end_x - start_x) as usize;
+        let src_x0 = start_x as usize;
+        let dst_x0 = (left + start_x) as usize;
+        let opacity = placement.opacity;
+        match self.header.pixel_bytes {
+            4 => {
+                if opacity == 255 {
+                    let row_bytes = span * 4;
+                    for y in start_y..end_y {
+                        let from = (y as usize * src_w + src_x0) * 4;
+                        let to = ((top + y) as usize * canvas_w + dst_x0) * 4;
+                        canvas[to..to + row_bytes]
+                            .copy_from_slice(&pixels[from..from + row_bytes]);
+                    }
+                } else {
+                    for y in start_y..end_y {
+                        let from = (y as usize * src_w + src_x0) * 4;
+                        let to = ((top + y) as usize * canvas_w + dst_x0) * 4;
+                        let src_row = &pixels[from..from + span * 4];
+                        let dst_row = &mut canvas[to..to + span * 4];
+                        for (src_px, dst_px) in
+                            src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4))
+                        {
+                            dst_px[0] = src_px[0];
+                            dst_px[1] = src_px[1];
+                            dst_px[2] = src_px[2];
+                            dst_px[3] = effective_alpha(src_px[3], opacity);
+                        }
+                    }
+                }
             }
-            let start_x = 0.max(-left);
-            let end_x = i32::from(*width).min(self.header.width as i32 - left);
-            for x in start_x..end_x {
-                let from =
-                    (y as usize * usize::from(*width) + x as usize) * self.header.pixel_bytes;
-                let mut pixel = match self.header.pixel_bytes {
-                    1 => self.indexed_color(pixels[from], palette, source.1)?,
-                    2 => [pixels[from], pixels[from], pixels[from], pixels[from + 1]],
-                    _ => pixels[from..from + 4].try_into()?,
-                };
-                pixel[3] = effective_alpha(pixel[3], placement.opacity);
-                let to = (dst_y as usize * self.header.width as usize + (left + x) as usize) * 4;
-                canvas[to..to + 4].copy_from_slice(&pixel);
+            1 => {
+                let pal = &self.palettes[palette];
+                let transparent = self.header.transparent;
+                let bg = self.backgrounds[source.1];
+                let mut lut = [None::<[u8; 4]>; 256];
+                for (i, &rgba) in pal.iter().enumerate().take(256) {
+                    let mut p = rgba;
+                    if i as u8 == transparent && !bg {
+                        p[3] = 0;
+                    }
+                    if opacity != 255 {
+                        p[3] = effective_alpha(p[3], opacity);
+                    }
+                    lut[i] = Some(p);
+                }
+                for y in start_y..end_y {
+                    let from = y as usize * src_w + src_x0;
+                    let to = ((top + y) as usize * canvas_w + dst_x0) * 4;
+                    let src_row = &pixels[from..from + span];
+                    let dst_row = &mut canvas[to..to + span * 4];
+                    for (&idx, dst_px) in src_row.iter().zip(dst_row.chunks_exact_mut(4)) {
+                        let pixel = lut[usize::from(idx)].ok_or_else(|| {
+                            Kind::CorruptInput.error("Aseprite Cel 使用了越界的调色板索引。")
+                        })?;
+                        dst_px.copy_from_slice(&pixel);
+                    }
+                }
+            }
+            _ => {
+                for y in start_y..end_y {
+                    let from = (y as usize * src_w + src_x0) * 2;
+                    let to = ((top + y) as usize * canvas_w + dst_x0) * 4;
+                    let src_row = &pixels[from..from + span * 2];
+                    let dst_row = &mut canvas[to..to + span * 4];
+                    for (src_px, dst_px) in
+                        src_row.chunks_exact(2).zip(dst_row.chunks_exact_mut(4))
+                    {
+                        let g = src_px[0];
+                        let a = if opacity == 255 {
+                            src_px[1]
+                        } else {
+                            effective_alpha(src_px[1], opacity)
+                        };
+                        dst_px.copy_from_slice(&[g, g, g, a]);
+                    }
+                }
             }
         }
         Ok(())

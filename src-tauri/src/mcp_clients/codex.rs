@@ -13,23 +13,17 @@ struct Config {
 }
 
 fn refers_to_pixelpen(name: &str, server: &Server, exe: &str) -> bool {
-    let is_exe = |path: &str| {
-        let file = path
-            .trim()
-            .trim_matches(['"', '\''])
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("");
-        file.eq_ignore_ascii_case("pixelpen") || file.eq_ignore_ascii_case("pixelpen.exe") || path == exe
-    };
     name.trim()
         .replace(['-', '_', '.', ' '], "")
         .eq_ignore_ascii_case("pixelpen")
         || server.iter().any(|(key, value)| match value.as_ref() {
-            Value::String(s) if key.eq_ignore_ascii_case("command") => is_exe(s),
-            Value::Array(args) if key.eq_ignore_ascii_case("args") => {
-                args.iter().filter_map(Value::as_str).any(is_exe)
+            Value::String(s) if key.eq_ignore_ascii_case("command") => {
+                super::refers_to_pixelpen_exe(s, exe)
             }
+            Value::Array(args) if key.eq_ignore_ascii_case("args") => args
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| super::refers_to_pixelpen_exe(s, exe)),
             _ => false,
         })
 }
@@ -101,16 +95,29 @@ impl Config {
     }
 }
 
-pub(super) fn inspect(text: &str, exe: &str) -> Entry {
-    toml::from_str::<Config>(text).map_or(Entry::Invalid, |config| config.entry(exe))
+pub(super) fn inspect_with_previous(text: &str, exe: &str) -> (Entry, Option<String>) {
+    let Ok(config) = toml::from_str::<Config>(text) else {
+        return (Entry::Invalid, None);
+    };
+    let entry = config.entry(exe);
+    let previous = if entry == Entry::Outdated {
+        config
+            .command()
+            .and_then(|value| value.as_ref().as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    (entry, previous)
 }
 
-pub(super) fn previous_command(text: &str, exe: &str) -> Option<String> {
-    let config = toml::from_str::<Config>(text).ok()?;
-    if config.entry(exe) != Entry::Outdated {
-        return None;
-    }
-    Some(config.command()?.as_ref().as_str()?.to_owned())
+pub(super) fn inspect(text: &str, exe: &str) -> Entry {
+    inspect_with_previous(text, exe).0
+}
+
+#[cfg(test)]
+fn previous_command(text: &str, exe: &str) -> Option<String> {
+    inspect_with_previous(text, exe).1
 }
 
 pub(super) fn set(text: &str, exe: &str) -> Option<String> {

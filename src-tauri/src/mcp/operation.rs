@@ -15,6 +15,21 @@ thread_local! {
     static CURRENT: RefCell<Option<Arc<Operation>>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn current() -> Option<Arc<Operation>> {
+    CURRENT.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn with_inherited<T>(op: Option<Arc<Operation>>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<Operation>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT.set(self.0.take());
+        }
+    }
+    let _reset = Restore(CURRENT.replace(op));
+    work()
+}
+
 const CANCELLED: &str = "CANCELLED: Local operation withdrawn.";
 // Keep the ledger bounded even for a workspace with many output files.
 const FILE_BYTES: usize = 64 * 1024;

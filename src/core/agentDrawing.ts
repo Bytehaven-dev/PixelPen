@@ -238,6 +238,17 @@ export type StreamDrawing = ReturnType<typeof streamDrawing>;
 export type AgentDrawing = ReturnType<typeof startDrawing> | StreamDrawing;
 export const STREAM_IDLE_MS = 180_000;
 
+/** Resolve the editor selection in the displayed draft. Stamp capture copies the pixels synchronously. */
+export function agentStampSource(job: AgentDrawing, doc: PixelDocument): PixelDocument | null {
+  const { strokes } = job, { preview } = strokes;
+  const frame = doc.frames[doc.activeFrame], layer = doc.layers[doc.activeLayer];
+  if (!frame || !layer || preview.width !== doc.width || preview.height !== doc.height) return null;
+  const activeFrame = strokes.frameIndex(frame.id);
+  const activeLayer = preview.layers.findIndex(candidate => candidate.id === layer.id);
+  if (activeFrame < 0 || activeLayer < 0) return null;
+  return { ...preview, activeFrame, activeLayer };
+}
+
 type DrawingTarget = Readonly<{ frameId: string; layerId: string; frameIndex: number; celId: string }>;
 export type AgentDisplay = {
   readonly doc: PixelDocument;

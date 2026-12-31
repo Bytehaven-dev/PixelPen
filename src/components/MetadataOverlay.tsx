@@ -29,6 +29,8 @@ export type MetadataOverlayProps = {
   frameIndex: number;
   frameCount: number;
   active: boolean;
+  /** Keep annotations and motion paths visible while the canvas owns input. */
+  readOnly?: boolean;
   mode: AnnotationMode;
   visible?: boolean;
   name?: string;
@@ -236,7 +238,8 @@ function motionHandles(nodes: readonly MotionNode[], frameIndex: number, unit: n
 }
 
 export function MetadataOverlay(props: MetadataOverlayProps) {
-  const { metadata, width, height, frameIndex, active, mode, visible = true, zoom, attachmentLayer = "both" } = props;
+  const { metadata, width, height, frameIndex, mode, visible = true, zoom, attachmentLayer = "both" } = props;
+  const active = props.active && !props.readOnly;
   const overlay = useRef<SVGSVGElement>(null);
   const dragRef = useRef<Drag | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -246,9 +249,23 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
   const assets = useSocketAttachmentAssets(props.attachmentAssets || attachmentLayer === "none" ? undefined : metadata.socketAttachments,
     props.projectPath);
   const attachmentAssets = props.attachmentAssets ?? assets;
-  const defaultSocket = props.motionPath === undefined && active && mode === "socket"
+  const defaultSocket = props.motionPath === undefined && props.active && mode === "socket"
     ? metadata.sockets.find(({ id }) => id === selectedId && !props.hiddenIds?.has(id)) : undefined;
-  const motionEditable = Boolean(defaultSocket || props.motionPath?.onMove);
+  const motionEditable = !props.readOnly && Boolean(defaultSocket || props.motionPath?.onMove);
+
+  function clearDrag(drag: Drag) {
+    dragRef.current = null;
+    setPreview(null);
+    if (drag.action.kind === "motion") drag.action.onPreview?.(null);
+  }
+
+  useLayoutEffect(() => {
+    // Cancelling capture before pointerup must not revive an earlier annotation drag.
+    const drag = dragRef.current;
+    if (!props.readOnly || !drag) return;
+    clearDrag(drag);
+    if (overlay.current?.hasPointerCapture(drag.pointerId)) overlay.current.releasePointerCapture(drag.pointerId);
+  }, [props.readOnly]);
 
   function isCurrent(drag: Drag) {
     return drag.base === metadata && drag.frameIndex === frameIndex && drag.width === width && drag.height === height
@@ -294,9 +311,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     event.stopPropagation();
-    dragRef.current = null;
-    setPreview(null);
-    if (drag.action.kind === "motion") drag.action.onPreview?.(null);
+    clearDrag(drag);
     if (cancelled || !isCurrent(drag)) return;
     const point = localPoint(event);
     const result = makePreview(drag, point, event.shiftKey);
@@ -331,7 +346,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
   const nodes = props.motionPath?.nodes.map((node) => current?.node?.frameIndex === node.frameIndex ? current.node : node)
     ?? (sourceSocket ? getSocketMotionPath(sourceSocket, props.frameCount, frameIndex, 4) : []);
   const nodeOffsets = motionHandles(nodes, frameIndex, unit);
-  const showAnnotations = active || visible;
+  const showAnnotations = props.active || visible;
   const withHit = (enabled: boolean) => active && enabled ? "auto" : "none";
   const pivot = getPivotInPixels(getEffectivePivot(meta, frameIndex), width, height);
   const pivotOverride = Boolean(meta.framePivots?.[frameIndex]);
@@ -395,12 +410,8 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
   }
 
   return <>
-    {(attachmentLayer === "back" || attachmentLayer === "both") && <>
-      <style href="pixelpen-socket-attachment-stacking" precedence="default">
-        {".sprite-board:has(> .pp-socket-attachment-back) { isolation: isolate; }"}
-      </style>
-      <SocketAttachmentLayer placements={placements} zoom={zoom} layer="back" />
-    </>}
+    {(attachmentLayer === "back" || attachmentLayer === "both")
+      && <SocketAttachmentLayer placements={placements} zoom={zoom} layer="back" />}
     {(attachmentLayer === "front" || attachmentLayer === "both")
       && <SocketAttachmentLayer placements={placements} zoom={zoom} layer="front" />}
     {(showAnnotations || nodes.length > 0) && <svg ref={overlay} viewBox={"0 0 " + width + " " + height} preserveAspectRatio="none"

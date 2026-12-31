@@ -1,35 +1,36 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties } from "react";
+import type { CSSProperties, MutableRefObject } from "react";
 import { nearestThumbnail, thumbnailSlices } from "./core/frameThumbnail";
 import type { FrameCache } from "./core/frameCache";
 import { frameOrderKey } from "./core/layers/frameOrder";
 import type { PixelDocument, Pixels, Rect } from "./core/types";
 
-const surfaces = new WeakMap<Pixels, HTMLCanvasElement>();
+let scratchCanvas: HTMLCanvasElement | undefined;
 export { compositeFrameRegion } from "./core/compositor";
 export { onionArt } from "./core/timeline/onion";
 
 export type ArtworkPatch = { previous: Pixels; regions: readonly Rect[] };
 
-function surface(pixels: Pixels, width: number, height: number) {
-  let canvas = surfaces.get(pixels);
-  if (!canvas || canvas.width !== width || canvas.height !== height) {
-    canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    canvas.getContext("2d")!.putImageData(new ImageData(pixels, width, height), 0, 0);
-    surfaces.set(pixels, canvas);
+function scratchSurface(pixels: Pixels, width: number, height: number) {
+  if (!scratchCanvas) scratchCanvas = document.createElement("canvas");
+  if (scratchCanvas.width !== width || scratchCanvas.height !== height) {
+    scratchCanvas.width = width;
+    scratchCanvas.height = height;
   }
-  return canvas;
+  scratchCanvas.getContext("2d")!.putImageData(new ImageData(pixels, width, height), 0, 0);
+  return scratchCanvas;
 }
 
 type ArtworkProps = {
-  width: number; height: number; pixels: Pixels | null; maxSide?: number;
+  width: number; height: number; pixels: Pixels | null; maxSide?: number; integerUpscale?: boolean;
   className?: string; label?: string; style?: CSSProperties; tint?: string; patch?: ArtworkPatch;
+  canvasRef?: MutableRefObject<HTMLCanvasElement | null>;
+  mirrors?: MutableRefObject<Set<HTMLCanvasElement>>;
 };
 
-function displaySize(width: number, height: number, maxSide?: number) {
-  const scale = maxSide ? Math.min(1, maxSide / Math.max(width, height)) : 1;
+function displaySize(width: number, height: number, maxSide?: number, integerUpscale = false) {
+  const fit = maxSide ? maxSide / Math.max(width, height) : 1;
+  const scale = integerUpscale && fit > 1 ? Math.floor(fit) : Math.min(1, fit);
   return { w: Math.max(1, Math.round(width * scale)), h: Math.max(1, Math.round(height * scale)) };
 }
 
@@ -46,24 +47,58 @@ function scaledPixels(pixels: Pixels, width: number, height: number, w: number, 
 }
 
 function writePatch(context: CanvasRenderingContext2D, image: ImageData, regions: readonly Rect[]) {
-  const first = regions[0];
-  if (!first) return;
-  let { x, y } = first;
-  let right = x + first.w, bottom = y + first.h;
   for (const rect of regions) {
-    x = Math.min(x, rect.x);
-    y = Math.min(y, rect.y);
-    right = Math.max(right, rect.x + rect.w);
-    bottom = Math.max(bottom, rect.y + rect.h);
+    if (rect.w > 0 && rect.h > 0) {
+      context.putImageData(image, 0, 0, rect.x, rect.y, rect.w, rect.h);
+    }
   }
-  context.putImageData(image, 0, 0, x, y, right - x, bottom - y);
 }
 
-export const Artwork = memo(function Artwork({ width, height, pixels, maxSide, className, label, style, tint, patch }: ArtworkProps) {
+function syncMirror(target: HTMLCanvasElement, source: HTMLCanvasElement) {
+  if (!source.width || !source.height) return;
+  if (target.width !== source.width || target.height !== source.height) {
+    target.width = source.width;
+    target.height = source.height;
+  }
+  const ctx = target.getContext("2d");
+  if (!ctx) return;
+  ctx.globalCompositeOperation = "copy";
+  ctx.drawImage(source, 0, 0);
+}
+
+export const WrapMirror = memo(function WrapMirror({
+  width, height, className, source, mirrors,
+}: {
+  width: number; height: number; className?: string;
+  source: MutableRefObject<HTMLCanvasElement | null>;
+  mirrors: MutableRefObject<Set<HTMLCanvasElement>>;
+}) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useLayoutEffect(() => {
+    const canvas = ref.current;
+    if (!canvas) return;
+    const set = mirrors.current;
+    set.add(canvas);
+    if (source.current) syncMirror(canvas, source.current);
+    return () => { set.delete(canvas); };
+  }, [source, mirrors, width, height]);
+  return <canvas ref={ref} width={width} height={height} className={className} aria-hidden />;
+});
+
+export const Artwork = memo(function Artwork({ width, height, pixels, maxSide, integerUpscale, className, label, style, tint, patch, canvasRef, mirrors }: ArtworkProps) {
   const ref = useRef<HTMLCanvasElement>(null);
   const written = useRef<{ pixels: Pixels | null; w: number; h: number; tint?: string }>(null);
-  const { w, h } = displaySize(width, height, maxSide);
+  const { w, h } = displaySize(width, height, maxSide, integerUpscale);
   useLayoutEffect(() => {
+    if (canvasRef) canvasRef.current = ref.current;
+    return () => { if (canvasRef && canvasRef.current === ref.current) canvasRef.current = null; };
+  }, [canvasRef]);
+  useLayoutEffect(() => {
+    function syncMirrors() {
+      const src = ref.current;
+      if (!src || !mirrors?.current.size) return;
+      for (const target of mirrors.current) syncMirror(target, src);
+    }
     function paint() {
       const context = ref.current?.getContext("2d");
       if (!context) return;
@@ -78,25 +113,30 @@ export const Artwork = memo(function Artwork({ width, height, pixels, maxSide, c
         } else {
           context.putImageData(image, 0, 0);
         }
+        syncMirrors();
         return;
       }
       context.clearRect(0, 0, w, h);
-      if (!pixels) return;
+      if (!pixels) {
+        syncMirrors();
+        return;
+      }
       context.imageSmoothingEnabled = false;
-      context.drawImage(surface(scaledPixels(pixels, width, height, w, h), w, h), 0, 0);
+      context.drawImage(scratchSurface(scaledPixels(pixels, width, height, w, h), w, h), 0, 0);
       if (tint) {
         context.globalCompositeOperation = "source-in";
         context.fillStyle = tint;
         context.fillRect(0, 0, w, h);
         context.globalCompositeOperation = "source-over";
       }
+      syncMirrors();
     }
     if (written.current) paint();
     else if (pixels) {
       const frame = requestAnimationFrame(paint);
       return () => cancelAnimationFrame(frame);
     }
-  }, [width, height, w, h, pixels, tint, patch]);
+  }, [width, height, w, h, pixels, tint, patch, mirrors]);
   return <canvas ref={ref} width={w} height={h} className={className} style={style} role={label ? "img" : undefined}
     aria-label={label} aria-hidden={label ? undefined : true} />;
 });
@@ -266,5 +306,9 @@ export function downloadBlob(blob: Blob, filename: string) {
 }
 
 export function downloadPng(pixels: Pixels, width: number, height: number, filename: string) {
-  surface(pixels, width, height).toBlob((blob) => { if (blob) downloadBlob(blob, filename); }, "image/png");
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  canvas.getContext("2d")!.putImageData(new ImageData(pixels, width, height), 0, 0);
+  canvas.toBlob((blob) => { if (blob) downloadBlob(blob, filename); }, "image/png");
 }

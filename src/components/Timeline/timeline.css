@@ -211,15 +211,6 @@
   white-space: nowrap;
 }
 
-.pp-timeline-head select {
-  min-width: 0;
-  max-width: 112px;
-  height: 24px;
-  border: 1px solid var(--rule);
-  border-radius: var(--radius-xs);
-  background: var(--well);
-}
-
 .pp-timeline-head .pp-timeline-feedback {
   grid-column: 1 / -1;
   color: var(--muted);

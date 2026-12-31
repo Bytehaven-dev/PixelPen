@@ -2,7 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 import type { PlannedOutput } from "../bridge";
 import type { PixelDocument, Pixels, Point, SelectionMask, Color } from "../types";
 import { stampBrush } from "../drawing/brushes";
-import { samePixelBuffer } from "../drawing/pixels";
+import { createBrushPainter } from "../drawing/brushInk";
+import type { BrushSettings } from "../drawing/brushPresets";
+import { PixelEditor, samePixelBuffer } from "../drawing/pixels";
 import { AppError, toAppError, type Result } from "../errors";
 import { asRangeError, projectError } from "../projectErrors";
 import { MAX_SIDE } from "../types";
@@ -123,8 +125,15 @@ export function tryCopyHeightToPaintedNormal(doc: PixelDocument, selection?: Act
 // A projected sample is already a visible texel. Expanding it in the 2D atlas
 // could paint an unrelated island. Never interpolate between two UV islands.
 export function surfaceStroke(doc: PixelDocument, pixels: Pixels, points: Point[], color: Color,
-  alphaLock: boolean, selection?: SelectionMask | null) {
-  return stampBrush(pixels, doc.width, doc.height, points, color, { alphaLock, selection: selection ?? undefined });
+  alphaLock: boolean, selection?: SelectionMask | null, baseInk?: { tool: "brush" | "eraser"; brush: BrushSettings }) {
+  const { width, height } = doc;
+  const options = { alphaLock, selection: selection ?? undefined };
+  if (!baseInk) return stampBrush(pixels, width, height, points, color, options);
+  // Blend each hit against the stroke's original base color, even on a repeated UV.
+  const edit = new PixelEditor(pixels, width, height);
+  const paint = createBrushPainter(pixels, width, height, baseInk.tool, { ...baseInk.brush, width: 1 }, color, options);
+  paint(edit, 1, points);
+  return edit.finish();
 }
 
 export type MaterialTarget = "godot" | "unity" | "png";

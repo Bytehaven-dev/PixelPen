@@ -57,23 +57,23 @@ impl Grid {
 struct Document<'a> {
     #[serde(flatten)]
     fields: Value,
-    defs: Definitions<'a>,
+    defs: Definitions,
     levels: [Level<'a>; 1],
 }
 
 #[derive(Serialize)]
-struct Definitions<'a> {
+struct Definitions {
     #[serde(flatten)]
     fields: Value,
-    tilesets: Vec<Tileset<'a>>,
+    tilesets: Vec<Tileset>,
 }
 
 #[derive(Serialize)]
-struct Tileset<'a> {
+struct Tileset {
     #[serde(flatten)]
     fields: Value,
     #[serde(rename = "customData", skip_serializing_if = "Option::is_none")]
-    custom_data: Option<CustomData<'a>>,
+    custom_data: Option<CustomData>,
 }
 
 #[derive(Serialize)]
@@ -171,25 +171,34 @@ fn tile_data(set: &MapSet<'_>, tile: MapTile<'_>) -> Value {
     data
 }
 
-struct CustomData<'a> {
-    set: &'a MapSet<'a>,
+struct CustomData {
+    entries: Vec<(u32, String)>,
     fragments: u32,
 }
 
-impl CustomData<'_> {
-    fn entries(&self) -> impl Iterator<Item = (u32, String)> + '_ {
-        self.set.tiles.iter().enumerate().filter_map(|(slot, tile)| {
-            let entry = tile.entry;
-            if entry.collision == TileCollision::None && entry.props.is_empty() && entry.terrain_mask.is_none() {
-                return None;
-            }
-            let data = tile_data(self.set, *tile);
-            Some((slot as u32 * self.fragments, data.to_string()))
-        })
+impl CustomData {
+    fn collect(set: &MapSet<'_>, fragments: u32) -> Self {
+        let entries = set
+            .tiles
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, tile)| {
+                let entry = tile.entry;
+                if entry.collision == TileCollision::None
+                    && entry.props.is_empty()
+                    && entry.terrain_mask.is_none()
+                {
+                    return None;
+                }
+                let data = tile_data(set, *tile);
+                Some((slot as u32 * fragments, data.to_string()))
+            })
+            .collect();
+        Self { entries, fragments }
     }
 }
 
-impl Serialize for CustomData<'_> {
+impl Serialize for CustomData {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Record<'a> {
@@ -198,9 +207,12 @@ impl Serialize for CustomData<'_> {
             data: &'a str,
         }
         let mut seq = serializer.serialize_seq(None)?;
-        for (first, data) in self.entries() {
+        for (first, data) in &self.entries {
             for offset in 0..self.fragments {
-                seq.serialize_element(&Record { tile_id: first + offset, data: &data })?;
+                seq.serialize_element(&Record {
+                    tile_id: first + offset,
+                    data: data.as_str(),
+                })?;
             }
         }
         seq.end()
@@ -254,10 +266,10 @@ impl Serialize for GridTiles<'_> {
     }
 }
 
-pub(super) fn stage<P: AsRef<[u8]>>(
+pub(super) fn stage<P: AsRef<[u8]>, T: AsRef<[u32]>>(
     map: &MapExport<'_>,
     batch: &mut ExportBatch,
-    project: &Project<P>,
+    project: &Project<P, T>,
     profile: &ExportProfile,
 ) -> FileResult<()> {
     let mut grid = Vec::with_capacity(map.sets.len());
@@ -278,8 +290,8 @@ pub(super) fn stage<P: AsRef<[u8]>>(
         let (sheet, atlas_cols) = indexed_tiles_layout(Size { w: fragment, h: fragment }, count, &options)?;
         let spacing = options.padding + options.extrude * 2;
         let size = fragment * map.scale;
-        let custom_data = CustomData { set, fragments: cols * rows };
-        for (_, data) in custom_data.entries() {
+        let custom_data = CustomData::collect(set, cols * rows);
+        for (_, data) in &custom_data.entries {
             // Compact JSON strings contain only quotes and backslashes that need
             // escaping again. Count one source record, never build its copies.
             let bytes = data.len() as u64 + data.bytes().filter(|b| matches!(b, b'"' | b'\\')).count() as u64;
@@ -401,21 +413,32 @@ pub(super) fn stage<P: AsRef<[u8]>>(
     // No files are staged until every layer and tileset passes preflight.
     for (set, grid) in map.sets.iter().zip(&grid) {
         batch.stage(&set.image, Some([grid.sheet.w, grid.sheet.h]), |file| {
-            let mut previous = None;
+            let mut previous: Option<image::RgbaImage> = None;
+            let frag = grid.fragment as usize;
+            let frag_row_bytes = frag * 4;
             let images = (0..grid.count).map(|index| {
                 let slot = index / grid.fragments();
                 let offset = index % grid.fragments();
+                if grid.fragments() == 1 {
+                    return set.pixels(project, set.tiles[slot as usize]);
+                }
                 if offset == 0 {
                     previous = Some(set.pixels(project, set.tiles[slot as usize])?);
                 }
-                let image = previous.as_ref().ok_or_else(|| Kind::Internal.error("LDtk source tile is missing"))?;
-                Ok(image::imageops::crop_imm(
-                    image,
-                    offset % grid.cols * grid.fragment,
-                    offset / grid.cols * grid.fragment,
-                    grid.fragment,
-                    grid.fragment,
-                ).to_image())
+                let image = previous
+                    .as_ref()
+                    .ok_or_else(|| Kind::Internal.error("LDtk source tile is missing"))?;
+                let src_stride = image.width() as usize * 4;
+                let x0 = (offset % grid.cols * grid.fragment) as usize * 4;
+                let y0 = (offset / grid.cols * grid.fragment) as usize;
+                let src_raw = image.as_raw();
+                let mut raw = Vec::with_capacity(frag * frag_row_bytes);
+                for row in 0..frag {
+                    let start = (y0 + row) * src_stride + x0;
+                    raw.extend_from_slice(&src_raw[start..start + frag_row_bytes]);
+                }
+                image::RgbaImage::from_raw(grid.fragment, grid.fragment, raw)
+                    .ok_or_else(|| Kind::Internal.error("LDtk fragment dimensions mismatch"))
             });
             let cell = Size { w: grid.fragment, h: grid.fragment };
             let sheet = pack_indexed_tiles(cell, grid.count, images, &options)?;
@@ -459,9 +482,7 @@ fn identifier(name: &str, index: usize) -> String {
 }
 
 fn iid(seed: &str, id: usize) -> String {
-    let hash = seed.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-    });
+    let hash = super::fnv1a64(seed.as_bytes());
     format!(
         "{:08x}-{:04x}-5{:03x}-8{:03x}-{:012x}",
         hash >> 32,

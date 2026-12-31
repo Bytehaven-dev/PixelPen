@@ -175,21 +175,36 @@ pub(crate) struct PublishedVersion {
 
 impl PublishedVersion {
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        Self::read_with_hash(path, None)
+    }
+
+    pub(crate) fn read_with_hash(path: &Path, content: Option<u64>) -> io::Result<Self> {
         if !fs::symlink_metadata(path)?.is_file() {
             return Err(io::Error::other("Expected a regular file"));
         }
         let mut file = File::open(path)?;
         let info = file.metadata()?;
         // An in-place edit can preserve both length and modification time.
-        let mut hash = DefaultHasher::new();
-        let mut buffer = [0u8; 16384];
-        loop {
-            let n = file.read(&mut buffer)?;
-            if n == 0 { break; }
-            hash.write(&buffer[..n]);
-        }
+        let content = match content {
+            Some(hash) => hash,
+            None => {
+                let mut hash = DefaultHasher::new();
+                let mut buffer = [0u8; 16384];
+                loop {
+                    let n = file.read(&mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.write(&buffer[..n]);
+                }
+                hash.finish()
+            }
+        };
         Ok(Self {
-            id: file_id(&file)?, modified: info.modified()?, size: info.len(), content: hash.finish(),
+            id: file_id(&file)?,
+            modified: info.modified()?,
+            size: info.len(),
+            content,
         })
     }
 

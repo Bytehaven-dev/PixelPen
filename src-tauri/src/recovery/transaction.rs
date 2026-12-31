@@ -8,6 +8,24 @@ pub(super) struct Moves {
     moved: Vec<(PathBuf, PathBuf)>,
 }
 
+pub(super) fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut delays_ms = [2u64, 5, 12, 25, 50].into_iter();
+    loop {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            #[cfg(windows)]
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => {
+                let Some(ms) = delays_ms.next() else {
+                    return Err(error);
+                };
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Moves {
     pub(super) fn run(staging: tempfile::TempDir, action: impl FnOnce(&mut Self) -> FileResult<()>) -> FileResult<()> {
         let mut txn = Self { staging, moved: Vec::new() };
@@ -35,7 +53,7 @@ impl Moves {
         if !fs::symlink_metadata(src)?.is_file() || dst.try_exists()? {
             return Err(Kind::RecoveryChanged.error(RECOVERY_CHANGED));
         }
-        fs::rename(src, dst).map_err(|source| {
+        rename_with_retry(src, dst).map_err(|source| {
             Kind::Io.caused_by(format!("{} · {source}", src.display()), source)
         })?;
         self.moved.push((src.to_owned(), dst.to_owned()));

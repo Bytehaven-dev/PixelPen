@@ -363,7 +363,7 @@ pub(super) fn resource_path(name: &str, prefix: Option<&str>) -> String {
 }
 
 pub(super) fn quoted(input: &str) -> String {
-    serde_json::to_string(input).expect("serializing a string cannot fail")
+    super::json_string(input)
 }
 
 fn rect(rect: Rect) -> String {

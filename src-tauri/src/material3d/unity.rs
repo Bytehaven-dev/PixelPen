@@ -137,12 +137,17 @@ pub(super) fn files(input: &MaterialInput<'_>) -> FileResult<EnginePackage> {
 
     // URP reads metal from R, occlusion from G, smoothness from A. Do not
     // premultiply by A: a fully rough surface can still be metallic.
-    let mut mask = input.orm.to_vec();
-    for p in mask.chunks_exact_mut(4) {
-        let (ao, roughness, metallic) = (p[0], p[1], p[2]);
-        p.copy_from_slice(&[metallic, ao, 0, 255 - roughness]);
-    }
-    let pixels = [input.base, input.normal, &mask, input.emission];
+    let encoded = if input.encode_pngs {
+        let mut mask = input.orm.to_vec();
+        for p in mask.chunks_exact_mut(4) {
+            let (ao, roughness, metallic) = (p[0], p[1], p[2]);
+            p.copy_from_slice(&[metallic, ao, 0, 255 - roughness]);
+        }
+        input.encode_maps([input.base, input.normal, &mask, input.emission])?
+    } else {
+        std::array::from_fn(|_| Vec::new())
+    };
+    let mut encoded = encoded.into_iter();
     let owner = format!("{prefix}{}", ids.join("-"));
     for (i, name) in names.into_iter().enumerate() {
         if !has_meta[i] {
@@ -155,7 +160,8 @@ pub(super) fn files(input: &MaterialInput<'_>) -> FileResult<EnginePackage> {
             result.outputs.push((format!("{name}.meta"), meta.into_bytes()));
         }
         if i < 4 {
-            result.outputs.push((name, input.png(pixels[i])?));
+            let png = encoded.next().unwrap_or_default();
+            result.outputs.push((name, png));
         } else if !present[i] {
             result.outputs.push((name, material(input, &ids)?.into_bytes()));
         }

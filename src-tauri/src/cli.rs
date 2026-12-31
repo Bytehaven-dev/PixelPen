@@ -36,7 +36,7 @@ Usage: PixelPen --cli new <out.pxp> --width <w> --height <h> [--name <name>] [--
          With --brushes supply tab ID and revision, then stream {\"batches\":[...]} or {\"action\":\"stopBrush\",\"brushId\":\"...\"}.
          The CLI manages seq. Multi-brush finish always requests whole-draft review. The user chooses whether to save to an eligible original.
        PixelPen --cli export <project.pxp> (--all-profiles | --profile <name> | --target <target> --out <dir>)
-       PixelPen --cli export-bmfont <project.pxp> --out <dir> --charset <chars> [--name <font>] [--monospace] [--spacing <px>] [--padding <px>] [--overwrite]
+       PixelPen --cli export-bmfont <project.pxp> --out <dir> --charset <chars> [--name <font>] [--monospace] [--spacing <px>] [--space-advance <px>] [--padding <px>] [--overwrite]
        PixelPen --cli unify-assets <input_file_or_dir> --out <dir> [--size <px>] [--palette <#hex,...> | --palette-from <ref.pxp>] [--smart-slice] [--no-snap-alpha] [--cleanup <n>] [--outline <#hex>] [--sel-out] [--trim <px>] [--no-png]
        PixelPen --cli batch-export <dir> [--all-profiles] [--changed-only]
        PixelPen --cli import-aseprite <in.aseprite> --out <out.pxp>
@@ -158,18 +158,86 @@ enum ProfileSelection {
     Temporary(ExportProfile),
 }
 
+fn takes_value(flag: &OsStr) -> bool {
+    matches!(
+        flag.to_str(),
+        Some(
+            "--width"
+                | "--height"
+                | "--name"
+                | "--fps"
+                | "--frames"
+                | "--palette"
+                | "--palette-from"
+                | "--layers"
+                | "--out"
+                | "--mode"
+                | "--cell-w"
+                | "--cell-h"
+                | "--ops"
+                | "--frame"
+                | "--scale"
+                | "--columns"
+                | "--view"
+                | "--checker"
+                | "--region"
+                | "--onion-skin"
+                | "--request"
+                | "--tab-id"
+                | "--expected-revision"
+                | "--label"
+                | "--brushes"
+                | "--profile"
+                | "--target"
+                | "--palette-mode"
+                | "--variant"
+                | "--aseprite-format"
+                | "--extrude"
+                | "--padding"
+                | "--layout"
+                | "--layer-split"
+                | "--ppu"
+                | "--res-prefix"
+                | "--charset"
+                | "--spacing"
+                | "--space-advance"
+                | "--size"
+                | "--cleanup"
+                | "--outline"
+                | "--trim"
+                | "--rules"
+                | "--ascii-frame"
+                | "--macro"
+        )
+    )
+}
+
+fn strip_global_flag(args: Vec<OsString>, target: &str) -> (Vec<OsString>, bool) {
+    let mut out = Vec::with_capacity(args.len());
+    let mut found = false;
+    let mut expect_value = false;
+    for arg in args {
+        if expect_value {
+            out.push(arg);
+            expect_value = false;
+            continue;
+        }
+        if arg == target {
+            found = true;
+            continue;
+        }
+        expect_value = takes_value(&arg);
+        out.push(arg);
+    }
+    (out, found)
+}
+
 pub fn run(
     args: impl IntoIterator<Item = OsString>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> i32 {
-    let mut raw_args: Vec<OsString> = args.into_iter().collect();
-    let json_errors = if let Some(idx) = raw_args.iter().position(|a| a == "--json-errors") {
-        raw_args.remove(idx);
-        true
-    } else {
-        false
-    };
+    let (raw_args, json_errors) = strip_global_flag(args.into_iter().collect(), "--json-errors");
     let command = match parse(raw_args) {
         Ok(command) => command,
         Err(error) => {
@@ -570,8 +638,11 @@ fn execute(
 
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args: Vec<_> = args.into_iter().collect();
-    if let Some(index) = args.iter().position(|arg| arg == "--cli") {
-        args.remove(index);
+    if args.first().is_some_and(|arg| arg == "--cli") {
+        args.remove(0);
+    } else {
+        let (stripped, _) = strip_global_flag(args, "--cli");
+        args = stripped;
     }
     let mut args = args.into_iter();
     let verb = args.next().ok_or("Expected an export command.")?;
@@ -1270,7 +1341,7 @@ fn parse_workflow(verb: &OsStr, args: Vec<OsString>) -> Result<Command, String> 
                         .ok_or("Expected a frame index after --ascii-frame.")?;
                     ascii_frame = Some(number("--ascii-frame", v)? as usize);
                 } else {
-                    return Err("Use inspect with a single .pxp path.".into());
+                    return Err(format!("Unknown or duplicate inspect argument {flag:?}."));
                 }
             }
             Command::Inspect {

@@ -85,8 +85,8 @@ fn lum100([r, g, b]: [i64; 3]) -> i64 {
 fn set_lum(rgb: [i64; 3], target: i64) -> [u64; 3] {
     let original = lum100(rgb);
     let delta = target - original;
-    let low = rgb.iter().min().unwrap() * 100 + delta;
-    let high = rgb.iter().max().unwrap() * 100 + delta;
+    let low = rgb[0].min(rgb[1]).min(rgb[2]) * 100 + delta;
+    let high = rgb[0].max(rgb[1]).max(rgb[2]) * 100 + delta;
     let max_luma = 255 * 100;
     let (numerator, denominator) = if low < 0 {
         (target, target - low)
@@ -165,6 +165,41 @@ fn blend_buffer(
     if opacity == 0 {
         return Ok(());
     }
+    let opacity = opacity.min(100);
+    if mode == BlendMode::Normal && colors.is_none() && mask.is_none() {
+        let op = u32::from(opacity);
+        const ALPHA_U32: u32 = 25_500;
+        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            let sa = s[3];
+            if sa == 0 {
+                continue;
+            }
+            let strength = u32::from(sa) * op;
+            let da = u32::from(d[3]);
+            if strength == ALPHA_U32 {
+                d.copy_from_slice(s);
+                continue;
+            }
+            if da == 0 {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = ((strength + 50) / 100) as u8;
+                continue;
+            }
+            // Bit-exact equivalent of u64 Q12 Normal compositing:
+            // strength * 255 fits in 6_502_500; 2 * (s_w * 255 + d_w * 255) + total <= 3.33e9 < u32::MAX.
+            let s_weight = strength * 255;
+            let d_weight = (ALPHA_U32 - strength) * da;
+            let total = s_weight + d_weight;
+            let denom = total * 2;
+            d[0] = (((s_weight * u32::from(s[0]) + d_weight * u32::from(d[0])) * 2 + total) / denom) as u8;
+            d[1] = (((s_weight * u32::from(s[1]) + d_weight * u32::from(d[1])) * 2 + total) / denom) as u8;
+            d[2] = (((s_weight * u32::from(s[2]) + d_weight * u32::from(d[2])) * 2 + total) / denom) as u8;
+            d[3] = ((total + ALPHA_U32 / 2) / ALPHA_U32) as u8;
+        }
+        return Ok(());
+    }
     for (index, (d, s)) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)).enumerate() {
         if s[3] == 0 {
             continue;
@@ -194,8 +229,8 @@ pub struct CompositeOptions<'a> {
 }
 
 /// Composite an export frame (row-major straight RGBA8). Reference images are editor-only.
-pub fn composite_frame<P: AsRef<[u8]>>(
-    project: &Project<P>,
+pub fn composite_frame<P: AsRef<[u8]>, T: AsRef<[u32]>>(
+    project: &Project<P, T>,
     frame_index: usize,
     options: CompositeOptions<'_>,
 ) -> Result<Vec<u8>, &'static str> {
@@ -204,8 +239,8 @@ pub fn composite_frame<P: AsRef<[u8]>>(
 
 /// Height layers supply neutral blend modes, no effects and accumulated biases.
 /// Reuse the regular stack and tile sampler without copying the project stores.
-pub(crate) fn composite_layers<P: AsRef<[u8]>>(
-    project: &Project<P>,
+pub(crate) fn composite_layers<P: AsRef<[u8]>, T: AsRef<[u32]>>(
+    project: &Project<P, T>,
     frame_index: usize,
     options: CompositeOptions<'_>,
     height_layers: Option<&[Layer]>,
@@ -232,7 +267,12 @@ pub(crate) fn composite_layers<P: AsRef<[u8]>>(
         height_pass: height_layers.is_some(),
         colors: variant_colors(project, options.variant_id)?,
     };
-    let mut output = vec![0; project.manifest.cel_byte_len()];
+    let byte_len = (project.manifest.width as usize)
+        .checked_mul(project.manifest.height as usize)
+        .filter(|&pixels| pixels <= crate::schema::MAX_UNIQUE_CEL_PIXELS)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("画布尺寸超出合成内存上限。")?;
+    let mut output = vec![0; byte_len];
     let roots = render.children.get(&None).map_or(&[][..], Vec::as_slice);
     if options
         .root_layer_id
@@ -264,8 +304,8 @@ fn order_root_stacks(roots: &mut Vec<&Layer>, frame: usize) {
     roots.extend(bands.into_iter().flatten());
 }
 
-struct FrameRenderer<'a, P> {
-    project: &'a Project<P>,
+struct FrameRenderer<'a, P, T> {
+    project: &'a Project<P, T>,
     frame: &'a Frame,
     children: HashMap<Option<&'a str>, Vec<&'a Layer>>,
     height_pass: bool,
@@ -280,7 +320,7 @@ fn paintable_clip(layer: &Layer) -> bool {
     layer.visible && layer.opacity > 0 && layer.kind != LayerKind::Reference
 }
 
-impl<P: AsRef<[u8]>> FrameRenderer<'_, P> {
+impl<P: AsRef<[u8]>, T: AsRef<[u32]>> FrameRenderer<'_, P, T> {
     fn group(&self, group: &Layer, output: &mut [u8]) -> Result<(), &'static str> {
         let Some(layers) = self.children.get(&Some(group.id.as_str())) else {
             return Ok(());
@@ -292,6 +332,30 @@ impl<P: AsRef<[u8]>> FrameRenderer<'_, P> {
             return Ok(());
         }
         self.stack(layers, output, None)
+    }
+
+    fn has_frame_content(&self, layer: &Layer) -> bool {
+        if !paintable_clip(layer) {
+            return false;
+        }
+        match layer.kind {
+            LayerKind::Reference => false,
+            LayerKind::Raster | LayerKind::Tilemap => self.frame.cels.contains_key(&layer.id),
+            LayerKind::Group => {
+                let Some(layers) = self.children.get(&Some(layer.id.as_str())) else {
+                    return false;
+                };
+                if layer.group_mode == Some(GroupMode::Slot) {
+                    layers
+                        .iter()
+                        .rev()
+                        .find(|child| child.visible)
+                        .is_some_and(|item| self.has_frame_content(item))
+                } else {
+                    layers.iter().any(|child| self.has_frame_content(child))
+                }
+            }
+        }
     }
 
     fn stack(
@@ -318,6 +382,8 @@ impl<P: AsRef<[u8]>> FrameRenderer<'_, P> {
             {
                 continue;
             }
+            // A visible clip isolates its base even on frames without a clip Cel.
+            // Otherwise a group's child blend modes see the backdrop on those frames.
             let clipped = clips.iter().any(|layer| paintable_clip(layer));
             if base.kind == LayerKind::Group
                 && base.opacity == 100
@@ -338,7 +404,7 @@ impl<P: AsRef<[u8]>> FrameRenderer<'_, P> {
                 continue;
             }
             let mask: Vec<_> = buffer.chunks_exact(4).map(|pixel| pixel[3]).collect();
-            for clip in clips.iter().filter(|layer| paintable_clip(layer)) {
+            for clip in clips.iter().filter(|layer| self.has_frame_content(layer)) {
                 self.paint_layer(clip, &mut buffer, clip.blend_mode, Some(&mask))?;
             }
             blend_pixels(output, &buffer, 100, base.blend_mode)?;
@@ -401,7 +467,7 @@ impl<P: AsRef<[u8]>> FrameRenderer<'_, P> {
             let manifest = &self.project.manifest;
             let image = RgbaImage::from_raw(manifest.width, manifest.height, bytes)
                 .ok_or("像素缓冲区的 RGBA 尺寸不一致。")?;
-            let pixels = live_fx::apply_layer_live_fx(&image, &layer.live_fx);
+            let pixels = live_fx::apply_layer_live_fx_owned(image, &layer.live_fx);
             blend_buffer(output, pixels.as_raw(), layer.opacity, mode, None, mask)?;
         } else {
             blend_buffer(output, &pixels, layer.opacity, mode, colors, mask)?;
@@ -421,6 +487,7 @@ impl<P: AsRef<[u8]>> FrameRenderer<'_, P> {
             .project
             .tilemap_store
             .get(cel_id)
+            .map(AsRef::as_ref)
             .ok_or("图层 Cel 瓦片数据缺失。")?;
         let (width, height) = (manifest.width as usize, manifest.height as usize);
         let (tile_w, tile_h) = (tileset.tile_w as usize, tileset.tile_h as usize);
@@ -428,10 +495,14 @@ impl<P: AsRef<[u8]>> FrameRenderer<'_, P> {
         if cells.len() != cols * height.div_ceil(tile_h) {
             return Err("瓦片地图缓冲尺寸与网格不符。");
         }
-        let entries: HashMap<_, _> = tileset
+        let tile_bytes = tile_w * tile_h * 4;
+        let entries: HashMap<u32, &[u8]> = tileset
             .tiles
             .iter()
-            .map(|tile| (tile.index, &tile.cel_id))
+            .filter_map(|tile| {
+                let bytes = self.project.tile_pixel_store.get(&tile.cel_id)?.as_ref();
+                (bytes.len() == tile_bytes).then_some((tile.index, bytes))
+            })
             .collect();
         let mut pixels = vec![0; manifest.cel_byte_len()];
         for (offset, &cell) in cells.iter().enumerate() {
@@ -439,17 +510,25 @@ impl<P: AsRef<[u8]>> FrameRenderer<'_, P> {
             if index == 0 {
                 continue;
             }
-            let tile = entries
+            let &tile = entries
                 .get(&index)
-                .and_then(|id| self.project.tile_pixel_store.get(*id))
-                .map(AsRef::as_ref)
-                .filter(|rgba| rgba.len() == tile_w * tile_h * 4)
                 .ok_or("瓦片像素缺失或尺寸无效。")?;
             let flip_h = cell & TILE_FLIP_H != 0;
             let flip_v = cell & TILE_FLIP_V != 0;
             let rotate = cell & TILE_ROT_90 != 0;
             let left = offset % cols * tile_w;
             let top = offset / cols * tile_h;
+            if !rotate && !flip_h && !flip_v {
+                let copy_w = tile_w.min(width - left) * 4;
+                let copy_h = tile_h.min(height - top);
+                let tile_stride = tile_w * 4;
+                for y in 0..copy_h {
+                    let source = y * tile_stride;
+                    let target = ((top + y) * width + left) * 4;
+                    pixels[target..target + copy_w].copy_from_slice(&tile[source..source + copy_w]);
+                }
+                continue;
+            }
             let draw_w = if rotate { tile_w.min(tile_h) } else { tile_w };
             let draw_h = if rotate { tile_h.min(tile_w) } else { tile_h };
             // Flips are in source space, then clockwise rotation. The grid cell crops the result.
@@ -484,8 +563,8 @@ pub(crate) fn parse_color(text: &str) -> Result<u32, &'static str> {
     })
 }
 
-fn variant_colors<P>(
-    project: &Project<P>,
+fn variant_colors<P, T>(
+    project: &Project<P, T>,
     variant_id: Option<&str>,
 ) -> Result<Option<HashMap<u32, u32>>, &'static str> {
     let Some(variant) = variant_id.and_then(|id| {
@@ -760,6 +839,44 @@ mod tests {
             }
             println!("PIXELPEN_ROLE2_RGBA={hex}");
         }
+    }
+
+    #[test]
+    fn missing_clip_cel_isolates_a_group_like_a_transparent_clip_cel() {
+        let spec = serde_json::from_value(serde_json::json!({
+            "width": 2, "height": 1, "frames": 2, "layers": ["Backdrop", "Ink", "Clip"]
+        }))
+        .unwrap();
+        let mut project = crate::agent_ops::create_project(spec).unwrap();
+        let layers = &mut project.manifest.layers;
+        layers[1].parent_id = Some("group".into());
+        layers[1].blend_mode = BlendMode::Multiply;
+        layers[2].clipping_mask = Some(true);
+        layers.insert(1, Layer {
+            id: "group".into(),
+            kind: LayerKind::Group,
+            visible: true,
+            opacity: 100,
+            ..Layer::default()
+        });
+        for frame in &project.manifest.frames {
+            project.cel_store.get_mut(&frame.cels["layer-1"]).unwrap()
+                .copy_from_slice(&[0, 0, 255, 255, 0, 0, 255, 255]);
+            project.cel_store.get_mut(&frame.cels["layer-2"]).unwrap()
+                .copy_from_slice(&[255, 0, 0, 255, 255, 0, 0, 128]);
+        }
+        project.manifest.frames[1].cels.remove("layer-3");
+        for index in 0..2 {
+            assert_eq!(
+                composite_frame(&project, index, CompositeOptions::default()).unwrap(),
+                [255, 0, 0, 255, 128, 0, 127, 255]
+            );
+        }
+        project.manifest.layers[3].visible = false;
+        assert_eq!(
+            composite_frame(&project, 1, CompositeOptions::default()).unwrap(),
+            [0, 0, 0, 255, 0, 0, 127, 255]
+        );
     }
 
     #[test]

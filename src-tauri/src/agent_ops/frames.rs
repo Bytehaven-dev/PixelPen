@@ -47,9 +47,11 @@ fn remap_metadata(
 ) {
     manifest.tags.retain_mut(|tag| {
         let mapped = ranges(origins, tag.from, tag.to);
-        let Some(&(from, _)) = mapped.first() else { return false };
+        let (Some(&(from, _)), Some(&(_, to))) = (mapped.first(), mapped.last()) else {
+            return false;
+        };
         tag.from = from;
-        tag.to = mapped.last().unwrap().1;
+        tag.to = to;
         true
     });
     let meta = &mut manifest.metadata;
@@ -60,9 +62,10 @@ fn remap_metadata(
         let Some((from, to)) = mapped.next() else { continue };
         item.from_frame = from;
         item.to_frame = to;
+        let first_idx = meta.boxes.len();
         meta.boxes.push(item);
         for (from_frame, to_frame) in mapped {
-            let mut part = meta.boxes.last().unwrap().clone();
+            let mut part = meta.boxes[first_idx].clone();
             part.id = unique_id("box", serial, |id| used.contains(id));
             used.insert(part.id.clone());
             part.from_frame = from_frame;
@@ -103,6 +106,12 @@ pub(super) fn insert(
     let at = index.unwrap_or(count);
     if at > count {
         return Err("插入帧索引越界。 / Frame insertion index out of bounds.".into());
+    }
+    if let Some(d) = duration {
+        if !(crate::schema::MIN_FRAME_MS..=10000).contains(&d) {
+            return Err(crate::project_io::Kind::InvalidArgs
+                .error("帧时长须在 10 到 10000 毫秒之间。"));
+        }
     }
     let id = unique_id("frame", serial, |cand| project.manifest.frames.iter().any(|f| f.id == cand));
     let mut rgba = BTreeMap::new();

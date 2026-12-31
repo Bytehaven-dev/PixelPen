@@ -75,10 +75,10 @@ export function SpritePreview({ sprite, doc, position, move, sequence, variant, 
         {solo ? t("返回画布", "On canvas") : t("仅看素材", "Isolate")}</button>}
     </div>
     <div className="sl-controls">
-      <button className="pp-icon" title={t("上一帧", "Previous frame")} disabled={count < 2} onClick={() => stepTo(step - 1)}><ChevronLeft /></button>
-      <button className="pp-icon" title={playing ? t("暂停", "Pause") : t("播放", "Play")} aria-pressed={playing}
+      <button className="pp-icon" aria-label={t("上一帧", "Previous frame")} data-tip={t("上一帧", "Previous frame")} disabled={count < 2} onClick={() => stepTo(step - 1)}><ChevronLeft /></button>
+      <button className="pp-icon" aria-label={playing ? t("暂停", "Pause") : t("播放", "Play")} data-tip={playing ? t("暂停", "Pause") : t("播放", "Play")} aria-pressed={playing}
         disabled={count < 2} onClick={() => play(!playing)}>{playing ? <Pause /> : <Play />}</button>
-      <button className="pp-icon" title={t("下一帧", "Next frame")} disabled={count < 2} onClick={() => stepTo(step + 1)}><ChevronRight /></button>
+      <button className="pp-icon" aria-label={t("下一帧", "Next frame")} data-tip={t("下一帧", "Next frame")} disabled={count < 2} onClick={() => stepTo(step + 1)}><ChevronRight /></button>
       <input type="range" aria-label={t("预览帧", "Preview frame")} min={1} max={count} disabled={count < 2}
         value={step + 1} onChange={e => stepTo(+e.target.value - 1)} />
       <span>{step + 1} / {count}</span><span>{duration} ms</span>

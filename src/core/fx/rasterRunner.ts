@@ -1,3 +1,4 @@
+import { recordDiagnostic } from "../diagnostics";
 import { AppError, type Result } from "../errors";
 import { filterTimeoutMessage } from "../errorMessages";
 import type { Pixels } from "../types";
@@ -40,7 +41,7 @@ export async function tryRunRasterJob(job: RasterJob, images: Pixels[], signal?:
   if (!images.length || typeof Worker === "undefined" || images.length * area < 65_536) return finishLocally();
   let worker: Worker;
   try { worker = new Worker(new URL("./raster.worker.ts", import.meta.url), { type: "module" }); }
-  catch { return finishLocally(); }
+  catch (error) { recordDiagnostic("filter.workerSpawn", error, null); return finishLocally(); }
   const batchSize = Math.max(1, Math.floor(4 * 1024 * 1024 / images[0].byteLength));
   try {
     for (let i = 0; i < images.length; i += batchSize) {
@@ -58,7 +59,7 @@ export async function tryRunRasterJob(job: RasterJob, images: Pixels[], signal?:
         worker.onerror = event => { event.preventDefault(); resolve(null); };
         stopListening = onWorkerMessageError(worker, () => resolve(null));
         try { worker.postMessage({ job, images: batch } satisfies FilterBatch, batch.map(image => image.buffer)); }
-        catch { resolve(null); }
+        catch (error) { recordDiagnostic("filter.workerPost", error, null); resolve(null); }
       }).finally(() => {
         clearTimeout(timeout);
         signal?.removeEventListener("abort", abort);

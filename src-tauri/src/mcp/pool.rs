@@ -193,6 +193,7 @@ struct Queue {
     next_target: u64,
     peak_queued: usize,
     active: usize,
+    spawned: usize,
     bytes: usize,
     closed: bool,
     peak_bytes: usize,
@@ -395,14 +396,23 @@ impl Pool {
 pub(super) struct Pools {
     groups: Vec<Arc<Pool>>,
     workers: Vec<JoinHandle<()>>,
+    output: Option<Arc<Output>>,
+    dispatch: Option<Arc<DispatchFn>>,
 }
 
 impl Pools {
     pub(super) fn start(output: &Arc<Output>, dispatch: Arc<DispatchFn>) -> io::Result<Self> {
-        let mut pools = Self::default();
+        let mut pools = Self {
+            groups: Vec::with_capacity(LANES.len()),
+            workers: Vec::new(),
+            output: Some(output.clone()),
+            dispatch: Some(dispatch),
+        };
+        // Spawn worker threads lazily on first demand per lane so self-checks
+        // and idle MCP processes do not allocate 13 dormant OS threads.
         for (lane, label, workers, waiting, limit) in LANES {
             debug_assert_eq!(pools.groups.len(), lane as usize);
-            let pool = Arc::new(Pool {
+            pools.groups.push(Arc::new(Pool {
                 state: Mutex::default(),
                 wake: Condvar::new(),
                 label,
@@ -410,24 +420,37 @@ impl Pools {
                 workers,
                 waiting,
                 limit,
-            });
-            pools.groups.push(pool.clone());
-            for _ in 0..workers {
-                let pool = pool.clone();
-                let dispatch = dispatch.clone();
-                let output = output.clone();
-                pools.workers.push(
-                    Builder::new()
-                        .name(format!("pixelpen-mcp-{label}"))
-                        .spawn(move || pool.run_worker(&output, &*dispatch))?,
-                );
-            }
+            }));
         }
         Ok(pools)
     }
 
-    pub(super) fn admit(&self, lane: Lane, job: Job) -> Result<(), Value> {
-        self.groups[lane as usize].admit(job)
+    pub(super) fn admit(&mut self, lane: Lane, job: Job) -> Result<(), Value> {
+        let pool = &self.groups[lane as usize];
+        let need_worker = {
+            let q = checked_lock(pool.state.lock(), "mcp.queue.spawn.lock").map_err(tool_err)?;
+            q.spawned < pool.workers && q.active + q.pending.len() >= q.spawned
+        };
+        if need_worker
+            && let (Some(output), Some(dispatch)) = (self.output.clone(), self.dispatch.clone())
+        {
+            let worker_pool = pool.clone();
+            match Builder::new()
+                .name(format!("pixelpen-mcp-{}", pool.label))
+                .spawn(move || worker_pool.run_worker(&output, &*dispatch))
+            {
+                Ok(handle) => {
+                    if let Ok(mut q) = checked_lock(pool.state.lock(), "mcp.queue.spawn.lock") {
+                        q.spawned += 1;
+                    }
+                    self.workers.push(handle);
+                }
+                Err(_) => {
+                    record("mcp.worker.start.failed");
+                }
+            }
+        }
+        pool.admit(job)
     }
 
     pub(super) fn withdraw(

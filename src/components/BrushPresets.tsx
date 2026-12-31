@@ -1,11 +1,12 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Brush, Check, Pencil, Plus, RotateCcw, Star, Trash2, X } from "lucide-react";
+import { Check, Pencil, Plus, RotateCcw, Star, SwatchBook, Trash2, X } from "lucide-react";
 import { Artwork } from "../Artwork";
 import { IconButton, label } from "../ui";
 import { toolName } from "../shortcuts";
 import { SegmentedControl } from "./ui/Controls";
-import { applyBrushPreset, builtins, changeToolBrush, initialBrush, removePreset, validateBrushSettings } from "../core/drawing/brushPresets";
+import { applyBrushPreset, builtins, changeToolBrush, defaultBrushForTool, removePreset, validateBrushSettings } from "../core/drawing/brushPresets";
+import { paintFreehand } from "../core/drawing/freehand";
 import type { BrushLibrary, BrushPreset, FreehandTool } from "../core/drawing/brushPresets";
 import { createBrushMask, stampBrush } from "../core/drawing/brushes";
 import { stampDither } from "../core/drawing/dither";
@@ -28,6 +29,13 @@ function sample({ tool, brush }: BrushPreset) {
   const mask = createBrushMask(brush.width, brush.shape);
   const options = { radius: brush.sprayRadius, density: brush.sprayDensity / 100, seed: 14 };
   const draw = () => {
+    if (tool === "brush" || tool === "eraser") {
+      const samples = points.map(point => ({ point }));
+      return paintFreehand(source, w, h, tool, samples[0], samples, {
+        brush, options: { brush: mask }, color: tool === "eraser" ? [0, 0, 0, 0] : ink,
+        background: ink, ramp: [], random: Math.random,
+      });
+    }
     if (tool === "spray") return stampSpray(source, w, h, points.filter((_, i) => i % 3 === 0), { ...options, foreground: ink });
     if (tool === "jumble") return stampJumble(source, w, h, points, options);
     if (tool === "dither") return stampDither(source, w, h, points, { brush: mask, pattern: brush.pattern, foreground: ink,
@@ -35,7 +43,7 @@ function sample({ tool, brush }: BrushPreset) {
     // The swatch has a single solid source color. Replacement always uses the target ink.
     if (tool === "shade" && brush.shadeMode !== "replace") return stampShading(source, w, h, points, { brush: mask, direction: brush.shadeDirection,
       mode: "auto", valueStep: brush.shadeStrength / 100, hueStep: brush.shadeStrength });
-    return stampBrush(source, w, h, points, tool === "eraser" ? [0, 0, 0, 0] : ink, { brush: mask });
+    return stampBrush(source, w, h, points, ink, { brush: mask });
   };
   return { width: w, height: h, pixels: draw().pixels };
 }
@@ -116,7 +124,7 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
   const [editing, setEditing] = useState<{ id?: string; name: string }>();
   const [deleting, setDeleting] = useState<string>();
   const title = label("笔刷预设", "Brush presets");
-  const brush = library.tools[tool] ?? initialBrush;
+  const brush = library.tools[tool] ?? defaultBrushForTool(tool);
   const current = useMemo(() => validateBrushSettings(tool, brush), [tool, brush]);
   const scatter = tool === "spray" || tool === "jumble";
   function dismiss() {
@@ -179,7 +187,7 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
     <button ref={trigger} type="button" className={"pp-chip brush-trigger" + (anchor ? " is-on" : "")}
       aria-label={title} aria-haspopup="dialog" aria-expanded={!!anchor} data-tip={title}
       onClick={() => anchor ? dismiss() : setAnchor(trigger.current!.getBoundingClientRect())}>
-      <Brush size={13} /><span>{label("预设", "Presets")}</span>
+      <SwatchBook size={13} /><span>{label("预设", "Presets")}</span>
     </button>
     {anchor && createPortal(
       <div ref={panel} role="dialog" aria-label={title} tabIndex={-1} data-shortcuts-local className="brush-library"
@@ -194,7 +202,7 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
         <header><strong>{title}</strong>
           <span>{toolName(tool)} · {scatter ? "R" + brush.sprayRadius : brush.width} px</span>
           <IconButton icon={RotateCcw} title={label("重置当前工具", "Reset current tool")} click={() => {
-            setLibrary(changeToolBrush(library, tool, initialBrush)); dismiss(); select(tool);
+            setLibrary(changeToolBrush(library, tool, defaultBrushForTool(tool))); dismiss(); select(tool);
           }} />
           <IconButton icon={X} title={label("关闭", "Close")} click={() => { dismiss(); trigger.current?.focus(); }} />
         </header>

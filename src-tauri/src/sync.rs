@@ -25,7 +25,7 @@ mod verify;
 
 use batch::{ExportMode, Review};
 pub(crate) use batch::{macro_output_version, plan_pair, publish_macro_batches, publish_pair, ExportBatch, MacroBatch, PlannedOutput};
-pub(crate) use render::{expected_files, max_atlas_memory};
+pub(crate) use render::{expected_files, max_atlas_memory_with_cache};
 use render::prepare_batch;
 use output_guard::{case_sensitive, folded_name, output_identity, SourceFile};
 
@@ -47,7 +47,6 @@ pub(crate) fn material_package_checked(
     approved: Option<Vec<PlannedOutput>>,
     retained: &[(PathBuf, String)],
 ) -> FileResult<Vec<PlannedOutput>> {
-    let _guard = export_guard()?;
     let directory = std::path::absolute(directory)?;
     let mut preview = ExportBatch::plan(directory.clone(), ExportMode::Preview, (0, 0))?;
     for (name, _) in &files {
@@ -63,6 +62,7 @@ pub(crate) fn material_package_checked(
     for (name, bytes) in &files {
         batch.bytes(name, bytes)?;
     }
+    let _guard = export_guard()?;
     batch.publish_checked(&mut Vec::new(), retained)?;
     Ok(preview.outputs)
 }
@@ -115,7 +115,7 @@ pub fn run_profile<P: AsRef<[u8]>>(
     execute_profile(project, profile, project_path, options, ExportMode::Sync, None)
 }
 
-pub fn run_profiles<'p, P: AsRef<[u8]>>(
+pub fn run_profiles<'p, P: AsRef<[u8]> + Sync>(
     project: &Project<P>,
     profiles: impl IntoIterator<Item = &'p ExportProfile>,
     project_path: Option<&Path>,
@@ -126,7 +126,7 @@ pub fn run_profiles<'p, P: AsRef<[u8]>>(
 
 // Retrying one profile still needs the entire output plan. Dropping the other
 // profiles from the request would let a retry overwrite a conflicting path.
-fn run_profile_selection<'p, P: AsRef<[u8]>>(
+fn run_profile_selection<'p, P: AsRef<[u8]> + Sync>(
     project: &Project<P>,
     profiles: impl IntoIterator<Item = &'p ExportProfile>,
     project_path: Option<&Path>,
@@ -149,7 +149,7 @@ pub(crate) fn run_mcp_profiles(
     ))
 }
 
-fn run_checked_profiles<'p, P: AsRef<[u8]>>(
+fn run_checked_profiles<'p, P: AsRef<[u8]> + Sync>(
     project: &Project<P>,
     profiles: impl IntoIterator<Item = &'p ExportProfile>,
     project_path: Option<&Path>,
@@ -168,20 +168,22 @@ fn run_checked_profiles<'p, P: AsRef<[u8]>>(
         let paths = render::output_paths(project, profile, project_path, options);
         claims.register(project_path, profile, paths);
     }
-    let mut results = Vec::new();
-    for (id, profile) in profiles
+    let selected: Vec<(usize, &ExportProfile)> = profiles
         .into_iter()
         .enumerate()
         .filter(|(id, _)| retry.is_none_or(|index| *id == index))
-    {
+        .collect();
+    let mut results: Vec<Option<ExportResult>> = (0..selected.len()).map(|_| None).collect();
+    let mut ready: Vec<(usize, &ExportProfile)> = Vec::new();
+    for (slot, &(id, profile)) in selected.iter().enumerate() {
         // Keep one stable row for every selected preset after cancellation.
         // The previous take_while dropped all rows after the first stop.
         if crate::project_io::operation::stopped() {
-            results.push(cancelled_export_result(profile));
+            results[slot] = Some(cancelled_export_result(profile));
             continue;
         }
         if let Some(error) = claims.errors.remove(&id) {
-            results.push(ExportResult {
+            results[slot] = Some(ExportResult {
                 profile_id: profile.id.clone(),
                 profile_name: profile.name.clone(),
                 success: false,
@@ -192,10 +194,81 @@ fn run_checked_profiles<'p, P: AsRef<[u8]>>(
             });
             continue;
         }
-        let mode = source.cloned().map_or(ExportMode::Sync, ExportMode::Guarded);
-        results.push(execute_profile(project, profile, project_path, options, mode, Some(&cache)));
+        ready.push((slot, profile));
     }
-    results
+    if ready.len() >= 2 {
+        let op = crate::project_io::operation::current();
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(ready.len())
+            .min(4);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let staged: Mutex<Vec<Option<(Instant, FileResult<ExportBatch>)>>> =
+            Mutex::new((0..ready.len()).map(|_| None).collect());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let op = op.clone();
+                let next = &next;
+                let ready = &ready;
+                let staged = &staged;
+                let cache = &cache;
+                scope.spawn(move || {
+                    crate::project_io::operation::with_inherited(op, || loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= ready.len() {
+                            break;
+                        }
+                        if crate::project_io::operation::stopped() {
+                            break;
+                        }
+                        let (_, profile) = ready[idx];
+                        let start = Instant::now();
+                        let mode = source.cloned().map_or(ExportMode::Sync, ExportMode::Guarded);
+                        let outcome = prepare_batch(project, profile, project_path, options, mode, Some(cache));
+                        if let Ok(mut guard) = staged.lock() {
+                            guard[idx] = Some((start, outcome));
+                        }
+                    });
+                });
+            }
+        });
+        let staged_items = staged.into_inner().unwrap_or_default();
+        for ((slot, profile), prepared) in ready.into_iter().zip(staged_items) {
+            let Some((start, outcome)) = prepared else {
+                results[slot] = Some(cancelled_export_result(profile));
+                continue;
+            };
+            if crate::project_io::operation::stopped() {
+                results[slot] = Some(cancelled_export_result(profile));
+                continue;
+            }
+            let mut files = Vec::new();
+            let outcome = outcome.and_then(|batch| {
+                let _guard = export_guard()?;
+                batch.publish(&mut files)
+            });
+            results[slot] = Some(ExportResult {
+                profile_id: profile.id.clone(),
+                profile_name: profile.name.clone(),
+                success: outcome.is_ok(),
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                files,
+                code: outcome.as_ref().err().map(AppError::code),
+                error: outcome.err().map(String::from),
+            });
+        }
+    } else {
+        for (slot, profile) in ready {
+            if crate::project_io::operation::stopped() {
+                results[slot] = Some(cancelled_export_result(profile));
+                continue;
+            }
+            let mode = source.cloned().map_or(ExportMode::Sync, ExportMode::Guarded);
+            results[slot] = Some(execute_profile(project, profile, project_path, options, mode, Some(&cache)));
+        }
+    }
+    results.into_iter().flatten().collect()
 }
 
 /// Compare names under the real parent, even if the leaf or a subdirectory
@@ -345,66 +418,100 @@ fn profile_fresh<P: AsRef<[u8]>>(
 
 pub(crate) type ProfileOutputs = Vec<(WorkspaceProfile, Vec<PathBuf>, Option<verify::Expected>)>;
 
-/// Cache the source-dependent output plan and compact expected content.
-/// Recheck timestamps, importers and actual output bytes on every scan.
-pub(crate) fn workspace_profile_outputs<P: AsRef<[u8]>>(
-    project: &Project<P>,
-    path: &Path,
-    modified: SystemTime,
-) -> ProfileOutputs {
-    let cache = RenderCache::default();
-    project
-        .manifest
-        .export_profiles
-        .iter()
-        .map(|profile| {
-            let files = expected_files(project, profile, Some(path)).unwrap_or_default();
-            let summary = WorkspaceProfile {
-                id: profile.id.clone(),
-                name: profile.name.clone(),
-                target: profile.target,
-                auto_sync_on_save: profile.auto_sync_on_save,
-                fresh: false,
-                output_dir: resolve_directory(&profile.output_dir, Some(path))
-                    .map(|dir| dir.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| profile.output_dir.clone()),
-                file_count: files.len(),
-                output_keys: Vec::new(), // Filled on every scan, including thumbnail cache hits.
-                // The drawer can check descriptors and companion maps cheaply.
-                // Large sequences stay bounded here and are checked in full on submit.
-                output_files: files.iter().take(32)
-                    .filter_map(|file| file.file_name())
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .collect(),
-                first_file: files
-                    .first()
-                    .and_then(|file| file.file_name())
-                    .map(|name| name.to_string_lossy().into_owned()),
-            };
-            let expected = if timestamps_fresh(&files, modified) {
-                verify::Expected::render(project, profile, path, &files, &cache)
-            } else {
-                None
-            };
-            (summary, files, expected)
-        })
-        .collect()
+fn build_workspace_profile(profile: &ExportProfile, path: &Path, files: &[PathBuf]) -> WorkspaceProfile {
+    WorkspaceProfile {
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+        target: profile.target,
+        auto_sync_on_save: profile.auto_sync_on_save,
+        fresh: false,
+        output_dir: resolve_directory(&profile.output_dir, Some(path))
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| profile.output_dir.clone()),
+        file_count: files.len(),
+        output_keys: Vec::new(), // Filled on every scan, including thumbnail cache hits.
+        // The drawer can check descriptors and companion maps cheaply.
+        // Large sequences stay bounded here and are checked in full on submit.
+        output_files: files
+            .iter()
+            .take(32)
+            .filter_map(|file| file.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect(),
+        first_file: files
+            .first()
+            .and_then(|file| file.file_name())
+            .map(|name| name.to_string_lossy().into_owned()),
+    }
 }
 
+/// Cache the source-dependent output plan and compact expected content.
+/// Recheck timestamps, importers and actual output bytes on every scan.
+pub(crate) fn workspace_profile_outputs_lazy(
+    lazy: &mut crate::project_io::LazyPxp,
+    path: &Path,
+    modified: SystemTime,
+) -> FileResult<ProfileOutputs> {
+    let profile_count = lazy.project.manifest.export_profiles.len();
+    if profile_count == 0 {
+        return Ok(Vec::new());
+    }
+    // Check if any profile needs pixel/tilemap buffers before inflating all cels.
+    let mut planned: Vec<(WorkspaceProfile, Vec<PathBuf>, bool)> = Vec::with_capacity(profile_count);
+    let mut needs_full = false;
+    for index in 0..profile_count {
+        let is_native_map = render::native_map(lazy.project.manifest.export_profiles[index].target);
+        if is_native_map {
+            lazy.load_all()?;
+        }
+        let profile = &lazy.project.manifest.export_profiles[index];
+        let files = expected_files(&lazy.project, profile, Some(path)).unwrap_or_default();
+        let summary = build_workspace_profile(profile, path, &files);
+        let fresh = files_fresh(&files, modified);
+        needs_full |= fresh;
+        planned.push((summary, files, fresh));
+    }
+    if needs_full {
+        lazy.load_all()?;
+    }
+    let cache = RenderCache::default();
+    let mut outputs = Vec::with_capacity(profile_count);
+    for (index, (summary, files, fresh)) in planned.into_iter().enumerate() {
+        let profile = &lazy.project.manifest.export_profiles[index];
+        let expected = if fresh {
+            verify::Expected::render(&lazy.project, profile, path, &files, &cache)
+        } else {
+            None
+        };
+        outputs.push((summary, files, expected));
+    }
+    Ok(outputs)
+}
+
+#[cfg(test)]
 pub fn workspace_sync_status<P: AsRef<[u8]>>(
     project: &Project<P>,
     path: &Path,
     modified_at: SystemTime,
+) -> WorkspaceSyncStatus {
+    let cache = RenderCache::default();
+    workspace_sync_status_with_cache(project, path, modified_at, &cache)
+}
+
+pub(crate) fn workspace_sync_status_with_cache<P: AsRef<[u8]>>(
+    project: &Project<P>,
+    path: &Path,
+    modified_at: SystemTime,
+    cache: &RenderCache,
 ) -> WorkspaceSyncStatus {
     let profiles = &project.manifest.export_profiles;
     if profiles.is_empty() {
         return WorkspaceSyncStatus::Unconfigured;
     }
     let mut claims = OutputClaims::default();
-    let cache = RenderCache::default();
     for profile in profiles {
         let files = expected_files(project, profile, Some(path));
-        if !files.as_ref().is_ok_and(|paths| profile_fresh(project, profile, path, paths, modified_at, &cache)) {
+        if !files.as_ref().is_ok_and(|paths| profile_fresh(project, profile, path, paths, modified_at, cache)) {
             return WorkspaceSyncStatus::Stale;
         }
         claims.register(Some(path), profile, files);

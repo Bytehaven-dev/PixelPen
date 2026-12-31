@@ -366,7 +366,7 @@ test("onboarding tour steps and popover positioning clamp cleanly inside viewpor
   assert.ok(ONBOARDING_STEPS.length >= 9);
   assert.equal(ONBOARDING_STEPS[0].selector, null);
   assert.equal(ONBOARDING_STEPS[1].id, "main-menu");
-  assert.equal(ONBOARDING_STEPS[1].selector, '[data-tour="main-menu"]');
+  assert.equal(ONBOARDING_STEPS[1].selector, '[data-tour="command-search"]');
   for (const step of ONBOARDING_STEPS) {
     assert.ok(step.titleZh && step.titleEn && step.tips.length > 0);
     for (const tip of step.tips) {

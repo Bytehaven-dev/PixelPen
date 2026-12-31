@@ -1,6 +1,7 @@
 import type * as Bridge from "../core/bridge";
 import { recordDiagnostic } from "../core/diagnostics";
 import { AppError, toAppError, type Result } from "../core/errors";
+import type { ErrorCode } from "../core/errorCodes";
 import { reuseMacroResult } from "../core/macroResult";
 import { generatesNormals, normalMacroReview, previewAction, writesFiles,
   type FolderMacroOutcome, type FolderMacroReport, type NormalMacroApproval } from "../core/macros";
@@ -29,7 +30,7 @@ type MacroContext = {
 };
 
 const done = { ok: true, value: undefined } as const;
-function failure(code: string, message: string) {
+function failure(code: ErrorCode, message: string) {
   return { ok: false, error: new AppError(code, message) } as const;
 }
 

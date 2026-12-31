@@ -1,7 +1,6 @@
 //! Confirmed per-stream projects let raster-only append steps omit a full PXP1
 //! snapshot. A missing or evicted entry is reported before the pending request
 //! is touched, so the editor can safely retry with the full packet.
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -97,6 +96,8 @@ impl DraftCandidate {
 }
 
 struct CachedStream {
+    tab_id: String,
+    stream_id: String,
     project: Arc<StreamProject>,
     last_used: Instant,
     revision: u64,
@@ -104,17 +105,21 @@ struct CachedStream {
     bytes: usize,
 }
 
-/// At most one active stream per tab. Hand out immutable handles under the
-/// lock. Only the editor's confirmation may promote a staged candidate.
+/// At most one active stream per tab (capped at `MAX_CACHED_STREAMS = 8`).
+/// A flat `Vec` avoids allocating owned `(String, String)` keys on lookups and
+/// removals while handing out immutable `Arc` handles under the lock.
 #[derive(Default)]
 pub(super) struct StreamCache {
-    entries: HashMap<(String, String), CachedStream>,
+    entries: Vec<CachedStream>,
 }
 
 impl StreamCache {
     pub fn lookup(&mut self, request: &StreamBaseRequest) -> Option<Arc<StreamProject>> {
         self.prune_expired();
-        let entry = self.entries.get_mut(&(request.tab_id.clone(), request.stream_id.clone()))?;
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.tab_id == request.tab_id && e.stream_id == request.stream_id)?;
         if entry.revision != request.revision || entry.next_seq != request.seq {
             return None;
         }
@@ -127,47 +132,51 @@ impl StreamCache {
         self.prune_expired();
         // A tab owns one live stream at a time. A new begin replaces stale
         // entries for that tab even if an earlier stream was never confirmed.
-        self.entries.retain(|(tab, _), _| tab != tab_id);
+        self.entries.retain(|entry| entry.tab_id != tab_id);
         let bytes = project.cel_store.values().chain(project.tile_pixel_store.values())
             .map(|pixels| pixels.len()).sum::<usize>()
             + project.tilemap_store.values().map(|grid| grid.len() * 4).sum::<usize>();
         if bytes > budget { return; }
-        self.entries.insert(
-            (tab_id.to_owned(), stream_id.to_owned()),
-            CachedStream {
-                project,
-                last_used: Instant::now(),
-                revision, next_seq, bytes,
-            },
-        );
+        self.entries.push(CachedStream {
+            tab_id: tab_id.to_owned(),
+            stream_id: stream_id.to_owned(),
+            project,
+            last_used: Instant::now(),
+            revision,
+            next_seq,
+            bytes,
+        });
         while self.entries.len() > MAX_CACHED_STREAMS
-            || self.entries.values().map(|entry| entry.bytes).sum::<usize>() > budget {
-            let Some(oldest) = self
+            || self.entries.iter().map(|entry| entry.bytes).sum::<usize>() > budget {
+            let Some((oldest, _)) = self
                 .entries
                 .iter()
+                .enumerate()
                 .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone())
             else {
                 break;
             };
-            self.entries.remove(&oldest);
+            self.entries.swap_remove(oldest);
         }
     }
 
     pub fn remove(&mut self, tab_id: &str, stream_id: &str) {
         self.entries
-            .remove(&(tab_id.to_owned(), stream_id.to_owned()));
+            .retain(|entry| entry.tab_id != tab_id || entry.stream_id != stream_id);
     }
 
     fn prune_expired(&mut self) {
         self.entries
-            .retain(|_, entry| entry.last_used.elapsed() < STREAM_CACHE_TTL);
+            .retain(|entry| entry.last_used.elapsed() < STREAM_CACHE_TTL);
     }
 
     #[cfg(test)]
     pub fn get(&mut self, tab_id: &str, stream_id: &str) -> Option<Arc<StreamProject>> {
         self.prune_expired();
-        self.entries.get(&(tab_id.to_owned(), stream_id.to_owned())).map(|entry| Arc::clone(&entry.project))
+        self.entries
+            .iter()
+            .find(|e| e.tab_id == tab_id && e.stream_id == stream_id)
+            .map(|entry| Arc::clone(&entry.project))
     }
 
     #[cfg(test)]
@@ -184,7 +193,8 @@ impl StreamCache {
     pub fn age_entry(&mut self, tab_id: &str, stream_id: &str, age: Duration) {
         if let Some(entry) = self
             .entries
-            .get_mut(&(tab_id.to_owned(), stream_id.to_owned()))
+            .iter_mut()
+            .find(|e| e.tab_id == tab_id && e.stream_id == stream_id)
         {
             entry.last_used = Instant::now() - age;
         }
@@ -209,13 +219,16 @@ pub(super) fn apply_confirmation(
         .or(fallback_tab);
     match (action, stream_id, tab_id) {
         (Some("begin" | "append"), Some(stream), Some(tab)) => {
-            if let Some(project) = candidate {
-                let revision = reply["revision"].as_u64().unwrap_or_default();
+            let revision = match reply.get("revision") {
+                None => Some(0),
+                Some(v) => v.as_u64(),
+            };
+            if let (Some(project), Some(revision)) = (candidate, revision) {
                 let next_seq = reply["nextSeq"].as_u64().and_then(|n| u32::try_from(n).ok());
                 cache.store_step(tab, stream, project, revision, next_seq, MAX_CACHED_BYTES);
             } else {
-                // Without the computed candidate the old base is not provably
-                // current; force the next append to send a full snapshot.
+                // Without the computed candidate or a valid revision, force the
+                // next append to send a full snapshot.
                 cache.remove(tab, stream);
             }
         }

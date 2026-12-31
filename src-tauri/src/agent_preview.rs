@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, HashSet, btree_map::Entry};
-use std::io::Cursor;
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 
 use base64::Engine;
-use image::{ImageFormat, Rgba, RgbaImage};
+use image::{Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agent_ops::{self, AgentOp, ApplyOpsReport, format_rgba};
-use crate::atlas::{parse_color, trim_rect, FrameRenderer};
+use crate::atlas::{parse_color, FrameRenderer};
+use crate::exporters::media;
 use crate::project_io::FileResult;
 use crate::schema::{BoxKind, Project};
 
@@ -113,41 +113,84 @@ pub struct PreviewReport {
     visual_diff: Vec<Value>,
 }
 
+#[derive(Clone, Copy)]
+struct TileDiff {
+    count: usize,
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+}
+
+impl Default for TileDiff {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            min_x: u32::MAX,
+            min_y: u32::MAX,
+            max_x: 0,
+            max_y: 0,
+        }
+    }
+}
+
 /// Compare actual composited pixels before scaling, grid, checker and overlays.
 /// Besides the changed count and bounding box, reports clustered change regions,
 /// the dominant color transitions and visible color counts for both states.
 fn visual_diff(frame: usize, before: &RgbaImage, after: &RgbaImage) -> Value {
     let (width, height) = before.dimensions();
-    let total = (width as usize) * (height as usize);
+    let w = width as usize;
+    let h = height as usize;
+    let total = w * h;
     let (mut left, mut top) = (width, height);
-    let (mut right, mut bottom, mut changed) = (0, 0, 0usize);
-    let mut pairs: BTreeMap<([u8; 4], [u8; 4]), usize> = BTreeMap::new();
+    let (mut right, mut bottom, mut changed) = (0u32, 0u32, 0usize);
+    let mut pairs: HashMap<([u8; 4], [u8; 4]), usize> = HashMap::new();
     let mut before_colors: HashSet<[u8; 4]> = HashSet::new();
     let mut after_colors: HashSet<[u8; 4]> = HashSet::new();
-    let mut mask = vec![false; total];
-    for ((x, y, a), b) in before.enumerate_pixels().zip(after.pixels()) {
-        let (a, b) = (a.0, b.0);
-        if a[3] > 0 {
-            before_colors.insert(a);
+    let cols = width.div_ceil(REGION_TILE) as usize;
+    let rows = height.div_ceil(REGION_TILE) as usize;
+    let mut tiles = vec![TileDiff::default(); cols * rows];
+    let a_raw = before.as_raw();
+    let b_raw = after.as_raw();
+    for y in 0..h {
+        let row_off = y * w * 4;
+        let ty = (y / REGION_TILE as usize) * cols;
+        let y32 = y as u32;
+        for x in 0..w {
+            let off = row_off + x * 4;
+            let a = [a_raw[off], a_raw[off + 1], a_raw[off + 2], a_raw[off + 3]];
+            let b = [b_raw[off], b_raw[off + 1], b_raw[off + 2], b_raw[off + 3]];
+            if a[3] > 0 {
+                before_colors.insert(a);
+            }
+            if b[3] > 0 {
+                after_colors.insert(b);
+            }
+            if a == b || (a[3] == 0 && b[3] == 0) {
+                continue;
+            }
+            let x32 = x as u32;
+            changed += 1;
+            left = left.min(x32);
+            top = top.min(y32);
+            right = right.max(x32 + 1);
+            bottom = bottom.max(y32 + 1);
+            *pairs.entry((a, b)).or_default() += 1;
+            let tile = &mut tiles[ty + x / REGION_TILE as usize];
+            tile.count += 1;
+            tile.min_x = tile.min_x.min(x32);
+            tile.min_y = tile.min_y.min(y32);
+            tile.max_x = tile.max_x.max(x32 + 1);
+            tile.max_y = tile.max_y.max(y32 + 1);
         }
-        if b[3] > 0 {
-            after_colors.insert(b);
-        }
-        if a == b || (a[3] == 0 && b[3] == 0) {
-            continue;
-        }
-        changed += 1;
-        mask[(y * width + x) as usize] = true;
-        left = left.min(x);
-        top = top.min(y);
-        right = right.max(x + 1);
-        bottom = bottom.max(y + 1);
-        *pairs.entry((a, b)).or_default() += 1;
     }
     let bbox = (changed > 0).then(|| crate::atlas::Rect {
-        x: left, y: top, w: right - left, h: bottom - top,
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
     });
-    let (regions, region_count) = changed_regions(&mask, width, height);
+    let (regions, region_count) = changed_regions(&tiles, cols, rows);
     let mut sorted: Vec<(([u8; 4], [u8; 4]), usize)> = pairs.into_iter().collect();
     sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let color_changes: Vec<Value> = sorted
@@ -180,23 +223,14 @@ const MAX_REPORTED_REGIONS: usize = 8;
 
 /// Cluster changed pixels on an 8px tile grid so an agent can describe "where"
 /// without scanning every changed coordinate.
-fn changed_regions(mask: &[bool], width: u32, height: u32) -> (Vec<Value>, usize) {
-    if width == 0 || height == 0 {
+fn changed_regions(tiles: &[TileDiff], cols: usize, rows: usize) -> (Vec<Value>, usize) {
+    if cols == 0 || rows == 0 {
         return (Vec::new(), 0);
     }
-    let cols = width.div_ceil(REGION_TILE) as usize;
-    let rows = height.div_ceil(REGION_TILE) as usize;
-    let mut counts = vec![0usize; cols * rows];
-    for (index, &changed) in mask.iter().enumerate() {
-        if changed {
-            let (x, y) = ((index as u32) % width, (index as u32) / width);
-            counts[(y / REGION_TILE) as usize * cols + (x / REGION_TILE) as usize] += 1;
-        }
-    }
-    let mut visited = vec![false; counts.len()];
+    let mut visited = vec![false; tiles.len()];
     let mut regions: Vec<(crate::atlas::Rect, usize)> = Vec::new();
-    for start in 0..counts.len() {
-        if counts[start] == 0 || visited[start] {
+    for start in 0..tiles.len() {
+        if tiles[start].count == 0 || visited[start] {
             continue;
         }
         let mut stack = vec![start];
@@ -204,21 +238,13 @@ fn changed_regions(mask: &[bool], width: u32, height: u32) -> (Vec<Value>, usize
         let (mut min_x, mut min_y, mut max_x, mut max_y, mut total) =
             (u32::MAX, u32::MAX, 0u32, 0u32, 0usize);
         while let Some(at) = stack.pop() {
-            let (cx, cy) = (at % cols, at / cols);
-            let x0 = cx as u32 * REGION_TILE;
-            let y0 = cy as u32 * REGION_TILE;
-            for y in y0..(y0 + REGION_TILE).min(height) {
-                for x in x0..(x0 + REGION_TILE).min(width) {
-                    if mask[(y * width + x) as usize] {
-                        total += 1;
-                        min_x = min_x.min(x);
-                        min_y = min_y.min(y);
-                        max_x = max_x.max(x + 1);
-                        max_y = max_y.max(y + 1);
-                    }
-                }
-            }
-            let (cx, cy) = (cx as isize, cy as isize);
+            let tile = tiles[at];
+            total += tile.count;
+            min_x = min_x.min(tile.min_x);
+            min_y = min_y.min(tile.min_y);
+            max_x = max_x.max(tile.max_x);
+            max_y = max_y.max(tile.max_y);
+            let (cx, cy) = ((at % cols) as isize, (at / cols) as isize);
             for (dx, dy) in [
                 (-1isize, 0isize), (1, 0), (0, -1), (0, 1),
                 (-1, -1), (-1, 1), (1, -1), (1, 1),
@@ -228,14 +254,19 @@ fn changed_regions(mask: &[bool], width: u32, height: u32) -> (Vec<Value>, usize
                     continue;
                 }
                 let next = ny as usize * cols + nx as usize;
-                if counts[next] > 0 && !visited[next] {
+                if tiles[next].count > 0 && !visited[next] {
                     visited[next] = true;
                     stack.push(next);
                 }
             }
         }
         regions.push((
-            crate::atlas::Rect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y },
+            crate::atlas::Rect {
+                x: min_x,
+                y: min_y,
+                w: max_x - min_x,
+                h: max_y - min_y,
+            },
             total,
         ));
     }
@@ -263,16 +294,30 @@ pub fn preview_plan(
     preview_plan_with_trace(project, options, ops, agent_ops::StrokeTrace::default())
 }
 
-pub(crate) fn preview_plan_with_trace(
-    project: &Project,
+pub(crate) fn preview_plan_with_trace<P: AsRef<[u8]>>(
+    project: &Project<P>,
     options: &PreviewOptions,
     ops: &[AgentOp],
     mut trace: agent_ops::StrokeTrace,
 ) -> FileResult<(RenderedPreview, Option<PreviewReport>)> {
     if ops.is_empty() {
-        return Ok((render_preview(project, options, RenderMode::Normal)?, None));
+        return Ok((render_preview(project, options, RenderMode::<P>::Normal)?, None));
     }
-    let (candidate, operations) = agent_ops::plan_with_strokes(project.clone(), ops, &mut trace)?;
+    let owned = Project {
+        manifest: project.manifest.clone(),
+        cel_store: project
+            .cel_store
+            .iter()
+            .map(|(id, data)| (id.clone(), data.as_ref().to_vec()))
+            .collect(),
+        tilemap_store: project.tilemap_store.clone(),
+        tile_pixel_store: project
+            .tile_pixel_store
+            .iter()
+            .map(|(id, data)| (id.clone(), data.as_ref().to_vec()))
+            .collect(),
+    };
+    let (candidate, operations) = agent_ops::plan_with_strokes(owned, ops, &mut trace)?;
     let mut report = PreviewReport { operations, visual_diff: Vec::new() };
     let preview = render_preview(&candidate, options, RenderMode::Plan(project, &mut report))?;
     Ok((preview, Some(report)))
@@ -287,9 +332,9 @@ pub enum BaselineSource {
 
 /// Side-by-side before/after comparison for one frame. Both tiles share the
 /// view, scale, checker, grid and overlay options so they line up directly.
-pub fn compare_preview(
-    project: &Project,
-    baseline: &Project,
+pub fn compare_preview<P: AsRef<[u8]>, Q: AsRef<[u8]>>(
+    project: &Project<P>,
+    baseline: &Project<Q>,
     source: BaselineSource,
     options: &PreviewOptions,
 ) -> FileResult<(RenderedPreview, Value)> {
@@ -326,24 +371,28 @@ pub fn compare_preview(
         (matches!(source, BaselineSource::ExternalFile) && frame < frames.len()).then_some(frame)
     });
     let options = PreviewOptions { scale: Some(scale), ..options.clone() };
-    let after = render_preview(project, &options, RenderMode::Normal)?;
+    let (after_canvas, after_diffuse, _, _) =
+        render_preview_canvas(project, &options, RenderMode::<P>::Normal)?;
     let base_options = PreviewOptions {
         frame: baseline_frame,
         region: if resized { None } else { options.region },
         ..options.clone()
     };
-    let mode = if baseline_frame.is_some() { RenderMode::Normal } else { RenderMode::Blank };
-    let before = render_preview(baseline, &base_options, mode)?;
+    let mode = if baseline_frame.is_some() {
+        RenderMode::<Q>::Normal
+    } else {
+        RenderMode::Blank
+    };
+    let (before_canvas, before_diffuse, _, _) =
+        render_preview_canvas(baseline, &base_options, mode)?;
     let diff = if resized {
         json!({"frame": frame, "changedPixels": null, "reason": "canvasResized"})
-    } else if let Some(base_index) = baseline_frame {
-        let before_img = FrameRenderer::new(baseline, None, None).diffuse(base_index)?;
-        let after_img = FrameRenderer::new(project, None, None).diffuse(frame)?;
-        visual_diff(frame, &before_img, &after_img)
+    } else if let (Some(before_img), Some(after_img)) = (before_diffuse.as_ref(), after_diffuse.as_ref()) {
+        visual_diff(frame, before_img, after_img)
     } else {
         json!({"frame": frame, "changedPixels": null, "reason": "newFrame"})
     };
-    let (png_bytes, width, height) = combine_side_by_side(&before, &after)?;
+    let (png_bytes, width, height) = combine_side_by_side(&before_canvas, &after_canvas)?;
     let report = json!({
         "frame": frame,
         "baselineFrame": baseline_frame,
@@ -368,34 +417,50 @@ pub fn compare_preview(
 
 /// Left tile is the baseline, right tile is the current state, separated by a thin accent bar.
 fn combine_side_by_side(
-    before: &RenderedPreview,
-    after: &RenderedPreview,
+    left: &RgbaImage,
+    right: &RgbaImage,
 ) -> FileResult<(Vec<u8>, u32, u32)> {
-    let left = image::load_from_memory(&before.png_bytes)
-        .map_err(|e| format!("无法解码对比预览：{e}"))?
-        .to_rgba8();
-    let right = image::load_from_memory(&after.png_bytes)
-        .map_err(|e| format!("无法解码对比预览：{e}"))?
-        .to_rgba8();
     let gap = 6u32;
     let height = left.height().max(right.height());
-    let width = left.width() + gap + right.width();
+    let width = left
+        .width()
+        .checked_add(gap)
+        .and_then(|w| w.checked_add(right.width()))
+        .ok_or("对比预览尺寸溢出，请减小 scale。")?;
     if width > 8192 || height > 8192 {
         return Err(format!("对比预览尺寸 {width}x{height} 过大，请减小 scale。").into());
     }
-    let mut canvas = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 0]));
-    image::imageops::replace(&mut canvas, &left, 0, 0);
-    image::imageops::replace(&mut canvas, &right, i64::from(left.width() + gap), 0);
-    for y in 0..height {
-        for dx in 2..4u32 {
-            let x = left.width() + dx;
-            if x < left.width() + gap && x < width {
-                canvas.put_pixel(x, y, Rgba([96, 224, 148, 255]));
+    let mut canvas = RgbaImage::new(width, height);
+    let dst_stride = width as usize * 4;
+    let left_stride = left.width() as usize * 4;
+    let right_stride = right.width() as usize * 4;
+    let right_x = (left.width() + gap) as usize * 4;
+    let dst_raw = canvas.as_mut();
+    let left_raw = left.as_raw();
+    let right_raw = right.as_raw();
+    for y in 0..left.height() as usize {
+        dst_raw[y * dst_stride..y * dst_stride + left_stride]
+            .copy_from_slice(&left_raw[y * left_stride..(y + 1) * left_stride]);
+    }
+    for y in 0..right.height() as usize {
+        let start = y * dst_stride + right_x;
+        dst_raw[start..start + right_stride]
+            .copy_from_slice(&right_raw[y * right_stride..(y + 1) * right_stride]);
+    }
+    let accent = [96u8, 224, 148, 255];
+    let bar_x = (left.width() + 2) as usize;
+    for y in 0..height as usize {
+        for dx in 0..2usize {
+            let x = bar_x + dx;
+            if x < (left.width() + gap) as usize && x < width as usize {
+                let off = y * dst_stride + x * 4;
+                dst_raw[off..off + 4].copy_from_slice(&accent);
             }
         }
     }
     let mut png = Vec::new();
-    canvas.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)?;
+    crate::project_io::operation::checkpoint()?;
+    media::write_png(&mut png, &canvas)?;
     Ok((png, width, height))
 }
 
@@ -412,7 +477,7 @@ pub struct PixelRegion {
 
 /// A bounded, lossless grid. Unlike the approximate full-frame ASCII overview,
 /// every symbol (including transparent black) can be fed straight to drawGrid.
-pub fn read_region(project: &Project, region: &PixelRegion) -> FileResult<Value> {
+pub fn read_region<P: AsRef<[u8]>>(project: &Project<P>, region: &PixelRegion) -> FileResult<Value> {
     let m = &project.manifest;
     let PixelRegion { x, y, w, h, .. } = *region;
     if w == 0 || h == 0 || w.saturating_mul(h) > 4096
@@ -428,7 +493,7 @@ pub fn read_region(project: &Project, region: &PixelRegion) -> FileResult<Value>
     let merged;
     let pixels: Option<&[u8]> = if let Some(id) = &layer {
         source.cels.get(id).map(|cel| project.cel_store.get(cel)
-            .map(Vec::as_slice).ok_or("Cel 像素缺失。")).transpose()?
+            .map(AsRef::as_ref).ok_or("Cel 像素缺失。")).transpose()?
     } else {
         merged = FrameRenderer::new(project, None, None).diffuse(frame)?;
         Some(merged.as_raw())
@@ -465,22 +530,44 @@ pub fn read_region(project: &Project, region: &PixelRegion) -> FileResult<Value>
               "rows": rows, "legend": legend}))
 }
 
-enum RenderMode<'a> {
+enum RenderMode<'a, Q = Vec<u8>> {
     Normal,
-    Plan(&'a Project, &'a mut PreviewReport),
+    Plan(&'a Project<Q>, &'a mut PreviewReport),
     /// Missing comparison frame. Keep the checker, region, grid and rulers,
     /// without borrowing any artwork or game metadata from an unrelated frame.
     Blank,
 }
 
-/// Renders a crisp, nearest-neighbor upscaled PNG preview (single frame or contact sheet)
+fn render_preview<P: AsRef<[u8]>, Q: AsRef<[u8]>>(
+    project: &Project<P>,
+    options: &PreviewOptions,
+    mode: RenderMode<'_, Q>,
+) -> FileResult<RenderedPreview> {
+    let (canvas, _, scale, frames) = render_preview_canvas(project, options, mode)?;
+    let (width, height) = canvas.dimensions();
+    let mut png_bytes = Vec::new();
+    crate::project_io::operation::checkpoint()?;
+    media::write_png(&mut png_bytes, &canvas)?;
+    crate::project_io::operation::checkpoint()?;
+    Ok(RenderedPreview {
+        width,
+        height,
+        scale,
+        frames,
+        region: options.region,
+        onion_skin: options.onion_skin,
+        png_bytes,
+    })
+}
+
+/// Renders a crisp, nearest-neighbor upscaled preview canvas (single frame or contact sheet)
 /// with optional pixel coordinate grid, ruler ticks, and Hitbox/Pivot/Socket visual overlays
 /// so multimodal AI agents can visually inspect exact pixel coordinates.
-fn render_preview(
-    project: &Project,
+fn render_preview_canvas<P: AsRef<[u8]>, Q: AsRef<[u8]>>(
+    project: &Project<P>,
     options: &PreviewOptions,
-    mode: RenderMode<'_>,
-) -> FileResult<RenderedPreview> {
+    mode: RenderMode<'_, Q>,
+) -> FileResult<(RgbaImage, Option<RgbaImage>, u32, Vec<usize>)> {
     let manifest = &project.manifest;
     let total_frames = manifest.frames.len();
     if total_frames == 0 {
@@ -533,12 +620,15 @@ fn render_preview(
     };
 
     let ruler = if options.grid && scale >= 4 { 14u32 } else { 0u32 };
-    let cell_w = region_w * scale;
-    let cell_h = region_h * scale;
+    let cell_w = region_w.checked_mul(scale).ok_or("预览尺寸溢出，请减小 scale。")?;
+    let cell_h = region_h.checked_mul(scale).ok_or("预览尺寸溢出，请减小 scale。")?;
     let pad = if options.contact_sheet { 10u32 } else { 0u32 };
     let header_h = if options.contact_sheet { 14u32 } else { 0u32 };
-    let tile_w = cell_w + ruler;
-    let tile_h = cell_h + ruler + header_h;
+    let tile_w = cell_w.checked_add(ruler).ok_or("预览尺寸溢出，请减小 scale。")?;
+    let tile_h = cell_h
+        .checked_add(ruler)
+        .and_then(|v| v.checked_add(header_h))
+        .ok_or("预览尺寸溢出，请减小 scale。")?;
 
     let cols = if options.contact_sheet {
         options
@@ -549,8 +639,14 @@ fn render_preview(
         1
     };
     let rows = (frame_indices.len() as u32).div_ceil(cols);
-    let out_w = cols * tile_w + (cols + 1) * pad;
-    let out_h = rows * tile_h + (rows + 1) * pad;
+    let out_w = cols
+        .checked_mul(tile_w)
+        .and_then(|v| v.checked_add((cols + 1).checked_mul(pad)?))
+        .ok_or("预览尺寸溢出，请减小 scale。")?;
+    let out_h = rows
+        .checked_mul(tile_h)
+        .and_then(|v| v.checked_add((rows + 1).checked_mul(pad)?))
+        .ok_or("预览尺寸溢出，请减小 scale。")?;
     if out_w > 8192 || out_h > 8192 {
         return Err(format!(
             "预览图尺寸 {out_w}x{out_h} 过大，请减小 scale（当前 {scale}）。"
@@ -564,20 +660,22 @@ fn render_preview(
         CheckerTheme::None => Rgba([0, 0, 0, 0]),
     };
     let mut canvas = RgbaImage::from_pixel(out_w, out_h, bg_fill);
+    let keep_diffuse = !options.contact_sheet && !blank;
+    let mut single_diffuse = None;
 
     for (slot, &frame_idx) in frame_indices.iter().enumerate() {
         crate::project_io::operation::checkpoint()?;
         let diffuse = if blank {
-            RgbaImage::new(manifest.width, manifest.height)
+            None
         } else {
-            renderer.diffuse(frame_idx)?
+            Some(renderer.diffuse(frame_idx)?)
         };
-        if let Some((original, old, report)) = &mut baseline {
+        if let (Some((original, old, report)), Some(diffuse)) = (&mut baseline, diffuse.as_ref()) {
             let id = &manifest.frames[frame_idx].id;
             let diff = if old.width != manifest.width || old.height != manifest.height {
                 json!({"frame":frame_idx, "changedPixels":null, "reason":"canvasResized"})
             } else if let Some(i) = old.frames.iter().position(|f| f.id == *id) {
-                visual_diff(frame_idx, &original.diffuse(i)?, &diffuse)
+                visual_diff(frame_idx, &original.diffuse(i)?, diffuse)
             } else {
                 json!({"frame":frame_idx, "changedPixels":null, "reason":"newFrame"})
             };
@@ -615,24 +713,51 @@ fn render_preview(
         }
 
         // Paint checkerboard, optional onion-skin ghosts, then nearest-neighbor upscaled frame pixels
-        for py in 0..region_h {
-            crate::project_io::operation::checkpoint()?;
-            for px in 0..region_w {
-                let (sx, sy) = (region_x + px, region_y + py);
-                let mut under = checker_color(options.checker, sx, sy);
-                for (ghost, opacity) in &ghosts {
-                    let mut src = options.view.pixel(ghost.get_pixel(sx, sy).0, options.checker);
-                    src[3] = (f32::from(src[3]) * *opacity).round() as u8;
-                    under = alpha_over(under, src);
-                }
-                let src = options.view.pixel(diffuse.get_pixel(sx, sy).0, options.checker);
-                let final_px = Rgba(alpha_over(under, src));
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        canvas.put_pixel(origin_x + px * scale + dx, origin_y + py * scale + dy, final_px);
+        {
+            let canvas_stride = out_w as usize * 4;
+            let row_bytes = (region_w * scale) as usize * 4;
+            let scale_usize = scale as usize;
+            let diffuse_raw = diffuse.as_ref().map(RgbaImage::as_raw);
+            let diffuse_w = manifest.width as usize;
+            let canvas_raw = canvas.as_mut();
+            for py in 0..region_h {
+                crate::project_io::operation::checkpoint()?;
+                let sy = region_y + py;
+                let dst_y0 = (origin_y + py * scale) as usize;
+                let first_row_start = dst_y0 * canvas_stride + origin_x as usize * 4;
+                let out_row = &mut canvas_raw[first_row_start..first_row_start + row_bytes];
+                let step = scale_usize * 4;
+                for px in 0..region_w {
+                    let sx = region_x + px;
+                    let mut under = checker_color(options.checker, sx, sy);
+                    for (ghost, opacity) in &ghosts {
+                        let mut src = options.view.pixel(ghost.get_pixel(sx, sy).0, options.checker);
+                        src[3] = (f32::from(src[3]) * *opacity).round() as u8;
+                        under = alpha_over(under, src);
+                    }
+                    let final_px = if let Some(raw) = diffuse_raw {
+                        let off = (sy as usize * diffuse_w + sx as usize) * 4;
+                        let src = options.view.pixel(
+                            [raw[off], raw[off + 1], raw[off + 2], raw[off + 3]],
+                            options.checker,
+                        );
+                        alpha_over(under, src)
+                    } else {
+                        under
+                    };
+                    let dst_chunk = &mut out_row[px as usize * step..(px as usize + 1) * step];
+                    for dst_px in dst_chunk.chunks_exact_mut(4) {
+                        dst_px.copy_from_slice(&final_px);
                     }
                 }
+                for dy in 1..scale_usize {
+                    let dst_start = (dst_y0 + dy) * canvas_stride + origin_x as usize * 4;
+                    canvas_raw.copy_within(first_row_start..first_row_start + row_bytes, dst_start);
+                }
             }
+        }
+        if keep_diffuse {
+            single_diffuse = diffuse;
         }
 
         // Optional pixel coordinate grid + axis labels (absolute canvas coordinates)
@@ -752,24 +877,12 @@ fn render_preview(
         }
     }
 
-    let mut png_bytes = Vec::new();
-    crate::project_io::operation::checkpoint()?;
-    canvas.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)?;
-    crate::project_io::operation::checkpoint()?;
-    Ok(RenderedPreview {
-        width: out_w,
-        height: out_h,
-        scale,
-        frames: frame_indices,
-        region: options.region,
-        onion_skin: options.onion_skin,
-        png_bytes,
-    })
+    Ok((canvas, single_diffuse, scale, frame_indices))
 }
 
 /// Computes rich per-frame pixel diagnostics (bounding boxes, unique colors, off-palette counts,
 /// stray 1px islands, adjacent frame diffs) and optional ASCII palette map for a frame.
-pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult<Value> {
+pub fn inspect_deep<P: AsRef<[u8]>>(project: &Project<P>, ascii_frame: Option<usize>) -> FileResult<Value> {
     let manifest = &project.manifest;
     let renderer = FrameRenderer::new(project, None, None);
     let palette_set: HashSet<[u8; 4]> = manifest
@@ -790,25 +903,58 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
         if ascii_frame == Some(idx) {
             ascii = Some(build_ascii_dump(&img, &manifest.palette));
         }
-        let bbox = trim_rect(&img);
+        let (w, h) = img.dimensions();
+        let (wu, hu) = (w as usize, h as usize);
+        let raw = img.as_raw();
+        let prev_raw = previous.as_ref().map(RgbaImage::as_raw);
+        let mut left = w;
+        let mut top = h;
+        let mut right = 0u32;
+        let mut bottom = 0u32;
         let mut opaque_pixels = 0usize;
         let mut off_palette_pixels = 0usize;
         let mut partial_alpha_pixels = 0usize;
-        let mut color_counts: BTreeMap<[u8; 4], usize> = BTreeMap::new();
-        for (index, px) in img.pixels().enumerate() {
-            if index % 16384 == 0 { crate::project_io::operation::checkpoint()?; }
-            if px.0[3] == 0 {
-                continue;
+        let mut diff_count = 0usize;
+        let mut color_counts: HashMap<[u8; 4], usize> = HashMap::new();
+        for y in 0..hu {
+            if y & 31 == 0 {
+                crate::project_io::operation::checkpoint()?;
             }
-            opaque_pixels += 1;
-            partial_alpha_pixels += usize::from(px.0[3] < 255);
-            *color_counts.entry(px.0).or_default() += 1;
-            if !palette_set.is_empty() && !palette_set.contains(&px.0) {
-                off_palette_pixels += 1;
+            let row_off = y * wu * 4;
+            let y32 = y as u32;
+            for x in 0..wu {
+                let off = row_off + x * 4;
+                let px = [raw[off], raw[off + 1], raw[off + 2], raw[off + 3]];
+                if let Some(prev) = prev_raw {
+                    if prev[off..off + 4] != px {
+                        diff_count += 1;
+                    }
+                }
+                if px[3] == 0 {
+                    continue;
+                }
+                let x32 = x as u32;
+                left = left.min(x32);
+                top = top.min(y32);
+                right = right.max(x32 + 1);
+                bottom = bottom.max(y32 + 1);
+                opaque_pixels += 1;
+                partial_alpha_pixels += usize::from(px[3] < 255);
+                *color_counts.entry(px).or_default() += 1;
+                if !palette_set.is_empty() && !palette_set.contains(&px) {
+                    off_palette_pixels += 1;
+                }
             }
         }
+        let bbox = (left < right).then(|| crate::atlas::Rect {
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+        });
+        let diff_from_prev = prev_raw.map(|_| diff_count);
         let mut top_colors: Vec<([u8; 4], usize)> = color_counts.into_iter().collect();
-        top_colors.sort_by(|a, b| b.1.cmp(&a.1));
+        top_colors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let top_colors_json: Vec<Value> = top_colors
             .iter()
             .take(16)
@@ -817,16 +963,6 @@ pub fn inspect_deep(project: &Project, ascii_frame: Option<usize>) -> FileResult
 
         let (suspects, isolated) = count_isolation(&img);
         crate::project_io::operation::checkpoint()?;
-        let diff_from_prev = if let Some(prev) = &previous {
-            Some(
-                img.pixels()
-                    .zip(prev.pixels())
-                    .filter(|(a, b)| a.0 != b.0)
-                    .count(),
-            )
-        } else {
-            None
-        };
 
         frame_diagnostics.push(json!({
             "frame": idx,
@@ -912,22 +1048,28 @@ fn build_ascii_dump(img: &RgbaImage, palette: &[String]) -> Value {
 
 // Only the eight-neighbor subset can be removed by a one-pixel cleanup.
 pub(crate) fn count_isolation(img: &RgbaImage) -> (usize, usize) {
-    let (w, h) = img.dimensions();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let raw = img.as_raw();
     let mut suspects = 0;
     let mut isolated = 0;
-    let occupied = |(x, y)| x < w && y < h && img.get_pixel(x, y).0[3] != 0;
+    let occupied = |x: usize, y: usize| x < w && y < h && raw[(y * w + x) * 4 + 3] != 0;
     for y in 0..h {
-        if crate::project_io::operation::stopped() { break; }
+        if y & 31 == 0 && crate::project_io::operation::stopped() { break; }
+        let row_off = y * w;
         for x in 0..w {
-            if img.get_pixel(x, y).0[3] == 0 {
+            if raw[(row_off + x) * 4 + 3] == 0 {
                 continue;
             }
             let (left, top) = (x.wrapping_sub(1), y.wrapping_sub(1));
-            if [(left, y), (x + 1, y), (x, top), (x, y + 1)].into_iter().any(occupied) {
+            if occupied(left, y) || occupied(x + 1, y) || occupied(x, top) || occupied(x, y + 1) {
                 continue;
             }
             suspects += 1;
-            if ![(left, top), (x + 1, top), (left, y + 1), (x + 1, y + 1)].into_iter().any(occupied) {
+            if !(occupied(left, top)
+                || occupied(x + 1, top)
+                || occupied(left, y + 1)
+                || occupied(x + 1, y + 1))
+            {
                 isolated += 1;
             }
         }
@@ -1123,7 +1265,7 @@ mod tests {
             checker: CheckerTheme::None,
             ..PreviewOptions::default()
         };
-        let rendered = render_preview(&project, &options, RenderMode::Normal).unwrap();
+        let rendered = render_preview(&project, &options, RenderMode::<Vec<u8>>::Normal).unwrap();
         assert_eq!((rendered.width, rendered.height, rendered.scale), (8, 8, 4));
         assert_eq!(rendered.region, options.region);
         let img = image::load_from_memory(&rendered.png_bytes).unwrap().to_rgba8();
@@ -1139,7 +1281,7 @@ mod tests {
                 region: Some(PreviewRegion { x: 1, y: 1, w: 2, h: 2 }),
                 ..PreviewOptions::default()
             },
-            RenderMode::Normal,
+            RenderMode::<Vec<u8>>::Normal,
         )
         .unwrap();
         assert_eq!(auto.scale, 16);
@@ -1148,7 +1290,7 @@ mod tests {
             region: Some(PreviewRegion { x: 3, y: 0, w: 2, h: 2 }),
             ..PreviewOptions::default()
         };
-        assert!(render_preview(&project, &bad, RenderMode::Normal).is_err());
+        assert!(render_preview(&project, &bad, RenderMode::<Vec<u8>>::Normal).is_err());
     }
 
     #[test]
@@ -1255,7 +1397,7 @@ mod tests {
             cel.fill(0);
         }
         let plain = PreviewOptions { overlays: false, ..options };
-        let rendered = render_preview(&empty, &plain, RenderMode::Normal).unwrap();
+        let rendered = render_preview(&empty, &plain, RenderMode::<Vec<u8>>::Normal).unwrap();
         let expected = image::load_from_memory(&rendered.png_bytes).unwrap().to_rgba8();
         assert_eq!(actual.dimensions(), (expected.width() * 2 + 6, expected.height()));
         assert_eq!(image::imageops::crop_imm(&actual, 0, 0, expected.width(), expected.height()).to_image(), expected);
@@ -1295,7 +1437,7 @@ mod tests {
             onion_skin: Some(OnionSkin::Previous),
             ..PreviewOptions::default()
         };
-        let rendered = render_preview(&project, &options, RenderMode::Normal).unwrap();
+        let rendered = render_preview(&project, &options, RenderMode::<Vec<u8>>::Normal).unwrap();
         assert_eq!(rendered.onion_skin, Some(OnionSkin::Previous));
         let img = image::load_from_memory(&rendered.png_bytes).unwrap().to_rgba8();
         // Current frame pixel stays opaque; the previous position becomes a translucent ghost.
@@ -1310,7 +1452,7 @@ mod tests {
                 onion_skin: Some(OnionSkin::Previous),
                 ..PreviewOptions::default()
             },
-            RenderMode::Normal,
+            RenderMode::<Vec<u8>>::Normal,
         )
         .is_err());
     }

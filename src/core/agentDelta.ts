@@ -1,5 +1,7 @@
 import type { PixelDocument } from "./types";
 import { AppError } from "./errors";
+import { crc32 } from "./crc32";
+import { recordDiagnostic } from "./diagnostics";
 
 async function gzip(buffer: ArrayBuffer) {
   const stream = new Response(buffer).body!.pipeThrough(new CompressionStream("gzip"));
@@ -28,7 +30,8 @@ export async function packAgentSnapshot(packet: ArrayBuffer): Promise<ArrayBuffe
     if ((await gzip(sample)).byteLength >= sample.byteLength * 0.98) return packet;
     const packed = await gzip(packet);
     return packed.byteLength < packet.byteLength ? packed : packet;
-  } catch {
+  } catch (error) {
+    recordDiagnostic("agent.snapshotGzip", error, null);
     return packet;
   }
 }
@@ -37,16 +40,9 @@ const decoder = new TextDecoder("utf-8", { fatal: true });
 const invalid = () => { throw new AppError("INVALID_RESPONSE", "Agent 草稿增量无效。"); };
 
 // The native encoder covers the header, padding and pixel spans together.
-const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
-  for (let i = 0; i < 8; i++) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
-  return value;
-});
-
 function validChecksum(bytes: Uint8Array) {
-  let crc = 0xffffffff;
   const end = bytes.length - 4;
-  for (let i = 0; i < end; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 255];
-  return (crc ^ 0xffffffff) >>> 0 === new DataView(bytes.buffer, bytes.byteOffset).getUint32(end, true);
+  return crc32(bytes, 0, end) === new DataView(bytes.buffer, bytes.byteOffset).getUint32(end, true);
 }
 
 /** PXD1 is local IPC only. Apply a checked span per changed cel to an immutable

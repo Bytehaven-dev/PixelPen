@@ -42,7 +42,9 @@ fn append(dir: &Path, line: &[u8]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let path = dir.join("native.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_LOG_BYTES) {
-        fs::rename(&path, dir.join("native.previous.log"))?;
+        // Concurrent rotation or a Windows reader may block rename. Never drop
+        // the diagnostic event; continue appending to the active log instead.
+        let _ = fs::rename(&path, dir.join("native.previous.log"));
     }
     let mut file = fs::OpenOptions::new()
         .create(true)

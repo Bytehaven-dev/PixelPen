@@ -1,0 +1,80 @@
+.pp-stamp-editor {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-md);
+  min-width: 0; font-size: var(--font-control); color: var(--text);
+  container: stamp-editor / inline-size;
+}
+.stamp-edit-tools, .stamp-edit-size {
+  display: flex; align-items: center; gap: 2px; min-width: 0;
+}
+.stamp-edit-tools .separator { margin-inline: var(--space-xs); }
+.stamp-edit-fit {
+  display: inline-flex; align-items: center; justify-content: center; gap: var(--space-xs);
+  min-width: 64px; height: var(--control-sm); padding-inline: 3px; color: var(--text-soft);
+}
+.stamp-edit-view {
+  display: flex; padding: 8px; min-width: 0; height: clamp(168px, 36dvh, 300px);
+  overflow: auto; touch-action: none; background: var(--canvas-stage);
+  border: 1px solid var(--border-control); border-radius: var(--radius-sm);
+}
+.stamp-edit-view:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.stamp-edit-board {
+  position: relative; flex: none; margin: auto; cursor: crosshair;
+  outline: 1px solid var(--board-outline); box-shadow: var(--board-shadow);
+}
+.stamp-edit-view[data-tool="hand"], .stamp-edit-view[data-tool="hand"] .stamp-edit-board { cursor: grab; }
+.stamp-edit-view[data-tool="hand"]:active, .stamp-edit-view[data-tool="hand"]:active .stamp-edit-board { cursor: grabbing; }
+.stamp-edit-board canvas, .stamp-edit-grid { width: 100%; height: 100%; }
+.stamp-edit-grid {
+  position: absolute; inset: 0; pointer-events: none;
+  background-image: linear-gradient(to right, #0003 1px, transparent 1px),
+    linear-gradient(to bottom, #0003 1px, transparent 1px);
+}
+.stamp-edit-cursor {
+  position: absolute; pointer-events: none;
+  box-shadow: inset 0 0 0 1px black, inset 0 0 0 2px white;
+}
+.stamp-edit-size { gap: var(--space-sm); min-height: var(--control-sm); color: var(--muted); }
+.stamp-edit-size > button { flex: none; }
+.pp-stamp-editor .stamp-edit-size input[type="number"] {
+  width: 57px; height: var(--control-sm); padding: 2px 5px;
+  font-family: var(--mono); color: var(--text); text-align: center;
+}
+.stamp-edit-size [role="alert"] { flex: 1; color: var(--warning); }
+.stamp-edit-tip { font-size: var(--font-caption); }
+.stamp-edit-colors {
+  display: grid; grid-template-columns: 135px minmax(0, 1fr); gap: 12px;
+  padding-top: var(--space-md); border-top: 1px solid var(--rule);
+}
+.stamp-edit-colors .pp-color-field { align-self: start; }
+.stamp-edit-colors .pp-color-input-row input[type="text"] { padding-inline: 6px; }
+.stamp-edit-palette {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(21px, 1fr));
+  gap: 3px; align-self: center; max-height: 72px; padding: 2px;
+  overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent;
+}
+.stamp-edit-palette button {
+  padding: 0; height: 21px; border: 0; border-radius: var(--radius-xs);
+  --tile: 8px;
+}
+.stamp-edit-palette button span {
+  display: block; width: 100%; height: 100%; border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--border-control);
+}
+.stamp-edit-palette button:is(:hover, [aria-pressed="true"]) {
+  outline: 2px solid var(--accent); outline-offset: 0;
+}
+@container stamp-editor (max-width: 425px) {
+  .stamp-edit-tools { gap: 1px; --icon-size: 26px; }
+  .stamp-edit-colors { gap: var(--space-md); }
+}
+@container stamp-editor (max-width: 364px) {
+  .stamp-edit-tools { --icon-size: var(--control-xs); gap: 0; }
+  .stamp-edit-fit { min-width: 45px; }
+  .stamp-edit-fit svg, .stamp-edit-tip { display: none; }
+}
+@media (max-height: 500px) {
+  .pp-stamp-editor { gap: var(--space-xs); }
+  .stamp-edit-view { height: clamp(146px, 100dvh - 304px, 176px); }
+  .stamp-edit-colors { padding-top: 3px; }
+  .stamp-edit-palette { gap: 2px; max-height: 71px; }
+}

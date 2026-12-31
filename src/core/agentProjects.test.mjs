@@ -38,7 +38,8 @@ function desktop({ confirm = false, readOnly = false } = {}) {
     addAgentTab(doc, path, diskVersion) {
       const id = "id-" + workspace.current.tabs.length;
       workspace.current = openTab(workspace.current, { id, doc, path, diskVersion, dirty: !path, background: true });
-      return ok(id);
+      const { revision, history } = workspace.current.tabs.find(item => item.id === id);
+      return ok({ id, revision, point: history.point });
     },
     removeAgentTab(id, revision) {
       const item = workspace.current.tabs.find(tab => tab.id === id);
@@ -172,7 +173,7 @@ test("withdrawing during file read or losing the native claim cannot publish a l
   assert.equal(d.workspace.current.tabs.length, 0);
 });
 
-test("withdrawing while publishing a new tab rolls back only the untouched tab", async () => {
+for (const edited of [false, true]) test("withdrawing during publication " + (edited ? "keeps an edited tab" : "rolls back an untouched tab"), async () => {
   const d = desktop();
   const control = new AbortController();
   const published = new Promise(resolve => { d.ctx._releaseAgentTab = resolve; });
@@ -185,10 +186,11 @@ test("withdrawing while publishing a new tab rolls back only the untouched tab",
   const task = d.create({}, control.signal);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(d.workspace.current.tabs.length, 1);
+  if (edited) d.workspace.current.tabs[0].revision++;
   control.abort("cancelRequest");
   d.ctx._releaseAgentTab();
   assert.equal((await task).code, "CANCELLED");
-  assert.equal(d.workspace.current.tabs.length, 0);
+  assert.equal(d.workspace.current.tabs.length, edited ? 1 : 0);
 });
 
 test("a late native confirmation remains pending without sending a misleading rejection", async () => {

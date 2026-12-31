@@ -120,14 +120,21 @@ export function materialPreviewFrame(doc: PixelDocument, layerId?: string, draft
   const maps = tryMakeMaterial3DMaps(view, { ...settings, normalSource }, variant);
   if (!maps.ok) return baseOnly(doc, maps.error);
   const { base, normal, emission } = maps.value;
-  // 3D emission RGB already includes strength. Its opaque storage alpha would
-  // make the 2D lighting pass fill transparent atlas slots with black.
+  // 3D emission RGB already includes strength. Copy before masking alpha so
+  // cached 3D material maps remain immutable across variants and frames.
   let emissive = false;
   for (let i = 0; i < emission.length; i += 4) {
-    emission[i + 3] = base[i + 3];
-    if (base[i + 3] && (emission[i] || emission[i + 1] || emission[i + 2])) emissive = true;
+    if (base[i + 3] && (emission[i] || emission[i + 1] || emission[i + 2])) {
+      emissive = true;
+      break;
+    }
   }
-  const frame = { diffuse: base, normal, emission: emissive ? emission : null, specular: null };
+  let maskedEmission: Pixels | null = null;
+  if (emissive) {
+    maskedEmission = emission.slice();
+    for (let i = 3; i < maskedEmission.length; i += 4) maskedEmission[i] = base[i];
+  }
+  const frame = { diffuse: base, normal, emission: maskedEmission, specular: null };
   if (active === settings.layers.normal || active === settings.layers.height) {
     surfaceColors.set(doc, { frame: doc.activeFrame, variant, diffuse: base, emission: frame.emission });
   }

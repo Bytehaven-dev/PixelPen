@@ -3,7 +3,7 @@
 use super::*;
 use crate::diagnostics::{checked_lock, record};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{atomic::AtomicUsize, mpsc};
+use std::sync::{Condvar, atomic::AtomicUsize, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -42,12 +42,15 @@ struct State {
     peak_write_us: AtomicUsize,
     frames: AtomicUsize,
     inflight: InFlight,
+    budget_lock: Mutex<()>,
+    budget_freed: Condvar,
 }
 
 impl State {
     fn fail(&self, context: &'static str) {
         if !self.failed.swap(true, Ordering::AcqRel) {
             record(context);
+            self.budget_freed.notify_all();
             // Only teardown may reclaim a poisoned table. Cancel outside its
             // lock: a cancellation can close a socket or touch another lock.
             let abandoned = std::mem::take(&mut *lock(&self.inflight));
@@ -114,7 +117,8 @@ impl Output {
                     for frame in rx {
                         let len = frame.data.len();
                         state.send(&mut writer, frame)?;
-                        state.pending_bytes.fetch_sub(len, Ordering::Relaxed);
+                        state.pending_bytes.fetch_sub(len, Ordering::AcqRel);
+                        state.budget_freed.notify_all();
                     }
                     drop(writer);
                     Ok(())
@@ -140,24 +144,51 @@ impl Output {
         self.state.failed.load(Ordering::Acquire)
     }
 
-    fn enqueue(&self, data: Vec<u8>, call: Option<Arc<ToolCall>>) {
+    fn enqueue(&self, data: Vec<u8>, call: Option<Arc<ToolCall>>, allow_wait: bool) {
         if self.failed() {
             return;
         }
         let bytes = data.len();
-        let total = self.state.pending_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        if total > BYTES
-            || self
-                .tx
-                .try_send(Frame {
-                    data,
-                    call,
-                    queued: Instant::now(),
-                })
-                .is_err()
+        let deadline = allow_wait.then(|| Instant::now() + Duration::from_secs(5));
+        let mut total;
+        loop {
+            total = self.state.pending_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+            if total <= BYTES {
+                break;
+            }
+            self.state.pending_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            let Some(end) = deadline else {
+                self.state.fail("mcp.stdout.enqueue.failed");
+                return;
+            };
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.failed() {
+                self.state.fail("mcp.stdout.enqueue.failed");
+                return;
+            }
+            let Ok(guard) = self.state.budget_lock.lock() else {
+                self.state.fail("mcp.stdout.enqueue.failed");
+                return;
+            };
+            if self.state.pending_bytes.load(Ordering::Acquire) + bytes > BYTES && !self.failed() {
+                let _ = self
+                    .state
+                    .budget_freed
+                    .wait_timeout(guard, remaining.min(Duration::from_millis(50)));
+            }
+        }
+        if self
+            .tx
+            .try_send(Frame {
+                data,
+                call,
+                queued: Instant::now(),
+            })
+            .is_err()
         {
             // Never silently drop a terminal response and keep accepting work.
-            self.state.pending_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            self.state.pending_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            self.state.budget_freed.notify_all();
             self.state.fail("mcp.stdout.enqueue.failed");
         } else {
             self.state.peak_bytes.fetch_max(total, Ordering::Relaxed);
@@ -166,7 +197,7 @@ impl Output {
 
     pub(super) fn send(&self, value: Value) {
         if let Some(data) = self.line(&value) {
-            self.enqueue(data, None);
+            self.enqueue(data, None, false);
         }
     }
 
@@ -222,7 +253,7 @@ impl Output {
             data.shrink_to_fit();
         }
         data.push(b'\n');
-        self.enqueue(data, Some(call));
+        self.enqueue(data, Some(call), true);
     }
 
     pub(super) fn diagnostics(&self) -> Value {

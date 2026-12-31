@@ -1,4 +1,4 @@
-import { isErrorCode } from "./errorCodes";
+import { isErrorCode, type ErrorCode } from "./errorCodes";
 
 export type Result<T, E = AppError> = { ok: true; value: T } | { ok: false; error: E };
 export type ErrorKind = "cancelled" | "busy" | "conflict" | "rejected" | "validation" | "io" | "internal" | "unknown";
@@ -12,7 +12,7 @@ export type AppErrorOptions = ErrorOptions & {
   params?: Readonly<Record<string, string | number>>;
 };
 
-function kindOf(code: string): ErrorKind {
+function kindOf(code: ErrorCode): ErrorKind {
   switch (code) {
     case "CANCELLED": case "EXPIRED": return "cancelled";
     case "BUSY": case "PENDING": case "HISTORY_FULL": return "busy";
@@ -31,7 +31,7 @@ function kindOf(code: string): ErrorKind {
   }
 }
 
-function severityOf(code: string, kind: ErrorKind, requested?: ErrorSeverity): ErrorSeverity {
+function severityOf(code: ErrorCode, kind: ErrorKind, requested?: ErrorSeverity): ErrorSeverity {
   if (kind === "cancelled" || kind === "busy" || kind === "rejected"
     || code === "REVISION_CONFLICT" || code === "TARGET_MISMATCH" || code === "STREAM_CACHE_MISS") return "info";
   if (kind === "internal" || code === "DRAFT_SAVE_FAILED") return requested === "fatal" ? "fatal" : "error";
@@ -40,7 +40,7 @@ function severityOf(code: string, kind: ErrorKind, requested?: ErrorSeverity): E
 
 /** Keep the original message for diagnostics and protocol replies. Localize only at the UI boundary. */
 export class AppError extends Error {
-  readonly code: string;
+  readonly code: ErrorCode;
   readonly kind: ErrorKind;
   readonly severity: ErrorSeverity;
   readonly retryable: boolean;
@@ -48,7 +48,7 @@ export class AppError extends Error {
   readonly messageKey?: string;
   readonly params?: AppErrorOptions["params"];
 
-  constructor(code: string, message: string, options: AppErrorOptions = {}) {
+  constructor(code: ErrorCode, message: string, options: AppErrorOptions = {}) {
     super(message, options);
     this.name = "AppError";
     this.code = code;
@@ -65,7 +65,7 @@ export class AppError extends Error {
 
 // Only the adapter recognizes older desktop sentinels and anchored CODE: messages.
 // Never infer cancellation or a conflict from a filename or an embedded substring.
-function sentinelCode(value: string): string | undefined {
+function sentinelCode(value: string): ErrorCode | undefined {
   switch (value) {
     case "PIXELPEN_FILE_CHANGED": return "FILE_CHANGED";
     case "PIXELPEN_FILE_MISSING": return "FILE_MISSING";
@@ -87,13 +87,13 @@ function isParams(value: unknown): value is NonNullable<AppErrorOptions["params"
     && Object.values(value).every(item => typeof item === "string" || typeof item === "number");
 }
 
-function normalizeError(input: unknown, fallbackCode?: string): AppError {
+function normalizeError(input: unknown, fallbackCode?: ErrorCode): AppError {
   if (input instanceof AppError) return input;
   const source = input && typeof input === "object" ? input as Record<string, unknown> : undefined;
   const message = typeof input === "string" ? input : typeof source?.message === "string" ? source.message
     : typeof source?.error === "string" ? source.error : "";
   const rawCode = typeof source?.code === "string" && source.code ? sentinelCode(source.code) ?? source.code : legacyCode(message);
-  const code = rawCode ? (isErrorCode(rawCode) ? rawCode : "ERROR")
+  const code: ErrorCode = rawCode ? (isErrorCode(rawCode) ? rawCode : "ERROR")
     : source?.name === "AbortError" ? "CANCELLED" : fallbackCode ?? (input instanceof RangeError ? "INVALID_INPUT" : "ERROR");
   const severity = source?.severity;
   return new AppError(code, message, {
@@ -107,7 +107,7 @@ function normalizeError(input: unknown, fallbackCode?: string): AppError {
 }
 
 /** Accept a native exception, a desktop rejection or a structured {code, message/error} envelope. */
-export function toAppError(input: unknown, fallbackCode?: string): AppError {
+export function toAppError(input: unknown, fallbackCode?: ErrorCode): AppError {
   try {
     return normalizeError(input, fallbackCode);
   } catch (cause) {
@@ -116,6 +116,6 @@ export function toAppError(input: unknown, fallbackCode?: string): AppError {
   }
 }
 
-export function errorCode(input: unknown): string {
+export function errorCode(input: unknown): ErrorCode {
   return toAppError(input).code;
 }

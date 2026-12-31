@@ -1,40 +1,71 @@
-.controls.is-horizontal[data-brush] {
-  width: min(948px, calc(100% - 52px)); container: brush-bar / inline-size;
-}
+/* Use the dock's intrinsic width. The stage supplies the available space even
+   when only a few fields are present or the inspector has just been opened. */
 .controls.is-horizontal[data-brush] .control-pair > * { flex-shrink: 0; }
-.controls.is-horizontal[data-brush] .pp-scrub-input { width: 25px; min-width: 23px; flex-basis: 23px; }
-.controls.is-horizontal[data-brush] .controls-tool-select { width: 84px; }
-/* The 948px bar has 926px of content. Tighten the longer English row before dropping labels. */
-.controls.is-horizontal[data-brush]:where(:lang(en)) .control-fields { gap: var(--space-xs); }
-.controls.is-horizontal[data-brush]:lang(en) .control-fields :is(.pp-select, .pp-chip) { padding-inline: var(--space-xs); }
-.controls.is-horizontal[data-brush]:lang(en) .pp-select { gap: 3px; }
-@container brush-bar (max-width: 920px) {
-  .controls:lang(en) .brush-clean span { display: none; }
+.controls.is-horizontal[data-brush] .pp-scrub-input {
+  width: 28px; min-width: calc(3ch + 4px); flex: 0 0 28px;
 }
-@container brush-bar (max-width: 890px) {
+.controls.is-horizontal[data-brush] .controls-tool-select { width: auto; }
+.controls.is-vertical[data-brush] .control-fields .pp-scrub-input { min-width: calc(3ch + 4px); }
+.controls[data-brush] .control-fields:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Let the curve name wrap on narrow pages. Keep the side dock's last row a fixed height. */
+.controls.is-horizontal[data-brush] .control-fields .brush-pressure {
+  height: auto; min-height: var(--control-sm); white-space: normal;
+}
+.controls.is-vertical[data-brush] .brush-pressure { padding-inline: var(--space-sm); gap: 3px; }
+@container canvas-stage (max-width: 960px) {
   .controls.is-horizontal[data-brush] .control-fields { gap: var(--space-xs); }
-  .controls[data-brush] :is(.pp-select, .pp-chip) { padding-inline: var(--space-sm); }
-  .controls[data-brush] .pp-select { gap: 3px; }
-  .controls[data-brush]:not([data-pressure=off]) .brush-pressure .pp-select-icon { display: none; }
-  .controls:lang(en) .brush-trigger span { display: none; }
-  .controls.is-horizontal[data-brush]:lang(en) .controls-tool-select { width: 74px; }
+  .controls.is-horizontal[data-brush] :is(.pp-select, .pp-chip) { padding-inline: var(--space-xs); gap: 3px; }
+  .controls.is-horizontal[data-brush] .pp-scrub { padding-inline: var(--space-xs); gap: 3px; }
 }
-@container brush-bar (max-width: 832px) {
-  .controls[data-brush] .brush-trigger span, .controls[data-brush] .brush-clean span,
-  .controls[data-brush] .pp-scrub-handle:has(svg) .pp-scrub-label { display: none; }
-  .controls.is-horizontal[data-brush] .controls-tool-select { width: 74px; }
+@container canvas-stage (max-width: 850px) {
+  .controls.is-horizontal[data-brush] .zoom-controls .icon-button:not(:last-child) { display: none; }
 }
-@container brush-bar (max-width: 810px) {
-  .controls:lang(en) .pp-chip:has(svg) span { display: none; }
+@container canvas-stage (max-width: 650px) {
+  .controls.is-horizontal[data-brush] .zoom-controls .icon-button { display: none; }
 }
-@container brush-bar (max-width: 780px) {
-  .controls[data-brush] .control-fields .pp-chip:has(svg) span { display: none; }
-  .controls[data-brush] .zoom-controls .icon-button:not(:last-child) { display: none; }
+/* A reopened inspector can leave only 220px. Share the 44px dock vertically
+   so the paged row still has room for one complete, labelled control. */
+@container canvas-stage (max-width: 350px) {
+  .controls.is-horizontal[data-brush] {
+    display: grid; grid-template-columns: auto auto minmax(0, 1fr);
+    grid-template-rows: 1fr 1fr; gap: 0 2px; padding-inline: 2px;
+  }
+  .controls.is-horizontal[data-brush] :is(.controls-head, .zoom-controls) {
+    padding: 0; border: 0; justify-content: center;
+  }
+  .controls.is-horizontal[data-brush] .controls-head { grid-area: 1 / 1; }
+  .controls.is-horizontal[data-brush]:not([data-material]) .controls-head { grid-column: 1 / 3; }
+  .controls.is-horizontal[data-brush] .zoom-controls { grid-area: 2 / 1 / 3 / 3; }
+  .controls.is-horizontal[data-brush] :is(.zoom-select, .controls-tool-select, .material-target) {
+    height: 20px; padding-inline: 2px; min-width: 0;
+  }
+  .controls.is-horizontal[data-brush] .zoom-select svg { display: none; }
+  .controls.is-horizontal[data-brush] .control-pages { grid-area: 1 / 3 / 3 / 4; }
+  .controls.is-horizontal[data-brush] .control-pages > .icon-button { width: 18px; }
 }
-@container brush-bar (max-width: 585px) {
-  .controls[data-brush] .controls-tool-badge { display: none; }
-  .controls[data-brush] .zoom-controls .icon-button { display: none; }
+@container canvas-stage (max-width: 280px) {
+  .controls.is-horizontal[data-brush] .control-fields .pp-scrub {
+    display: grid; grid-template-columns: 1fr auto auto 1fr; grid-template-rows: 1fr 1fr;
+    height: 36px; gap: 0 2px; padding-inline: 2px;
+  }
+  .controls.is-horizontal[data-brush] .pp-scrub-handle { grid-column: 1 / -1; justify-self: center; }
+  .controls.is-horizontal[data-brush] .pp-scrub-input { grid-column: 2; }
+  .controls.is-horizontal[data-brush] .control-pages .control-fields :is(.pp-chip, .pp-select) {
+    height: 36px; padding-inline: 2px; gap: 2px; white-space: normal;
+  }
+  .controls.is-horizontal[data-brush] .control-fields .pp-select-value { white-space: normal; text-align: center; }
+  .controls.is-horizontal[data-brush] .control-fields :is(.pp-select-caret, .pp-select-icon),
+  .controls.is-horizontal[data-brush] .brush-dynamics svg:first-child { display: none; }
+  .controls.is-horizontal[data-brush] .brush-dynamics svg:last-child { width: 10px; }
 }
+.controls.stamp-taking, .controls.stamp-taking span { display: flex; gap: var(--space-sm); align-items: center; }
+.controls.stamp-taking span { color: var(--accent); font-weight: var(--weight-medium, 500); }
+.controls.stamp-taking.is-vertical span { flex-wrap: wrap; justify-content: center; text-align: center; }
+.controls .stamp-loaded {
+  width: 20px; height: 18px; object-fit: contain; image-rendering: pixelated; border-radius: 3px;
+  --tile: 8px;
+}
+.controls.is-vertical :is(.stamp-library-trigger, .stamp-capture) { white-space: normal; height: auto; min-height: 26px; }
 .brush-library {
   position: fixed; z-index: 1100; width: min(336px, calc(100vw - 12px));
   max-height: calc(100vh - 12px); overscroll-behavior: contain;

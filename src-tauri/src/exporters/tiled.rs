@@ -67,17 +67,35 @@ fn legal_blob47(mask: u8) -> bool {
     })
 }
 
-pub(super) fn validate_tile_grid(tiles: &TileSheet) -> FileResult<()> {
-    let Size { w, h } = tiles.cell;
-    let image_width = tiles.sheet.width();
-    let image_height = tiles.sheet.height();
-    let expected_columns = (image_width - 2 * tiles.margin + tiles.spacing) / (w + tiles.spacing);
-    let expected_rows = (image_height - 2 * tiles.margin + tiles.spacing) / (h + tiles.spacing);
-    let rows = tiles.count.div_ceil(tiles.columns);
-    if expected_columns != tiles.columns || expected_rows != rows {
+pub(super) fn validate_tile_grid_dims(
+    cell: Size,
+    sheet: Size,
+    count: u32,
+    columns: u32,
+    margin: u32,
+    spacing: u32,
+) -> FileResult<()> {
+    let expected_columns = (sheet.w - 2 * margin + spacing) / (cell.w + spacing);
+    let expected_rows = (sheet.h - 2 * margin + spacing) / (cell.h + spacing);
+    let rows = count.div_ceil(columns);
+    if expected_columns != columns || expected_rows != rows {
         return Err(Kind::InvalidInput.error("Tiled 图集尺寸约束产生了额外格子，请使用自由尺寸或匹配的网格。 / This Tiled sheet's size constraint adds extra cells. Use free size or a compatible tile grid."));
     }
     Ok(())
+}
+
+pub(super) fn validate_tile_grid(tiles: &TileSheet) -> FileResult<()> {
+    validate_tile_grid_dims(
+        tiles.cell,
+        Size {
+            w: tiles.sheet.width(),
+            h: tiles.sheet.height(),
+        },
+        tiles.count,
+        tiles.columns,
+        tiles.margin,
+        tiles.spacing,
+    )
 }
 
 pub fn serialize(

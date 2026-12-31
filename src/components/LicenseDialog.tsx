@@ -1,9 +1,7 @@
+import { useEffect, useState } from "react";
 import { FileText } from "lucide-react";
 import { ReleaseButton } from "./ReleaseButton";
 import type { ReleaseOpener } from "./ReleaseButton";
-import gpl from "../../LICENSE?raw";
-import artGuideLicense from "../../LICENSES/CC-BY-SA-4.0.txt?raw";
-import sampleLicense from "../../LICENSES/CC-BY-4.0.txt?raw";
 import notice from "../../NOTICE?raw";
 import fflateLicense from "../../LICENSES/fflate-MIT.txt?raw";
 import threeLicense from "../../LICENSES/three-MIT.txt?raw";
@@ -13,11 +11,51 @@ import tauriLicense from "../../LICENSES/tauri-MIT.txt?raw";
 import tauriPlugins from "../../LICENSES/tauri-plugins.spdx?raw";
 import tslibLicense from "../../LICENSES/tslib.txt?raw";
 import { OFFICIAL_RELEASES_BASE, releaseTagUrl } from "../core/updater";
+import { recordDiagnostic } from "../core/diagnostics";
 import { getLocale } from "../core/i18n";
 import { Dialog, label } from "../ui";
 
 // Local builds may share a version number with a release under a different license.
 const releaseUrl = releaseTagUrl(import.meta.env.VITE_RELEASE_TAG ?? "", OFFICIAL_RELEASES_BASE);
+
+type LazyLicenseKey = "gpl" | "ccBySa" | "ccBy";
+type LicenseModule = { default: string };
+const lazyLicenseCache = new Map<LazyLicenseKey, LicenseModule>();
+const lazyLicenseLoaders: Record<LazyLicenseKey, () => Promise<LicenseModule>> = {
+  gpl: () => import("../../LICENSE?raw"),
+  ccBySa: () => import("../../LICENSES/CC-BY-SA-4.0.txt?raw"),
+  ccBy: () => import("../../LICENSES/CC-BY-4.0.txt?raw"),
+};
+
+function LazyLicenseDetails({ id, summary }: { id: LazyLicenseKey; summary: string }) {
+  const [content, setContent] = useState<LicenseModule | "idle" | "loading" | "failed">(() => lazyLicenseCache.get(id) ?? "idle");
+  useEffect(() => {
+    if (content !== "loading") return;
+    let alive = true;
+    void lazyLicenseLoaders[id]().then(mod => {
+      lazyLicenseCache.set(id, mod);
+      if (alive) setContent(mod);
+    }).catch(error => {
+      recordDiagnostic("license.loadText", error, null);
+      if (alive) setContent("failed");
+    });
+    return () => { alive = false; };
+  }, [id, content]);
+
+  return <details onToggle={event => {
+    if (event.currentTarget.open && (content === "idle" || content === "failed")) setContent("loading");
+  }}>
+    <summary>{summary}</summary>
+    {content === "failed" ? <p>
+      <span role="alert">{label("无法加载许可原文。", "Could not load the license text.")}</span>{" "}
+      <button type="button" className="secondary" onClick={() => setContent("loading")}>
+        {label("重新加载原文", "Retry license text")}
+      </button>
+    </p> : typeof content === "string"
+      ? <p role="status">{label("正在加载许可原文…", "Loading license text…")}</p>
+      : <pre lang="en">{content.default}</pre>}
+  </details>;
+}
 
 function escapePattern(text: string) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -69,22 +107,13 @@ export default function LicenseDialog({ onOpenRelease, onClose }: {
         "The Godot and Unity plugins are MIT-licensed. Keep their copyright and license notices when shipping them with your game.",
       )}</p>
       <small>Copyright © 2026 PixelPen contributors</small>
-      <details>
-        <summary>{label("GNU GPL 第 3 版", "GNU GPL version 3")}</summary>
-        <pre lang="en">{gpl}</pre>
-      </details>
+      <LazyLicenseDetails id="gpl" summary={label("GNU GPL 第 3 版", "GNU GPL version 3")} />
       <details>
         <summary>{label("版权声明与历史 MIT 许可", "Notices and historical MIT license")}</summary>
         <pre lang="en">{notice}</pre>
       </details>
-      <details>
-        <summary>{label("绘画指导 · CC BY-SA 4.0", "Art guide · CC BY-SA 4.0")}</summary>
-        <pre lang="en">{artGuideLicense}</pre>
-      </details>
-      <details>
-        <summary>{label("官方示例 · CC BY 4.0", "Official samples · CC BY 4.0")}</summary>
-        <pre lang="en">{sampleLicense}</pre>
-      </details>
+      <LazyLicenseDetails id="ccBySa" summary={label("绘画指导 · CC BY-SA 4.0", "Art guide · CC BY-SA 4.0")} />
+      <LazyLicenseDetails id="ccBy" summary={label("官方示例 · CC BY 4.0", "Official samples · CC BY 4.0")} />
       <h3>{label("第三方组件", "Third-party components")}</h3>
       {[
         ["React, React DOM & Scheduler · MIT", reactLicense],

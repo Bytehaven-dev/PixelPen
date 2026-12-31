@@ -2,10 +2,13 @@ use std::{
     env,
     path::Path,
     process::Command,
+    sync::OnceLock,
 };
 
 use serde::Serialize;
 use tauri::AppHandle;
+
+use crate::project_io::run_file;
 
 pub(crate) const RELEASES_URL: &str = "https://github.com/Bytehaven-dev/PixelPen/releases/latest";
 const ALLOWED_RELEASES_PREFIX: &str = "https://github.com/Bytehaven-dev/PixelPen/releases";
@@ -94,12 +97,30 @@ fn validate_release_url(url: Option<&str>) -> Result<String, String> {
 
 #[tauri::command]
 pub(crate) fn update_install_info(app: AppHandle) -> InstallInfo {
-    let exe_path = env::current_exe().ok();
-    #[cfg(target_os = "macos")]
-    let install_kind = detect_macos_install_kind(exe_path.as_deref(), cfg!(debug_assertions));
-    #[cfg(not(target_os = "macos"))]
-    let install_kind =
-        detect_windows_install_kind(exe_path.as_deref().and_then(Path::parent), cfg!(debug_assertions));
+    static INSTALL_KIND: OnceLock<InstallKind> = OnceLock::new();
+    let install_kind = *INSTALL_KIND.get_or_init(|| {
+        let exe_path = env::current_exe().ok();
+        #[cfg(target_os = "macos")]
+        {
+            detect_macos_install_kind(exe_path.as_deref(), cfg!(debug_assertions))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            detect_windows_install_kind(
+                exe_path.as_deref().and_then(Path::parent),
+                cfg!(debug_assertions),
+            )
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = exe_path;
+            if cfg!(debug_assertions) {
+                InstallKind::Dev
+            } else {
+                InstallKind::Portable
+            }
+        }
+    });
 
     InstallInfo {
         current_version: app.package_info().version.to_string(),
@@ -110,29 +131,32 @@ pub(crate) fn update_install_info(app: AppHandle) -> InstallInfo {
 }
 
 #[tauri::command]
-pub(crate) fn open_releases_page(url: Option<String>) -> Result<(), String> {
+pub(crate) async fn open_releases_page(url: Option<String>) -> Result<(), String> {
     let target = validate_release_url(url.as_deref())?;
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut command = Command::new("rundll32.exe");
-        command.args(["url.dll,FileProtocolHandler", &target]);
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut command = Command::new("open");
-        command.arg(&target);
-        command
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut command = Command::new("xdg-open");
-        command.arg(&target);
-        command
-    };
-    cmd.spawn()
-        .map_err(|error| format!("无法打开浏览器访问发布页面：{error}"))?;
-    Ok(())
+    run_file(move || {
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut command = Command::new("rundll32.exe");
+            command.args(["url.dll,FileProtocolHandler", &target]);
+            command
+        };
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let mut command = Command::new("open");
+            command.arg(&target);
+            command
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut cmd = {
+            let mut command = Command::new("xdg-open");
+            command.arg(&target);
+            command
+        };
+        cmd.spawn()
+            .map_err(|error| format!("无法打开浏览器访问发布页面：{error}"))?;
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]

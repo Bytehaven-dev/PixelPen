@@ -157,14 +157,29 @@ pub(super) fn next_request(reader: &mut impl BufRead) -> io::Result<Option<Vec<u
         if line.is_empty() {
             continue;
         }
-        if let Some(prefix) = line.get(..15)
-            && prefix.eq_ignore_ascii_case(b"content-length:")
-        {
-            let len = std::str::from_utf8(line[15..].trim_ascii())
+        let parse_content_length = |line: &[u8]| -> Option<usize> {
+            let prefix = line.get(..15)?;
+            if !prefix.eq_ignore_ascii_case(b"content-length:") {
+                return None;
+            }
+            std::str::from_utf8(line[15..].trim_ascii())
                 .ok()
                 .and_then(|n| n.parse::<usize>().ok())
-                .filter(|n| (1..=MAX_INPUT).contains(n))
-                .ok_or_else(|| io::Error::other("Invalid MCP Content-Length"))?;
+        };
+        let is_header = line.starts_with(b"Content-Length:")
+            || line.starts_with(b"content-length:")
+            || line.get(..15).is_some_and(|p| p.eq_ignore_ascii_case(b"content-length:"))
+            || line.get(..13).is_some_and(|p| p.eq_ignore_ascii_case(b"content-type:"));
+        if is_header {
+            let mut content_length = if line.get(..15).is_some_and(|p| p.eq_ignore_ascii_case(b"content-length:")) {
+                Some(
+                    parse_content_length(line)
+                        .filter(|n| (1..=MAX_INPUT).contains(n))
+                        .ok_or_else(|| io::Error::other("Invalid MCP Content-Length"))?,
+                )
+            } else {
+                None
+            };
             let mut remaining = MAX_HEADER;
             loop {
                 data.clear();
@@ -176,12 +191,27 @@ pub(super) fn next_request(reader: &mut impl BufRead) -> io::Result<Option<Vec<u
                     return Err(io::Error::other("Invalid MCP headers"));
                 }
                 remaining -= size;
-                if data.trim_ascii().is_empty() {
+                let trimmed = data.trim_ascii();
+                if trimmed.is_empty() {
                     break;
                 }
+                if trimmed.get(..15).is_some_and(|p| p.eq_ignore_ascii_case(b"content-length:")) {
+                    let parsed = parse_content_length(trimmed)
+                        .filter(|n| (1..=MAX_INPUT).contains(n))
+                        .ok_or_else(|| io::Error::other("Invalid MCP Content-Length"))?;
+                    if content_length.replace(parsed).is_some() {
+                        return Err(io::Error::other("Duplicate MCP Content-Length"));
+                    }
+                }
             }
-            data.resize(len, 0);
-            reader.read_exact(&mut data)?;
+            let len = content_length
+                .ok_or_else(|| io::Error::other("Missing MCP Content-Length"))?;
+            let mut body = Vec::with_capacity(len.min(64 * 1024));
+            reader.by_ref().take(len as u64).read_to_end(&mut body)?;
+            if body.len() != len {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            return Ok(Some(body));
         }
         return Ok(Some(data));
     }

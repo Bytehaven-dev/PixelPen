@@ -156,9 +156,9 @@ function Place({ doc, selection, variant, frameIds, name, sprite, onOpen, onInse
         <button className="pp-button" onClick={() => move({ ...pos, x: center.x, y: center.y })}>{t("居中", "Center")}</button>
         <button className="pp-button" disabled={sprite.x >= board.w || sprite.y >= board.h}
           onClick={() => move({ ...pos, x: sprite.x, y: sprite.y })}>{t("原位", "Original")}</button>
-        <button className="pp-icon sl-push" title={t("水平翻转", "Flip horizontal")} aria-pressed={pos.flipX}
+        <button className="pp-icon sl-push" aria-label={t("水平翻转", "Flip horizontal")} data-tip={t("水平翻转", "Flip horizontal")} aria-pressed={pos.flipX}
           onClick={() => move({ ...pos, flipX: !pos.flipX })}><FlipHorizontal2 /></button>
-        <button className="pp-icon" title={t("垂直翻转", "Flip vertical")} aria-pressed={pos.flipY}
+        <button className="pp-icon" aria-label={t("垂直翻转", "Flip vertical")} data-tip={t("垂直翻转", "Flip vertical")} aria-pressed={pos.flipY}
           onClick={() => move({ ...pos, flipY: !pos.flipY })}><FlipVertical2 /></button>
       </div>
       <div className="sl-line sl-placement"><span>{t("放置", "Place")}</span>
@@ -199,7 +199,11 @@ export default function SpriteLibrary(props: Props) {
   const [loaded, setLoaded] = useState<{ id: string; sprite: Sprite }>();
   const lock = useRef(false);
   const blocked = busy || deleting || renaming !== undefined;
-  const matches = items.filter(item => (item.name + " " + item.project).toLowerCase().includes(query.trim().toLowerCase()));
+  const matches = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return needle ? items.filter(item => (item.name + " " + item.project).toLowerCase().includes(needle)) : items;
+  }, [items, query]);
+  const totalBytes = useMemo(() => items.reduce((total, item) => total + item.bytes, 0), [items]);
   const current = creating ? undefined : matches.find(item => item.id === selected) ?? matches[0];
   const id = current?.id;
 
@@ -287,7 +291,7 @@ export default function SpriteLibrary(props: Props) {
           {!matches.length && !loading && <div className="sl-empty"><Stamp size={23} />
             {items.length ? t("没有匹配的素材", "No matches") : t("暂无收藏", "No sprites yet")}</div>}
         </div>
-        <small>{t("像素数据", "Pixel data")} · {size(items.reduce((total, item) => total + item.bytes, 0))}</small>
+        <small>{t("像素数据", "Pixel data")} · {size(totalBytes)}</small>
       </aside>
       <section>
         {error && <div role="alert" className="sl-warning">{error}</div>}
@@ -299,8 +303,8 @@ export default function SpriteLibrary(props: Props) {
                 <input className="sl-input" autoFocus aria-label={t("素材名称", "Sprite name")} maxLength={64}
                   onFocus={e => e.target.select()} value={renaming} disabled={busy} onChange={e => rename(e.target.value)}
                   onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) commitName(); }} />
-                <button className="pp-icon" title={t("保存名称", "Save name")} disabled={busy || !renaming.trim()} onClick={commitName}><Check /></button>
-                <button className="pp-icon" title={t("取消", "Cancel")} disabled={busy} onClick={close}><X /></button>
+                <button className="pp-icon" aria-label={t("保存名称", "Save name")} data-tip={t("保存名称", "Save name")} disabled={busy || !renaming.trim()} onClick={commitName}><Check /></button>
+                <button className="pp-icon" aria-label={t("取消", "Cancel")} data-tip={t("取消", "Cancel")} disabled={busy} onClick={close}><X /></button>
               </> : deleting ? <>
                 <strong>{t("从本机删除此素材？", "Delete this local sprite?")}</strong>
                 <button className="pp-button sl-push" disabled={busy} onClick={close}>{t("取消", "Cancel")}</button>
@@ -318,8 +322,8 @@ export default function SpriteLibrary(props: Props) {
                   {props.target && <small title={props.target.path ?? props.target.name} aria-description={props.target.path ?? undefined}>
                     {t("目标 · ", "To · ")}{props.target.name}</small>}
                 </div>
-                <button className="pp-icon sl-push" title={t("重命名素材", "Rename sprite")} disabled={busy} onClick={() => rename(current.name)}><Pencil /></button>
-                <button className="pp-icon" title={t("删除素材", "Delete sprite")} disabled={busy} onClick={() => remove(true)}><Trash2 /></button>
+                <button className="pp-icon sl-push" aria-label={t("重命名素材", "Rename sprite")} data-tip={t("重命名素材", "Rename sprite")} disabled={busy} onClick={() => rename(current.name)}><Pencil /></button>
+                <button className="pp-icon" aria-label={t("删除素材", "Delete sprite")} data-tip={t("删除素材", "Delete sprite")} disabled={busy} onClick={() => remove(true)}><Trash2 /></button>
               </>}
             </div>
             {loaded?.id === current.id && <Place key={current.id} {...props} name={current.name} sprite={loaded.sprite} blocked={blocked} />}

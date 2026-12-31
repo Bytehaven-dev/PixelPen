@@ -1,6 +1,9 @@
 //! Bounded bridge admission and the session's operation receipts. All state
 //! transitions run under the short audit lock. No socket, filesystem or GUI
 //! operation is performed while holding it.
+use std::collections::HashSet;
+use std::sync::atomic::AtomicUsize;
+
 use super::*;
 use serde_json::Map;
 
@@ -22,6 +25,8 @@ pub(super) fn valid_id(id: &str) -> bool {
 
 /// Waiting for a GUI response cannot consume the final ingress/control workers.
 /// Each client gets one request, no per-connection OS thread or unbounded queue.
+/// Workers spawn lazily on demand up to `WORKERS` so an idle desktop keeps zero
+/// dormant bridge worker threads.
 pub(super) fn serve(
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
@@ -31,8 +36,15 @@ pub(super) fn serve(
     let (send, receive) = mpsc::sync_channel::<(Instant, TcpStream)>(WORKERS);
     let receive = Arc::new(Mutex::new(receive));
     let process = Arc::new(process);
-    for n in 0..WORKERS {
-        let (jobs, handle, closed) = (receive.clone(), process.clone(), shutdown.clone());
+    let outstanding = Arc::new(AtomicUsize::new(0));
+    let mut spawned = 0usize;
+    let spawn_worker = |n: usize| {
+        let (jobs, handle, closed, outstanding) = (
+            receive.clone(),
+            process.clone(),
+            shutdown.clone(),
+            outstanding.clone(),
+        );
         let started = thread::Builder::new()
             .name(format!("live-{n}"))
             .spawn(move || {
@@ -40,11 +52,6 @@ pub(super) fn serve(
                     let next = match live_lock(&jobs) {
                         Ok(receiver) => receiver.recv(),
                         Err(_) => {
-                            // A queue lock failure must not terminate every
-                            // ingress worker. The shared helper normally
-                            // recovers poisoned receivers. Keep retrying here
-                            // as a final error boundary if a future lock
-                            // implementation reports an unrecoverable error.
                             crate::diagnostics::record("live_bridge.queue_lock");
                             thread::sleep(Duration::from_millis(10));
                             continue;
@@ -52,6 +59,7 @@ pub(super) fn serve(
                     };
                     let Ok((at, mut socket)) = next else { break };
                     if closed.load(Ordering::Relaxed) {
+                        outstanding.fetch_sub(1, Ordering::AcqRel);
                         break;
                     }
                     if at.elapsed() > Duration::from_secs(1) {
@@ -59,20 +67,35 @@ pub(super) fn serve(
                     } else {
                         serve_one(socket, handle.as_ref());
                     }
+                    outstanding.fetch_sub(1, Ordering::AcqRel);
                 }
             });
         if started.is_err() {
             crate::diagnostics::record("live_bridge.worker_start");
+            false
+        } else {
+            true
         }
-    }
-    drop(receive);
+    };
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((socket, _)) => {
+            Ok((mut socket, _)) => {
                 if shutdown.load(Ordering::Relaxed) {
                     break;
                 }
+                // Count queued and running requests together. The next accept
+                // can precede the first worker's recv during a burst.
+                let ahead = outstanding.fetch_add(1, Ordering::AcqRel);
+                if spawned < WORKERS && ahead >= spawned && spawn_worker(spawned) {
+                    spawned += 1;
+                }
+                if spawned == 0 {
+                    outstanding.fetch_sub(1, Ordering::AcqRel);
+                    reject_overload(&mut socket);
+                    continue;
+                }
                 if let Err(err) = send.try_send((Instant::now(), socket)) {
+                    outstanding.fetch_sub(1, Ordering::AcqRel);
                     match err {
                         mpsc::TrySendError::Full((_, mut stream)) => reject_overload(&mut stream),
                         mpsc::TrySendError::Disconnected(_) => break,
@@ -82,6 +105,8 @@ pub(super) fn serve(
             Err(_) => thread::sleep(Duration::from_millis(120)),
         }
     }
+    drop(send);
+    drop(receive);
 }
 
 /// The connection is the panic boundary, even for parsing before admission.
@@ -191,7 +216,6 @@ impl Live {
 }
 
 struct Receipt {
-    id: String,
     signature: u64,
     state: Value,
 }
@@ -200,11 +224,13 @@ struct Receipt {
 pub(super) struct Runtime {
     live: HashMap<String, Live>,
     recent: VecDeque<Value>,
-    results: VecDeque<Receipt>,
+    results: HashMap<String, Receipt>,
+    results_order: VecDeque<String>,
     retired: VecDeque<u64>,
+    retired_set: HashSet<u64>,
     busy: u64,
     peak: usize,
-    signature_key: RandomState,
+    signature_key: std::collections::hash_map::RandomState,
 }
 
 fn code(error: &str) -> &str {
@@ -216,7 +242,7 @@ pub(super) fn invalid(msg: &str) -> Value {
 }
 
 impl Runtime {
-    pub fn key(&self) -> RandomState {
+    pub fn key(&self) -> std::collections::hash_map::RandomState {
         self.signature_key.clone()
     }
 
@@ -235,8 +261,12 @@ impl Runtime {
             state["terminal"] = json!(false);
             return state;
         }
-        self.results.iter().rev().find(|r|r.id==operation).map(|r|r.state.clone())
-            .unwrap_or_else(||json!({"operationId":operation,"state":"unknown","terminal":false,"retrySafe":false}))
+        self.results
+            .get(operation)
+            .map(|r| r.state.clone())
+            .unwrap_or_else(|| {
+                json!({"operationId":operation,"state":"unknown","terminal":false,"retrySafe":false})
+            })
     }
 
     pub fn operation_request(&self, operation: &str) -> Option<String> {
@@ -259,7 +289,7 @@ impl Runtime {
 
     pub fn replay(&self, operation: &str, signature: u64) -> Option<Value> {
         if self
-            .retired
+            .retired_set
             .contains(&self.signature_key.hash_one(operation))
         {
             return Some(crate::agent_errors::coded(
@@ -278,7 +308,7 @@ impl Runtime {
                 json!({"ok":false,"code":"PENDING","error":"PENDING: Operation is still in progress. Query its status.","operationId":operation})
             });
         }
-        self.results.iter().find(|r| r.id == operation).map(|r| {
+        self.results.get(operation).map(|r| {
             if r.signature != signature {
                 return conflicting();
             }
@@ -451,20 +481,29 @@ impl Runtime {
             }
         }
         if self.results.len() >= RECEIPTS
-            && let Some(receipt) = self.results.pop_front()
+            && let Some(old_id) = self.results_order.pop_front()
         {
+            self.results.remove(&old_id);
             // Retain bounded identifiers to reject late automatic replays.
-            if self.retired.len() == 8192 {
-                self.retired.pop_front();
+            if self.retired.len() == 8192
+                && let Some(evicted) = self.retired.pop_front()
+            {
+                self.retired_set.remove(&evicted);
             }
-            self.retired
-                .push_back(self.signature_key.hash_one(receipt.id));
+            let hash = self.signature_key.hash_one(old_id);
+            if self.retired_set.insert(hash) {
+                self.retired.push_back(hash);
+            }
         }
-        self.results.push_back(Receipt {
-            id: op,
-            signature: row.entry.signature,
-            state,
-        });
+        if self.results.insert(
+            op.clone(),
+            Receipt {
+                signature: row.entry.signature,
+                state,
+            },
+        ).is_none() {
+            self.results_order.push_back(op);
+        }
     }
 
     pub fn snapshot(&self, history: usize) -> Value {

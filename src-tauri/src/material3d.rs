@@ -25,6 +25,7 @@ pub(super) struct MaterialInput<'a> {
     pub width: u32,
     pub height: u32,
     pub atlas: bool,
+    pub encode_pngs: bool,
     pub base: &'a [u8],
     pub normal: &'a [u8],
     pub orm: &'a [u8],
@@ -33,14 +34,62 @@ pub(super) struct MaterialInput<'a> {
 
 impl MaterialInput<'_> {
     fn png(&self, rgba: &[u8]) -> FileResult<Vec<u8>> {
-        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+        use image::{ExtendedColorType, ImageEncoder, codecs::png};
         if rgba.len() != self.base.len() {
             return Err(Kind::InvalidInput.error("贴图尺寸不一致。"));
         }
+        if !self.encode_pngs {
+            return Ok(Vec::new());
+        }
         let mut result = Vec::new();
-        PngEncoder::new(&mut result)
-            .write_image(rgba, self.width, self.height, ExtendedColorType::Rgba8)?;
+        png::PngEncoder::new_with_quality(
+            &mut result,
+            png::CompressionType::Fast,
+            png::FilterType::Adaptive,
+        )
+        .write_image(rgba, self.width, self.height, ExtendedColorType::Rgba8)?;
         Ok(result)
+    }
+
+    pub(super) fn encode_maps(&self, maps: [&[u8]; 4]) -> FileResult<[Vec<u8>; 4]> {
+        for rgba in maps {
+            if rgba.len() != self.base.len() {
+                return Err(Kind::InvalidInput.error("贴图尺寸不一致。"));
+            }
+        }
+        if !self.encode_pngs {
+            return Ok(std::array::from_fn(|_| Vec::new()));
+        }
+        let op = crate::project_io::operation::current();
+        let results: Vec<FileResult<Vec<u8>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = maps
+                .into_iter()
+                .map(|rgba| {
+                    let op = op.clone();
+                    scope.spawn(move || {
+                        crate::project_io::operation::with_inherited(op, || {
+                            crate::project_io::checkpoint()?;
+                            self.png(rgba)
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(Kind::Internal.error("Material PNG worker panicked.")))
+                })
+                .collect()
+        });
+        let mut iter = results.into_iter();
+        Ok([
+            iter.next().ok_or_else(|| Kind::Internal.error("Missing base map"))??,
+            iter.next().ok_or_else(|| Kind::Internal.error("Missing normal map"))??,
+            iter.next().ok_or_else(|| Kind::Internal.error("Missing orm map"))??,
+            iter.next().ok_or_else(|| Kind::Internal.error("Missing emission map"))??,
+        ])
     }
 }
 
@@ -84,6 +133,7 @@ fn package(packet: &[u8]) -> FileResult<Vec<PlannedOutput>> {
         width: opt.width,
         height: opt.height,
         atlas: opt.atlas,
+        encode_pngs: opt.approved.is_some(),
         base,
         normal,
         orm,
@@ -93,10 +143,12 @@ fn package(packet: &[u8]) -> FileResult<Vec<PlannedOutput>> {
         "godot" => godot::files(&input)?,
         "unity" => unity::files(&input)?,
         "png" => {
-            let files = [("BaseColor", base), ("Normal", normal), ("ORM", orm), ("Emission", emission)]
+            let encoded = input.encode_maps([base, normal, orm, emission])?;
+            let files = ["BaseColor", "Normal", "ORM", "Emission"]
                 .into_iter()
-                .map(|(kind, pixels)| Ok((format!("{}_{kind}.png", opt.name), input.png(pixels)?)))
-                .collect::<FileResult<Files>>()?;
+                .zip(encoded)
+                .map(|(kind, png)| (format!("{}_{kind}.png", opt.name), png))
+                .collect::<Files>();
             return sync::material_package(&opt.directory, files, opt.approved);
         }
         _ => return Err(Kind::Unsupported.error(INVALID)),

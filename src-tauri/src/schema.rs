@@ -29,14 +29,14 @@ pub type LayerId = String;
 pub type FrameId = String;
 pub type CelId = String;
 pub type CelStore<P = Vec<u8>> = BTreeMap<CelId, P>;
-pub type TilemapStore = BTreeMap<CelId, Vec<u32>>;
+pub type TilemapStore<T = Vec<u32>> = BTreeMap<CelId, T>;
 pub type TilePixelStore<P = Vec<u8>> = BTreeMap<CelId, P>;
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Project<P = Vec<u8>> {
+pub struct Project<P = Vec<u8>, T = Vec<u32>> {
     pub manifest: ProjectManifest,
     pub cel_store: CelStore<P>,
-    pub tilemap_store: TilemapStore,
+    pub tilemap_store: TilemapStore<T>,
     pub tile_pixel_store: TilePixelStore<P>,
 }
 
@@ -51,13 +51,13 @@ impl<P> Project<P> {
     }
 }
 
-impl<P: AsRef<[u8]>> Project<P> {
-    /// Render a temporary layer selection without copying pixel buffers.
-    pub(crate) fn with_manifest(&self, manifest: ProjectManifest) -> Project<&[u8]> {
+impl<P: AsRef<[u8]>, T: AsRef<[u32]>> Project<P, T> {
+    /// Render a temporary layer selection without copying pixel or tilemap buffers.
+    pub(crate) fn with_manifest(&self, manifest: ProjectManifest) -> Project<&[u8], &[u32]> {
         Project {
             manifest,
             cel_store: self.cel_store.iter().map(|(id, data)| (id.clone(), data.as_ref())).collect(),
-            tilemap_store: self.tilemap_store.clone(),
+            tilemap_store: self.tilemap_store.iter().map(|(id, data)| (id.clone(), data.as_ref())).collect(),
             tile_pixel_store: self.tile_pixel_store.iter().map(|(id, data)| (id.clone(), data.as_ref())).collect(),
         }
     }
@@ -225,7 +225,7 @@ pub enum LiveLayerFx {
 }
 
 impl LiveLayerFx {
-    fn valid_parameters(&self) -> bool {
+    pub(crate) fn valid_parameters(&self) -> bool {
         match *self {
             Self::Outline {
                 connectivity,
@@ -905,48 +905,172 @@ fn deserialize_optional_number<'de, D: Deserializer<'de>>(
 fn deserialize_props<'de, D: Deserializer<'de>>(
     decoder: D,
 ) -> Result<BTreeMap<String, Value>, D::Error> {
-    let props = BTreeMap::<String, Box<RawValue>>::deserialize(decoder)?;
-    props
-        .into_iter()
-        .map(|(key, raw)| Ok((key, read_property(&raw, 128)?)))
-        .collect()
+    struct PropsVisitor;
+    impl<'de> de::Visitor<'de> for PropsVisitor {
+        type Value = BTreeMap<String, Value>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of property values")
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+            let mut props = BTreeMap::new();
+            while let Some((key, raw)) = access.next_entry::<String, Box<RawValue>>()? {
+                props.insert(key, read_property(&raw, 128)?);
+            }
+            Ok(props)
+        }
+    }
+    decoder.deserialize_map(PropsVisitor)
+}
+
+struct PropertyParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PropertyParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_string<E: de::Error>(&mut self) -> Result<String, E> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err(E::custom("expected JSON string"));
+        }
+        let start = self.pos;
+        let mut cursor = start + 1;
+        let mut has_escape = false;
+        while let Some(&b) = self.bytes.get(cursor) {
+            if b == b'\\' {
+                has_escape = true;
+                cursor += 2;
+            } else if b == b'"' {
+                self.pos = cursor + 1;
+                if !has_escape {
+                    return Ok(self.src[start + 1..cursor].to_owned());
+                }
+                return serde_json::from_str(&self.src[start..=cursor]).map_err(E::custom);
+            } else {
+                cursor += 1;
+            }
+        }
+        Err(E::custom("unterminated JSON string"))
+    }
+
+    fn parse_value<E: de::Error>(&mut self, remaining_depth: usize) -> Result<Value, E> {
+        if remaining_depth == 0 {
+            return Err(E::custom("property nesting limit exceeded"));
+        }
+        self.skip_ws();
+        match self.bytes.get(self.pos) {
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_ws();
+                let mut items = Vec::new();
+                if self.bytes.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                    return Ok(Value::Array(items));
+                }
+                loop {
+                    items.push(self.parse_value(remaining_depth - 1)?);
+                    self.skip_ws();
+                    match self.bytes.get(self.pos) {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(Value::Array(items));
+                        }
+                        _ => return Err(E::custom("invalid JSON array")),
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.skip_ws();
+                let mut map = serde_json::Map::new();
+                if self.bytes.get(self.pos) == Some(&b'}') {
+                    self.pos += 1;
+                    return Ok(Value::Object(map));
+                }
+                loop {
+                    self.skip_ws();
+                    let key = self.parse_string()?;
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) != Some(&b':') {
+                        return Err(E::custom("expected ':' in JSON object"));
+                    }
+                    self.pos += 1;
+                    let value = self.parse_value(remaining_depth - 1)?;
+                    map.insert(key, value);
+                    self.skip_ws();
+                    match self.bytes.get(self.pos) {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(Value::Object(map));
+                        }
+                        _ => return Err(E::custom("invalid JSON object")),
+                    }
+                }
+            }
+            Some(b'"') => self.parse_string().map(Value::String),
+            Some(b'-' | b'0'..=b'9') => {
+                let start = self.pos;
+                while let Some(&b) = self.bytes.get(self.pos) {
+                    if matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let token = &self.src[start..self.pos];
+                if let Ok(integer) = token.parse::<i64>() {
+                    Ok(Value::from(integer))
+                } else if let Ok(integer) = token.parse::<u64>() {
+                    Ok(Value::from(integer))
+                } else {
+                    Ok(Value::from(parse_number::<E>(token)?))
+                }
+            }
+            Some(b't') if self.src[self.pos..].starts_with("true") => {
+                self.pos += 4;
+                Ok(Value::Bool(true))
+            }
+            Some(b'f') if self.src[self.pos..].starts_with("false") => {
+                self.pos += 5;
+                Ok(Value::Bool(false))
+            }
+            Some(b'n') if self.src[self.pos..].starts_with("null") => {
+                self.pos += 4;
+                Ok(Value::Null)
+            }
+            _ => Err(E::custom("invalid JSON property value")),
+        }
+    }
 }
 
 fn read_property<E: de::Error>(raw: &RawValue, remaining_depth: usize) -> Result<Value, E> {
-    if remaining_depth == 0 {
-        return Err(E::custom("property nesting limit exceeded"));
+    let mut parser = PropertyParser::new(raw.get());
+    let value = parser.parse_value(remaining_depth)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(E::custom("trailing tokens in JSON property"));
     }
-    let token = raw.get();
-    let nested = |value| read_property(value, remaining_depth - 1);
-    match token.as_bytes().first() {
-        Some(b'[') => {
-            let items: Vec<&RawValue> = serde_json::from_str(token).map_err(E::custom)?;
-            items
-                .into_iter()
-                .map(nested)
-                .collect::<Result<_, _>>()
-                .map(Value::Array)
-        }
-        Some(b'{') => {
-            let fields: BTreeMap<String, &RawValue> =
-                serde_json::from_str(token).map_err(E::custom)?;
-            fields
-                .into_iter()
-                .map(|(key, value)| Ok((key, nested(value)?)))
-                .collect::<Result<_, _>>()
-                .map(Value::Object)
-        }
-        Some(b'-' | b'0'..=b'9') => {
-            if let Ok(integer) = token.parse::<i64>() {
-                Ok(Value::from(integer))
-            } else if let Ok(integer) = token.parse::<u64>() {
-                Ok(Value::from(integer))
-            } else {
-                Ok(Value::from(parse_number::<E>(token)?))
-            }
-        }
-        _ => serde_json::from_str(token).map_err(E::custom),
-    }
+    Ok(value)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -980,11 +1104,37 @@ pub(crate) struct TilemapLayout<'a> {
 }
 
 #[derive(Default)]
+struct TileIndexSet {
+    words: Vec<u64>,
+}
+
+impl TileIndexSet {
+    fn insert(&mut self, index: u32) -> bool {
+        let word = (index as usize) >> 6;
+        let mask = 1u64 << (index & 63);
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        let existed = (self.words[word] & mask) != 0;
+        self.words[word] |= mask;
+        !existed
+    }
+
+    #[inline]
+    fn contains(&self, index: u32) -> bool {
+        let word = (index as usize) >> 6;
+        self.words
+            .get(word)
+            .is_some_and(|&bits| (bits & (1u64 << (index & 63))) != 0)
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct BufferLayout<'a> {
     pub cels: BTreeMap<&'a str, (BufferSize, CelLocation)>,
     pub tilemaps: BTreeMap<&'a str, TilemapLayout<'a>>,
     pub tile_pixels: BTreeMap<&'a str, BufferSize>,
-    tile_indices: BTreeMap<&'a str, BTreeSet<u32>>,
+    tile_indices: BTreeMap<&'a str, TileIndexSet>,
 }
 
 impl<'a> BufferLayout<'a> {
@@ -1027,16 +1177,28 @@ impl<'a> BufferLayout<'a> {
         if cells.len() != tilemap.size.area() {
             return Err("瓦片地图缓冲尺寸与网格不符。");
         }
+        let allowed_bits = TILE_INDEX_MASK | TILE_FLIP_H | TILE_FLIP_V | TILE_ROT_90;
+        if tilemap.tilesets.len() == 1
+            && let Some(&tileset) = tilemap.tilesets.iter().next()
+            && let Some(set) = self.tile_indices.get(tileset)
+        {
+            if cells.iter().any(|&cell| {
+                let index = cell & TILE_INDEX_MASK;
+                cell & !allowed_bits != 0 || (index != 0 && !set.contains(index))
+            }) {
+                return Err("瓦片地图含无效的瓦片索引或标志位。");
+            }
+            return Ok(());
+        }
         let indices: Vec<_> = tilemap
             .tilesets
             .iter()
             .map(|tileset| &self.tile_indices[tileset])
             .collect();
-        let allowed_bits = TILE_INDEX_MASK | TILE_FLIP_H | TILE_FLIP_V | TILE_ROT_90;
         if cells.iter().any(|&cell| {
             let index = cell & TILE_INDEX_MASK;
             cell & !allowed_bits != 0
-                || (index != 0 && indices.iter().any(|set| !set.contains(&index)))
+                || (index != 0 && indices.iter().any(|set| !set.contains(index)))
         }) {
             return Err("瓦片地图含无效的瓦片索引或标志位。");
         }
@@ -1371,7 +1533,7 @@ impl ProjectManifest {
             {
                 return Err("瓦片集 ID 或瓦片尺寸无效。");
             }
-            let mut indices = BTreeSet::new();
+            let mut indices = TileIndexSet::default();
             for tile in &tileset.tiles {
                 if !(1..=65535).contains(&tile.index)
                     || !indices.insert(tile.index)

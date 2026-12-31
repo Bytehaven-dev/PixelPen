@@ -1,10 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 import { Dialog } from "../ui";
 import { ReleaseButton } from "./ReleaseButton";
 import type { ReleaseOpener } from "./ReleaseButton";
-import changelogMarkdown from "../../CHANGELOG.md?raw";
 import type { InstallInfo } from "../core/bridge";
+import { recordDiagnostic } from "../core/diagnostics";
 import { t } from "../core/i18n";
 import type { Locale } from "../core/settings";
 import {
@@ -15,10 +15,16 @@ import {
   parseInlineSpans,
   releaseTagUrl,
 } from "../core/updater";
-import type { ChangelogBlock, UpdateDialogState } from "../core/updater";
+import type { ChangelogBlock, ChangelogEntry, UpdateDialogState } from "../core/updater";
 import "./panels.css";
 
-const LOCAL_CHANGELOG = parseChangelogEntries(changelogMarkdown);
+let cachedLocalChangelog: ChangelogEntry[] | null = null;
+async function loadLocalChangelog(): Promise<ChangelogEntry[]> {
+  if (cachedLocalChangelog) return cachedLocalChangelog;
+  const raw = (await import("../../CHANGELOG.md?raw")).default;
+  cachedLocalChangelog = parseChangelogEntries(raw);
+  return cachedLocalChangelog;
+}
 
 type ChangelogItem = {
   key: string;
@@ -115,6 +121,20 @@ export function UpdateDialog({
   const english = locale === "en-US";
   const locked = state.kind === "downloading" || state.kind === "installing";
   const [selection, setSelection] = useState<{ scope: string; key: string } | null>(null);
+  const [localChangelog, setLocalChangelog] = useState<ChangelogEntry[] | "loading" | "failed">(
+    () => cachedLocalChangelog ?? "loading",
+  );
+  useEffect(() => {
+    if (localChangelog !== "loading") return;
+    let alive = true;
+    void loadLocalChangelog().then(entries => {
+      if (alive) setLocalChangelog(entries);
+    }).catch(error => {
+      recordDiagnostic("update.localChangelog", error, null);
+      if (alive) setLocalChangelog("failed");
+    });
+    return () => { alive = false; };
+  }, [localChangelog]);
 
   const fallbackVersion = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.0.0";
   const currentVersion = installInfo?.currentVersion ?? (state.kind === "available" ? state.currentVersion : fallbackVersion);
@@ -141,7 +161,8 @@ export function UpdateDialog({
         isRemote: true,
       });
     }
-    for (const entry of LOCAL_CHANGELOG) {
+    if (!Array.isArray(localChangelog)) return items;
+    for (const entry of localChangelog) {
       const norm = normalizeVersion(entry.version);
       if (availableNorm && norm === availableNorm) continue;
       items.push({
@@ -154,7 +175,7 @@ export function UpdateDialog({
       });
     }
     return items;
-  }, [availableVersion, availableBody, availableDate, currentNorm]);
+  }, [availableVersion, availableBody, availableDate, currentNorm, localChangelog]);
 
   const defaultKey = availableVersion
     ? changelogItems[0]?.key
@@ -205,6 +226,16 @@ export function UpdateDialog({
           </div>}
 
           {state.kind === "error" && <p className="pp-error pp-update-error" role="alert">{state.message}</p>}
+
+          {localChangelog === "loading" && !selectedItem && <p className="pp-update-status" role="status">
+            {english ? "Loading local changelog…" : "正在加载本地更新日志…"}
+          </p>}
+          {localChangelog === "failed" && <div className="pp-update-callout">
+            <span role="alert">{english ? "Could not load the local changelog." : "无法加载本地更新日志。"}</span>{" "}
+            <button type="button" className="pp-button" onClick={() => setLocalChangelog("loading")}>
+              {english ? "Retry changelog" : "重新加载日志"}
+            </button>
+          </div>}
         </div>
 
         {changelogItems.length > 0 && <div className="pp-update-versions">
@@ -225,7 +256,7 @@ export function UpdateDialog({
         </div>}
       </div>
 
-      <section className="pp-update-changelog" aria-label={t("update.changelog")}>
+      {(selectedItem || Array.isArray(localChangelog)) && <section className="pp-update-changelog" aria-label={t("update.changelog")}>
         <div className="pp-update-changelog-head">
           <strong>{t("update.changelog")}</strong>
           {selectedItem && <span className="mono">v{selectedItem.version}</span>}
@@ -237,7 +268,7 @@ export function UpdateDialog({
           body={selectedItem?.body}
           emptyLabel={selectedItem?.isRemote ? t("update.noNotes") : t("update.noLocalNotes")}
         />
-      </section>
+      </section>}
     </div>
 
     <div className="pp-dialog-actions">

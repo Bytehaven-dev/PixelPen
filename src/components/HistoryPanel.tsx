@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { Bookmark, Camera, Plus, X } from "lucide-react";
+import { Artwork } from "../Artwork";
 import type { HistorySnapshot, HistorySnapshotSlot, HistorySnapshotSlots, HistoryStack } from "../core/history";
 import type { Locale } from "../core/settings";
 import "./panels.css";
@@ -22,28 +23,7 @@ const SLOTS = [0, 1, 2] as const;
 const HOLD_MS = 200;
 
 function SnapshotThumbnail({ snapshot }: { snapshot: HistorySnapshot }) {
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const scale = Math.min(1, 28 / Math.max(snapshot.width, snapshot.height));
-  const width = Math.max(1, Math.round(snapshot.width * scale));
-  const height = Math.max(1, Math.round(snapshot.height * scale));
-
-  useLayoutEffect(() => {
-    const context = canvas.current?.getContext("2d");
-    if (!context) return;
-    const image = context.createImageData(width, height);
-    for (let y = 0; y < height; y++) {
-      const sourceY = Math.floor((y + 0.5) * snapshot.height / height);
-      for (let x = 0; x < width; x++) {
-        const sourceX = Math.floor((x + 0.5) * snapshot.width / width);
-        const source = (sourceY * snapshot.width + sourceX) * 4;
-        const dest = (y * width + x) * 4;
-        image.data.set(snapshot.pixels.subarray(source, source + 4), dest);
-      }
-    }
-    context.putImageData(image, 0, 0);
-  }, [snapshot, width, height]);
-
-  return <canvas ref={canvas} width={width} height={height} aria-hidden="true" />;
+  return <Artwork pixels={snapshot.pixels} width={snapshot.width} height={snapshot.height} maxSide={28} />;
 }
 
 export function HistoryPanel({

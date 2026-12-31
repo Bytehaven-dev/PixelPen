@@ -1,12 +1,11 @@
-use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::hash::{BuildHasher, Hasher};
+use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -204,6 +203,13 @@ impl AgentAuditEntry {
     }
 }
 
+/// Terminal state for an idempotent GUI confirmation receipt.
+enum ConfirmationState {
+    Pending,
+    Ok,
+    Err(String),
+}
+
 /// Bounded in-memory ring: `record` pushes the newest entry at the back.
 struct AuditRing {
     runtime: runtime::Runtime,
@@ -212,7 +218,7 @@ struct AuditRing {
     /// Terminal GUI confirmation receipts keyed by requestId. GUI requests do
     /// not always carry an operationId, so the runtime receipt alone cannot
     /// make a late duplicate confirmation idempotent.
-    confirmations: HashMap<String, Value>,
+    confirmations: HashMap<String, ConfirmationState>,
     confirmation_order: VecDeque<String>,
     capacity: usize,
 }
@@ -249,32 +255,31 @@ impl AuditRing {
         if self.confirmations.contains_key(request_id) {
             return false;
         }
-        self.confirmations.insert(request_id.to_owned(), Value::Null);
+        self.confirmations
+            .insert(request_id.to_owned(), ConfirmationState::Pending);
         self.confirmation_order.push_back(request_id.to_owned());
         self.trim_confirmations();
         true
     }
 
-    fn complete_confirmation(&mut self, request_id: &str, reply: &Value) {
-        if self.confirmations.contains_key(request_id) {
-            self.confirmations.insert(request_id.to_owned(), json!({ "ok": true, "reply": reply }));
+    fn complete_confirmation(&mut self, request_id: &str) {
+        if let Some(slot) = self.confirmations.get_mut(request_id) {
+            *slot = ConfirmationState::Ok;
         }
     }
 
     fn fail_confirmation(&mut self, request_id: &str, error: &str) {
-        if self.confirmations.contains_key(request_id) {
-            self.confirmations.insert(request_id.to_owned(), json!({ "ok": false, "error": error }));
+        if let Some(slot) = self.confirmations.get_mut(request_id) {
+            *slot = ConfirmationState::Err(error.to_owned());
         }
     }
 
-    /// A null marker means another caller is still applying the terminal
+    /// `Pending` means another caller is still applying the terminal
     /// transition. Once it is complete, replay the same success or failure.
     fn confirmation_result(&self, request_id: &str) -> Option<Result<(), String>> {
-        let value = self.confirmations.get(request_id)?;
-        if value.is_null() || value["ok"] == true {
-            Some(Ok(()))
-        } else {
-            Some(Err(value["error"].as_str().unwrap_or("实时请求已完成。").to_owned()))
+        match self.confirmations.get(request_id)? {
+            ConfirmationState::Pending | ConfirmationState::Ok => Some(Ok(())),
+            ConfirmationState::Err(error) => Some(Err(error.clone())),
         }
     }
 
@@ -628,14 +633,80 @@ impl WatchedFile {
     }
 }
 
+#[derive(Default)]
+struct WatchRegistry {
+    revision: u64,
+    // A registered path without its first metadata sample is not polled yet.
+    files: HashMap<PathBuf, Option<WatchedFile>>,
+}
+
+impl WatchRegistry {
+    // Claim the update before dispatching blocking metadata reads. Retained
+    // entries stay live so neither the poller nor a self-save loses its stamp.
+    fn begin(&mut self, mut paths: HashSet<PathBuf>) -> (u64, HashSet<PathBuf>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.files.retain(|path, state| state.is_some() && paths.remove(path));
+        self.files.extend(paths.iter().cloned().map(|path| (path, None)));
+        (self.revision, paths)
+    }
+
+    fn complete(&mut self, revision: u64, added: Vec<(PathBuf, WatchedFile)>) {
+        if self.revision == revision {
+            for (path, stamp) in added {
+                if let Some(state) = self.files.get_mut(&path) {
+                    state.get_or_insert(stamp);
+                }
+            }
+        }
+    }
+
+    fn mark_saved(&mut self, path: &Path, stamp: WatchedFile) {
+        // A late self-save must not restore a watch removed while reading the file.
+        if let Some(state) = self.files.get_mut(path) {
+            *state = Some(stamp);
+        }
+    }
+}
+
+/// Wakes `stop_stream` waiters as soon as an in-flight publish completes.
+static PUBLISH_DONE: Condvar = Condvar::new();
+
+struct LimitedCounter {
+    count: usize,
+    limit: usize,
+}
+
+impl Write for LimitedCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.count = self.count.saturating_add(buf.len());
+        if self.count > self.limit {
+            return Err(std::io::Error::other("HTTP body limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fits_http_body(value: &Value) -> bool {
+    let mut counter = LimitedCounter {
+        count: 0,
+        limit: MAX_HTTP_BODY,
+    };
+    serde_json::to_writer(&mut counter, value).is_ok()
+}
+
 pub struct LiveBridge {
     snapshot: Arc<Mutex<LiveSessionSnapshot>>,
     pending: Arc<Mutex<HashMap<String, PendingOpEntry>>>,
-    watched: Arc<Mutex<HashMap<PathBuf, WatchedFile>>>,
+    watched: Arc<Mutex<WatchRegistry>>,
     audit: Arc<Mutex<AuditRing>>,
     /// Confirmed previous project per active (tabId, streamId), used by compact
     /// append requests. Mutated only by complete/confirm/stage commands.
     stream_cache: Arc<Mutex<stream_cache::StreamCache>>,
+    watcher_wake: Arc<(Mutex<bool>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     discovery_path: PathBuf,
     discovery: Option<SessionDiscovery>,
@@ -644,6 +715,12 @@ pub struct LiveBridge {
 impl Drop for LiveBridge {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
+        let (lock, condvar) = &*self.watcher_wake;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            condvar.notify_all();
+        }
+        PUBLISH_DONE.notify_all();
         // Wake the blocking listener. There is no polling delay between pen strokes.
         if let Some(disc) = &self.discovery {
             let _ = TcpStream::connect(("127.0.0.1", disc.port));
@@ -694,11 +771,19 @@ pub fn read_discovery() -> Option<SessionDiscovery> {
 }
 
 fn write_discovery_file(path: &Path, disc: &SessionDiscovery) -> std::io::Result<()> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     let bytes = serde_json::to_vec_pretty(disc).map_err(std::io::Error::other)?;
-    fs::write(path, bytes)?;
+    // NamedTempFile uses 0o600 on Unix before any token bytes are written, and
+    // atomic rename avoids exposing truncated JSON to concurrent MCP readers.
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
     restrict_discovery_permissions(path);
     Ok(())
 }
@@ -706,7 +791,15 @@ fn write_discovery_file(path: &Path, disc: &SessionDiscovery) -> std::io::Result
 /// Publishes this process's discovery file. Best effort: discovery failures
 /// never stop the bridge from serving the editor.
 fn write_discovery(main_path: &Path, disc: &SessionDiscovery) {
-    let _ = write_discovery_file(main_path, disc);
+    if write_discovery_file(main_path, disc).is_ok() {
+        #[cfg(windows)]
+        {
+            let target = main_path.to_path_buf();
+            let _ = thread::Builder::new()
+                .name("live-acl".into())
+                .spawn(move || restrict_discovery_permissions(&target));
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -731,8 +824,12 @@ fn restrict_discovery_permissions(path: &Path) {
         });
     let Some(user) = user else { return };
     let grant = format!("{}:F", user.trim());
+    let icacls = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("icacls.exe"))
+        .filter(|exe| exe.is_file())
+        .unwrap_or_else(|| PathBuf::from("icacls.exe"));
     // icacls <file> /inheritance:r /grant:r "<USERNAME>:F"
-    let _ = Command::new("icacls")
+    let _ = Command::new(icacls)
         .arg(path)
         .arg("/inheritance:r")
         .arg("/grant:r")
@@ -755,17 +852,11 @@ fn now_ms() -> u64 {
 }
 
 fn generate_token() -> String {
-    let mut out = String::with_capacity(64);
-    for round in 0..4u64 {
-        let state = RandomState::new();
-        let mut hasher = state.build_hasher();
-        hasher.write_u64(now_ms());
-        hasher.write_u32(std::process::id());
-        hasher.write_u64(round.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let word = hasher.finish();
-        out.push_str(&format!("{word:016x}"));
-    }
-    out
+    format!(
+        "{:x}{:x}",
+        uuid::Uuid::new_v4().as_simple(),
+        uuid::Uuid::new_v4().as_simple()
+    )
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -793,11 +884,11 @@ impl LiveBridge {
     pub fn start(app: AppHandle) -> Self {
         let snapshot = Arc::new(Mutex::new(LiveSessionSnapshot::default()));
         let pending = Arc::new(Mutex::new(HashMap::new()));
-        let watched: Arc<Mutex<HashMap<PathBuf, WatchedFile>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let watched = Arc::new(Mutex::new(WatchRegistry::default()));
         let audit: Arc<Mutex<AuditRing>> =
             Arc::new(Mutex::new(AuditRing::new(AGENT_AUDIT_CAPACITY)));
         let stream_cache = Arc::new(Mutex::new(stream_cache::StreamCache::default()));
+        let watcher_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let req_counter = Arc::new(AtomicU64::new(1));
         let discovery_path = session_discovery_path();
@@ -826,7 +917,7 @@ impl LiveBridge {
                 let counter_http = Arc::clone(&req_counter);
                 let audit_http = Arc::clone(&audit);
 
-                thread::spawn(move || {
+                let _ = thread::Builder::new().name("live-accept".into()).spawn(move || {
                     runtime::serve(listener, shutdown_http, move |stream| {
                         handle_http_client(
                             stream, &token, &app_http, &snap_http, &pending_http,
@@ -841,20 +932,55 @@ impl LiveBridge {
         let app_watch = app;
         let watched_bg = Arc::clone(&watched);
         let shutdown_bg = Arc::clone(&shutdown);
+        let wake_bg = Arc::clone(&watcher_wake);
         let pending_bg = Arc::clone(&pending);
         let audit_bg = Arc::clone(&audit);
-        thread::spawn(move || {
+        let _ = thread::Builder::new().name("live-watcher".into()).spawn(move || {
+            let (lock, condvar) = &*wake_bg;
             while !shutdown_bg.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(1200));
+                if let Ok(guard) = lock.lock() {
+                    if *guard {
+                        break;
+                    }
+                    let _ = condvar.wait_timeout(guard, Duration::from_millis(1200));
+                } else {
+                    thread::sleep(Duration::from_millis(1200));
+                }
+                if shutdown_bg.load(Ordering::Relaxed) {
+                    break;
+                }
                 reap_orphaned_requests(&pending_bg, &audit_bg, Instant::now());
+                let paths: Vec<PathBuf> = live_lock(&watched_bg)
+                    .map(|guard| {
+                        guard.files.iter()
+                            .filter(|(_, state)| state.is_some())
+                            .map(|(path, _)| path.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if paths.is_empty() {
+                    continue;
+                }
+                // Run filesystem metadata calls outside the watched mutex so
+                // UI commands never block on slow disks or network shares.
+                let stamps: Vec<(PathBuf, Option<FileStamp>)> = paths
+                    .into_iter()
+                    .map(|path| {
+                        let current = read_file_stamp(&path);
+                        (path, current)
+                    })
+                    .collect();
                 let mut changed = Vec::new();
                 if let Ok(mut guard) = live_lock(&watched_bg) {
-                    for (path, watch) in guard.iter_mut() {
-                        let current = read_file_stamp(path);
-                        if watch.observe(current) {
+                    for (path, current) in stamps {
+                        if let Some(Some(watch)) = guard.files.get_mut(&path)
+                            && watch.observe(current)
+                        {
                             changed.push((
                                 path.to_string_lossy().into_owned(),
-                                current.map(|s| (s.modified_ns.max(0) / 1_000_000) as u64).unwrap_or_else(now_ms),
+                                current
+                                    .map(|s| (s.modified_ns.max(0) / 1_000_000) as u64)
+                                    .unwrap_or_else(now_ms),
                             ));
                         }
                     }
@@ -874,6 +1000,7 @@ impl LiveBridge {
             watched,
             audit,
             stream_cache,
+            watcher_wake,
             shutdown,
             discovery_path,
             discovery: local_session,
@@ -904,6 +1031,7 @@ fn pin_target(target: &mut LiveRequest, snapshot: &LiveSessionSnapshot) {
     };
 }
 
+#[cfg(test)]
 fn client_reply_timeout_secs(endpoint: &str, body: Option<&[u8]>) -> u64 {
     if !matches!(endpoint, "/stream" | "/apply-ops" | "/apply-ops-checked" | "/create" | "/open") {
         return reply_timeout_secs(endpoint);
@@ -988,12 +1116,7 @@ pub(crate) async fn export_agent_diagnostics(
 fn finish_request(audit: &Mutex<AuditRing>, id: &str, outcome: Result<&Value, &str>) {
     if let Ok(mut ring) = live_lock(audit) {
         ring.runtime.complete(id, outcome);
-    }
-}
-
-fn execution_phase(bridge: &LiveBridge, id: &str, phase: runtime::Phase, tab: &str) {
-    if let Ok(mut ring) = live_lock(&bridge.audit) {
-        ring.runtime.phase(id, phase, Some(tab));
+        PUBLISH_DONE.notify_all();
     }
 }
 
@@ -1046,23 +1169,38 @@ fn reap_orphaned_requests(
     if entries.is_empty() {
         return;
     }
-    entries.retain(|id, entry| {
-        if now.saturating_duration_since(entry.deadline) < Duration::from_secs(300) {
-            return true;
-        }
-        let Ok(mut ring) = live_lock(audit) else { return true };
-        let reason = if ring.runtime.claimed(id) {
+    let expired_ids: Vec<String> = entries
+        .iter()
+        .filter(|(_, entry)| now.saturating_duration_since(entry.deadline) >= Duration::from_secs(300))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if expired_ids.is_empty() {
+        return;
+    }
+    let Ok(mut ring) = live_lock(audit) else { return };
+    let at = now_ms();
+    let mut notify = Vec::with_capacity(expired_ids.len());
+    for id in expired_ids {
+        let Some(entry) = entries.remove(&id) else {
+            continue;
+        };
+        let reason = if ring.runtime.claimed(&id) {
             "UNKNOWN: No acknowledgement from the editor. Inspect the draft before continuing."
         } else {
             cancellation::TIMEOUT
         };
-        ring.runtime.complete(id, Err(reason));
+        ring.runtime.complete(&id, Err(reason));
         if let Some(meta) = &entry.meta {
-            ring.record(AgentAuditEntry::error(now_ms(), meta, None, None, reason));
+            ring.record(AgentAuditEntry::error(at, meta, None, None, reason));
         }
-        let _ = entry.tx.send(Err(reason.into()));
-        false
-    });
+        notify.push((entry.tx, reason));
+    }
+    drop(ring);
+    drop(entries);
+    PUBLISH_DONE.notify_all();
+    for (tx, reason) in notify {
+        let _ = tx.send(Err(reason.into()));
+    }
 }
 
 struct ClientLease<'a> {
@@ -1103,6 +1241,7 @@ fn handle_http_client(
     counter: &Arc<AtomicU64>,
     audit: &Arc<Mutex<AuditRing>>,
 ) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -1135,13 +1274,14 @@ fn handle_http_client(
     }
     let (method, path) = (parts[0], parts[1]);
 
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut auth_header = String::new();
     let mut mcp = McpStatusHeaders::default();
     let mut has_origin = false;
     let mut remaining_headers = 16 * 1024u64;
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
+        line.clear();
         if reader.by_ref().take(remaining_headers).read_line(&mut line).unwrap_or(0) == 0
             || !line.ends_with('\n')
         {
@@ -1154,16 +1294,24 @@ fn handle_http_client(
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
+            let key = k.trim();
             let val = v.trim();
-            if key == "content-length" {
-                content_length = val.parse().unwrap_or(0);
-            } else if key == "authorization" {
-                auth_header = val.to_string();
-            } else if key == "origin" {
+            if key.eq_ignore_ascii_case("content-length") {
+                let Ok(parsed) = val.parse::<usize>() else {
+                    write_http_json(&mut writer, 400, &runtime::invalid("Invalid Content-Length header."));
+                    return;
+                };
+                if content_length.replace(parsed).is_some() {
+                    write_http_json(&mut writer, 400, &runtime::invalid("Duplicate Content-Length header."));
+                    return;
+                }
+            } else if key.eq_ignore_ascii_case("authorization") {
+                auth_header.clear();
+                auth_header.push_str(val);
+            } else if key.eq_ignore_ascii_case("origin") {
                 has_origin = true;
             } else {
-                mcp.read(&key, val);
+                mcp.read(&key.to_ascii_lowercase(), val);
             }
         }
     }
@@ -1182,6 +1330,7 @@ fn handle_http_client(
         write_http_json(&mut writer, 401, &crate::agent_errors::envelope("Unauthorized", "UNAUTHORIZED"));
         return;
     }
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_HTTP_BODY {
         write_http_json(
             &mut writer,
@@ -1191,15 +1340,24 @@ fn handle_http_client(
         return;
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
-        write_http_json(
-            &mut writer,
-            400,
-            &crate::agent_errors::envelope("Truncated request body", "INVALID_ARGS"),
-        );
-        return;
+    let mut body = Vec::with_capacity(content_length.min(64 * 1024));
+    if content_length > 0 {
+        let read_ok = reader
+            .by_ref()
+            .take(content_length as u64)
+            .read_to_end(&mut body)
+            .is_ok();
+        if !read_ok || body.len() != content_length {
+            write_http_json(
+                &mut writer,
+                400,
+                &crate::agent_errors::envelope("Truncated request body", "INVALID_ARGS"),
+            );
+            return;
+        }
     }
+    // Release the duplicated socket handle and 8 KiB read buffer before waiting on the editor.
+    drop(reader);
 
     let stop_stream = method == "POST" && path == "/control";
     let path = if stop_stream {
@@ -1307,10 +1465,11 @@ fn handle_http_client(
                 LiveAction::Open => "open",
                 LiveAction::Create(_) => "create",
             };
-            let key = state!(audit).runtime.key();
             let signature = if let Some(op) = parsed.operation_id.as_deref() {
-                let signature = key.hash_one((path, &body));
-                let previous = state!(audit).runtime.replay(op, signature);
+                let ring = state!(audit);
+                let signature = ring.runtime.key().hash_one((path, &body));
+                let previous = ring.runtime.replay(op, signature);
+                drop(ring);
                 if let Some(reply) = previous {
                     write_result(&mut writer, &reply);
                     return;
@@ -1388,6 +1547,7 @@ fn handle_http_client(
                 result
             };
             if let Err(reply) = allowed {
+                clients.remove(&request_id);
                 let _ = writer.set_nonblocking(false);
                 if reply["code"] == "BUSY"
                     && let Some(meta) = &meta
@@ -1403,12 +1563,40 @@ fn handle_http_client(
             if stop_stream && let (Some(tab), Some(stream)) = (&parsed.tab_id, &parsed.stream_id) {
                 withdraw(app, pending, audit, |runtime| runtime.stream_request(tab, stream));
                 // If the user stopped a stream during an atomic publish, wait
-                // for its actual result. No later write can enter this tab.
-                while state!(audit).runtime.publishing(tab, stream) {
-                    if clients.check(&request_id, false).is_err() {
+                // on PUBLISH_DONE for its actual result. No later write can enter this tab.
+                let mut aborted = None;
+                loop {
+                    let ring = state!(audit);
+                    if !ring.runtime.publishing(tab, stream) {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(10));
+                    let _ = PUBLISH_DONE.wait_timeout(ring, Duration::from_millis(25));
+                    if let Err(reason) = clients.check(&request_id, false) {
+                        aborted = Some(reason);
+                        break;
+                    }
+                }
+                if let Some(reason) = aborted {
+                    clients.remove(&request_id);
+                    let _ = writer.set_nonblocking(false);
+                    if let Ok(mut guard) = live_lock(pending) {
+                        guard.remove(&request_id);
+                    }
+                    finish_request(audit, &request_id, Err(reason));
+                    if let Some(meta) = &meta {
+                        audit_record(audit, AgentAuditEntry::error(now_ms(), meta, None, None, reason));
+                    }
+                    if reason == cancellation::TIMEOUT {
+                        write_http_json(
+                            &mut writer,
+                            504,
+                            &crate::agent_errors::envelope(
+                                "GUI timeout. Inspect the tab revision before retrying any write.",
+                                "TIMEOUT",
+                            ),
+                        );
+                    }
+                    return;
                 }
             }
             let emit_result = app.emit(
@@ -1436,6 +1624,7 @@ fn handle_http_client(
                 },
             );
             if let Err(err) = emit_result {
+                clients.remove(&request_id);
                 let _ = writer.set_nonblocking(false);
                 finish_request(audit, &request_id, Err("INTERNAL: Cannot reach editor."));
                 if let Ok(mut guard) = live_lock(pending) {
@@ -1466,6 +1655,7 @@ fn handle_http_client(
                 + Duration::from_secs(reply_timeout_secs(path) - edit_timeout_secs(path));
             let remaining = || reply_deadline.saturating_duration_since(Instant::now());
             let outcome = clients.wait(&request_id, &rx, remaining());
+            clients.remove(&request_id);
             let _ = writer.set_nonblocking(false);
             let result = match outcome {
                 Ok(result) => result,
@@ -1549,12 +1739,14 @@ fn write_http_json(writer: &mut impl Write, status: u16, value: &Value) {
         _ => "Internal Server Error",
     };
     let payload = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
-    let header = format!(
+    let mut response = Vec::with_capacity(144 + payload.len());
+    let _ = write!(
+        response,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
-    let _ = writer.write_all(header.as_bytes());
-    let _ = writer.write_all(&payload);
+    response.extend_from_slice(&payload);
+    let _ = writer.write_all(&response);
     let _ = writer.flush();
 }
 
@@ -1654,21 +1846,37 @@ pub struct AgentConnectInfo {
 }
 
 #[tauri::command]
-pub(crate) fn agent_connect_info(bridge: State<'_, LiveBridge>) -> AgentConnectInfo {
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "PixelPen".into());
-    AgentConnectInfo {
+pub(crate) async fn agent_connect_info(
+    bridge: State<'_, LiveBridge>,
+) -> Result<AgentConnectInfo, String> {
+    let discovery = bridge.discovery.clone();
+    let discovery_path = bridge.discovery_path.clone();
+    let last_status_check = live_lock(&bridge.audit)
+        .ok()
+        .and_then(|ring| ring.last_status_check.clone());
+    let session_file_path = discovery_path.to_string_lossy().into_owned();
+    let live_bridge_active = discovery.is_some();
+    let live_bridge_port = discovery.as_ref().map(|disc| disc.port);
+    let (exe, state) = tauri::async_runtime::spawn_blocking(move || {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "PixelPen".into());
+        let state = discovery_state(discovery.as_ref(), &discovery_path);
+        (exe, state)
+    })
+    .await
+    .unwrap_or_else(|_| ("PixelPen".into(), "unavailable"));
+    Ok(AgentConnectInfo {
         executable_path: exe,
-        live_bridge_active: bridge.discovery.is_some(),
-        live_bridge_port: bridge.discovery.as_ref().map(|disc| disc.port),
-        discovery_state: discovery_state(bridge.discovery.as_ref(), &bridge.discovery_path),
-        last_status_check: live_lock(&bridge.audit).ok().and_then(|ring| ring.last_status_check.clone()),
-        session_file_path: bridge.discovery_path.to_string_lossy().into_owned(),
+        live_bridge_active,
+        live_bridge_port,
+        discovery_state: state,
+        last_status_check,
+        session_file_path,
         version: env!("CARGO_PKG_VERSION").into(),
         platform: std::env::consts::OS.into(),
         skill_markdown: crate::art_guide::SKILL.into(),
-    }
+    })
 }
 
 /// Newest-first view of the in-memory Agent audit ring (at most 200 entries).
@@ -1718,22 +1926,28 @@ pub(crate) async fn agent_drawing_demo(
 }
 
 #[tauri::command]
-pub(crate) fn export_skill_file(path: PathBuf, lang: Option<crate::art_guide::GuideLang>) -> Result<String, String> {
+pub(crate) async fn export_skill_file(
+    path: PathBuf,
+    lang: Option<crate::art_guide::GuideLang>,
+) -> Result<String, String> {
     if !path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
     {
         return Err("Skill 文件须以 .md 结尾。".into());
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let guide = lang.unwrap_or(crate::art_guide::GuideLang::Zh).overview();
-    crate::project_io::atomic_write(&path, |out| {
-        out.write_all(guide.as_bytes())?;
-        Ok(())
-    }).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().into_owned())
+    run_file(move || {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let guide = lang.unwrap_or(crate::art_guide::GuideLang::Zh).overview();
+        crate::project_io::atomic_write(&path, |out| {
+            out.write_all(guide.as_bytes())?;
+            Ok(())
+        })?;
+        Ok(path.to_string_lossy().into_owned())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1745,49 +1959,91 @@ pub(crate) fn update_live_session_state(
     read_only: bool,
     review_mode: Option<bool>,
 ) -> Result<(), Value> {
-    let mut guard = live_lock(&bridge.snapshot).map_err(crate::agent_errors::coded)?;
     let scoped =
         |tabs: &[LiveTabSummary]| tabs.iter().any(|tab| tab.write_scope.is_some() && tab.path.is_some());
     let enabled = scoped(&tabs);
-    if enabled != scoped(&guard.tabs)
+    let marker_change = {
+        let mut guard = live_lock(&bridge.snapshot).map_err(crate::agent_errors::coded)?;
+        let changed = enabled != scoped(&guard.tabs);
+        *guard = LiveSessionSnapshot {
+            review_mode: review_mode.unwrap_or(false),
+            active_tab_id,
+            agent_tab_id,
+            tabs,
+            updated_at_ms: now_ms(),
+            read_only,
+        };
+        changed
+    };
+    if marker_change
         && let Some(disc) = &bridge.discovery
     {
         publish_scope_marker(&bridge.discovery_path, disc, enabled);
     }
-    *guard = LiveSessionSnapshot {
-        review_mode: review_mode.unwrap_or(false),
-        active_tab_id,
-        agent_tab_id,
-        tabs,
-        updated_at_ms: now_ms(),
-        read_only,
-    };
     Ok(())
 }
 
 #[tauri::command]
-pub(crate) fn watch_open_paths(bridge: State<'_, LiveBridge>, paths: Vec<String>) -> Result<(), Value> {
-    let mut guard = live_lock(&bridge.watched).map_err(crate::agent_errors::coded)?;
-    let next_set: HashMap<PathBuf, WatchedFile> = paths
+pub(crate) async fn watch_open_paths(
+    bridge: State<'_, LiveBridge>,
+    paths: Vec<String>,
+) -> Result<(), Value> {
+    let watched = Arc::clone(&bridge.watched);
+    let requested = paths
         .into_iter()
         .filter(|p| !p.trim().is_empty())
-        .map(|p| {
-            let pb = PathBuf::from(p);
-            let existing = guard.get(&pb).copied().unwrap_or_else(|| WatchedFile::new(&pb));
-            (pb, existing)
-        })
+        .map(PathBuf::from)
         .collect();
-    *guard = next_set;
-    Ok(())
+    let (revision, missing) = live_lock(&watched)
+        .map_err(crate::agent_errors::coded)?
+        .begin(requested);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        let added = missing
+            .into_iter()
+            .map(|pb| {
+                let stamp = WatchedFile::new(&pb);
+                (pb, stamp)
+            })
+            .collect();
+        live_lock(&watched)
+            .map_err(crate::agent_errors::coded)?
+            .complete(revision, added);
+        Ok(())
+    })
+    .await;
+    match task {
+        Ok(result) => result,
+        Err(_) => {
+            crate::diagnostics::record("live_bridge.watch_open_paths.join");
+            Err(crate::agent_errors::envelope("Failed to update watched paths.", "INTERNAL"))
+        }
+    }
 }
 
 #[tauri::command]
-pub(crate) fn mark_self_saved_path(bridge: State<'_, LiveBridge>, path: String) -> Result<(), Value> {
-    let pb = PathBuf::from(path);
-    let stamp = WatchedFile::new(&pb);
-    let mut guard = live_lock(&bridge.watched).map_err(crate::agent_errors::coded)?;
-    guard.insert(pb, stamp);
-    Ok(())
+pub(crate) async fn mark_self_saved_path(
+    bridge: State<'_, LiveBridge>,
+    path: String,
+) -> Result<(), Value> {
+    let watched = Arc::clone(&bridge.watched);
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        let pb = PathBuf::from(path);
+        let stamp = WatchedFile::new(&pb);
+        let mut guard = live_lock(&watched).map_err(crate::agent_errors::coded)?;
+        guard.mark_saved(&pb, stamp);
+        Ok(())
+    })
+    .await;
+    match task {
+        Ok(result) => result,
+        Err(_) => {
+            crate::diagnostics::record("live_bridge.mark_self_saved.join");
+            Err(crate::agent_errors::envelope("Failed to mark saved path.", "INTERNAL"))
+        }
+    }
 }
 
 /// Only the first terminal reply can remove the sender and publish a receipt.
@@ -1958,9 +2214,9 @@ fn prepare_agent_request(
     if let Some(compact) =
         stream_cache::parse_stream_base_request(bytes).map_err(|e| e.to_string())?
     {
-        let cached = {
-            let pending = lock()?;
-            let entry = pending.get(&compact.request_id).ok_or(expired)?;
+        let (base, action, deadline) = {
+            let mut pending = lock()?;
+            let entry = pending.get_mut(&compact.request_id).ok_or(expired)?;
             if !matches!(&entry.action, Some(LiveAction::Stream(args)) if !args.has_structure()) {
                 return Err("INVALID_ARGS: 紧凑流式请求只能用于 stream append。".into());
             }
@@ -1977,20 +2233,11 @@ fn prepare_agent_request(
             }
             // Lock order is always pending -> stream cache. Confirmations
             // and staging drop the pending guard before taking the cache.
-            live_lock(stream_cache)?
-                .lookup(&compact)
+            let Some(base) = live_lock(stream_cache)?.lookup(&compact) else {
+                return Err("STREAM_CACHE_MISS: 尚未缓存该流的已确认工程，请回退完整快照。".into());
+            };
+            (base, entry.action.take().ok_or(expired)?, entry.deadline)
         };
-        let Some(base) = cached else {
-            return Err("STREAM_CACHE_MISS: 尚未缓存该流的已确认工程，请回退完整快照。".into());
-        };
-        let (action, deadline) = {
-            let mut pending = lock()?;
-            let entry = pending.get_mut(&compact.request_id).ok_or(expired)?;
-            (entry.action.take().ok_or(expired)?, entry.deadline)
-        };
-        if Instant::now() >= deadline {
-            return Err("EXPIRED: Agent request timed out.".into());
-        }
         let snapshot = SnapshotInfo {
             accepted_seq: None,
             request_id: compact.request_id,
@@ -2100,28 +2347,47 @@ pub(crate) async fn complete_agent_op_request(
     bridge: State<'_, LiveBridge>,
     request: Request<'_>,
 ) -> Result<Response, Value> {
-    live_ipc(|| complete_agent_op_request_inner(bridge, request))
+    let raw = copy_request_body(request)
+        .map_err(|err| crate::agent_errors::coded(&String::from(err)))?;
+    let pending = Arc::clone(&bridge.pending);
+    let audit = Arc::clone(&bridge.audit);
+    let stream_cache = Arc::clone(&bridge.stream_cache);
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        live_ipc(|| complete_agent_op_request_inner(raw, &pending, &audit, &stream_cache))
+    })
+    .await;
+    match task {
+        Ok(result) => result,
+        Err(_) => {
+            crate::diagnostics::record("live_bridge.complete_op.join");
+            Err(crate::agent_errors::envelope("Agent command could not complete.", "INTERNAL"))
+        }
+    }
 }
 
 fn complete_agent_op_request_inner(
-    bridge: State<'_, LiveBridge>,
-    request: Request<'_>,
+    raw: Vec<u8>,
+    pending_map: &Mutex<HashMap<String, PendingOpEntry>>,
+    audit: &Mutex<AuditRing>,
+    stream_cache: &Mutex<stream_cache::StreamCache>,
 ) -> Result<Response, String> {
-    let bytes = unpack_agent_snapshot(copy_request_body(request)?).map_err(|e| e.to_string())?;
+    let bytes = unpack_agent_snapshot(raw).map_err(|e| e.to_string())?;
     if let Some(body) = bytes.strip_prefix(b"PXC1") {
         let retry = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-        return full_draft_packet(retry, &bridge.pending).map(Response::new);
+        return full_draft_packet(retry, pending_map).map(Response::new);
     }
     let PreparedAgentRequest {
         snapshot,
         action,
         deadline,
         project,
-    } = prepare_agent_request(&bytes, &bridge.pending, &bridge.stream_cache)?;
+    } = prepare_agent_request(&bytes, pending_map, stream_cache)?;
     drop(bytes);
     let id = snapshot.request_id.clone();
-    execution_phase(&bridge, &id, runtime::Phase::Executing, &snapshot.tab_id);
-    let lock = || live_lock(&bridge.pending);
+    if let Ok(mut ring) = live_lock(audit) {
+        ring.runtime.phase(&id, runtime::Phase::Executing, Some(&snapshot.tab_id));
+    }
+    let lock = || live_lock(pending_map);
     let expired = "EXPIRED: 找不到对应的实时代理操作请求（可能已超时）。";
     let result: FileResult<(Value, Option<Response>, Option<stream_cache::DraftCandidate>)> = (|| {
         let mut reply = json!({"ok": true, "tabId": snapshot.tab_id, "revision": snapshot.revision});
@@ -2136,18 +2402,45 @@ fn complete_agent_op_request_inner(
                 return Err("INVALID_ARGS: 工程标签请求由编辑器直接确认。".into());
             }
             LiveAction::Inspect(args) => {
-                let project = project.owned()?;
-                reply["project"] = lint::inspect_project(&project, snapshot.path.as_deref(),
-                    args.deep, args.ascii_frame, args.region.as_ref())?;
-                if let Some(scope) = &snapshot.write_scope {
-                    reply["writeScope"] = scope.describe(&project, args.region.as_ref());
+                match &project {
+                    stream_cache::Input::Raster(base) => {
+                        reply["project"] = lint::inspect_project(
+                            base.as_ref(),
+                            snapshot.path.as_deref(),
+                            args.deep,
+                            args.ascii_frame,
+                            args.region.as_ref(),
+                        )?;
+                        if let Some(scope) = &snapshot.write_scope {
+                            reply["writeScope"] = scope.describe(base.as_ref(), args.region.as_ref());
+                        }
+                    }
+                    stream_cache::Input::Full(owned) => {
+                        reply["project"] = lint::inspect_project(
+                            owned.as_ref(),
+                            snapshot.path.as_deref(),
+                            args.deep,
+                            args.ascii_frame,
+                            args.region.as_ref(),
+                        )?;
+                        if let Some(scope) = &snapshot.write_scope {
+                            reply["writeScope"] = scope.describe(owned.as_ref(), args.region.as_ref());
+                        }
+                    }
                 }
             }
             LiveAction::Preview(options, ops) => {
-                let project = project.owned()?;
-                let (image, report) = agent_preview::preview_plan_with_trace(
-                    &project, &options, &ops, agent_ops::StrokeTrace::default().until(deadline).with_scope(snapshot.write_scope),
-                )?;
+                let trace = agent_ops::StrokeTrace::default()
+                    .until(deadline)
+                    .with_scope(snapshot.write_scope);
+                let (image, report) = match &project {
+                    stream_cache::Input::Raster(base) => {
+                        agent_preview::preview_plan_with_trace(base.as_ref(), &options, &ops, trace)?
+                    }
+                    stream_cache::Input::Full(owned) => {
+                        agent_preview::preview_plan_with_trace(owned.as_ref(), &options, &ops, trace)?
+                    }
+                };
                 if image.png_bytes.len() > 11 * 1024 * 1024 {
                     return Err("预览 PNG 过大，请减小 scale 或仅预览单帧。".into());
                 }
@@ -2191,7 +2484,7 @@ fn complete_agent_op_request_inner(
                 reply["changed"] = json!(false);
             }
         }
-        if serde_json::to_vec(&reply)?.len() > MAX_HTTP_BODY {
+        if !fits_http_body(&reply) {
             return Err("PAYLOAD_TOO_LARGE: 返回结果过大，请缩小请求范围。".into());
         }
         Ok((reply, None, None))
@@ -2200,8 +2493,10 @@ fn complete_agent_op_request_inner(
     match result {
         Ok((reply, Some(packet), draft_candidate)) => {
             let entry = pending.get_mut(&id).ok_or(expired)?;
-            if draft_candidate.is_some() {
-                execution_phase(&bridge, &id, runtime::Phase::Archiving, &snapshot.tab_id);
+            if draft_candidate.is_some()
+                && let Ok(mut ring) = live_lock(audit)
+            {
+                ring.runtime.phase(&id, runtime::Phase::Archiving, Some(&snapshot.tab_id));
             }
             entry.awaiting_commit = Some(reply);
             entry.draft_candidate = draft_candidate;
@@ -2213,15 +2508,18 @@ fn complete_agent_op_request_inner(
             let wire = match result {
                 Ok((reply, _, _)) => {
                     let outcome = Ok(reply);
-                    record_completed_outcome(&bridge.audit, &entry.meta, &outcome, now_ms());
-                    finish_request(&bridge.audit, &id, outcome.as_ref().map_err(String::as_str));
+                    record_completed_outcome(audit, &entry.meta, &outcome, now_ms());
+                    finish_request(audit, &id, outcome.as_ref().map_err(String::as_str));
                     outcome
                 }
                 Err(error) => {
                     let (body, summary) = native_failure(&error);
-                    finish_request(&bridge.audit, &id, Err(&summary));
-                    if let Some(meta) = &entry.meta {
-                        audit_record(&bridge.audit, AgentAuditEntry::error(now_ms(), meta, None, None, &summary));
+                    if let Ok(mut ring) = live_lock(audit) {
+                        ring.runtime.complete(&id, Err(&summary));
+                        if let Some(meta) = &entry.meta {
+                            ring.record(AgentAuditEntry::error(now_ms(), meta, None, None, &summary));
+                        }
+                        PUBLISH_DONE.notify_all();
                     }
                     Ok(body)
                 }
@@ -2293,14 +2591,29 @@ pub(crate) async fn complete_agent_compare_request(
     bridge: State<'_, LiveBridge>,
     request: Request<'_>,
 ) -> Result<Response, Value> {
-    live_ipc(|| complete_agent_compare_request_inner(bridge, request))
+    let body = copy_request_body(request)
+        .map_err(|err| crate::agent_errors::coded(&String::from(err)))?;
+    let pending = Arc::clone(&bridge.pending);
+    let audit = Arc::clone(&bridge.audit);
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        live_ipc(|| complete_agent_compare_request_inner(body, &pending, &audit))
+    })
+    .await;
+    match task {
+        Ok(result) => result,
+        Err(_) => {
+            crate::diagnostics::record("live_bridge.complete_compare.join");
+            Err(crate::agent_errors::envelope("Agent command could not complete.", "INTERNAL"))
+        }
+    }
 }
 
 fn complete_agent_compare_request_inner(
-    bridge: State<'_, LiveBridge>,
-    request: Request<'_>,
+    body: Vec<u8>,
+    pending_map: &Mutex<HashMap<String, PendingOpEntry>>,
+    audit: &Mutex<AuditRing>,
 ) -> Result<Response, String> {
-    let raw = crate::project_io::unpack_snapshot_stream(copy_request_body(request)?)
+    let raw = crate::project_io::unpack_snapshot_stream(body)
         .map_err(|e| e.to_string())?;
     if raw.len() < 4 {
         return Err("INVALID_ARGS: 对比快照无效。".into());
@@ -2315,25 +2628,27 @@ fn complete_agent_compare_request_inner(
     let snapshot: SnapshotInfo = serde_json::from_str(&header.ok_or("缺少画布快照信息。")?)
         .map_err(|e| e.to_string())?;
     // From here on the snapshot identifies the audited tab/revision.
-    execution_phase(&bridge, &snapshot.request_id, runtime::Phase::Executing, &snapshot.tab_id);
+    if let Ok(mut ring) = live_lock(audit) {
+        ring.runtime.phase(&snapshot.request_id, runtime::Phase::Executing, Some(&snapshot.tab_id));
+    }
     let audit_tab = Some(snapshot.tab_id.clone());
     let audit_revision = Some(snapshot.revision);
     let id = snapshot.request_id;
-    let lock = || live_lock(&bridge.pending).map_err(str::to_owned);
+    let lock = || live_lock(pending_map).map_err(str::to_owned);
     let expired = "EXPIRED: 找不到对应的实时代理操作请求（可能已超时）。";
     let taken = match lock() {
         Ok(mut guard) => guard
             .get_mut(&id)
             .and_then(|entry| Some((entry.action.take()?, entry.deadline))),
         Err(error) => {
-            record_compare_audit(&bridge.audit, audit_tab, audit_revision, Some(&error));
+            record_compare_audit(audit, audit_tab, audit_revision, Some(&error));
             return Err(error);
         }
     };
     let Some((action, deadline)) = taken else {
         return fail_compare_request(
-            &bridge.pending,
-            &bridge.audit,
+            pending_map,
+            audit,
             &id,
             audit_tab,
             audit_revision,
@@ -2342,8 +2657,8 @@ fn complete_agent_compare_request_inner(
     };
     if Instant::now() >= deadline {
         return fail_compare_request(
-            &bridge.pending,
-            &bridge.audit,
+            pending_map,
+            audit,
             &id,
             audit_tab,
             audit_revision,
@@ -2352,30 +2667,40 @@ fn complete_agent_compare_request_inner(
     }
     let LiveAction::Compare(args) = action else {
         return fail_compare_request(
-            &bridge.pending,
-            &bridge.audit,
+            pending_map,
+            audit,
             &id,
             audit_tab,
             audit_revision,
             "INVALID_ARGS: 不是对比请求。",
         );
     };
-    let project = decoded.into_owned();
     let result: FileResult<Value> = (|| {
-        let (baseline, source) = match &args.baseline_path {
-            Some(path) => (
-                crate::project_io::open_project(Path::new(path))?,
-                agent_preview::BaselineSource::ExternalFile,
-            ),
+        let (image, report) = match &args.baseline_path {
+            Some(path) => {
+                let baseline = crate::project_io::open_project(Path::new(path))?;
+                agent_preview::compare_preview(
+                    &decoded,
+                    &baseline,
+                    agent_preview::BaselineSource::ExternalFile,
+                    &args.options,
+                )?
+            }
             None if !baseline_bytes.is_empty() => {
                 let (base, _) = decode_project_packet(baseline_bytes)?;
-                (base.into_owned(), agent_preview::BaselineSource::Tab)
+                agent_preview::compare_preview(
+                    &decoded,
+                    &base,
+                    agent_preview::BaselineSource::Tab,
+                    &args.options,
+                )?
             }
-            None => return Err(
-                "NO_BASELINE: 没有可用的上一版本。请先完成一次 Agent 编辑，或提供 baselinePath。".into(),
-            ),
+            None => {
+                return Err(
+                    "NO_BASELINE: 没有可用的上一版本。请先完成一次 Agent 编辑，或提供 baselinePath。".into(),
+                );
+            }
         };
-        let (image, report) = agent_preview::compare_preview(&project, &baseline, source, &args.options)?;
         if image.png_bytes.len() > 11 * 1024 * 1024 {
             return Err("PAYLOAD_TOO_LARGE: 预览 PNG 过大，请减小 scale 或仅对比单帧。".into());
         }
@@ -2394,7 +2719,7 @@ fn complete_agent_compare_request_inner(
             "pngBase64": image.png_base64(),
             "report": report,
         });
-        if serde_json::to_vec(&reply)?.len() > MAX_HTTP_BODY {
+        if !fits_http_body(&reply) {
             return Err("PAYLOAD_TOO_LARGE: 返回结果过大，请缩小请求范围。".into());
         }
         Ok(reply)
@@ -2403,14 +2728,14 @@ fn complete_agent_compare_request_inner(
     let entry = match lock() {
         Ok(mut pending) => pending.remove(&id),
         Err(error) => {
-            record_compare_audit(&bridge.audit, audit_tab, audit_revision, Some(&error));
+            record_compare_audit(audit, audit_tab, audit_revision, Some(&error));
             return Err(error);
         }
     };
     let Some(entry) = entry else {
         return fail_compare_request(
-            &bridge.pending,
-            &bridge.audit,
+            pending_map,
+            audit,
             &id,
             audit_tab,
             audit_revision,
@@ -2419,14 +2744,14 @@ fn complete_agent_compare_request_inner(
     };
     let reply = match result {
         Ok(reply) => {
-            record_compare_audit(&bridge.audit, audit_tab, audit_revision, None);
-            finish_request(&bridge.audit, &id, Ok(&reply));
+            record_compare_audit(audit, audit_tab, audit_revision, None);
+            finish_request(audit, &id, Ok(&reply));
             reply
         }
         Err(error) => {
             let (body, summary) = native_failure(&error);
-            record_compare_audit(&bridge.audit, audit_tab, audit_revision, Some(&summary));
-            finish_request(&bridge.audit, &id, Err(&summary));
+            record_compare_audit(audit, audit_tab, audit_revision, Some(&summary));
+            finish_request(audit, &id, Err(&summary));
             body
         }
     };
@@ -2479,14 +2804,15 @@ fn confirm_stream_entry_with_cache(
             stream_cache::apply_confirmation(&mut cache, &reply, fallback_tab, entry.draft_candidate.map(|d| d.project));
         }
     }
-    finish_request(audit, request_id, Ok(&reply));
-    if let Some(meta) = &entry.meta {
-        let tab_id = reply.get("tabId").and_then(Value::as_str).map(str::to_owned);
-        let revision = reply.get("revision").and_then(Value::as_u64);
-        audit_record(audit, AgentAuditEntry::ok(now_ms(), meta, tab_id, revision));
-    }
     if let Ok(mut ring) = live_lock(audit) {
-        ring.complete_confirmation(request_id, &reply);
+        ring.runtime.complete(request_id, Ok(&reply));
+        if let Some(meta) = &entry.meta {
+            let tab_id = reply.get("tabId").and_then(Value::as_str).map(str::to_owned);
+            let revision = reply.get("revision").and_then(Value::as_u64);
+            ring.record(AgentAuditEntry::ok(now_ms(), meta, tab_id, revision));
+        }
+        ring.complete_confirmation(request_id);
+        PUBLISH_DONE.notify_all();
     }
     // State was already applied, a disconnected recipient cannot undo it.
     let _ = entry.tx.send(Ok(reply));
@@ -2560,15 +2886,14 @@ fn confirm_op_entry(
         Some(reply) => reply,
         None => {
             let error = "没有等待确认的画布编辑。";
-            if let Some(meta) = &entry.meta {
-                audit_record(
-                    audit,
-                    AgentAuditEntry::error(now_ms(), meta, None, None, &format!("ERROR: {error}")),
-                );
-            }
-            finish_request(audit, request_id, Err(&format!("ERROR: {error}")));
+            let prefixed = format!("ERROR: {error}");
             if let Ok(mut ring) = live_lock(audit) {
+                if let Some(meta) = &entry.meta {
+                    ring.record(AgentAuditEntry::error(now_ms(), meta, None, None, &prefixed));
+                }
+                ring.runtime.complete(request_id, Err(&prefixed));
                 ring.fail_confirmation(request_id, error);
+                PUBLISH_DONE.notify_all();
             }
             return Err(error.into());
         }
@@ -2577,12 +2902,13 @@ fn confirm_op_entry(
     reply["playback"] = json!(playback);
     reply["previousRevision"] = reply["revision"].take();
     reply["revision"] = json!(revision);
-    finish_request(audit, request_id, Ok(&reply));
-    if let Some(meta) = &entry.meta {
-        audit_record(audit, AgentAuditEntry::ok(now_ms(), meta, committed_tab, Some(revision)));
-    }
     if let Ok(mut ring) = live_lock(audit) {
-        ring.complete_confirmation(request_id, &reply);
+        ring.runtime.complete(request_id, Ok(&reply));
+        if let Some(meta) = &entry.meta {
+            ring.record(AgentAuditEntry::ok(now_ms(), meta, committed_tab, Some(revision)));
+        }
+        ring.complete_confirmation(request_id);
+        PUBLISH_DONE.notify_all();
     }
     let _ = entry.tx.send(Ok(reply));
     Ok(())
@@ -2781,18 +3107,31 @@ pub(crate) fn client_request_live(endpoint: &str, args: &Value, connection: Opti
 /// The caller and the running desktop can be different versions. Reject a
 /// misspelled write scope here even when an older desktop would ignore it.
 /// Keep the target of a possible write in case its acknowledgement is lost.
-fn validate_local_request(path: &str, body: Option<&[u8]>) -> FileResult<Option<LiveRequest>> {
+/// Returns `(write_request, reply_timeout_secs)` from a single parse so
+/// `http_exchange` does not re-parse the JSON payload just to compute timeouts.
+fn validate_local_request_with_timeout(
+    path: &str,
+    body: Option<&[u8]>,
+) -> FileResult<(Option<LiveRequest>, u64)> {
     if path == "/open" {
         // Resolve a relative file in the desktop, not the MCP process.
-        return Ok(Some(serde_json::from_slice(body.unwrap_or_default())?));
+        let req: LiveRequest = serde_json::from_slice(body.unwrap_or_default())?;
+        let edit = edit_budget_ms(path, req.approval_timeout_ms, true).div_ceil(1000);
+        let timeout = edit + (reply_timeout_secs(path) - edit_timeout_secs(path));
+        return Ok((Some(req), timeout));
     }
     if matches!(path, "/stream" | "/apply-ops" | "/apply-ops-checked" | "/create") {
         let (request, action) = parse_request(path, body.unwrap_or_default())?;
+        let review = matches!(path, "/create")
+            || matches!(&action, LiveAction::Stream(args) if args.review_point());
+        let edit = edit_budget_ms(path, request.approval_timeout_ms, review).div_ceil(1000);
+        let timeout = edit + (reply_timeout_secs(path) - edit_timeout_secs(path));
         // All stream steps have receipts. Even a legacy cancel allowed on a
         // locked tab may have discarded the draft before losing its reply.
-        return Ok((path == "/stream" || is_write_action(&action)).then_some(request));
+        let write = (path == "/stream" || is_write_action(&action)).then_some(request);
+        return Ok((write, timeout));
     }
-    Ok(None)
+    Ok((None, reply_timeout_secs(path)))
 }
 
 /// Keep the original message for CLI clients and the complete error object
@@ -2913,7 +3252,7 @@ fn http_exchange(
     connection: Option<&ClientConnection>,
     verification: Option<uuid::Uuid>,
 ) -> FileResult<Value> {
-    let write = validate_local_request(path, body)?;
+    let (write, timeout_secs) = validate_local_request_with_timeout(path, body)?;
     let endpoint = std::net::SocketAddr::from(([127, 0, 0, 1], disc.port));
     let mut stream = TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)).map_err(|error| {
         crate::project_io::AppError::external(LiveClientError(crate::agent_errors::envelope(
@@ -2930,7 +3269,7 @@ fn http_exchange(
     }
     // The editor may explicitly enable a longer begin/finish review. Its
     // absolute edit deadline remains authoritative even with a slower reader.
-    let reply_timeout = Duration::from_secs(client_reply_timeout_secs(path, body) + 3);
+    let reply_timeout = Duration::from_secs(timeout_secs + 3);
     // Winsock shutdown on a duplicate handle may leave the original recv
     // blocked until the peer replies. During approval that peer is itself
     // waiting for our disconnect. Bound each wait, not the review window.
@@ -2991,1671 +3330,4 @@ fn http_exchange(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stream_has_a_bounded_save_window_without_extending_edit_validity() {
-        assert_eq!(edit_timeout_secs("/stream"), LIVE_OP_TIMEOUT_SECS);
-        assert_eq!(reply_timeout_secs("/stream"), LIVE_OP_TIMEOUT_SECS * 2);
-        for path in ["/inspect", "/preview", "/apply-ops", "/apply-ops-checked"] {
-            assert_eq!(reply_timeout_secs(path), edit_timeout_secs(path));
-        }
-    }
-
-    #[test]
-    fn token_generation_and_constant_time_compare_work() {
-        let a = generate_token();
-        let b = generate_token();
-        assert_eq!(a.len(), 64);
-        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
-        assert!(constant_time_eq(&a, &a));
-        assert!(!constant_time_eq(&a, &b));
-    }
-
-    // -----------------------------------------------------------------------
-    // Test helpers: isolated env, mock HTTP server, discovery fixtures
-    // -----------------------------------------------------------------------
-
-    use serde::Serialize;
-    use std::ffi::OsString;
-    use std::net::Shutdown;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::sync::MutexGuard;
-    use std::thread::JoinHandle;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Serializes tests that touch `PIXELPEN_LIVE_SESSION_FILE` and restores
-    /// the outer value on drop.
-    struct EnvGuard {
-        _lock: MutexGuard<'static, ()>,
-        previous_session_file: Option<OsString>,
-    }
-
-    impl EnvGuard {
-        fn new() -> Self {
-            let lock = ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous_session_file = std::env::var_os("PIXELPEN_LIVE_SESSION_FILE");
-            // Every test starts from a clean slate; Drop restores the outer state.
-            unsafe { std::env::remove_var("PIXELPEN_LIVE_SESSION_FILE") };
-            Self {
-                _lock: lock,
-                previous_session_file,
-            }
-        }
-
-        fn use_session_file(&self, path: &Path) {
-            unsafe { std::env::set_var("PIXELPEN_LIVE_SESSION_FILE", path) };
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.previous_session_file {
-                    Some(value) => std::env::set_var("PIXELPEN_LIVE_SESSION_FILE", value),
-                    None => std::env::remove_var("PIXELPEN_LIVE_SESSION_FILE"),
-                }
-            }
-        }
-    }
-
-    fn discovery(pid: u32, port: u16, token: &str, started_at_ms: u64) -> SessionDiscovery {
-        SessionDiscovery {
-            pid,
-            port,
-            token: token.to_string(),
-            version: "test-1.0".to_string(),
-            started_at_ms,
-        }
-    }
-
-    #[test]
-    fn hub_distinguishes_an_active_listener_from_the_default_window() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("session.json");
-        let local = discovery(12, 9080, "local", 100);
-        assert_eq!(discovery_state(None, &path), "inactive");
-        assert_eq!(discovery_state(Some(&local), &path), "unavailable");
-        write_json(&path, &local);
-        assert_eq!(discovery_state(Some(&local), &path), "current");
-        write_json(&path, &discovery(13, 9081, "other", 101));
-        assert_eq!(discovery_state(Some(&local), &path), "otherWindow");
-        for stale in [discovery(12, 9080, "local", 99), discovery(12, 9080, "stale", 100),
-            discovery(12, 9081, "local", 100)] {
-            write_json(&path, &stale);
-            assert_eq!(discovery_state(Some(&local), &path), "unavailable");
-        }
-        fs::write(&path, b"{").unwrap();
-        assert_eq!(discovery_state(Some(&local), &path), "unavailable");
-    }
-
-    #[test]
-    fn hub_versions_are_bounded_informational_labels() {
-        assert_eq!(status_version("1.7.1-rc.1+build").as_deref(), Some("1.7.1-rc.1+build"));
-        for invalid in ["", "unknown", "1.7.1\nextra", "7 1", &"9".repeat(49)] {
-            assert_eq!(status_version(invalid), None);
-        }
-    }
-
-    #[test]
-    fn verification_requires_an_explicit_mcp_status_request() {
-        let id = uuid::Uuid::new_v4();
-        let client = ClientConnection::for_mcp("dsh");
-        assert!(mcp_status_headers("GET", "/status", None, Some(id)).is_empty());
-        assert!(mcp_status_headers("POST", "/inspect", Some(&client), Some(id)).is_empty());
-        let ordinary = mcp_status_headers("GET", "/status", Some(&client), None);
-        assert_eq!(ordinary, concat!("X-PixelPen-MCP-Version: ", env!("CARGO_PKG_VERSION"), "\r\n"));
-
-        let mut received = McpStatusHeaders::default();
-        for line in mcp_status_headers("GET", "/status", Some(&client), Some(id)).lines() {
-            let (key, value) = line.split_once(": ").unwrap();
-            received.read(&key.to_ascii_lowercase(), value);
-        }
-        assert_eq!(received.receipt(), Some((id, env!("CARGO_PKG_VERSION"), "dsh")));
-        received.read("x-pixelpen-mcp-verification", &id.to_string());
-        assert!(received.receipt().is_none());
-    }
-
-    #[test]
-    fn poisoned_client_connection_is_cancelled_and_unpoisoned() {
-        let client = ClientConnection::for_mcp("test");
-        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = client.socket.lock().unwrap();
-            panic!("injected client cancellation failure");
-        }));
-        assert!(panic_result.is_err());
-
-        client.cancel();
-        assert!(!client.waiting());
-        assert!(!client.connected());
-        assert!(!client.socket.is_poisoned());
-    }
-
-    #[test]
-    fn verification_requires_uuid_v4_and_version_and_filters_family() {
-        for invalid in [
-            "123e4567-e89b-12d3-a456-426614174000", "123e4567-e89b-42d3-7456-426614174000",
-            "123e4567e89b42d3a456426614174000", "123e4567-e89b-42d3-a456-426614174000\n",
-        ] {
-            assert!(verification_id(invalid).is_none());
-        }
-        let mut received = McpStatusHeaders::default();
-        received.read("x-pixelpen-mcp-verification", "123E4567-E89B-42D3-A456-426614174000");
-        assert!(received.receipt().is_none());
-        received.read("x-pixelpen-mcp-version", "1.7.1");
-        received.read("x-pixelpen-mcp-family", "unrecognized user-supplied name");
-        assert_eq!(received.receipt().unwrap().2, "");
-    }
-
-    fn write_json(path: &Path, value: &impl Serialize) {
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
-    }
-
-    fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        port
-    }
-
-    #[derive(Debug, Clone)]
-    struct MockRequest {
-        method: String,
-        path: String,
-        auth: String,
-        body: String,
-    }
-
-    enum MockReply {
-        Json(u16, Value),
-        Disconnect,
-    }
-
-    /// Minimal real TCP HTTP/1.1 mock. Every accepted connection is served on
-    /// its own worker thread; `Drop` stops the accept loop and joins it.
-    struct MockServer {
-        port: u16,
-        hits: Arc<AtomicUsize>,
-        stop: Arc<AtomicBool>,
-        thread: Option<JoinHandle<()>>,
-    }
-
-    impl MockServer {
-        fn start<F>(responder: F) -> Self
-        where
-            F: Fn(&MockRequest) -> MockReply + Send + Sync + 'static,
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
-            let port = listener.local_addr().unwrap().port();
-            listener.set_nonblocking(true).unwrap();
-            let hits = Arc::new(AtomicUsize::new(0));
-            let stop = Arc::new(AtomicBool::new(false));
-            let hits_bg = Arc::clone(&hits);
-            let stop_bg = Arc::clone(&stop);
-            let responder = Arc::new(responder);
-            let thread = thread::spawn(move || {
-                let mut workers: Vec<JoinHandle<()>> = Vec::new();
-                while !stop_bg.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            hits_bg.fetch_add(1, Ordering::SeqCst);
-                            let responder = Arc::clone(&responder);
-                            workers.push(thread::spawn(move || {
-                                let _ = serve_mock_client(stream, &*responder);
-                            }));
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(2));
-                        }
-                        Err(_) => thread::sleep(Duration::from_millis(2)),
-                    }
-                }
-                for worker in workers {
-                    let _ = worker.join();
-                }
-            });
-            Self {
-                port,
-                hits,
-                stop,
-                thread: Some(thread),
-            }
-        }
-
-        fn hits(&self) -> usize {
-            self.hits.load(Ordering::SeqCst)
-        }
-    }
-
-    impl Drop for MockServer {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-        }
-    }
-
-    fn serve_mock_client<F>(stream: TcpStream, responder: &F) -> std::io::Result<()>
-    where
-        F: Fn(&MockRequest) -> MockReply,
-    {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-        let mut writer = stream.try_clone()?;
-        let mut reader = BufReader::new(stream);
-        let mut request_line = String::new();
-        if reader.read_line(&mut request_line)? == 0 {
-            return Ok(());
-        }
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().unwrap_or("").to_string();
-        let path = parts.next().unwrap_or("").to_string();
-        let mut content_length = 0usize;
-        let mut auth = String::new();
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
-                break;
-            }
-            let header = line.trim();
-            if header.is_empty() {
-                break;
-            }
-            if let Some((key, value)) = header.split_once(':') {
-                match key.trim().to_ascii_lowercase().as_str() {
-                    "content-length" => content_length = value.trim().parse().unwrap_or(0),
-                    "authorization" => auth = value.trim().to_string(),
-                    _ => {}
-                }
-            }
-        }
-        let mut body = vec![0u8; content_length];
-        if content_length > 0 {
-            reader.read_exact(&mut body)?;
-        }
-        let request = MockRequest {
-            method,
-            path,
-            auth,
-            body: String::from_utf8_lossy(&body).into_owned(),
-        };
-        match responder(&request) {
-            MockReply::Json(status, value) => {
-                let payload = serde_json::to_vec(&value).unwrap();
-                let reason = match status {
-                    200 => "OK",
-                    400 => "Bad Request",
-                    500 => "Internal Server Error",
-                    _ => "Status",
-                };
-                let head = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    payload.len()
-                );
-                writer.write_all(head.as_bytes())?;
-                writer.write_all(&payload)?;
-                writer.flush()?;
-                // The mock client reads to EOF. Signal it before dropping the
-                // duplicated socket handles, then let the peer close its side.
-                writer.shutdown(std::net::Shutdown::Write)?;
-                let _ = reader.read(&mut [0; 1]);
-            }
-            MockReply::Disconnect => {
-                let _ = writer.shutdown(Shutdown::Both);
-            }
-        }
-        Ok(())
-    }
-
-    fn status_server(pid: u32, version: &'static str) -> impl Fn(&MockRequest) -> MockReply + Send + Sync + 'static {
-        move |request| {
-            if request.method == "GET" && request.path == "/status" {
-                MockReply::Json(
-                    200,
-                    json!({"ok": true, "pid": pid, "version": version, "session": {}}),
-                )
-            } else {
-                MockReply::Json(
-                    404,
-                    json!({"ok": false, "code": "NOT_FOUND", "error": "NOT_FOUND: unexpected request"}),
-                )
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Single-instance client requests and streaming
-    // -----------------------------------------------------------------------
-
-    fn stream_op() -> Value {
-        json!({"op":"setPixels","pixels":[{"x":0,"y":1,"color":"#aaaaaa"}]})
-    }
-
-    #[test]
-    fn client_get_status_reads_the_single_discovery_without_tokens() {
-        let env = EnvGuard::new();
-        let dir = tempfile::tempdir().unwrap();
-        let main_path = dir.path().join("live-session.json");
-        let server = MockServer::start(status_server(111, "ver-main"));
-        let disc = discovery(111, server.port, "SECRET-main-token", 500);
-        write_json(&main_path, &disc);
-        env.use_session_file(&main_path);
-
-        let reply = client_get_status().expect("status succeeds");
-        assert_eq!(reply["ok"], true);
-        assert_eq!(reply["pid"], 111);
-        assert_eq!(reply["session"], json!({}));
-        assert!(reply.get("instances").is_none(), "single-instance status has no instance list");
-        let serialized = serde_json::to_string(&reply).unwrap();
-        assert!(!serialized.contains("SECRET-main-token"));
-        assert!(!serialized.to_ascii_lowercase().contains("token"));
-        assert_eq!(server.hits(), 1);
-    }
-
-    #[test]
-    fn client_request_uses_the_discovered_bridge_and_surfaces_errors() {
-        for disconnect in [false, true] {
-            let env = EnvGuard::new();
-            let dir = tempfile::tempdir().unwrap();
-            let main_path = dir.path().join("live-session.json");
-            let server = MockServer::start(move |request: &MockRequest| {
-                assert_eq!(request.auth, "Bearer SECRET-live");
-                if disconnect {
-                    MockReply::Disconnect
-                } else {
-                    MockReply::Json(
-                        200,
-                        json!({"ok": false, "code": "BUSY", "error": "BUSY: Editor is busy."}),
-                    )
-                }
-            });
-            write_json(&main_path, &discovery(111, server.port, "SECRET-live", 500));
-            env.use_session_file(&main_path);
-
-            let error = client_request("/inspect", &json!({})).unwrap_err().to_string();
-            if disconnect {
-                assert!(error.contains("INVALID_RESPONSE"), "{error}");
-            } else {
-                assert_eq!(error, "BUSY: Editor is busy.");
-            }
-            assert!(!error.contains("SECRET"));
-            assert_eq!(server.hits(), 1);
-        }
-    }
-
-    fn stream_server() -> impl Fn(&MockRequest) -> MockReply + Send + Sync + 'static {
-        |request| {
-            if request.path != "/stream" {
-                return MockReply::Json(
-                    404,
-                    json!({"ok": false, "code": "NOT_FOUND", "error": "NOT_FOUND: unexpected request"}),
-                );
-            }
-            let Ok(body) = serde_json::from_str::<Value>(&request.body) else {
-                return MockReply::Json(
-                    400,
-                    json!({"ok": false, "code": "INVALID_ARGS", "error": "INVALID_ARGS: bad body"}),
-                );
-            };
-            match body["action"].as_str().unwrap_or("") {
-                "begin" => MockReply::Json(
-                    200,
-                    json!({"ok": true, "tabId": "tab-1", "streamId": "stream-1", "nextSeq": 1}),
-                ),
-                "append" => MockReply::Json(
-                    200,
-                    json!({"ok": true, "tabId": "tab-1", "streamId": "stream-1", "nextSeq": 2}),
-                ),
-                "finish" => MockReply::Json(
-                    200,
-                    json!({"ok": true, "tabId": "tab-1", "streamId": "stream-1", "revision": 1, "changed": true}),
-                ),
-                "interrupt" => MockReply::Json(
-                    200,
-                    json!({"ok": true, "tabId": "tab-1", "streamId": "stream-1"}),
-                ),
-                _ => MockReply::Json(
-                    400,
-                    json!({"ok": false, "code": "INVALID_ARGS", "error": "INVALID_ARGS: unknown action"}),
-                ),
-            }
-        }
-    }
-
-    #[test]
-    fn stream_run_uses_the_single_discovered_bridge() {
-        let env = EnvGuard::new();
-        let dir = tempfile::tempdir().unwrap();
-        let main_path = dir.path().join("live-session.json");
-        let live = MockServer::start(stream_server());
-        write_json(&main_path, &discovery(111, live.port, "SECRET-live", 500));
-        env.use_session_file(&main_path);
-
-        let input = format!("[{}]", stream_op());
-        let reply = stream::run(
-            json!({"tabId": "tab-1", "expectedRevision": 0, "label": "Draw"}),
-            input.as_bytes(),
-        )
-        .expect("stream completes against the discovered bridge");
-        assert_eq!(reply["ok"], true);
-        assert_eq!(reply["revision"], 1);
-        assert_eq!(live.hits(), 3);
-    }
-
-    #[test]
-    fn stream_client_begin_pins_a_given_discovery_for_the_demo() {
-        let server = MockServer::start(stream_server());
-        let disc = discovery(111, server.port, "SECRET-demo", 0);
-        let mut client = stream::Client::begin(
-            &disc,
-            json!({"tabId": "tab-1", "expectedRevision": 0, "label": "Demo"}),
-        )
-        .unwrap();
-        client.append(stream_op()).unwrap();
-        client.finish().unwrap();
-        assert_eq!(server.hits(), 3);
-    }
-
-    // -----------------------------------------------------------------------
-    // P2-4: per-tab read-only precheck
-    // -----------------------------------------------------------------------
-
-    fn parse_for(endpoint: &str, body: Value) -> (LiveRequest, LiveAction) {
-        parse_request(endpoint, &serde_json::to_vec(&body).unwrap()).expect("valid request")
-    }
-
-    fn locked_snapshot() -> LiveSessionSnapshot {
-        let tab = |id: &str, locked: bool| LiveTabSummary {
-            id: id.to_string(),
-            agent_locked: locked,
-            ..Default::default()
-        };
-        LiveSessionSnapshot {
-            active_tab_id: Some("tab-locked".into()),
-            review_mode: false,
-            agent_tab_id: Some("tab-agent".into()),
-            tabs: vec![
-                tab("tab-locked", true),
-                tab("tab-agent", false),
-                tab("tab-free", false),
-            ],
-            updated_at_ms: 1,
-            read_only: false,
-        }
-    }
-
-    #[test]
-    fn live_create_requires_intent_valid_geometry_and_no_file_target() {
-        let base = json!({"intent":"firstDrawing","kind":"sprite","width":32,"height":16});
-        for change in [
-            json!({"intent":"verify"}), json!({"width":0}), json!({"height":1025}),
-            json!({"kind":"animation"}), json!({"kind":"animation","frames":513}),
-            json!({"kind":"animation","frames":8,"fps":0}), json!({"tileSize":16}),
-            json!({"kind":"material3d","tileSize":7}), json!({"kind":"material3d","fps":8}),
-            json!({"frames":1}), json!({"path":"x.pxp"}), json!({"outputPath":"x.pxp"}),
-            json!({"tabId":"existing"}), json!({"name":"  "}), json!({"expectedTabIds":["a"]}),
-            json!({"intent":"newProject","expectedTabIds":["a","a"]}), json!({"operationId":"a b"}),
-        ] {
-            let mut input = base.clone();
-            input.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-            assert!(parse_request("/create", &serde_json::to_vec(&input).unwrap()).is_err(), "{input}");
-        }
-        for field in ["intent", "kind", "width", "height"] {
-            let mut input = base.clone();
-            input.as_object_mut().unwrap().remove(field);
-            assert!(parse_request("/create", &serde_json::to_vec(&input).unwrap()).is_err());
-        }
-        for body in [
-            json!({"intent":"firstDrawing","kind":"animation","width":64,"height":64,"frames":6,"fps":12}),
-            json!({"intent":"firstDrawing","kind":"material3d","width":96,"height":64,"tileSize":32}),
-            json!({"intent":"firstDrawing","kind":"material3d","width":128,"height":128}),
-        ] {
-            let (_, LiveAction::Create(spec)) = parse_for("/create", body.clone()) else { panic!() };
-            assert_eq!(serde_json::to_value(spec).unwrap()["kind"], body["kind"]);
-        }
-    }
-
-    #[test]
-    fn live_create_checks_the_workspace_not_the_active_tab() {
-        let body = json!({"intent":"firstDrawing","kind":"sprite","width":32,"height":32,"operationId":"new-1"});
-        let (req, action) = parse_for("/create", body);
-        let LiveAction::Create(spec) = &action else { panic!() };
-        let mut session = locked_snapshot();
-        assert!(!spec.matches(&session));
-        assert!(is_write_action(&action));
-        assert_eq!(AuditMeta::from_action(&action, None).unwrap().source, "create");
-        let (_, LiveAction::Create(explicit)) = parse_for("/create", json!({
-            "intent":"newProject","kind":"sprite","width":32,"height":32,
-            "expectedTabIds":["tab-free","tab-locked","tab-agent"]
-        })) else { panic!() };
-        assert!(explicit.matches(&session));
-        session.agent_tab_id = None;
-        assert!(read_only_violation(&action, &req, &session).is_none());
-        session.read_only = true;
-        assert!(read_only_violation(&action, &req, &session).is_some());
-        session.tabs.clear();
-        assert!(!spec.matches(&session));
-        session.active_tab_id = None;
-        assert!(spec.matches(&session));
-        assert!(!explicit.matches(&session));
-        for endpoint in ["/create", "/open"] {
-            assert_eq!(client_reply_timeout_secs(endpoint, Some(b"{}")), 120);
-        }
-    }
-
-    #[test]
-    fn read_only_precheck_blocks_writes_to_locked_tabs() {
-        let snapshot = locked_snapshot();
-        let op = stream_op();
-        let blocked = |endpoint: &str, body: Value| -> bool {
-            let (request, action) = parse_for(endpoint, body);
-            read_only_violation(&action, &request, &snapshot).is_some()
-        };
-
-        // Explicit tabId wins; the error is READ_ONLY-coded for the HTTP envelope.
-        let (request, action) =
-            parse_for("/apply-ops", json!({"tabId": "tab-locked", "ops": [op.clone()]}));
-        let message = read_only_violation(&action, &request, &snapshot).expect("locked tab blocks writes");
-        assert!(message.starts_with("READ_ONLY: "), "{message}");
-        assert!(blocked(
-            "/apply-ops",
-            json!({"tabId": "tab-locked", "ops": [op.clone()]})
-        ));
-        // Dry runs and unprotected tabs pass.
-        assert!(!blocked(
-            "/apply-ops",
-            json!({"tabId": "tab-locked", "dryRun": true, "ops": [op.clone()]})
-        ));
-        assert!(!blocked(
-            "/apply-ops",
-            json!({"tabId": "tab-free", "ops": [op.clone()]})
-        ));
-        // No tabId and no path: agentTabId first, then the active tab.
-        assert!(!blocked("/apply-ops", json!({"ops": [op.clone()]})));
-        let mut active_locked = snapshot.clone();
-        active_locked.agent_tab_id = None;
-        let (request, action) = parse_for("/apply-ops", json!({"ops": [op.clone()]}));
-        assert!(read_only_violation(&action, &request, &active_locked).is_some());
-        // Path-only requests defer to the frontend's precise path match.
-        let (request, action) =
-            parse_for("/apply-ops", json!({"path": "C:/projects/a.pxp", "ops": [op.clone()]}));
-        assert!(read_only_violation(&action, &request, &snapshot).is_none());
-
-        // Stream writes are blocked on a locked tab, explicit or default target.
-        assert!(blocked("/stream", json!({"tabId": "tab-locked", "action": "begin"})));
-        assert!(blocked(
-            "/stream",
-            json!({"tabId": "tab-locked", "streamId": "s-1", "action": "append", "seq": 1, "ops": [stream_op()]})
-        ));
-        assert!(blocked(
-            "/stream",
-            json!({"tabId": "tab-locked", "streamId": "s-1", "action": "finish", "seq": 2})
-        ));
-        assert!(!blocked("/stream", json!({"tabId": "tab-free", "action": "begin"})));
-        let (request, action) = parse_for("/stream", json!({"action": "begin"}));
-        assert!(read_only_violation(&action, &request, &snapshot).is_none());
-        let (request, action) = parse_for("/stream", json!({"action": "begin"}));
-        assert!(read_only_violation(&action, &request, &active_locked).is_some());
-
-        // Read-only endpoints and stream control messages are always allowed.
-        for (endpoint, body) in [
-            ("/inspect", json!({"tabId": "tab-locked"})),
-            ("/preview", json!({"tabId": "tab-locked"})),
-            ("/compare", json!({"tabId": "tab-locked"})),
-            (
-                "/stream",
-                json!({"tabId": "tab-locked", "streamId": "s-1", "action": "cancel"}),
-            ),
-            (
-                "/stream",
-                json!({"tabId": "tab-locked", "streamId": "s-1", "action": "interrupt"}),
-            ),
-            (
-                "/stream",
-                json!({"tabId": "tab-locked", "streamId": "s-1", "action": "heartbeat"}),
-            ),
-        ] {
-            assert!(!blocked(endpoint, body), "{endpoint} must stay allowed");
-        }
-
-        // /open is read-only even though it targets a path, not a tab.
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("a.pxp");
-        fs::write(&project, b"pxp").unwrap();
-        assert!(!blocked("/open", json!({"path": project.to_string_lossy()})));
-    }
-
-    #[test]
-    fn live_session_state_round_trips_agent_locked_camel_case() {
-        let snapshot = locked_snapshot();
-        let value = serde_json::to_value(&snapshot).unwrap();
-        assert_eq!(value["tabs"][0]["agentLocked"], true);
-        assert_eq!(value["tabs"][1]["agentLocked"], false);
-        let decoded: LiveSessionSnapshot = serde_json::from_value(value).unwrap();
-        assert!(decoded.tabs[0].agent_locked);
-        // An older frontend that omits the field still deserializes (default false).
-        let legacy = json!({
-            "activeTabId": "tab-1", "agentTabId": null, "updatedAtMs": 1, "readOnly": false,
-            "tabs": [{
-                "id": "tab-1", "name": "n", "tabTitle": "t", "path": null, "width": 1, "height": 1,
-                "frameCount": 1, "layerCount": 1, "activeFrame": 0, "activeLayer": 0,
-                "dirty": false, "revision": 0, "activeLayerId": "l", "drawing": null
-            }]
-        });
-        let decoded: LiveSessionSnapshot = serde_json::from_value(legacy).unwrap();
-        assert!(!decoded.tabs[0].agent_locked);
-    }
-
-    // -----------------------------------------------------------------------
-    // P2-4: audit ring, audit entry points and /status recentAudit data
-    // -----------------------------------------------------------------------
-
-    fn audit_meta(
-        source: &'static str,
-        tab_id: Option<&str>,
-        label: Option<&str>,
-        op_count: usize,
-    ) -> AuditMeta {
-        AuditMeta {
-            source,
-            tab_id: tab_id.map(str::to_owned),
-            label: label.map(str::to_owned),
-            op_count,
-        }
-    }
-
-    fn entry_for(index: u64) -> AgentAuditEntry {
-        AgentAuditEntry {
-            at_ms: index,
-            tab_id: Some(format!("tab-{index}")),
-            label: None,
-            source: "stream".into(),
-            op_count: index as usize,
-            result: "ok".into(),
-            revision: Some(index),
-            error_code: None,
-        }
-    }
-
-    fn pending_entry(
-        meta: Option<AuditMeta>,
-        awaiting_commit: Option<Value>,
-    ) -> (PendingOpEntry, mpsc::Receiver<Result<Value, String>>) {
-        let (tx, rx) = mpsc::channel();
-        (
-            PendingOpEntry {
-                action: None,
-                deadline: Instant::now() + Duration::from_secs(60),
-                awaiting_commit,
-                draft_candidate: None,
-                tx,
-                meta,
-            },
-            rx,
-        )
-    }
-
-    #[test]
-    fn poisoned_live_lock_preserves_the_protected_value() {
-        let state = Mutex::new(HashMap::from([(String::from("kept"), 7u8)]));
-        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut guard = state.lock().unwrap();
-            guard.insert("updated".into(), 9);
-            panic!("injected live state failure");
-        }));
-        assert!(panic_result.is_err());
-
-        let guard = live_lock(&state).expect("poisoned live state is recoverable");
-        assert_eq!(guard.get("kept"), Some(&7));
-        assert_eq!(guard.get("updated"), Some(&9));
-        drop(guard);
-        assert!(!state.is_poisoned());
-    }
-
-    #[test]
-    fn poisoned_watch_registry_keeps_entries_for_the_next_scan() {
-        let path = PathBuf::from("watch-target.pxp");
-        let watched = Mutex::new(HashMap::from([(path.clone(), WatchedFile::new(&path))]));
-        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = watched.lock().unwrap();
-            panic!("injected watcher failure");
-        }));
-        assert!(panic_result.is_err());
-
-        let mut guard = live_lock(&watched).expect("poisoned watcher state is recoverable");
-        assert!(guard.get_mut(&path).is_some_and(|watch| watch.observe(None)));
-        drop(guard);
-        assert!(live_lock(&watched).unwrap().contains_key(&path));
-    }
-
-    #[test]
-    fn poisoned_pending_and_audit_locks_still_complete_once() {
-        let (entry, rx) = pending_entry(Some(audit_meta("stream", Some("target"), None, 1)), None);
-        let pending = Mutex::new(HashMap::from([("r".to_string(), entry)]));
-        let audit = Mutex::new(AuditRing::new(8));
-        for result in [
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _guard = pending.lock().unwrap();
-                panic!("injected pending failure");
-            })),
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _guard = audit.lock().unwrap();
-                panic!("injected audit failure");
-            })),
-        ] {
-            assert!(result.is_err());
-        }
-
-        reject_gui_request(
-            &pending,
-            &audit,
-            "r",
-            "rejected after lock recovery".into(),
-            None,
-            None,
-            None,
-        )
-        .expect("poisoned pending and audit state are recoverable");
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap_err(),
-            "rejected after lock recovery"
-        );
-        assert!(live_lock(&pending).unwrap().is_empty());
-        assert_eq!(live_lock(&audit).unwrap().recent(8).len(), 1);
-
-        // A frontend retry cannot create a second sender reply or audit line.
-        reject_pending_entry(&pending, &audit, "r", "retry after completion".into());
-        assert!(rx.try_recv().is_err());
-        assert_eq!(live_lock(&audit).unwrap().recent(8).len(), 1);
-    }
-
-    #[test]
-    fn poisoned_audit_lock_still_publishes_the_operation_receipt() {
-        let mut ring = AuditRing::new(8);
-        ring.runtime
-            .admit(
-                "r",
-                runtime::Admission {
-                    operation: Some("op".into()),
-                    tab: Some("target".into()),
-                    stream: None,
-                    lane: runtime::Lane::Write,
-                    endpoint: "apply",
-                    bytes: 12,
-                    signature: 4,
-                },
-            )
-            .unwrap();
-        let audit = Mutex::new(ring);
-        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = audit.lock().unwrap();
-            panic!("injected audit receipt failure");
-        }));
-        assert!(panic_result.is_err());
-
-        finish_request(&audit, "r", Err("TIMEOUT: editor did not reply"));
-        let guard = live_lock(&audit).unwrap();
-        assert_eq!(guard.runtime.lookup("op")["state"], "expired");
-        drop(guard);
-        finish_request(&audit, "r", Err("CANCELLED: duplicate completion"));
-        assert_eq!(live_lock(&audit).unwrap().runtime.lookup("op")["state"], "expired");
-    }
-
-    #[test]
-    fn command_panics_and_expected_rejections_have_distinct_envelopes() {
-        let failed = live_ipc::<()>(|| panic!("injected failure")).unwrap_err();
-        assert_eq!(failed["code"], "INTERNAL");
-        assert!(!failed.to_string().contains("injected"));
-        assert_eq!(live_ipc::<()>(|| Err("EXPIRED: Too late.".into())).unwrap_err()["code"], "EXPIRED");
-        assert_eq!(live_ipc(|| Ok(123)), Ok(123));
-    }
-
-    #[test]
-    fn structured_rejection_keeps_original_text_and_has_one_terminal_outcome() {
-        let (entry, rx) = pending_entry(Some(audit_meta("stream", Some("target"), None, 3)), None);
-        let pending = Mutex::new(HashMap::from([("r".to_string(), entry)]));
-        let audit = Mutex::new(AuditRing::new(8));
-        let message = "工程版本已变化，请重新确认。";
-        for _ in 0..2 {
-            reject_gui_request(
-                &pending,
-                &audit,
-                "r",
-                message.into(),
-                Some("REVISION_CONFLICT".into()),
-                Some(false),
-                Some(json!({"revision": 9})),
-            )
-            .unwrap();
-        }
-        let reply = rx.try_recv().unwrap().unwrap();
-        assert_eq!(
-            reply,
-            json!({"ok":false, "code":"REVISION_CONFLICT", "error":message,
-            "retryable":false, "details":{"revision":9}})
-        );
-        assert!(rx.try_recv().is_err());
-        let logged = audit.lock().unwrap().recent(8);
-        assert_eq!(logged.len(), 1);
-        assert_eq!(logged[0].error_code.as_deref(), Some("REVISION_CONFLICT"));
-    }
-
-    #[test]
-    fn lost_gui_ack_releases_admission_only_after_grace_and_never_claims_safe_retry() {
-        let (entry, rx) = pending_entry(Some(audit_meta("stream", Some("target"), None, 1)), None);
-        let deadline = entry.deadline;
-        let pending = Mutex::new(HashMap::from([("r".to_string(), entry)]));
-        let mut ring = AuditRing::new(8);
-        ring.runtime
-            .admit(
-                "r",
-                runtime::Admission {
-                    operation: Some("op".into()),
-                    tab: Some("target".into()),
-                    stream: Some("s".into()),
-                    lane: runtime::Lane::Write,
-                    endpoint: "stream",
-                    bytes: 12,
-                    signature: 9,
-                },
-            )
-            .unwrap();
-        ring.runtime.claim("r");
-        let audit = Mutex::new(ring);
-        reap_orphaned_requests(&pending, &audit, deadline + Duration::from_secs(60));
-        assert!(rx.try_recv().is_err());
-        assert_eq!(audit.lock().unwrap().runtime.lookup("op")["state"], "committing");
-        reap_orphaned_requests(&pending, &audit, deadline + Duration::from_secs(301));
-        assert!(rx.try_recv().unwrap().unwrap_err().starts_with("UNKNOWN:"));
-        let receipt = audit.lock().unwrap().runtime.lookup("op");
-        assert_eq!(receipt["state"], "unknown");
-        assert_eq!(receipt["retrySafe"], false);
-        assert_eq!(audit.lock().unwrap().recent(8).len(), 1);
-        assert!(pending.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn audit_ring_keeps_the_newest_200_entries_newest_first() {
-        let mut ring = AuditRing::new(AGENT_AUDIT_CAPACITY);
-        assert_eq!(AGENT_AUDIT_CAPACITY, 200);
-        for index in 0..205u64 {
-            ring.record(entry_for(index));
-        }
-        let recent = ring.recent(AGENT_AUDIT_CAPACITY);
-        assert_eq!(recent.len(), 200);
-        assert_eq!(recent.first().unwrap().at_ms, 204);
-        assert_eq!(recent.last().unwrap().at_ms, 5, "oldest entries must be evicted");
-        let top = ring.recent(RECENT_AUDIT_LIMIT);
-        assert_eq!(top.len(), 10);
-        assert_eq!(
-            top.iter().map(|entry| entry.at_ms).collect::<Vec<_>>(),
-            vec![204, 203, 202, 201, 200, 199, 198, 197, 196, 195]
-        );
-        // The command helper (agent_audit_log) reads the same ring newest-first.
-        let command_view = ring.recent(AGENT_AUDIT_CAPACITY);
-        assert_eq!(command_view.first().unwrap().at_ms, 204);
-        assert_eq!(command_view.len(), 200);
-
-        // Serialized shape is camelCase with explicit nulls for absent optional data.
-        let value = serde_json::to_value(AgentAuditEntry {
-            at_ms: 7,
-            tab_id: None,
-            label: None,
-            source: "open".into(),
-            op_count: 0,
-            result: "error".into(),
-            revision: None,
-            error_code: Some("READ_ONLY".into()),
-        })
-        .unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "atMs": 7, "tabId": null, "label": null, "source": "open", "opCount": 0,
-                "result": "error", "revision": null, "errorCode": "READ_ONLY"
-            })
-        );
-    }
-
-    #[test]
-    fn confirm_stream_records_open_and_stream_replies_with_meta_op_count() {
-        let pending = Mutex::new(HashMap::new());
-        let audit = Mutex::new(AuditRing::new(AGENT_AUDIT_CAPACITY));
-
-        // /open: the reply has no streamId and reports its own tabId/revision.
-        let (entry, rx) = pending_entry(Some(audit_meta("open", None, None, 0)), None);
-        pending.lock().unwrap().insert("open-1".to_string(), entry);
-        confirm_stream_entry(
-            &pending,
-            &audit,
-            "open-1",
-            json!({"ok": true, "tabId": "tab-9", "revision": 3, "created": true}),
-        )
-        .unwrap();
-        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_ok());
-
-        // /stream: per-step opCount comes from the request metadata, never the
-        // editor's cumulative opCount in the reply.
-        let (entry, rx) = pending_entry(
-            Some(audit_meta("stream", Some("tab-1"), Some("Draw"), 4)),
-            None,
-        );
-        pending.lock().unwrap().insert("stream-1".to_string(), entry);
-        confirm_stream_entry(
-            &pending,
-            &audit,
-            "stream-1",
-            json!({"ok": true, "action": "append", "tabId": "tab-7", "revision": 12, "opCount": 99}),
-        )
-        .unwrap();
-        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_ok());
-        // A reply without tabId falls back to the request's target tab.
-        let (entry, rx) = pending_entry(Some(audit_meta("stream", Some("tab-2"), None, 1)), None);
-        pending.lock().unwrap().insert("stream-2".to_string(), entry);
-        confirm_stream_entry(&pending, &audit, "stream-2", json!({"ok": true, "revision": 13}))
-            .unwrap();
-        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_ok());
-        assert!(pending.lock().unwrap().is_empty());
-
-        let log = audit.lock().unwrap().recent(10);
-        assert_eq!(log.len(), 3);
-        assert_eq!(
-            (
-                log[2].source.as_str(),
-                log[2].result.as_str(),
-                log[2].tab_id.as_deref(),
-                log[2].revision,
-                log[2].op_count,
-                log[2].error_code.as_deref()
-            ),
-            ("open", "ok", Some("tab-9"), Some(3), 0, None)
-        );
-        assert_eq!(
-            (
-                log[1].source.as_str(),
-                log[1].tab_id.as_deref(),
-                log[1].op_count,
-                log[1].label.as_deref(),
-                log[1].revision,
-                log[1].error_code.as_deref()
-            ),
-            ("stream", Some("tab-7"), 4, Some("Draw"), Some(12), None)
-        );
-        assert_eq!(log[0].tab_id.as_deref(), Some("tab-2"));
-        assert_eq!(log[0].revision, Some(13));
-        assert_eq!(log[0].op_count, 1);
-        assert!(log[0].error_code.is_none());
-    }
-
-    #[test]
-    fn confirm_and_reject_record_apply_audits() {
-        let pending = Mutex::new(HashMap::new());
-        let audit = Mutex::new(AuditRing::new(AGENT_AUDIT_CAPACITY));
-
-        let (entry, rx) = pending_entry(
-            Some(audit_meta("apply", Some("tab-meta"), Some("Strokes"), 3)),
-            Some(json!({"ok": true, "tabId": "tab-reply", "revision": 5})),
-        );
-        pending.lock().unwrap().insert("apply-1".to_string(), entry);
-        confirm_op_entry(&pending, &audit, "apply-1", 6, "instant").unwrap();
-        let reply = rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
-        assert_eq!(reply["revision"], 6);
-        assert_eq!(reply["previousRevision"], 5);
-        assert_eq!(reply["changed"], true);
-        assert_eq!(reply["playback"], "instant");
-        assert!(pending.lock().unwrap().is_empty());
-        // A delayed frontend retry must be idempotent after the commit has
-        // already consumed the pending sender.
-        let audit_count = audit.lock().unwrap().recent(10).len();
-        confirm_op_entry(&pending, &audit, "apply-1", 6, "instant").unwrap();
-        assert!(rx.try_recv().is_err());
-        assert_eq!(audit.lock().unwrap().recent(10).len(), audit_count);
-
-        let (entry, rx) = pending_entry(
-            Some(audit_meta("apply", Some("tab-meta"), Some("Strokes"), 2)),
-            Some(json!({"ok": true, "tabId": "tab-reply", "revision": 8})),
-        );
-        pending.lock().unwrap().insert("apply-2".to_string(), entry);
-        reject_pending_entry(
-            &pending,
-            &audit,
-            "apply-2",
-            "REVISION_CONFLICT: Expected 8, got 9.".into(),
-        );
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap_err(),
-            "REVISION_CONFLICT: Expected 8, got 9."
-        );
-        assert!(pending.lock().unwrap().is_empty());
-
-        // Confirming without an awaiting commit removes the entry and records an error.
-        let (entry, rx) = pending_entry(Some(audit_meta("apply", Some("tab-meta"), None, 1)), None);
-        pending.lock().unwrap().insert("apply-3".to_string(), entry);
-        assert_eq!(
-            confirm_op_entry(&pending, &audit, "apply-3", 2, "instant").unwrap_err(),
-            "没有等待确认的画布编辑。"
-        );
-        assert_eq!(
-            confirm_op_entry(&pending, &audit, "apply-3", 2, "instant").unwrap_err(),
-            "没有等待确认的画布编辑。"
-        );
-        assert!(rx.try_recv().is_err());
-        // Unknown and already-consumed requests do not add audit lines.
-        assert!(confirm_stream_entry(&pending, &audit, "missing", json!({"ok": true})).is_err());
-        assert_eq!(pending.lock().unwrap().len(), 0);
-
-        let log = audit.lock().unwrap().recent(10);
-        assert_eq!(log.len(), 3);
-        assert_eq!(
-            (
-                log[2].source.as_str(),
-                log[2].result.as_str(),
-                log[2].tab_id.as_deref(),
-                log[2].revision,
-                log[2].op_count,
-                log[2].label.as_deref(),
-                log[2].error_code.as_deref()
-            ),
-            ("apply", "ok", Some("tab-reply"), Some(6), 3, Some("Strokes"), None)
-        );
-        assert_eq!(
-            (
-                log[1].result.as_str(),
-                log[1].error_code.as_deref(),
-                log[1].revision,
-                log[1].tab_id.as_deref(),
-                log[1].op_count,
-                log[1].label.as_deref()
-            ),
-            ("error", Some("REVISION_CONFLICT"), Some(8), Some("tab-meta"), 2, Some("Strokes"))
-        );
-        assert_eq!(
-            (
-                log[0].result.as_str(),
-                log[0].error_code.as_deref(),
-                log[0].revision,
-                log[0].tab_id.as_deref()
-            ),
-            ("error", Some("ERROR"), None, Some("tab-meta"))
-        );
-    }
-
-    #[test]
-    fn completed_outcomes_and_compare_results_are_audited() {
-        let audit = Mutex::new(AuditRing::new(AGENT_AUDIT_CAPACITY));
-        // Dry-run apply replies travel straight through the pending channel and
-        // are audited once; inspect/preview carry no metadata and are skipped.
-        record_completed_outcome(
-            &audit,
-            &Some(audit_meta("apply", Some("tab-1"), Some("Dry"), 2)),
-            &Ok(json!({"ok": true, "tabId": "tab-2", "revision": 4, "changed": false})),
-            100,
-        );
-        record_completed_outcome(&audit, &None, &Ok(json!({"ok": true})), 101);
-        record_completed_outcome(
-            &audit,
-            &Some(audit_meta("apply", Some("tab-1"), None, 2)),
-            &Err("PAYLOAD_TOO_LARGE: too big".to_string()),
-            102,
-        );
-        record_compare_audit(&audit, Some("tab-c".into()), Some(9), None);
-        record_compare_audit(&audit, Some("tab-c".into()), Some(9), Some("NO_BASELINE: missing"));
-        record_compare_audit(&audit, Some("tab-c".into()), Some(9), Some("plain failure"));
-
-        let log = audit.lock().unwrap().recent(10);
-        assert_eq!(log.len(), 5);
-        assert_eq!(
-            (
-                log[4].source.as_str(),
-                log[4].result.as_str(),
-                log[4].tab_id.as_deref(),
-                log[4].revision,
-                log[4].op_count,
-                log[4].label.as_deref(),
-                log[4].error_code.as_deref()
-            ),
-            ("apply", "ok", Some("tab-2"), Some(4), 2, Some("Dry"), None)
-        );
-        assert_eq!(
-            (
-                log[3].result.as_str(),
-                log[3].error_code.as_deref(),
-                log[3].revision,
-                log[3].tab_id.as_deref(),
-                log[3].op_count
-            ),
-            ("error", Some("PAYLOAD_TOO_LARGE"), None, Some("tab-1"), 2)
-        );
-        assert_eq!(
-            (
-                log[2].source.as_str(),
-                log[2].result.as_str(),
-                log[2].tab_id.as_deref(),
-                log[2].revision,
-                log[2].op_count,
-                log[2].error_code.as_deref()
-            ),
-            ("compare", "ok", Some("tab-c"), Some(9), 0, None)
-        );
-        assert_eq!(
-            (log[1].source.as_str(), log[1].result.as_str(), log[1].error_code.as_deref(), log[1].op_count, log[1].revision),
-            ("compare", "error", Some("NO_BASELINE"), 0, Some(9))
-        );
-        assert_eq!(
-            (log[0].result.as_str(), log[0].error_code.as_deref()),
-            ("error", Some("ERROR"))
-        );
-    }
-
-    #[test]
-    fn failed_compare_is_audited_once_and_reaches_the_http_client() {
-        let pending = Mutex::new(HashMap::new());
-        let audit = Mutex::new(AuditRing::new(AGENT_AUDIT_CAPACITY));
-        let (entry, rx) = pending_entry(Some(audit_meta("compare", Some("tab-meta"), None, 0)), None);
-        pending.lock().unwrap().insert("compare-1".to_string(), entry);
-
-        let message = "NO_BASELINE: 没有可用的上一版本。";
-        let error = match fail_compare_request(
-            &pending,
-            &audit,
-            "compare-1",
-            Some("tab-c".into()),
-            Some(9),
-            message,
-        ) {
-            Err(error) => error,
-            Ok(_) => panic!("a failed compare must return an error"),
-        };
-        assert_eq!(error, message);
-        // The waiting HTTP client receives the same coded error the frontend's
-        // reject callback used to deliver.
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap_err(),
-            message
-        );
-        assert!(pending.lock().unwrap().is_empty());
-
-        // The frontend's catch block still calls reject; the entry is gone, so it
-        // can neither send another reply nor record a duplicate audit line.
-        reject_pending_entry(&pending, &audit, "compare-1", message.into());
-        assert!(rx.try_recv().is_err());
-        let log = audit.lock().unwrap().recent(10);
-        assert_eq!(log.len(), 1);
-        assert_eq!(
-            (
-                log[0].source.as_str(),
-                log[0].result.as_str(),
-                log[0].tab_id.as_deref(),
-                log[0].revision,
-                log[0].op_count,
-                log[0].error_code.as_deref(),
-                log[0].label.as_deref()
-            ),
-            ("compare", "error", Some("tab-c"), Some(9), 0, Some("NO_BASELINE"), None)
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Single discovery file: startup publishes it, Drop removes only its own
-    // -----------------------------------------------------------------------
-
-    fn bridge_for_drop(main_path: &Path, disc: SessionDiscovery) -> LiveBridge {
-        LiveBridge {
-            snapshot: Arc::new(Mutex::new(LiveSessionSnapshot::default())),
-            pending: Arc::new(Mutex::new(HashMap::new())),
-            watched: Arc::new(Mutex::new(HashMap::new())),
-            audit: Arc::new(Mutex::new(AuditRing::new(AGENT_AUDIT_CAPACITY))),
-            stream_cache: Arc::new(Mutex::new(stream_cache::StreamCache::default())),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            discovery_path: main_path.to_path_buf(),
-            discovery: Some(disc),
-        }
-    }
-
-    #[test]
-    fn discovery_file_is_written_and_drop_only_removes_our_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let main_path = dir.path().join("live-session.json");
-        let ours = discovery(std::process::id(), free_port(), "SECRET-ours", 500);
-        let other = discovery(std::process::id().wrapping_add(1), free_port(), "SECRET-other", 900);
-        write_discovery(&main_path, &ours);
-        let main_raw = read_discovery_file(&main_path).unwrap();
-        assert_eq!(
-            (main_raw.pid, main_raw.port, main_raw.started_at_ms),
-            (ours.pid, ours.port, ours.started_at_ms)
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&main_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-
-        // Another process replaced the discovery file: Drop must leave it alone.
-        write_json(&main_path, &other);
-        drop(bridge_for_drop(&main_path, ours.clone()));
-        assert!(main_path.is_file(), "another process's discovery file must be preserved");
-        assert_eq!(read_discovery_file(&main_path).unwrap().pid, other.pid);
-
-        // When the file still names our pid and port, Drop removes it.
-        let second = discovery(std::process::id(), free_port(), "SECRET-second", 700);
-        write_discovery(&main_path, &second);
-        drop(bridge_for_drop(&main_path, second.clone()));
-        assert!(!main_path.exists());
-
-        // A same-pid file that names a different port belongs to someone
-        // else (for example a restarted process); it must not be deleted either.
-        let renamed = discovery(second.pid, second.port.wrapping_add(1), "SECRET-main", 800);
-        write_json(&main_path, &renamed);
-        let late = discovery(std::process::id(), free_port(), "SECRET-late", 900);
-        drop(bridge_for_drop(&main_path, late.clone()));
-        assert!(main_path.is_file(), "pid alone must not claim the discovery file");
-        assert_eq!(read_discovery_file(&main_path).unwrap().port, renamed.port);
-    }
-
-    // -----------------------------------------------------------------------
-    // P2-3: confirmed stream base cache, draft staging and large-canvas timing
-    // -----------------------------------------------------------------------
-
-    fn cached_candidate(name: &str) -> Project {
-        agent_ops::create_project(agent_ops::CreateProjectSpec {
-            name: name.into(),
-            width: 8,
-            height: 8,
-            fps: 8,
-            frames: 1,
-            palette: None,
-            layers: None,
-            export_profiles: Vec::new(),
-        })
-        .unwrap()
-    }
-
-    fn pending_stream_entry(action: LiveAction) -> PendingOpEntry {
-        let (tx, _rx) = mpsc::channel();
-        PendingOpEntry {
-            action: Some(action),
-            deadline: Instant::now() + Duration::from_secs(60),
-            awaiting_commit: None,
-            draft_candidate: None,
-            tx,
-            meta: Some(audit_meta("stream", Some("tab-1"), Some("Draw"), 1)),
-        }
-    }
-
-    fn append_action() -> LiveAction {
-        parse_for(
-            "/stream",
-            json!({"tabId":"tab-1","streamId":"s-1","action":"append","seq":1,"ops":[stream_op()]}),
-        )
-        .1
-    }
-
-    fn compact_append(request_id: &str) -> Vec<u8> {
-        serde_json::to_vec(&json!({
-            "format": "pixelpen-stream-base-v1",
-            "requestId": request_id,
-            "tabId": "tab-1",
-            "path": null,
-            "revision": 0,
-            "animate": false,
-            "streamDelta": true,
-            "streamId": "s-1"
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn brush_begin_requires_tab_revision_and_stop_uses_write_protection() {
-        let mut begin = json!({"action":"begin","brushes":[
-            {"id":"A","frame":0,"layer":"x"}, {"id":"B","frame":1,"layer":"x"}
-        ]});
-        let parse = |value: &Value| parse_request("/stream", &serde_json::to_vec(value).unwrap());
-        assert!(parse(&begin).is_err());
-        begin["tabId"] = json!("tab-locked");
-        assert!(parse(&begin).is_err());
-        begin["expectedRevision"] = json!(0);
-        assert!(parse(&begin).is_ok());
-        let (target, action) = parse(&json!({"action":"stopBrush","tabId":"tab-locked",
-            "streamId":"s","brushId":"A"})).unwrap();
-        assert!(read_only_violation(&action, &target, &locked_snapshot()).is_some());
-    }
-
-    fn brush_action(batches: Value) -> LiveAction {
-        parse_for("/stream", json!({"action":"append","tabId":"tab-1","streamId":"s-1","seq":1,"batches":batches})).1
-    }
-
-    #[test]
-    fn brush_full_and_compact_candidates_share_ordered_tips_and_identical_pixels() {
-        let base = cached_candidate("brush");
-        let layer = &base.manifest.layers[0].id;
-        let cel = &base.manifest.frames[0].cels[layer];
-        let plan = json!([
-            {"id":"right","frame":0,"layer":layer,"bounds":{"x":4,"y":0,"w":4,"h":8}},
-            {"id":"left","frame":0,"layer":layer,"bounds":{"x":0,"y":0,"w":4,"h":8}}
-        ]);
-        let groups = json!([
-            {"brushId":"right","ops":[{"op":"floodFill","x":6,"y":1,"color":"#ff0000"},
-                {"op":"clearRect","x":5,"y":1,"w":1,"h":1}]},
-            {"brushId":"left","ops":[{"op":"setPixels","pixels":[{"x":2,"y":0,"color":"#0000ff"}],"mirrorY":true}]}
-        ]);
-        let pending = Mutex::new(HashMap::new());
-        let cache = Mutex::new(stream_cache::StreamCache::default());
-        let shared = Arc::new(stream_cache::share(base.clone()));
-        cache.lock().unwrap().store("tab-1","s-1",shared.clone());
-        for mode in ["full","delta","cached"] {
-            pending.lock().unwrap().insert(mode.to_string(), pending_stream_entry(brush_action(groups.clone())));
-            let mut header: Value = serde_json::from_slice(&compact_append(mode)).unwrap();
-            header["brushPlan"] = plan.clone();
-            header["streamDelta"] = json!(mode != "full");
-            let bytes = if mode == "cached" {
-                serde_json::to_vec(&header).unwrap()
-            } else {
-                encode_project_packet(&base, Some(&header.to_string())).unwrap()
-            };
-            let r = prepare_agent_request(&bytes, &pending, &cache).unwrap();
-            let LiveAction::Stream(args) = r.action else { panic!() };
-            let (packet, draft, _) = render_stream_step(r.project, args, r.deadline,
-                r.snapshot.write_scope, r.snapshot.brush_plan.as_deref()).unwrap();
-            let tip: Value = serde_json::from_str(draft.tip.as_ref().unwrap()).unwrap();
-            assert_eq!(tip, json!({"x":2,"y":7,"cel":cel,"tips":[
-                {"id":"right","x":5,"y":1,"cel":cel},{"id":"left","x":2,"y":7,"cel":cel}
-            ]}));
-            if mode == "full" {
-                assert_eq!(decode_project_packet(&packet).unwrap().1, draft.tip);
-            } else {
-                assert_eq!(&packet[..4], b"PXD1");
-                let n = u32::from_le_bytes(packet[4..8].try_into().unwrap()) as usize;
-                let delta: Value = serde_json::from_slice(&packet[8..8+n]).unwrap();
-                assert_eq!(delta["tip"], draft.tip.as_deref().unwrap());
-            }
-            for (i,pixel) in draft.project.cel_store[cel].chunks_exact(4).enumerate() {
-                let expected = match (i%8,i/8) {
-                    (5,1) => [0;4], (4..=7,_) => [255,0,0,255],
-                    (2,0|7) => [0,0,255,255], _ => [0;4],
-                };
-                assert_eq!(pixel, expected, "{mode} pixel {i}");
-            }
-        }
-        assert!(shared.cel_store[cel].iter().all(|&v| v == 0));
-    }
-
-    #[test]
-    fn brush_eight_pens_publish_eight_true_tips_and_one_receipt() {
-        let project = cached_candidate("brush");
-        let layer = &project.manifest.layers[0].id;
-        let specs: Vec<Value> = (0..8).map(|i| json!({
-            "id":format!("p{i}"),"frame":0,"layer":layer,"bounds":{"x":i,"y":0,"w":1,"h":8}
-        })).collect();
-        let plan = serde_json::from_value::<Vec<agent_ops::BrushSpec>>(json!(specs)).unwrap();
-        let batches: Vec<Value> = (0..8).map(|i| json!({
-            "brushId":format!("p{i}"),"ops":[{"op":"floodFill","x":i,"y":0,"color":"#00ff00"}]
-        })).collect();
-        let LiveAction::Stream(args) = brush_action(json!(batches)) else { panic!() };
-        let (_, draft, _) = render_stream_step(stream_cache::Input::Full(Box::new(project)), args,
-            Instant::now()+Duration::from_secs(5), None, Some(&plan)).unwrap();
-        let tip: Value = serde_json::from_str(draft.tip.as_ref().unwrap()).unwrap();
-        assert_eq!(tip["tips"].as_array().unwrap().len(), 8);
-        for i in 0..8 {
-            assert_eq!(tip["tips"][i]["x"], i);
-            assert_eq!(tip["tips"][i]["y"], 7);
-        }
-        let mut rt = runtime::Runtime::default();
-        rt.admit("r", runtime::Admission {
-            tab:Some("t".into()),stream:Some("s".into()),operation:Some("op".into()),
-            lane:runtime::Lane::Write,endpoint:"stream",bytes:64,signature:1,
-        }).unwrap();
-        let reply = json!({"action":"append","nextSeq":2,"opCount":8,"brushes":specs});
-        rt.complete("r", Ok(&reply));
-        assert_eq!(rt.lookup("op")["brushes"], reply["brushes"]);
-        assert_eq!(rt.replay("op",1).unwrap()["nextSeq"], 2);
-        let tab = LiveTabSummary {
-            brush_policy:Some(json!({"limit":8})),
-            drawing:Some(serde_json::from_value(json!({
-                "mode":"stream","startedAtMs":1,"label":"test","brushes":specs
-            })).unwrap()),
-            ..Default::default()
-        };
-        assert_eq!(json!(tab)["drawing"]["brushes"], reply["brushes"]);
-        assert_eq!(json!(tab)["brushPolicy"]["limit"], 8);
-        assert!(json!(LiveTabSummary::default()).get("brushPolicy").is_none());
-    }
-
-    #[test]
-    fn brush_rejects_outside_geometry_and_mirrors_without_mutating_base() {
-        let base = Arc::new(stream_cache::share(cached_candidate("brush")));
-        let layer = &base.manifest.layers[0].id;
-        let plan: Vec<agent_ops::BrushSpec> = serde_json::from_value(json!([
-            {"id":"A","frame":0,"layer":layer,"bounds":{"x":0,"y":0,"w":4,"h":8}},
-            {"id":"B","frame":0,"layer":layer,"bounds":{"x":4,"y":0,"w":4,"h":8}}
-        ])).unwrap();
-        for op in [
-            json!({"op":"drawLine","x0":4,"y0":1,"x1":6,"y1":2,"color":"#ff0000","thickness":2}),
-            json!({"op":"drawEllipse","cx":6,"cy":1,"rx":2,"ry":1,"color":"#ff0000"}),
-            json!({"op":"drawRect","x":4,"y":0,"w":5,"h":1,"color":"#ff0000"}),
-            json!({"op":"clearRect","x":4,"y":0,"w":1,"h":1,"mirrorX":true}),
-            json!({"op":"setPixels","pixels":[{"x":-1,"y":0,"color":"#ff0000"}]}),
-            json!({"op":"drawGrid","x":7,"rows":["00"]}),
-            json!({"op":"floodFill","x":5,"y":3,"color":"#ff0000","mirrorX":true}),
-        ] {
-            let LiveAction::Stream(args) = brush_action(json!([
-                {"brushId":"A","ops":[{"op":"drawRect","x":0,"y":0,"w":1,"h":1,"color":"#ff0000"}]},
-                {"brushId":"B","ops":[op]}
-            ])) else { panic!() };
-            let error = render_stream_step(stream_cache::Input::Raster(base.clone()), args,
-                Instant::now()+Duration::from_secs(5), None, Some(&plan)).err().unwrap();
-            assert!(error.to_string().starts_with("WRITE_SCOPE:"), "{op}: {error}");
-            assert!(base.cel_store.values().all(|pixels| pixels.iter().all(|&v| v == 0)));
-        }
-    }
-
-    #[test]
-    fn compact_stream_miss_keeps_pending_and_full_retry_decodes_the_snapshot() {
-        let pending = Mutex::new(HashMap::from([(
-            "req-1".to_string(),
-            pending_stream_entry(append_action()),
-        )]));
-        let cache = Mutex::new(stream_cache::StreamCache::default());
-        let compact = compact_append("req-1");
-        let error = prepare_agent_request(&compact, &pending, &cache).err().unwrap();
-        assert!(error.starts_with("STREAM_CACHE_MISS:"), "{error}");
-        // The action is still pending for the editor's single full retry.
-        assert!(pending.lock().unwrap().get("req-1").unwrap().action.is_some());
-
-        let project = cached_candidate("full-base");
-        let header = json!({
-            "requestId": "req-1", "tabId": "tab-1", "revision": 0,
-            "animate": false, "streamDelta": true
-        })
-        .to_string();
-        let packet = encode_project_packet(&project, Some(&header)).unwrap();
-        let prepared = prepare_agent_request(&packet, &pending, &cache).unwrap();
-        assert!(matches!(prepared.action, LiveAction::Stream(_)));
-        let stream_cache::Input::Raster(base) = prepared.project else { panic!("expected shared base") };
-        assert_eq!(base.manifest.name, "full-base");
-        assert_eq!(base.cel_store.len(), project.cel_store.len());
-        assert!(pending.lock().unwrap().get("req-1").unwrap().action.is_none());
-    }
-
-    #[test]
-    fn compact_stream_hit_uses_the_confirmed_cache_and_consumes_the_action() {
-        let pending = Mutex::new(HashMap::from([(
-            "req-2".to_string(),
-            pending_stream_entry(append_action()),
-        )]));
-        let cache = Mutex::new(stream_cache::StreamCache::default());
-        cache
-            .lock()
-            .unwrap()
-            .store("tab-1", "s-1", stream_cache::share(cached_candidate("cached-base")).into());
-        let prepared = prepare_agent_request(&compact_append("req-2"), &pending, &cache).unwrap();
-        assert!(matches!(prepared.action, LiveAction::Stream(_)));
-        let stream_cache::Input::Raster(base) = prepared.project else { panic!("expected shared base") };
-        assert_eq!(base.manifest.name, "cached-base");
-        assert!(Arc::ptr_eq(&base, &cache.lock().unwrap().get("tab-1", "s-1").unwrap()));
-        assert_eq!(prepared.snapshot.request_id, "req-2");
-        assert!(pending.lock().unwrap().get("req-2").unwrap().action.is_none());
-    }
-
-    #[test]
-    fn confirmed_stream_cache_advances_only_for_accepted_steps() {
-        let pending = Mutex::new(HashMap::new());
-        let audit = Mutex::new(AuditRing::new(AGENT_AUDIT_CAPACITY));
-        let cache = Mutex::new(stream_cache::StreamCache::default());
-
-        let (mut entry, _rx) = pending_entry(Some(audit_meta("stream", Some("tab-1"), Some("Draw"), 1)), None);
-        entry.draft_candidate = Some(stream_cache::DraftCandidate::new(stream_cache::share(cached_candidate("begin")), None));
-        pending.lock().unwrap().insert("req-begin".into(), entry);
-        confirm_stream_entry_with_cache(
-            &pending,
-            &audit,
-            Some(&cache),
-            "req-begin",
-            json!({"ok": true, "action": "begin", "tabId": "tab-1", "streamId": "s-1", "revision": 0}),
-        )
-        .unwrap();
-        assert_eq!(cache.lock().unwrap().get("tab-1", "s-1").unwrap().manifest.name, "begin");
-
-        // A rejected append must not promote its candidate; the unconfirmed
-        // base stays available for the client's retry.
-        let (mut entry, _rx) = pending_entry(Some(audit_meta("stream", Some("tab-1"), None, 1)), None);
-        entry.draft_candidate = Some(stream_cache::DraftCandidate::new(stream_cache::share(cached_candidate("rejected")), None));
-        pending.lock().unwrap().insert("req-rejected".into(), entry);
-        reject_pending_entry(&pending, &audit, "req-rejected", "DRAFT_SAVE_FAILED: test".into());
-        assert_eq!(cache.lock().unwrap().get("tab-1", "s-1").unwrap().manifest.name, "begin");
-
-        // A heartbeat confirmation does not replace the accepted base.
-        let (entry, _rx) = pending_entry(Some(audit_meta("stream", Some("tab-1"), None, 0)), None);
-        pending.lock().unwrap().insert("req-heartbeat".into(), entry);
-        confirm_stream_entry_with_cache(
-            &pending,
-            &audit,
-            Some(&cache),
-            "req-heartbeat",
-            json!({"ok": true, "action": "heartbeat", "tabId": "tab-1", "streamId": "s-1"}),
-        )
-        .unwrap();
-        assert_eq!(cache.lock().unwrap().get("tab-1", "s-1").unwrap().manifest.name, "begin");
-
-        let (mut entry, _rx) = pending_entry(Some(audit_meta("stream", Some("tab-1"), None, 1)), None);
-        entry.draft_candidate = Some(stream_cache::DraftCandidate::new(stream_cache::share(cached_candidate("append")), None));
-        pending.lock().unwrap().insert("req-append".into(), entry);
-        let staged = candidate_for_stage(&pending, "req-append").unwrap();
-        assert_eq!(cache.lock().unwrap().get("tab-1", "s-1").unwrap().manifest.name, "begin");
-        confirm_stream_entry_with_cache(
-            &pending,
-            &audit,
-            Some(&cache),
-            "req-append",
-            json!({"ok": true, "action": "append", "tabId": "tab-1", "streamId": "s-1", "revision": 0, "nextSeq": 2}),
-        )
-        .unwrap();
-        assert_eq!(cache.lock().unwrap().get("tab-1", "s-1").unwrap().manifest.name, "append");
-        let mut header: Value = serde_json::from_slice(&compact_append("req-next")).unwrap();
-        header["seq"] = json!(2);
-        let request = serde_json::from_value(header).unwrap();
-        let confirmed = cache.lock().unwrap().lookup(&request).unwrap();
-        assert!(Arc::ptr_eq(&staged, &confirmed));
-
-        let (entry, _rx) = pending_entry(Some(audit_meta("stream", Some("tab-1"), None, 0)), None);
-        pending.lock().unwrap().insert("req-finish".into(), entry);
-        confirm_stream_entry_with_cache(
-            &pending,
-            &audit,
-            Some(&cache),
-            "req-finish",
-            json!({"ok": true, "action": "finish", "tabId": "tab-1", "streamId": "s-1", "revision": 1}),
-        )
-        .unwrap();
-        assert!(cache.lock().unwrap().get("tab-1", "s-1").is_none());
-        assert!(pending.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn damaged_delta_retrieves_only_the_pending_candidate_once() {
-        let mut entry = pending_stream_entry(append_action());
-        entry.action = None;
-        let tip = r#"{"cel":"cel-1","x":1,"y":1}"#;
-        entry.awaiting_commit = Some(json!({"tabId":"tab-1","revision":5}));
-        entry.draft_candidate = Some(stream_cache::DraftCandidate::new(stream_cache::share(cached_candidate("unchanged")), Some(tip.into())));
-        let entries = Mutex::new(HashMap::from([("r".to_owned(), entry)]));
-        let get = |tab: &str, revision| full_draft_packet(delta::FullCandidateRequest {
-            request_id: "r".into(), tab_id: tab.into(), revision,
-        }, &entries);
-        assert!(get("tab-2", 5).is_err());
-        assert!(get("tab-1", 6).is_err());
-        let packet = get("tab-1", 5).unwrap();
-        let (draft, cursor) = decode_project_packet(&packet).unwrap();
-        assert_eq!(draft.manifest.name, "unchanged");
-        assert_eq!(cursor.as_deref(), Some(tip));
-        assert!(get("tab-1", 5).is_err());
-        let mut guard = entries.lock().unwrap();
-        let pending = guard.get_mut("r").unwrap();
-        assert!(pending.action.is_none());
-        let candidate = pending.draft_candidate.as_mut().unwrap();
-        assert_eq!(candidate.project.manifest.name, "unchanged");
-        candidate.may_fetch_full = true;
-        pending.deadline = Instant::now();
-        drop(guard);
-        assert!(get("tab-1", 5).is_err());
-        entries.lock().unwrap().remove("r");
-        assert!(get("tab-1", 5).is_err());
-    }
-
-    #[test]
-    fn large_canvas_stream_step_encode_decode_and_delta_benchmark() {
-        let project = agent_ops::create_project(agent_ops::CreateProjectSpec {
-            name: "perf".into(),
-            width: 512,
-            height: 512,
-            fps: 8,
-            frames: 4,
-            palette: Some(vec!["#ff0000".into(), "#00ff00".into(), "#0000ff".into()]),
-            layers: Some(vec!["Ink".into(), "Top".into()]),
-            export_profiles: Vec::new(),
-        })
-        .unwrap();
-        let full_start = Instant::now();
-        let packet = encode_project_packet(&project, Some("{\"requestId\":\"bench\"}")).unwrap();
-        let full_encode = full_start.elapsed();
-        let decode_start = Instant::now();
-        let (decoded, header) = decode_project_packet(&packet).unwrap();
-        let decode = decode_start.elapsed();
-        assert!(header.is_some());
-        let original: crate::schema::CelStore<Vec<u8>> = decoded
-            .cel_store
-            .iter()
-            .map(|(id, bytes)| (id.clone(), bytes.to_vec()))
-            .collect();
-        let base = decoded.into_owned();
-        let ops: Vec<AgentOp> = serde_json::from_value(json!([
-            {"op":"drawLine","frame":0,"layer":"layer-1","x0":1,"y0":1,"x1":20,"y1":5,"color":"#ff0000","thickness":2}
-        ]))
-        .unwrap();
-        let mut trace = agent_ops::StrokeTrace::tip_only();
-        let (candidate, _) = agent_ops::plan_with_strokes(base, &ops, &mut trace).unwrap();
-        let delta_start = Instant::now();
-        let delta = delta::encode(&original, &candidate, trace.packet_metadata().as_deref()).unwrap();
-        let delta_encode = delta_start.elapsed();
-        eprintln!(
-            "[agent-perf] 512x512 4 frames x 2 layers: full PXP1 encode {full_encode:?} ({} bytes), Rust decode {decode:?}, PXD1 delta encode {delta_encode:?} ({} bytes)",
-            packet.len(),
-            delta.len()
-        );
-        assert!(
-            delta.len() * 16 < packet.len(),
-            "stream delta should stay far below the full snapshot: {} vs {}",
-            delta.len(),
-            packet.len()
-        );
-        assert!(delta.len() < 64 * 1024, "unexpectedly large delta: {}", delta.len());
-    }
-}
+mod tests;

@@ -8,6 +8,7 @@ export type CommandPaletteItem = {
   shortcut?: string;
   keywords?: string;
   aliases?: readonly string[];
+  defaultForGroup?: string;
   checked?: boolean;
   disabled?: boolean;
   run: () => void;
@@ -22,8 +23,8 @@ export function materialEditorCommands(is3D: boolean, locale: Locale) {
       title: en ? english : zh, aliases: [zh, english, ...names] };
   }
   const commands = [
-    entry(undefined, "材质与光照", "Materials & lighting", "材质", "编辑材质", "材质工作区", "光照", "编辑光照",
-      "material", "materials", "edit material", "lighting", "light", "PBR"),
+    entry(undefined, "材质与光照", "Materials & lighting", "材质", "材质属性", "编辑材质", "材质工作区", "光照", "编辑光照",
+      "material", "materials", "material properties", "edit material", "lighting", "light", "PBR"),
     entry("normal", "编辑法线", "Edit normals", "法线", "法线贴图", "手绘法线", "法线画笔",
       "normal", "normals", "normal map", "edit normal", "edit normal map", "normal brush"),
     entry("diffuse", is3D ? "编辑底色" : "编辑基础色", "Edit base color", "基础色", "底色", "base", "base color", "diffuse", "albedo"),
@@ -58,7 +59,7 @@ export function menuCommandLeaves<T extends MenuNode<T>>(menus: readonly (readon
       const keywords = [inherited, entry.keywords].filter(Boolean).join(" ");
       const position = path + ":" + index;
       if (entry.children?.length) {
-        const branchNames = menuNames.get(entry.text) ?? [];
+        const branchNames = menuGroups.get(entry.text) ?? [];
         visit(entry.children, category + " › " + entry.text, position, disabled, [keywords, ...branchNames].filter(Boolean).join(" "), entry);
       } else if (entry.action) {
         const id = entry.commandId ? "action:" + entry.commandId : position + ":" + entry.text;
@@ -70,18 +71,21 @@ export function menuCommandLeaves<T extends MenuNode<T>>(menus: readonly (readon
   return leaves;
 }
 
+function indexNames(groups: string[][]) {
+  return new Map(groups.flatMap(names => names.map(name => [name, names] as const)));
+}
+
 // Also index names used outside the menus (title bar, shortcut editor and layout controls).
-const nameGroups = [
+const menuNames = indexNames([
   ["项目资产", "项目抽屉", "Project assets", "Project drawer"],
   ["3×3 平铺", "3×3 tile wrap", "平铺预览", "Tiled preview", "3x3 平铺", "3x3 tile wrap"],
-  ["多轴对称", "Symmetry"],
   ["关闭", "Off", "关闭对称", "Symmetry off"],
   ["水平", "Horizontal", "水平对称", "Horizontal symmetry"],
   ["垂直", "Vertical", "垂直对称", "Vertical symmetry"],
   ["十字四向", "Four-way", "四向对称", "Four-way symmetry"],
   ...[4, 6, 8, 12].map(n => [`径向 ${n}`, `径向${n}`, `Radial ${n}`, `Radial${n}`]),
   ["万花筒镜像", "Kaleidoscope mirror"], ["居中参考线", "Center guides", "对称轴居中", "Center symmetry"],
-  ["标尺参考线", "Ruler guides"], ["显示参考线", "Show ruler guides", "Show guides"],
+  ["显示参考线", "Show ruler guides", "Show guides"],
   ["移动时吸附到参考线", "Snap to guides"], ["锁定参考线", "Lock guides"],
   ["添加垂直中线", "Add vertical center guide"], ["添加水平中线", "Add horizontal center guide"],
   ["添加十字中线", "Add center crosshair guides"], ["清除全部参考线", "Clear all guides"],
@@ -93,13 +97,25 @@ const nameGroups = [
   ["导出当前帧 PNG", "Export current frame as PNG", "导出 PNG", "单张 PNG", "单帧 PNG", "导出图片", "Export PNG", "Save as PNG", "Single PNG"],
   ["导入精灵表", "Import sprite sheet", "固定网格", "Fixed grid"],
   ["打开或导入", "Open or import", "打开工程", "Open project", "导入 GIF 动画", "Import animated GIF"],
-  ["工作区布局", "Workspace layout"],
+  ["工程还原点", "Restore points", "还原点"],
+  ["下一个工程", "Next project", "切换工程", "Switch project"],
   ["标准布局", "Standard layout"], ["绘制布局", "Drawing layout"],
   ["动画布局", "Animation layout"], ["场景布局", "Scene layout"],
   ["检查器跟随工具和图层", "Follow tools and layers"], ["固定图层面板", "Pin layers"],
   ["最大化图层面板", "Maximize layers"], ["恢复默认布局", "Reset layout"],
-];
-const menuNames = new Map(nameGroups.flatMap(names => names.map(name => [name, names] as const)));
+]);
+
+// A submenu contributes searchable keywords, never exact aliases for its children.
+const menuGroups = indexNames([
+  ["多轴对称", "Symmetry"], ["标尺参考线", "Ruler guides"], ["工作区布局", "Workspace layout"],
+  ["导入与模板", "Import & templates", "导入", "模板"],
+  ["批量与还原", "Batch save & restore"], ["导出", "Export"], ["标签页", "Tabs", "标签", "Tab"],
+  ["选区", "Selection"], ["变换", "Transform"], ["印章与素材", "Stamps & library"],
+  ["旋转与翻转", "Rotate & flip", "旋转", "翻转"], ["平铺与等距", "Wrap & isometric"],
+  ["编组与效果", "Groups & effects"], ["合并", "Merge"],
+  ["效果", "Effects"], ["色彩调整", "Color adjustments"], ["杂点清理", "Cleanup"],
+  ["网格与辅助", "Grid & guides"], ["画面检查", "Inspect & preview"], ["外观与底纹", "Appearance & backdrop"],
+]);
 
 export function menuAliases(title: string, shortcut: string | undefined, names: ReadonlyMap<string, readonly string[]>) {
   const label = title.replace(/(?:…|\.\.\.)$/, "");
@@ -126,14 +142,16 @@ export function uniqueMenuCommands<T extends CommandPaletteItem>(entries: readon
   return [...byId.values()];
 }
 
-type SearchableItem = Pick<CommandPaletteItem, "title" | "category" | "shortcut" | "keywords" | "aliases" | "disabled">;
+type SearchableItem = Pick<CommandPaletteItem, "title" | "category" | "shortcut" | "keywords" | "aliases" | "disabled" | "defaultForGroup">;
 
 function nameKey(value: string) {
   return value.trim().toLowerCase().replace(/(?:…|\.\.\.)$/, "").replace(/\s+/g, " ");
 }
 
-function exactName(item: SearchableItem, name: string) {
-  return nameKey(item.title) === name || item.aliases?.some(alias => nameKey(alias) === name);
+function nameScore(item: SearchableItem, name: string) {
+  if (nameKey(item.title) === name || item.aliases?.some(alias => nameKey(alias) === name)) return 3000;
+  if (item.defaultForGroup && menuGroups.get(item.defaultForGroup)?.some(alias => nameKey(alias) === name)) return 1500;
+  return 0;
 }
 
 function shortcutKey(value: string) {
@@ -182,7 +200,8 @@ export function scoreCommandMatch(item: SearchableItem, query: string, navigatio
   const trimmed = query.trim().toLowerCase();
   if (!trimmed) return 0;
   if (exactShortcut(item, shortcutKey(trimmed))) return 4000;
-  if (exactName(item, nameKey(trimmed))) return 3000;
+  const direct = nameScore(item, nameKey(trimmed));
+  if (direct) return direct;
 
   const title = item.title.toLowerCase();
   const meta = [item.keywords ?? "", item.category, ...(item.aliases ?? [])].join(" ").toLowerCase();
@@ -252,7 +271,9 @@ export function filterCommandItems<T extends SearchableItem>(
       return visible.filter(item => exactShortcut(item, key));
     }
     const name = nameKey(query);
-    if (name && items.some(item => exactName(item, name)) && !visible.some(item => exactName(item, name))) return [];
+    // A disabled group default must not leave a destructive sibling as the Enter target.
+    const best = name && items.reduce((score, item) => Math.max(score, nameScore(item, name)), 0);
+    if (best && !visible.some(item => nameScore(item, name) === best)) return [];
   }
 
   const scored: Array<{ item: T; score: number; index: number }> = [];

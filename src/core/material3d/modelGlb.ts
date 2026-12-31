@@ -1,21 +1,23 @@
 import { BufferAttribute, BufferGeometry, DataTexture, Group, LoadingManager, Mesh } from "three";
 import type { MeshStandardMaterial } from "three";
 import { AppError, type Result } from "../errors";
+import type { ErrorCode } from "../errorCodes";
 import { modelSurface } from "./modelGeometry";
 import type { ModelSurface } from "./modelGeometry";
 import { rgbaPng } from "./png";
 
 export const MAX_MODEL_BYTES = 64 * 1024 * 1024;
 const MAX_CORNERS = 300_000;
-const invalid = { code: "INPUT_CORRUPT", en: "Invalid GLB 2.0", zh: "GLB 2.0 格式无效。" };
-const external = { code: "UNSUPPORTED_FORMAT", en: "External resources are disabled. Embed all files in the GLB.", zh: "禁止外链，请将所有资源嵌入 GLB。" };
-const unsupported = { code: "UNSUPPORTED_FORMAT", en: "Use an uncompressed static triangle mesh.", zh: "请使用未压缩的静态三角网格。" };
-const oversized = { code: "LIMIT_EXCEEDED", en: "Maximum 64 MB and 100,000 triangles.", zh: "最大支持 64 MB、10 万个三角形。" };
-const noUV = { code: "UNSUPPORTED_FORMAT", en: "Missing UV0. Unwrap every mesh before exporting.", zh: "模型缺少 UV0，请先为所有网格展开 UV。" };
+type ModelIssue = { code: ErrorCode; en: string; zh: string };
+const invalid: ModelIssue = { code: "INPUT_CORRUPT", en: "Invalid GLB 2.0", zh: "GLB 2.0 格式无效。" };
+const external: ModelIssue = { code: "UNSUPPORTED_FORMAT", en: "External resources are disabled. Embed all files in the GLB.", zh: "禁止外链，请将所有资源嵌入 GLB。" };
+const unsupported: ModelIssue = { code: "UNSUPPORTED_FORMAT", en: "Use an uncompressed static triangle mesh.", zh: "请使用未压缩的静态三角网格。" };
+const oversized: ModelIssue = { code: "LIMIT_EXCEEDED", en: "Maximum 64 MB and 100,000 triangles.", zh: "最大支持 64 MB、10 万个三角形。" };
+const noUV: ModelIssue = { code: "UNSUPPORTED_FORMAT", en: "Missing UV0. Unwrap every mesh before exporting.", zh: "模型缺少 UV0，请先为所有网格展开 UV。" };
 
 export class ModelFileError extends AppError {
-  readonly labels: typeof invalid;
-  constructor(labels: typeof invalid, cause?: unknown) {
+  readonly labels: ModelIssue;
+  constructor(labels: ModelIssue, cause?: unknown) {
     super(labels.code, labels.en, { cause });
     this.labels = labels;
   }
@@ -237,34 +239,39 @@ export async function tryLoadModelGLB(file: ArrayBuffer, name: string): Promise<
   const parts: { name: string; geometry: BufferGeometry }[] = [];
   const meshes: Mesh[] = [];
   scene.traverse(node => { if (node instanceof Mesh) meshes.push(node); });
-  for (const node of meshes) {
-    const source: BufferGeometry = node.geometry;
-    if (!source.getAttribute("uv")) return modelFailure(noUV);
-    const mirror = node.matrixWorld.determinant() < 0;
-    const count = source.index?.count ?? source.getAttribute("position").count;
-    const geometry = new BufferGeometry();
-    for (const key of ["position", "normal", "uv"]) {
-      const attr = source.getAttribute(key);
-      if (!attr) continue;
-      const data = new Float32Array(count * attr.itemSize);
-      for (let v = 0; v < count; v++) {
-        const i = mirror ? v + 2 - 2*(v%3) : v;
-        const index = source.index?.getX(i) ?? i;
-        if (!Number.isInteger(index) || index < 0 || index >= attr.count) return modelFailure();
-        for (let j = 0; j < attr.itemSize; j++) data[v*attr.itemSize+j] = attr.getComponent(index, j);
+  try {
+    for (const node of meshes) {
+      const source: BufferGeometry = node.geometry;
+      if (!source.getAttribute("uv")) return modelFailure(noUV);
+      const mirror = node.matrixWorld.determinant() < 0;
+      const count = source.index?.count ?? source.getAttribute("position").count;
+      const geometry = new BufferGeometry();
+      for (const key of ["position", "normal", "uv"]) {
+        const attr = source.getAttribute(key);
+        if (!attr) continue;
+        const data = new Float32Array(count * attr.itemSize);
+        for (let v = 0; v < count; v++) {
+          const i = mirror ? v + 2 - 2*(v%3) : v;
+          const index = source.index?.getX(i) ?? i;
+          if (!Number.isInteger(index) || index < 0 || index >= attr.count) { geometry.dispose(); return modelFailure(); }
+          for (let j = 0; j < attr.itemSize; j++) data[v*attr.itemSize+j] = attr.getComponent(index, j);
+        }
+        geometry.setAttribute(key, new BufferAttribute(data, attr.itemSize));
       }
-      geometry.setAttribute(key, new BufferAttribute(data, attr.itemSize));
+      geometry.applyMatrix4(node.matrixWorld);
+      if (!geometry.getAttribute("normal")) geometry.computeVertexNormals();
+      for (const attr of Object.values(geometry.attributes)) if (!attr.array.every(Number.isFinite)) { geometry.dispose(); return modelFailure(); }
+      parts.push({ name: node.name || "Mesh " + (parts.length + 1), geometry });
     }
-    geometry.applyMatrix4(node.matrixWorld);
-    if (!geometry.getAttribute("normal")) geometry.computeVertexNormals();
-    for (const attr of Object.values(geometry.attributes)) if (!attr.array.every(Number.isFinite)) return modelFailure();
-    parts.push({ name: node.name || "Mesh " + (parts.length + 1), geometry });
+    if (!parts.length) return modelFailure();
+    const model = modelSurface("glb", name, parts);
+    const radius = model.geometry.boundingSphere!.radius;
+    if (!Number.isFinite(radius) || radius <= 0) return modelFailure(unsupported);
+    return { ok: true, value: model };
+  } finally {
+    for (const part of parts) part.geometry.dispose();
+    for (const node of meshes) node.geometry.dispose();
   }
-  if (!parts.length) return modelFailure();
-  const model = modelSurface("glb", name, parts);
-  const radius = model.geometry.boundingSphere!.radius;
-  if (!Number.isFinite(radius) || radius <= 0) return modelFailure(unsupported);
-  return { ok: true, value: model };
 }
 
 /** Snapshot untouched world-space positions and the edited UVs. No preview
@@ -274,8 +281,10 @@ export async function tryExportModelGLB(model: ModelSurface, material: MeshStand
   if (!Number.isFinite(primitiveMetres) || primitiveMetres <= 0 || !model.parts.length) return modelFailure();
   if (model.faceOf.length * 3 > MAX_CORNERS) return modelFailure(oversized);
   const group = new Group();
+  const owned: BufferGeometry[] = [];
   for (const { name, start, count } of model.parts) {
     const geometry = new BufferGeometry();
+    owned.push(geometry);
     for (const key of ["position", "normal", "uv"]) {
       const attr = model.geometry.getAttribute(key), size = attr.itemSize;
       geometry.setAttribute(key, new BufferAttribute(attr.array.slice(start*size, (start+count)*size), size));
@@ -286,8 +295,11 @@ export async function tryExportModelGLB(model: ModelSurface, material: MeshStand
     group.add(mesh);
   }
   const { GLTFExporter } = await import("three/addons/exporters/GLTFExporter.js");
-  let buffer = await new GLTFExporter().parseAsync(group, { binary: true });
-  if (!(buffer instanceof ArrayBuffer)) return modelFailure();
+  let raw: unknown;
+  try { raw = await new GLTFExporter().parseAsync(group, { binary: true }); }
+  finally { for (const geometry of owned) geometry.dispose(); }
+  if (!(raw instanceof ArrayBuffer)) return modelFailure();
+  let buffer: ArrayBuffer = raw;
   if (material.transparent && material.map instanceof DataTexture) {
     const { data, width, height } = material.map.image;
     if (data instanceof Uint8Array) {

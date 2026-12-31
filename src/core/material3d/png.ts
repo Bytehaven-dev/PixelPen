@@ -1,12 +1,6 @@
 import { zlibSync } from "fflate";
+import { crc32 } from "../crc32";
 import { projectError } from "../projectErrors";
-
-// Canvas stores premultiplied colors. A round trip through putImageData/toBlob
-// loses RGB precision at low coverage, including in GLTFExporter's PNGs.
-const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
-  for (let i = 0; i < 8; i++) n = (n >>> 1) ^ (n & 1 ? 0xedb88320 : 0);
-  return n;
-});
 
 export function rgbaPng(width: number, height: number, pixels: Uint8Array | Uint8ClampedArray) {
   const stride = width * 4;
@@ -27,9 +21,7 @@ export function rgbaPng(width: number, height: number, pixels: Uint8Array | Uint
     for (let i = 0; i < 4; i++) png[offset + 4 + i] = type.charCodeAt(i);
     png.set(bytes, offset + 8);
     const end = offset + 8 + bytes.length;
-    let crc = 0xffffffff;
-    for (let i = offset + 4; i < end; i++) crc = crcTable[(crc ^ png[i]) & 255] ^ (crc >>> 8);
-    view.setUint32(end, ~crc);
+    view.setUint32(end, crc32(png, offset + 4, end));
     offset = end + 4;
   }
   const header = new DataView(new ArrayBuffer(13));

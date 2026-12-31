@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use tauri::ipc::{Request, Response};
 
 use crate::{
@@ -154,12 +154,20 @@ fn execute_bound(
             modifies |= changed;
             continue;
         }
+        let sync_cache = atlas::RenderCache::default();
         for (profile_index, profile) in project.manifest.export_profiles.iter().enumerate() {
-            let stage = MacroBatch::stage(project, profile, profile_index, source_path, &mut planned_meta)
-                .map_err(|error| {
-                    let message = format!("{} · {error}", profile.name);
-                    error.context(message)
-                })?;
+            let stage = MacroBatch::stage(
+                project,
+                profile,
+                profile_index,
+                source_path,
+                &mut planned_meta,
+                Some(&sync_cache),
+            )
+            .map_err(|error| {
+                let message = format!("{} · {error}", profile.name);
+                error.context(message)
+            })?;
             batches.push((stage, index + 1 == definition.steps.len()));
         }
     }
@@ -456,7 +464,10 @@ fn trim_canvas(project: &mut Project, margin: u32, scope: Option<&str>) -> FileR
         .cloned()
         .collect();
     let mut bounds = None;
+    let w_usize = width as usize;
+    let h_usize = height as usize;
     for id in &cels {
+        crate::project_io::operation::checkpoint()?;
         if scoped.as_ref().is_some_and(|ids| !ids.contains(id.as_str())) {
             continue;
         }
@@ -464,23 +475,48 @@ fn trim_canvas(project: &mut Project, margin: u32, scope: Option<&str>) -> FileR
             .cel_store
             .get(id)
             .ok_or("宏自动裁切缺少 RGBA 像素。")?;
-        for (i, _) in pixels
-            .chunks_exact(4)
-            .enumerate()
-            .filter(|(_, pixel)| pixel[3] != 0)
-        {
+        let mut left = width;
+        let mut top = height;
+        let mut right = 0u32;
+        let mut bottom = 0u32;
+        for y in 0..h_usize {
+            let row = &pixels[y * w_usize * 4..(y + 1) * w_usize * 4];
+            let mut row_left = w_usize;
+            for x in 0..w_usize {
+                if row[x * 4 + 3] != 0 {
+                    row_left = x;
+                    break;
+                }
+            }
+            if row_left < w_usize {
+                let mut row_right = row_left + 1;
+                for x in (row_left..w_usize).rev() {
+                    if row[x * 4 + 3] != 0 {
+                        row_right = x + 1;
+                        break;
+                    }
+                }
+                let y32 = y as u32;
+                left = left.min(row_left as u32);
+                top = top.min(y32);
+                right = right.max(row_right as u32);
+                bottom = bottom.max(y32 + 1);
+            }
+        }
+        if left < right {
             extend_bounds(
                 &mut bounds,
                 Rect {
-                    x: i as u32 % width,
-                    y: i as u32 / width,
-                    w: 1,
-                    h: 1,
+                    x: left,
+                    y: top,
+                    w: right - left,
+                    h: bottom - top,
                 },
             );
         }
     }
     for frame in manifest.frames.iter().filter(|_| scoped.is_none()) {
+        crate::project_io::operation::checkpoint()?;
         for (layer, id) in &frame.cels {
             let Some(&(tw, th)) = tile_layers.get(layer) else {
                 continue;
@@ -769,41 +805,51 @@ fn prune_cels(project: &mut Project) -> FileResult<()> {
 
 pub(crate) fn cleanup(image: &RgbaImage, limit: u32) -> RgbaImage {
     let (w, h) = (image.width() as usize, image.height() as usize);
-    let mut result = image.clone();
-    let mut visited = vec![false; w * h];
-    let mut queue = VecDeque::new();
-    let mut island = Vec::new();
-    for i in 0..w * h {
-        if image.as_raw()[i * 4 + 3] == 0 || std::mem::replace(&mut visited[i], true) {
-            continue;
-        }
-        queue.push_back(i);
-        island.clear();
-        let mut area = 0;
-        while let Some(at) = queue.pop_front() {
-            area += 1;
-            if area <= limit {
-                island.push(at);
+    let raw = image.as_raw();
+    let mut result: Option<RgbaImage> = None;
+    let mut visited = vec![0u64; (w * h).div_ceil(64)];
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut island: Vec<usize> = Vec::new();
+    let mark = |visited: &mut [u64], idx: usize| -> bool {
+        let word = &mut visited[idx >> 6];
+        let bit = 1u64 << (idx & 63);
+        let was_set = *word & bit != 0;
+        *word |= bit;
+        was_set
+    };
+    for sy in 0..h {
+        for sx in 0..w {
+            let start = sy * w + sx;
+            if raw[start * 4 + 3] == 0 || mark(&mut visited, start) {
+                continue;
             }
-            let (x, y) = (at % w, at / w);
-            for y in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-                for x in x.saturating_sub(1)..=(x + 1).min(w - 1) {
-                    let next = y * w + x;
-                    if image.as_raw()[next * 4 + 3] != 0
-                        && !std::mem::replace(&mut visited[next], true)
-                    {
-                        queue.push_back(next);
+            queue.push_back((sx, sy));
+            island.clear();
+            let mut area = 0u32;
+            while let Some((x, y)) = queue.pop_front() {
+                area += 1;
+                if area <= limit {
+                    island.push(y * w + x);
+                }
+                for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                    let row_base = ny * w;
+                    for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                        let next = row_base + nx;
+                        if raw[next * 4 + 3] != 0 && !mark(&mut visited, next) {
+                            queue.push_back((nx, ny));
+                        }
                     }
                 }
             }
-        }
-        if area <= limit {
-            for id in island.drain(..) {
-                result.as_mut()[id * 4..id * 4 + 4].fill(0);
+            if area <= limit {
+                let out = result.get_or_insert_with(|| image.clone()).as_mut();
+                for id in island.drain(..) {
+                    out[id * 4..id * 4 + 4].fill(0);
+                }
             }
         }
     }
-    result
+    result.unwrap_or_else(|| image.clone())
 }
 
 pub(crate) fn auto_trim(project: &mut Project, margin: u32, layer: Option<&str>) -> FileResult<bool> {
@@ -854,28 +900,95 @@ pub(crate) fn generate_normals(project: &mut Project, bevel: u32, only_frame: Op
     let mut serial = 0;
     let mut changed = false;
     let frame_area = (manifest.width * manifest.height) as usize;
-    for indices in batches.into_values() {
+    let batch_list: Vec<Vec<usize>> = batches.into_values().collect();
+    let compute_batch = |indices: &[usize]| -> FileResult<Option<Vec<u8>>> {
+        crate::project_io::checkpoint()?;
         let i = indices[0];
         let diffuse = match &sprite_render {
             Some(renderer) => renderer.diffuse(i)?,
             None => render.diffuse(i)?,
         };
-        if !diffuse.pixels().any(|p| p[3] != 0) {
+        if !diffuse.as_raw().chunks_exact(4).any(|p| p[3] != 0) {
             // No silhouette: keep both missing and hand-painted frames intact.
-            continue;
+            return Ok(None);
         }
-        changed |= !maps.normal_enabled;
         let offsets = if let Some(layers) = &height_layers {
             let field = crate::blend::composite_layers(project, i, Default::default(), Some(layers))?;
-            Some(field.as_chunks::<4>().0.iter().map(|p| {
-                ((f64::from(p[0]) - 128.0) * f64::from(p[3]) / (7.0 * 255.0)) as f32
-            }).collect::<Vec<_>>())
+            Some(
+                field
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| ((f64::from(p[0]) - 128.0) * f64::from(p[3]) / (7.0 * 255.0)) as f32)
+                    .collect::<Vec<_>>(),
+            )
         } else {
             None
         };
-        let raw = bevel_normals(
-            &diffuse, bevel, &manifest.tile_config, maps.normal_invert_y, offsets.as_deref(),
-        ).into_raw();
+        Ok(Some(
+            bevel_normals(
+                &diffuse,
+                bevel,
+                &manifest.tile_config,
+                maps.normal_invert_y,
+                offsets.as_deref(),
+            )
+            .into_raw(),
+        ))
+    };
+    let workers = if batch_list.len() >= 2 {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(batch_list.len())
+            .min(4)
+    } else {
+        1
+    };
+    let computed: Vec<FileResult<Option<Vec<u8>>>> = if workers > 1 {
+        let op = crate::project_io::operation::current();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: std::sync::Mutex<Vec<Option<FileResult<Option<Vec<u8>>>>>> =
+            std::sync::Mutex::new((0..batch_list.len()).map(|_| None).collect());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let op = op.clone();
+                let next = &next;
+                let batch_list = &batch_list;
+                let slots = &slots;
+                let compute_batch = &compute_batch;
+                scope.spawn(move || {
+                    crate::project_io::operation::with_inherited(op, || loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= batch_list.len() {
+                            break;
+                        }
+                        let res = compute_batch(&batch_list[idx]);
+                        let err = res.is_err();
+                        if let Ok(mut guard) = slots.lock() {
+                            guard[idx] = Some(res);
+                        }
+                        if err {
+                            break;
+                        }
+                    });
+                });
+            }
+        });
+        slots
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err("CANCELLED: Local operation withdrawn.".into())))
+            .collect()
+    } else {
+        batch_list.iter().map(|indices| compute_batch(indices)).collect()
+    };
+    for (indices, raw) in batch_list.into_iter().zip(computed) {
+        let Some(raw) = raw? else {
+            continue;
+        };
+        changed |= !maps.normal_enabled;
         let mut matching = None;
         let mut replace = Vec::new();
         let mut checked = BTreeMap::new();
@@ -985,27 +1098,43 @@ fn bevel_normals(
     let columns = samples(image.width(), pad_x);
     let rows = samples(image.height(), pad_y);
     let stride = width + 2;
-    let mut vertical = vec![0usize; stride * (height + 2)];
+    let img_w = image.width() as usize;
+    let img_raw = image.as_raw();
+    let mut vertical = vec![0u32; stride * (height + 2)];
     let mut heights = vec![0.0f32; vertical.len()];
-    for x in 1..=width {
-        let mut nearest = 0;
-        for y in 1..=height {
-            if image.get_pixel(columns[x - 1], rows[y - 1])[3] == 0 {
-                nearest = y;
+    // Row-major top-down and bottom-up passes keep memory access sequential.
+    let mut nearest = vec![0u32; width];
+    for y in 1..=height {
+        let src_row_off = rows[y - 1] as usize * img_w;
+        let dst_row = &mut vertical[y * stride + 1..y * stride + 1 + width];
+        let y32 = y as u32;
+        for x in 0..width {
+            let idx = (src_row_off + columns[x] as usize) * 4 + 3;
+            if img_raw[idx] == 0 {
+                nearest[x] = y32;
             }
-            vertical[y * stride + x] = (y - nearest).pow(2);
+            let d = y32 - nearest[x];
+            dst_row[x] = d * d;
         }
-        nearest = height + 1;
-        for y in (1..=height).rev() {
-            let entry = &mut vertical[y * stride + x];
-            if *entry == 0 {
-                nearest = y;
+    }
+    nearest.fill((height + 1) as u32);
+    for y in (1..=height).rev() {
+        let dst_row = &mut vertical[y * stride + 1..y * stride + 1 + width];
+        let y32 = y as u32;
+        for x in 0..width {
+            if dst_row[x] == 0 {
+                nearest[x] = y32;
+            } else {
+                let d = nearest[x] - y32;
+                let sq = d * d;
+                if sq < dst_row[x] {
+                    dst_row[x] = sq;
+                }
             }
-            *entry = (*entry).min((nearest - y).pow(2));
         }
     }
     let bevel = f64::from(bevel);
-    let mut sites = vec![0; stride];
+    let mut sites = vec![0usize; stride];
     let mut crossings = vec![f64::INFINITY; stride + 1];
     crossings[0] = f64::NEG_INFINITY;
     for y in 1..=height {
@@ -1014,8 +1143,9 @@ fn bevel_normals(
         crossings[1] = f64::INFINITY;
         // Lower envelope of the column distance parabolas, matching the editor's silhouette distance transform.
         for x in 1..stride {
+            let vx = vertical[row + x] as usize;
             let crossing = |prev: usize| {
-                ((vertical[row + x] + x * x) as f64 - (vertical[row + prev] + prev * prev) as f64)
+                ((vx + x * x) as f64 - (vertical[row + prev] as usize + prev * prev) as f64)
                     / (2 * (x - prev)) as f64
             };
             while crossing(sites[end]) <= crossings[end] {
@@ -1033,11 +1163,11 @@ fn bevel_normals(
                 site += 1;
             }
             let nearest = sites[site];
-            let distance = ((vertical[row + nearest] + x.abs_diff(nearest).pow(2)) as f64).sqrt();
+            let distance = ((vertical[row + nearest] as usize + x.abs_diff(nearest).pow(2)) as f64).sqrt();
             let t = ((distance - 0.5) / bevel).clamp(0.0, 1.0);
             heights[row + x] = (bevel * t * t * (3.0 - 2.0 * t)) as f32;
             if distance != 0.0 && let Some(offsets) = offsets {
-                let sample = rows[y - 1] as usize * image.width() as usize + columns[x - 1] as usize;
+                let sample = rows[y - 1] as usize * img_w + columns[x - 1] as usize;
                 heights[row + x] += offsets[sample];
             }
         }
@@ -1045,18 +1175,30 @@ fn bevel_normals(
     let origin = (pad_y + 1) * stride + pad_x + 1;
     // Apply the direction before rounding to keep shallow slopes byte-exact.
     let y_direction = if invert_y { -0.5 } else { 0.5 };
-    RgbaImage::from_fn(image.width(), image.height(), |x, y| {
-        let alpha = image.get_pixel(x, y)[3];
-        if alpha == 0 {
-            return Rgba([0; 4]);
+    let mut out = vec![0u8; img_raw.len()];
+    let img_h = image.height() as usize;
+    for y in 0..img_h {
+        let h_row = origin + y * stride;
+        let px_row = y * img_w * 4;
+        for x in 0..img_w {
+            let alpha = img_raw[px_row + x * 4 + 3];
+            if alpha == 0 {
+                continue;
+            }
+            let i = h_row + x;
+            let nx = (f64::from(heights[i - 1]) - f64::from(heights[i + 1])) * 0.5;
+            let ny = (f64::from(heights[i + stride]) - f64::from(heights[i - stride])) * y_direction;
+            let z = (nx * nx + ny * ny + 1.0).sqrt().recip();
+            let encode = |n: f64| ((n * 0.5 + 0.5) * 255.0).round() as u8;
+            let dst = px_row + x * 4;
+            out[dst] = encode(nx * z);
+            out[dst + 1] = encode(ny * z);
+            out[dst + 2] = encode(z);
+            out[dst + 3] = alpha;
         }
-        let i = origin + y as usize * stride + x as usize;
-        let nx = (f64::from(heights[i - 1]) - f64::from(heights[i + 1])) * 0.5;
-        let ny = (f64::from(heights[i + stride]) - f64::from(heights[i - stride])) * y_direction;
-        let z = (nx * nx + ny * ny + 1.0).sqrt().recip();
-        let encode = |n: f64| ((n * 0.5 + 0.5) * 255.0).round() as u8;
-        Rgba([encode(nx * z), encode(ny * z), encode(z), alpha])
-    })
+    }
+    RgbaImage::from_raw(image.width(), image.height(), out)
+        .unwrap_or_else(|| RgbaImage::new(image.width(), image.height()))
 }
 
 #[tauri::command]
@@ -1302,6 +1444,7 @@ mod tests {
 
     #[test]
     fn cleanup_at_one_preserves_diagonals_even_at_low_alpha() {
+        use image::Rgba;
         let mut image = RgbaImage::new(2, 2);
         image.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
         assert_eq!(cleanup(&image, 1), RgbaImage::new(2, 2));
@@ -1312,6 +1455,7 @@ mod tests {
 
     #[test]
     fn cleanup_removes_small_islands_and_normals_keep_source_alpha() {
+        use image::Rgba;
         let mut image = RgbaImage::new(8, 5);
         image.put_pixel(0, 0, Rgba([255, 99, 22, 100]));
         for y in 1..4 {

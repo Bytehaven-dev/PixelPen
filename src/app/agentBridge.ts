@@ -53,7 +53,8 @@ type AgentBridgeContext = {
   setPlaying(value: boolean): void;
   freshDocument: typeof import("./model").freshDocument;
   openFile(path: string): Promise<Result<{ doc: PixelDocument; destination?: string; diskVersion?: string }>>;
-  addAgentTab(doc: PixelDocument, path: string | null, diskVersion?: string): Promise<Result<string>>;
+  addAgentTab(doc: PixelDocument, path: string | null, diskVersion?: string):
+    Promise<Result<{ id: string; revision: number; point: symbol }>>;
   /** Remove a tab that this request published and that the user has not touched. */
   removeAgentTab?(id: string, revision: number): Promise<boolean> | boolean;
   agentWorkspaceEpoch: Ref<number>;
@@ -519,7 +520,8 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
       if (raced) return reply(raced, false);
       const added = await ctx.addAgentTab(doc, file, diskVersion);
       if (!added.ok) return added;
-      const opened = tab(added.value);
+      const initial = added.value;
+      const opened = tab(initial.id);
       if (!opened) return agentFailure("UNKNOWN", "Check live_status for the new tab before retrying.");
       // Publication itself can cross the request deadline. Remove only the
       // untouched tab created by this request, so a user edit is never rolled
@@ -533,7 +535,9 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
         ?? (publishedClosed ? agentFailure("BUSY", "The workspace is closing.") : undefined)
         ?? (publishedChanged ? agentFailure("CANCELLED", "Workspace permissions changed.") : undefined);
       if (publishedStale) {
-        const removed = await ctx.removeAgentTab?.(opened.id, opened.revision);
+        const untouched = opened.revision === initial.revision && opened.path === file
+          && opened.history.point === initial.point;
+        const removed = untouched && await ctx.removeAgentTab?.(initial.id, initial.revision);
         if (removed === false) {
           recordDiagnostic("agent.create.late_tab", publishedStale.error, opened.id);
         }

@@ -19,6 +19,7 @@ export type TourTip = {
 
 export type TourStep = {
   id: string;
+  scene?: string;
   /** CSS selector for the spotlighted UI region, or null for a centered welcome card. */
   selector: string | null;
   placement: TourPlacement;
@@ -33,20 +34,12 @@ export type TourStep = {
   tips: readonly TourTip[];
 };
 
-export const FIRST_RUN: TourStep = {
-  id: "start", selector: null, placement: "center",
-  titleZh: "欢迎来到 PixelPen", titleEn: "Welcome to PixelPen",
-  summaryZh: "给围巾换色，或亲手画一颗心，再导出 PNG。",
-  summaryEn: "Recolor the fox’s scarf or draw a heart from scratch, then export a PNG.",
-  tips: [],
-};
-
 export const HOME_TOUR_STEPS: readonly TourStep[] = [
   {
     id: "new", selector: ".project-home-action.primary", placement: "bottom",
     titleZh: "新建工程", titleEn: "New project",
-    summaryZh: "给作品命名，按像素设置画布宽高。",
-    summaryEn: "Name your project and set the canvas size in pixels.",
+    summaryZh: "先定画布大小。第一次画小图标，可以从 32×32 像素开始。",
+    summaryEn: "Choose a canvas size. For your first small icon, try 32×32 pixels.",
     tips: [],
   },
   {
@@ -59,15 +52,15 @@ export const HOME_TOUR_STEPS: readonly TourStep[] = [
   {
     id: "quick", selector: ".project-home-template-grid .pp-template-card", placement: "left",
     titleZh: "从模板开始", titleEn: "Start from a template",
-    summaryZh: "点「空白画布」新建 32×32 工程，也可选瓦片或界面模板。",
-    summaryEn: "Pick a 32×32 blank canvas or a tile or UI template.",
+    summaryZh: "选「空白画布」直接起稿，做地图或界面可以选对应模板。",
+    summaryEn: "Start with a blank canvas, or pick a tilemap or UI template.",
     tips: [],
   },
   {
     id: "samples", selector: ".sample-fox, .project-home-recent:has(.project-home-recent-list) .sample-switch", placement: "right",
-    titleZh: "用「林间邮差」跟练", titleEn: "Practice with Forest Courier",
-    summaryZh: "用副本给围巾换色、播放动画，导出当前帧 PNG。",
-    summaryEn: "Recolor the scarf in a copy, play the animation and export the current frame as a PNG.",
+    titleZh: "打开「林间邮差」", titleEn: "Open Forest Courier",
+    summaryZh: "用示例副本熟悉编辑器，或跟着给狐狸换色、播放动画。",
+    summaryEn: "Explore the editor or try recoloring a sample copy.",
     tips: [],
   },
 ];
@@ -79,8 +72,8 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     placement: "center",
     titleZh: "移动和缩放画布",
     titleEn: "Pan and zoom",
-    summaryZh: "用平移工具拖动画布，用滚轮缩放。",
-    summaryEn: "Drag with the Pan tool to move the canvas. Scroll to zoom.",
+    summaryZh: "滚轮放大笔尖附近的像素，缩小就能看整体。",
+    summaryEn: "Scroll to zoom in around the pointer or out to see the whole piece.",
     tips: [
       { command: "pan", zh: "按住并拖动可临时平移画布", en: "Hold and drag to pan temporarily" },
       { command: "fit", zh: "让画布适应窗口", en: "Fit the canvas to the window" },
@@ -89,14 +82,14 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
   },
   {
     id: "main-menu",
-    selector: '[data-tour="main-menu"]',
+    selector: '[data-tour="command-search"]',
     placement: "bottom",
     spotlightPadding: 4,
     spotlightRadius: 10,
     titleZh: "查找命令",
     titleEn: "Find a command",
-    summaryZh: "在「画布」里调整尺寸，在「滤镜」里添加描边。",
-    summaryEn: "Use Canvas to resize your work or Filters to add an outline.",
+    summaryZh: "找不到菜单里的命令？点放大镜，搜一下「描边」。",
+    summaryEn: "Click the magnifying glass and search for “outline” to find it in the menus.",
     tips: [
       { command: "commandPalette", zh: "按名称或快捷键搜索命令和工具", en: "Search commands and tools by name or shortcut" },
       { command: "quickNavigate", zh: "按帧号、图层名或标签定位", en: "Jump to a frame, layer or tag" },
@@ -128,7 +121,7 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     summaryZh: "从上方或左侧标尺拖出参考线，拖到画布外即可删除。",
     summaryEn: "Drag a guide from either ruler. Drag it off the canvas to remove it.",
     tips: [
-      { zh: "用帧差异高亮对比上一帧。青色表示新增或修改，红色表示移除。", en: "Frame diff compares with the previous frame. Cyan marks new or changed pixels and red marks removals." },
+      { zh: "对比上一帧时，青色标出新增或修改，红色标出移除。", en: "Frame diff shows added or changed pixels in cyan and removed pixels in red." },
       { zh: "把图片拖入悬浮参考图板，按住 Alt 单击吸色。", en: "Drag an image onto the reference board. Alt+click to sample a color." },
     ],
   },
@@ -154,8 +147,8 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     spotlightRadius: 8,
     titleZh: "在时间轴编辑动画",
     titleEn: "Edit the timeline",
-    summaryZh: "拖动帧调整顺序，点播放预览动画。",
-    summaryEn: "Drag frames to reorder them. Press Play to preview.",
+    summaryZh: "点播放预览动画。暂停后开启洋葱皮，默认只叠加上一帧。要同时看前后帧，在洋葱皮设置里选「前后对照」。",
+    summaryEn: "Press Play to preview. When paused, onion skin defaults to the previous frame. Choose Both in its settings to include the next.",
     tips: [
       { keyZh: "Shift+单击", keyEn: "Shift+Click", zh: "选中多帧，批量调整时长或反转顺序", en: "Select frames to retime or reverse" },
       { zh: "选中连续帧后，点「补间」生成逐帧位移。", en: "Select consecutive frames and choose Tween to move artwork in whole pixels." },
@@ -167,12 +160,12 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     placement: "left",
     spotlightPadding: 0,
     spotlightRadius: 8,
-    titleZh: "在检查器联动改色",
-    titleEn: "Recolor matching pixels",
-    summaryZh: "在「绘制」页选择默认皮肤，双击调色板色块编辑颜色。",
-    summaryEn: "In Drawing, select the default skin and double-click a palette swatch.",
+    titleZh: "在调色板里换色",
+    titleEn: "Try a new palette",
+    summaryZh: "在「绘制」页切换配色皮肤，或双击色块修改颜色。",
+    summaryEn: "In Drawing, switch palette skins or double-click a swatch to edit it.",
     tips: [
-      { zh: "开启同色像素替换后，可选当前帧或全部帧。调色板由所有帧共用。", en: "Replace matching pixels in the current frame or all frames. The palette is shared across frames." },
+      { zh: "选「默认皮肤」并打开「联动改色」，可替换当前帧或全部帧的同色像素。", en: "Use Live recolor on the default skin to replace matching pixels in one frame or all frames." },
     ],
   },
   {
@@ -183,10 +176,10 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     spotlightRadius: 10,
     titleZh: "管理项目资产",
     titleEn: "Manage project assets",
-    summaryZh: "打开「资产质检」，检查当前工程的画布尺寸、动画标签和判定框。",
-    summaryEn: "Open Asset lint to check canvas dimensions, animation tags and hitboxes in this project.",
+    summaryZh: "用「资产质检」检查画布尺寸、动画标签和判定框。",
+    summaryEn: "Use Asset lint to check canvas dimensions, animation tags and hitboxes.",
     tips: [
-      { zh: "要把精灵表切成动画帧，选「文件 → 导入精灵表」，再选固定网格或智能识别。", en: "To split a sheet into frames, choose File → Import sprite sheet, then Grid or Smart detect." },
+      { zh: "「文件 → 导入与模板 → 导入精灵表」可以把一张图切成多帧。", en: "Use File → Import & templates → Import sprite sheet to split a sheet into frames." },
     ],
   },
   {
@@ -204,6 +197,19 @@ export const ONBOARDING_STEPS: readonly TourStep[] = [
     ],
   },
 ];
+
+export const MATERIAL_ONBOARDING_STEPS: readonly TourStep[] = ONBOARDING_STEPS.map(step => step.id === "export" ? {
+  ...step,
+  scene: "material-export",
+  titleZh: "导出 3D 材质",
+  titleEn: "Export 3D material",
+  summaryZh: "填写材质名称，预览底色、法线等四张贴图，再导出材质。",
+  summaryEn: "Name the material and preview the four texture maps before exporting.",
+  tips: [
+    { zh: "要导出精灵图集，点「其他格式」。在「单次导出选项」里选帧范围，再查看「输出清单」。",
+      en: "For a sprite atlas, choose Other formats. Set the frame range in One-off export options, then check Output files." },
+  ],
+} : step);
 
 /**
  * Computes a viewport-clamped spotlight rectangle around a measured DOM element.
@@ -290,31 +296,5 @@ export function computeTourPopoverPosition(
   return { left: clampX(cx), top: clampY(target.y - gap - cardHeight), actualPlacement: "top" };
 }
 
-export type SplashDockTransform = {
-  dx: number;
-  dy: number;
-  scale: number;
-};
-
-/**
- * Computes the exact GPU translate3d + scale delta to fly a centered splash logo
- * (`baseSize × baseSize`) seamlessly onto a target logo rect (e.g. `.titlebar-brand img`).
- */
-export function computeSplashDockTransform(
-  viewportWidth: number,
-  viewportHeight: number,
-  target: TourRect | null,
-  baseSize = 72,
-): SplashDockTransform {
-  const safeBase = Math.max(1, baseSize);
-  const startCx = viewportWidth / 2;
-  const startCy = viewportHeight / 2;
-  const rect = target ?? { x: 17, y: 12, width: 16, height: 16 };
-  const endCx = rect.x + rect.width / 2;
-  const endCy = rect.y + rect.height / 2;
-  return {
-    dx: Number((endCx - startCx).toFixed(2)),
-    dy: Number((endCy - startCy).toFixed(2)),
-    scale: Number((Math.max(4, rect.width) / safeBase).toFixed(4)),
-  };
-}
+export { computeSplashDockTransform } from "./splashMath";
+export type { SplashDockTransform } from "./splashMath";

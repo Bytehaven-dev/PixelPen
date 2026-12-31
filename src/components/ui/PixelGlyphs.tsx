@@ -1,6 +1,7 @@
 import type { PackingOptions } from "../../core/types";
 import type { ThemeChecker } from "../../core/settings";
 import { computeAspectPreview } from "../../core/uiControlMath";
+import { ellipseSpan } from "../../core/drawing/geometry";
 import type { TemplateKind } from "../../ui";
 import { label } from "../../ui";
 
@@ -215,15 +216,23 @@ export function ShapeModeGlyph({ mode }: { mode: "stroke" | "fill" | "strokeAndF
   );
 }
 
-/** Brush tip glyph scaling softly with active brush size and shape. */
-export function BrushDotGlyph({ shape, size }: { shape: "square" | "circle"; size: number }) {
-  const px = Math.max(3, Math.min(11, Math.round(2.5 + Math.sqrt(Math.max(1, size)) * 1.5)));
+/** Use the same rows as the actual stamp, including the cross-shaped 3 px circle. */
+export function BrushDotGlyph({ shape, size, option = false }: { shape: "square" | "circle"; size: number; option?: boolean }) {
+  const n = Number.isInteger(size) && size >= 1 && size <= 32 ? size : 1;
+  const px = option ? 10 : Math.min(12, Math.round(2.5 + Math.sqrt(n) * 1.5));
   const offset = (14 - px) / 2;
+  const bounds = { x: 0, y: 0, w: n, h: n };
+  let d = `M0 0H${n}V${n}H0Z`;
+  if (shape === "circle" && n > 2) {
+    d = "";
+    for (let y = 0; y < n; y++) {
+      const { left, right } = ellipseSpan(bounds, y);
+      d += `M${left} ${y}H${right}v1H${left}Z`;
+    }
+  }
   return (
-    <svg className="pp-glyph pp-glyph-mini" viewBox="0 0 14 14" aria-hidden="true">
-      {shape === "square"
-        ? <rect x={offset} y={offset} width={px} height={px} shapeRendering="crispEdges" fill="var(--accent)" />
-        : <circle cx="7" cy="7" r={px / 2} fill="var(--accent)" />}
+    <svg className="pp-glyph pp-glyph-mini" viewBox="0 0 14 14" shapeRendering="crispEdges" aria-hidden="true">
+      <path d={d} transform={`translate(${offset} ${offset}) scale(${px / n})`} fill={option ? "currentColor" : "var(--accent)"} />
     </svg>
   );
 }

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::{
     agent_ops::{format_rgba, nearest_color},
     agent_preview,
-    atlas::{parse_color, FrameRenderer},
+    atlas::{parse_color, FrameRenderer, RenderCache},
     exporters::{tilemap::sample_tile, ExportOptions},
     importers::{extension, read_limited},
     project_io::{
@@ -22,7 +22,10 @@ use crate::{
         BoxKind, LayerKind, Pivot, Project, ProjectManifest, Rect, Socket, WorkspaceAssetKind, WorkspaceSyncStatus,
         TILE_INDEX_MASK,
     },
-    sync::{expected_files, keyed_outputs, max_atlas_memory, run_profiles, workspace_sync_status, OutputClaims},
+    sync::{
+        expected_files, keyed_outputs, max_atlas_memory_with_cache, run_profiles,
+        workspace_sync_status_with_cache, OutputClaims,
+    },
     workspace_scan::asset_paths,
 };
 
@@ -390,8 +393,8 @@ pub(crate) fn inspect_file(
 
 // A live document can have a path but contain unsaved changes. Its required
 // format still comes from its current features, never from an older file.
-pub fn inspect_project(
-    project: &Project,
+pub fn inspect_project<P: AsRef<[u8]>>(
+    project: &Project<P>,
     path: Option<&Path>,
     deep: bool,
     ascii_frame: Option<usize>,
@@ -400,8 +403,8 @@ pub fn inspect_project(
     inspect(project, path, None, deep, ascii_frame, region)
 }
 
-fn inspect(
-    project: &Project,
+fn inspect<P: AsRef<[u8]>>(
+    project: &Project<P>,
     path: Option<&Path>,
     archive_version: Option<u32>,
     deep: bool,
@@ -451,6 +454,7 @@ fn inspect(
 fn check(project: &Project, path: &Path, rules: &Rules) -> FileFindings {
     let manifest = &project.manifest;
     let mut violations = Vec::new();
+    let render_cache = RenderCache::default();
     let (width, height) = (manifest.width, manifest.height);
     if let Some(limit) = rules
         .max_canvas_side
@@ -459,7 +463,7 @@ fn check(project: &Project, path: &Path, rules: &Rules) -> FileFindings {
         violations.push(json!({"rule":"maxCanvasSide","message":"画布边长超过预算。","limit":limit,"width":width,"height":height}));
     }
     if let Some(limit) = rules.max_atlas_memory_kb {
-        match max_atlas_memory(project) {
+        match max_atlas_memory_with_cache(project, &render_cache) {
             Ok(bytes) if bytes > limit.saturating_mul(1024) => violations.push(json!({"rule":"maxAtlasMemoryKb","message":"图集的解码内存超过预算。","limitKb":limit,"actualBytes":bytes})),
             Err(error) => violations.push(json!({"rule":"maxAtlasMemoryKb","message":error,"limitKb":limit})),
             _ => {}
@@ -519,7 +523,7 @@ fn check(project: &Project, path: &Path, rules: &Rules) -> FileFindings {
         check_socket_frames(&manifest.metadata.sockets, manifest.frames.len(), &mut violations);
     }
     if rules.max_unique_colors.is_some() || rules.max_isolated_pixels.is_some() {
-        let renderer = FrameRenderer::new(project, None, None);
+        let renderer = FrameRenderer::new(project, None, None).with_cache(&render_cache);
         for (index, frame) in manifest.frames.iter().enumerate() {
             if crate::project_io::operation::stopped() { break; }
             let image = match renderer.diffuse(index) {
@@ -533,9 +537,11 @@ fn check(project: &Project, path: &Path, rules: &Rules) -> FileFindings {
             };
             if let Some(limit) = rules.max_unique_colors {
                 let mut colors = HashSet::new();
-                for row in image.rows() {
-                    if crate::project_io::operation::stopped() { break; }
-                    colors.extend(row.filter(|px| px.0[3] != 0).map(|px| px.0));
+                for (i, px) in image.as_raw().chunks_exact(4).enumerate() {
+                    if i & 16383 == 0 && crate::project_io::operation::stopped() { break; }
+                    if px[3] != 0 {
+                        colors.insert([px[0], px[1], px[2], px[3]]);
+                    }
                 }
                 if colors.len() > limit as usize {
                     violations.push(json!({
@@ -563,7 +569,7 @@ fn check(project: &Project, path: &Path, rules: &Rules) -> FileFindings {
         let modified = fs::metadata(path)
             .and_then(|metadata| metadata.modified())
             .unwrap_or(SystemTime::now());
-        let status = workspace_sync_status(project, path, modified);
+        let status = workspace_sync_status_with_cache(project, path, modified, &render_cache);
         if status != WorkspaceSyncStatus::Synced {
             violations.push(json!({
                 "rule":"requireFreshSync",
@@ -680,6 +686,7 @@ fn quantize_raster_violations(project: &mut Project) -> bool {
         return false;
     }
     let mut seen = locked_raster_cels(manifest);
+    let mut cache: HashMap<[u8; 4], Option<[u8; 4]>> = HashMap::new();
     let mut changed = false;
     for layer in manifest.layers.iter().filter(|l| l.kind == LayerKind::Raster) {
         for id in manifest.frames.iter().filter_map(|f| f.cels.get(&layer.id)) {
@@ -688,11 +695,15 @@ fn quantize_raster_violations(project: &mut Project) -> bool {
             }
             let Some(pixels) = project.cel_store.get_mut(id) else { continue };
             for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-                if index % 16384 == 0 && crate::project_io::operation::stopped() { return false; }
-                if pixel[3] == 0 || palette.allowed.contains(&*pixel) {
+                if index & 16383 == 0 && crate::project_io::operation::stopped() { return false; }
+                let color = [pixel[0], pixel[1], pixel[2], pixel[3]];
+                if color[3] == 0 || palette.allowed.contains(&color) {
                     continue;
                 }
-                if let Some(next) = palette.replacement([pixel[0], pixel[1], pixel[2], pixel[3]]) {
+                let replacement = *cache
+                    .entry(color)
+                    .or_insert_with(|| palette.replacement(color));
+                if let Some(next) = replacement {
                     pixel.copy_from_slice(&next);
                     changed = true;
                 }
@@ -707,15 +718,14 @@ fn check_palette(project: &Project, violations: &mut Vec<Value>) -> bool {
     let palette = SourcePalette::new(manifest);
     let locked = locked_raster_cels(manifest);
     let mut tile_cache = HashMap::new();
+    let mut clean_cels: HashSet<&str> = HashSet::new();
+    let mut replacements: HashMap<[u8; 4], Option<[u8; 4]>> = HashMap::new();
     for (index, frame) in manifest.frames.iter().enumerate() {
         for layer in &manifest.layers {
             let Some(id) = frame.cels.get(&layer.id) else {
                 continue;
             };
-            let mut check = |x, y, color: [u8; 4], tile: Option<u32>| {
-                if color[3] == 0 || palette.allowed.contains(&color) {
-                    return true;
-                }
+            let mut record_violation = |x, y, color: [u8; 4], tile: Option<u32>| {
                 if violations.len() >= MAX_FINDINGS {
                     return false;
                 }
@@ -732,7 +742,10 @@ fn check_palette(project: &Project, violations: &mut Vec<Value>) -> bool {
                 } else if locked.contains(id.as_str()) {
                     issue["fixBlocked"] = json!("locked");
                     issue["message"] = json!("色板外像素被锁定图层、材质或笔刷引用，无法自动修复。");
-                } else if let Some(next) = palette.replacement(color) {
+                } else if let Some(next) = *replacements
+                    .entry(color)
+                    .or_insert_with(|| palette.replacement(color))
+                {
                     // A scoped remap changes just this RGBA, including when other colors
                     // in the same cel have no safe alpha-preserving replacement.
                     issue["suggestedOp"] = json!({"op":"remapPalette","frame":index,"layer":layer.id,
@@ -746,15 +759,27 @@ fn check_palette(project: &Project, violations: &mut Vec<Value>) -> bool {
             };
             match layer.kind {
                 LayerKind::Raster => {
+                    if clean_cels.contains(id.as_str()) {
+                        continue;
+                    }
+                    let mut had_violation = false;
                     for (offset, pixel) in project.cel_store[id].chunks_exact(4).enumerate() {
-                        if offset % 16384 == 0 && crate::project_io::operation::stopped() { return false; }
+                        if offset & 16383 == 0 && crate::project_io::operation::stopped() { return false; }
+                        let color = [pixel[0], pixel[1], pixel[2], pixel[3]];
+                        if color[3] == 0 || palette.allowed.contains(&color) {
+                            continue;
+                        }
+                        had_violation = true;
                         let (x, y) = (
                             offset as u32 % manifest.width,
                             offset as u32 / manifest.width,
                         );
-                        if !check(x, y, [pixel[0], pixel[1], pixel[2], pixel[3]], None) {
+                        if !record_violation(x, y, color, None) {
                             return false;
                         }
+                    }
+                    if !had_violation {
+                        clean_cels.insert(id.as_str());
                     }
                 }
                 LayerKind::Tilemap => {
@@ -788,8 +813,11 @@ fn check_palette(project: &Project, violations: &mut Vec<Value>) -> bool {
                         for y in 0..set.tile_h.min(manifest.height - top) {
                             if crate::project_io::operation::stopped() { return false; }
                             for x in 0..set.tile_w.min(manifest.width - left) {
-                                let color = sample_tile(tile, set.tile_w, set.tile_h, raw, x, y);
-                                if !check(left + x, top + y, color.0, Some(raw & TILE_INDEX_MASK)) {
+                                let color = sample_tile(tile, set.tile_w, set.tile_h, raw, x, y).0;
+                                if color[3] == 0 || palette.allowed.contains(&color) {
+                                    continue;
+                                }
+                                if !record_violation(left + x, top + y, color, Some(raw & TILE_INDEX_MASK)) {
                                     return false;
                                 }
                             }

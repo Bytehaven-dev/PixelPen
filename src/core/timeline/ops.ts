@@ -1,9 +1,10 @@
 
 import { getMaterialMaps, MATERIAL_CHANNELS, MAX_FRAMES, MAX_UNIQUE_CEL_PIXELS, withMaterialMaps } from "../types";
+import { recordDiagnostic } from "../diagnostics";
 import type { AnimationTag, CelId, Frame, FrameId, FrameOrder, Layer, LayerId, MetadataBox, PixelDocument, Pixels, Rect, SocketKeyframe, TilemapStore } from "../types";
 import { withFrameOrder } from "../layers/frameOrder";
 import { BoundsAccumulator } from "../drawing/geometry";
-import { checkPixels, translateRaster, visibleBounds } from "../drawing/pixels";
+import { checkPixels, samePixelBuffer, translateRaster, visibleBounds } from "../drawing/pixels";
 import { isLayerEffectivelyLocked, isLayerEffectivelyVisible, isLayerProtected } from "../layers/tree";
 import { getEffectivePivot, getPivotInPixels } from "../metadata/index";
 import { projectPixelCount } from "../projectBudget";
@@ -79,7 +80,10 @@ function commitFrames(
     }
     if (newTilemaps?.size || tilemaps.size !== tilemapStore?.size) tilemapStore = tilemaps;
   }
-  if (projectPixelCount({ ...next, tilemapStore }) > MAX_UNIQUE_CEL_PIXELS) return doc;
+  if (projectPixelCount({ ...next, tilemapStore }) > MAX_UNIQUE_CEL_PIXELS) {
+    recordDiagnostic("timeline.budget", "Frame edit exceeded MAX_UNIQUE_CEL_PIXELS.");
+    return doc;
+  }
   if (tilemapStore && tilemapStore !== next.tilemapStore) {
     // The plan borrows source grids until every referenced buffer fits the project budget.
     if (newTilemaps) {
@@ -634,9 +638,13 @@ export function canPasteCels(doc: PixelDocument, clipboard: CelClipboard, target
   return placeCels(doc, clipboard, target) !== null;
 }
 
-/** A stroke replaces the shared pixels without necessarily changing the frame list. */
+/** Timeline checks frame and layer identity first. Undo can restore identical pixels in a new buffer. */
 export function cutPixelsUnchanged(doc: PixelDocument, clipboard: CelClipboard): boolean {
-  for (const [id, pixels] of clipboard.pixels) if (doc.celStore.get(id) !== pixels) return false;
+  if (doc.width !== clipboard.width || doc.height !== clipboard.height) return false;
+  for (const [id, pixels] of clipboard.pixels) {
+    const current = doc.celStore.get(id);
+    if (!current || !pixels || !samePixelBuffer(current, pixels)) return false;
+  }
   return true;
 }
 

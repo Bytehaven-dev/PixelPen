@@ -47,9 +47,9 @@ Select a sample on the home screen to open an editable copy. If recent projects 
   </tr>
 </table>
 
-On first launch, try **Forest Courier** to change the scarf, play the animation and export a single transparent PNG. To try it later, open **Help → Interactive feature tour** on the home screen and go to the sample projects step.
+On first launch, choose **Take a tour** to explore the editor with a copy of **Forest Courier**. Or choose **Recolor a fox** to change the scarf, play the animation and export a frame as a transparent PNG.
 
-To start with a blank canvas, choose **Help → Practice · Draw your first heart**. Follow the reference to outline and fill an 11×11 heart, then export it.
+Choose **Draw a heart** to start with a blank 11×11 canvas. The blue square on the reference suggests the next pixel. Close the outline and fill it with the bucket. You can reopen the tour and both exercises from **Help**.
 
 Open Tidewatch and choose **View → Artwork inspection and color usage**. Switch to grayscale to see how the lighthouse stands out against the distant hills. Pick a color and choose **Locate on canvas** to find it. After the Starlight Potion demo, open **View → Compare and set baseline → Compare Agent edits** and drag the divider to compare the two images.
 
@@ -84,7 +84,8 @@ Samples and previews © 2026 PixelPen contributors, [CC BY 4.0](examples/LICENSE
       <ul>
         <li><b>Fill and Magic Wand</b> let you hold to preview, drag sideways for tolerance and release to apply. Include diagonal neighbors, bridge gaps in same-color horizontal or vertical strokes, or grow and shrink a region. Sample visible layers to color a separate layer.</li>
         <li><b>Brush presets and freehand drawing</b> include seven built-in brushes, custom favorites, recent presets, per-tool memory, four stabilization levels, pen pressure curves and optional 1 px stroke cleanup.</li>
-        <li><b>Complete Toolset</b>: Pencil (pixel-perfect &amp; pressure), Eraser, Custom Stamp Brushes (up to 16), Dither, Spray, Shade, Jumble, Flood Fill, Pixel Gradient, Line, Bézier Curve, Pixel Text, Shapes, Symmetry, and Isometric Grid.</li>
+        <li><b>Stamp brushes</b> let you press <kbd>Ctrl+B</kbd>, drag a rectangle and release to start stamping. Draw or edit stamps on a separate canvas in the Stamp library. My stamps are available across projects on this device. Project stamps travel with the file, up to 16 per project.</li>
+        <li><b>Drawing tools</b> include a pixel-perfect Pencil, a Brush with adjustable hardness and opacity, and an Eraser with adjustable hardness and strength. Also available are Dither, Spray, Shade, Jumble, Flood Fill, Pixel Gradient, Line, Bézier Curve, Pixel Text, Shapes, Symmetry, and Isometric Grid.</li>
         <li><b>Selection and transforms</b> include rectangular and elliptical marquees, lasso, magic wand, moving outlines, drag-to-copy, canvas alignment, precise position and size controls, <b>RotSprite</b> rotation and batch transforms across layers and frames.</li>
         <li><b>Rich Layer Stack</b>: Raster, Group, Reference, and Tilemap layers with clipping masks, alpha lock, 12 blend modes (pixel-identical between TypeScript and Rust), and non-destructive Live Outline FX (Solid / SelOut).</li>
         <li><b>Color picking</b> includes a 7×7 pixel loupe, sampling from visible layers or the active raster layer, optional alpha retention, RGB / HSV controls, the last 12 colors and saved favorites.</li>
@@ -333,7 +334,7 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 
 | Group | Action | Default Shortcut |
 | --- | --- | --- |
-| **Drawing** | Pencil / Eraser / Dither / Shade | `B` / `E` / `D` / `S` |
+| **Drawing** | Pencil group (press again for Brush, then Stamp if loaded) / Eraser / Dither / Shade | `B` / `E` / `D` / `S` |
 | | Fill / Pixel Gradient / Eyedropper | `G` / `Shift+G` / `I` |
 | | Preview Fill or Magic Wand / Adjust tolerance / Cancel | Hold / Drag sideways / `Esc` |
 | | Line / Bézier Curve | `L` / `Shift+L` |

@@ -122,23 +122,17 @@ impl Reader<'_> {
 }
 
 fn alias(name: &str, server: &Object, exe: &str) -> bool {
-    let refers = |s: &str| {
-        let file = s
-            .trim()
-            .trim_matches(['"', '\''])
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("");
-        s == exe || file.eq_ignore_ascii_case("pixelpen") || file.eq_ignore_ascii_case("pixelpen.exe")
-    };
     name.trim()
         .replace(['-', '_', '.', ' '], "")
         .eq_ignore_ascii_case("pixelpen")
         || server.fields.iter().any(|(key, value)| match value {
-            Value::Text(s, _) if key.eq_ignore_ascii_case("command") => refers(s),
-            Value::Array(a) if key.eq_ignore_ascii_case("args") => {
-                a.iter().filter_map(Value::text).any(refers)
+            Value::Text(s, _) if key.eq_ignore_ascii_case("command") => {
+                super::refers_to_pixelpen_exe(s, exe)
             }
+            Value::Array(a) if key.eq_ignore_ascii_case("args") => a
+                .iter()
+                .filter_map(Value::text)
+                .any(|s| super::refers_to_pixelpen_exe(s, exe)),
             _ => false,
         })
 }
@@ -242,19 +236,21 @@ fn plan(text: &str, exe: &str) -> Result<Edit, Entry> {
     }
 }
 
-pub(super) fn inspect(text: &str, exe: &str) -> Entry {
+pub(super) fn inspect_with_previous(text: &str, exe: &str) -> (Entry, Option<String>) {
     match plan(text, exe) {
-        Ok(Edit::Replace { .. }) => Entry::Outdated,
-        Ok(_) => Entry::Missing,
-        Err(entry) => entry,
+        Ok(Edit::Replace { command, .. }) => (Entry::Outdated, Some(command)),
+        Ok(_) => (Entry::Missing, None),
+        Err(entry) => (entry, None),
     }
 }
 
-pub(super) fn previous_command(text: &str, exe: &str) -> Option<String> {
-    match plan(text, exe).ok()? {
-        Edit::Replace { command, .. } => Some(command),
-        _ => None,
-    }
+pub(super) fn inspect(text: &str, exe: &str) -> Entry {
+    inspect_with_previous(text, exe).0
+}
+
+#[cfg(test)]
+fn previous_command(text: &str, exe: &str) -> Option<String> {
+    inspect_with_previous(text, exe).1
 }
 
 pub(super) fn set(text: &str, exe: &str) -> Option<String> {

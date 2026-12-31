@@ -126,25 +126,32 @@ function tryEncodePacket(doc: PixelDocument, destination?: string, macroDef?: Ma
       offset += pixels.byteLength;
     }
   }
-  writePixels(layout.cels, celStore);
-  for (const [id] of layout.tilemaps) {
-    const cells = tilemapStore?.get(id);
-    if (!cells) throw new AppError("CORRUPT_PROJECT", "工程缺少瓦片地图缓冲 · " + id);
-    validateTilemap(id, cells, layout.tilemapBuffers.get(id)!);
-    if (NATIVE_LITTLE_ENDIAN) {
-      bytes.set(new Uint8Array(cells.buffer, cells.byteOffset, cells.byteLength), offset);
-    } else {
-      cells.forEach((cell, index) => view.setUint32(offset + index * 4, cell, true));
+  try {
+    writePixels(layout.cels, celStore);
+    for (const [id] of layout.tilemaps) {
+      const cells = tilemapStore?.get(id);
+      if (!cells) throw new AppError("CORRUPT_PROJECT", "工程缺少瓦片地图缓冲 · " + id);
+      validateTilemap(id, cells, layout.tilemapBuffers.get(id)!);
+      if (NATIVE_LITTLE_ENDIAN) {
+        bytes.set(new Uint8Array(cells.buffer, cells.byteOffset, cells.byteLength), offset);
+      } else {
+        cells.forEach((cell, index) => view.setUint32(offset + index * 4, cell, true));
+      }
+      offset += cells.byteLength;
     }
-    offset += cells.byteLength;
+    writePixels(layout.tiles, tilePixelStore);
+    if (extraIds) writePixels(extraIds.map(id => [id, planeSize]), celStore);
+  } catch (error) {
+    return { ok: false, error: toAppError(error, "CORRUPT_PROJECT") };
   }
-  writePixels(layout.tiles, tilePixelStore);
-  if (extraIds) writePixels(extraIds.map(id => [id, planeSize]), celStore);
   return { ok: true, value: buffer };
 }
 
 /** Decode PXP1. RGBA and little-endian tilemap buffers are packet views. */
 export function decodeProjectPacket(buffer: ArrayBuffer): { doc: DecodedPixelDocument; destination?: string; macroDef?: MacroDef; diskVersion?: string; clippedFrames?: unknown } {
+  if (!(buffer instanceof ArrayBuffer)) {
+    throw new AppError("INVALID_RESPONSE", "Expected a binary project packet.");
+  }
   const bytes = new Uint8Array(buffer);
   if (bytes.length < PACKET_PREFIX || !PACKET_MAGIC.every((byte, index) => bytes[index] === byte)) {
     throw new AppError("CORRUPT_PROJECT", "IPC 工程数据标识无效。");
@@ -205,6 +212,19 @@ export function decodeProjectPacket(buffer: ArrayBuffer): { doc: DecodedPixelDoc
   return { doc, destination, macroDef, diskVersion: header.diskVersion, clippedFrames: header.clippedFrames };
 }
 
+function invokeWithSignal<T>(command: string, args?: Record<string, unknown> | ArrayBuffer, signal?: AbortSignal): Promise<T> {
+  if (!signal) return invoke<T>(command, args);
+  if (signal.aborted) return Promise.reject(new AppError("CANCELLED", "Operation cancelled."));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new AppError("CANCELLED", "Operation cancelled."));
+    signal.addEventListener("abort", onAbort, { once: true });
+    invoke<T>(command, args).then(
+      value => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      error => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
 export const launchPath = (): Promise<string | null> => invoke<string | null>("launch_path");
 export const takeFinderFiles = (): Promise<string[]> => invoke<string[]>("take_finder_files");
 
@@ -238,11 +258,6 @@ export async function saveProject(path: string, doc: PixelDocument, diskVersion?
   } catch (cause) { return { ok: false, error: toAppError(cause, "IO") }; }
 }
 
-export async function importSpriteSheet(path: string, cellW: number, cellH: number): Promise<DecodedPixelDocument> {
-  return decodeProjectPacket(await invoke<ArrayBuffer>("import_sprite_sheet", { path, cellW, cellH })).doc;
-}
-
-export type SmartSheetOptions = { mode: "grid"; cellW: number; cellH: number } | { mode: "autoDetect" };
 export type WorkspaceProfile = {
   id: string; name: string; target: ExportTarget; autoSyncOnSave: boolean; fresh: boolean;
   outputDir: string; fileCount: number; firstFile: string | null; outputFiles?: string[];
@@ -286,12 +301,8 @@ export async function importGif(path: string): Promise<DecodedPixelDocument> {
   return decodeProjectPacket(await invoke<ArrayBuffer>("import_gif", { path })).doc;
 }
 
-export async function importSmartSheet(path: string, options: SmartSheetOptions): Promise<DecodedPixelDocument> {
-  return decodeProjectPacket(await invoke<ArrayBuffer>("import_smart_sheet", { path, options })).doc;
-}
-
-export const scanWorkspace = (rootDir: string): Promise<WorkspaceAsset[]> =>
-  invoke<WorkspaceAsset[]>("scan_workspace", { rootDir });
+export const scanWorkspace = (rootDir: string, signal?: AbortSignal): Promise<WorkspaceAsset[]> =>
+  invokeWithSignal<WorkspaceAsset[]>("scan_workspace", { rootDir }, signal);
 
 export type FolderSource = { path: string; diskVersion: string };
 export type FolderMacroEntry = FolderSource & {
@@ -305,26 +316,33 @@ export const previewFolderMacro = (rootDir: string, definition: MacroDef, approv
 export const runFolderMacroFile = (entry: FolderMacroEntry, definition: MacroDef) =>
   invoke<{ diskVersion: string; error: string | null; reports?: ProfileExportResult[] | null }>("run_folder_macro_file", { entry, definition });
 
+export const saveMacroFile = (path: string, definition: MacroDef): Promise<void> =>
+  invoke<void>("save_macro_file", { path, definition });
+
+export type SnapOverlayRect = { x: number; y: number; width: number; height: number } | null;
+export const setSnapOverlayRect = (rect: SnapOverlayRect): Promise<void> =>
+  invoke<void>("set_snap_overlay_rect", { rect });
+
 export type ProjectThumbnail = { width: number; height: number; frameCount: number; png: number[] };
-export const recentProjectThumbnail = (path: string) =>
-  invoke<ProjectThumbnail>("recent_project_thumbnail", { path });
+export const recentProjectThumbnail = (path: string, signal?: AbortSignal) =>
+  invokeWithSignal<ProjectThumbnail>("recent_project_thumbnail", { path }, signal);
 
-export const validateWorkspace = (path: string, rules: import("./lint").LintRules): Promise<import("./lint").FileLintFindings[]> =>
-  invoke<import("./lint").FileLintFindings[]>("validate_workspace", { path, rules });
+export const validateWorkspace = (path: string, rules: import("./lint").LintRules, signal?: AbortSignal): Promise<import("./lint").FileLintFindings[]> =>
+  invokeWithSignal<import("./lint").FileLintFindings[]>("validate_workspace", { path, rules }, signal);
 
-export const batchSyncWorkspace = (rootDir: string, changedOnly: boolean, choices: SyncChoice[]): Promise<BatchSyncReport> =>
-  invoke<BatchSyncReport>("batch_sync_workspace", { rootDir, changedOnly, choices });
+export const batchSyncWorkspace = (rootDir: string, changedOnly: boolean, choices: SyncChoice[], signal?: AbortSignal): Promise<BatchSyncReport> =>
+  invokeWithSignal<BatchSyncReport>("batch_sync_workspace", { rootDir, changedOnly, choices }, signal);
 
-async function runMacroPacket(doc: PixelDocument, packet: ArrayBuffer): Promise<PixelDocument> {
-  const response = await invoke<ArrayBuffer>("run_macro", packet);
+async function runMacroPacket(doc: PixelDocument, packet: ArrayBuffer, signal?: AbortSignal): Promise<PixelDocument> {
+  const response = await invokeWithSignal<ArrayBuffer>("run_macro", packet, signal);
   return reuseMacroResult(doc, decodeProjectPacket(response).doc);
 }
 
-export async function tryRunMacro(doc: PixelDocument, macroDef: MacroDef, projectPath?: string): Promise<Result<PixelDocument>> {
+export async function tryRunMacro(doc: PixelDocument, macroDef: MacroDef, projectPath?: string, signal?: AbortSignal): Promise<Result<PixelDocument>> {
   const packet = tryEncodeProjectPacket(doc, projectPath, macroDef);
   if (!packet.ok) return packet;
   try {
-    return { ok: true, value: await runMacroPacket(doc, packet.value) };
+    return { ok: true, value: await runMacroPacket(doc, packet.value, signal) };
   } catch (cause) { return { ok: false, error: toAppError(cause) }; }
 }
 
@@ -716,12 +734,12 @@ export async function completeAgentCompareRequest(
   const { id: tabId, path, revision } = snapshot;
   const header = JSON.stringify({ requestId: request.requestId, tabId, path, revision, animate: false, acceptedSeq: snapshot.acceptedSeq } satisfies AgentStreamBaseHeader);
   const current = encodeProjectPacket(doc, header);
-  const base = baseline ? encodeProjectPacket(baseline) : new ArrayBuffer(0);
-  const combined = new ArrayBuffer(4 + current.byteLength + base.byteLength);
+  const base = baseline ? encodeProjectPacket(baseline) : null;
+  const combined = new ArrayBuffer(4 + current.byteLength + (base?.byteLength ?? 0));
   new DataView(combined).setUint32(0, current.byteLength, true);
   const bytes = new Uint8Array(combined);
   bytes.set(new Uint8Array(current), 4);
-  bytes.set(new Uint8Array(base), 4 + current.byteLength);
+  if (base) bytes.set(new Uint8Array(base), 4 + current.byteLength);
   await invoke<void>("complete_agent_compare_request", await packAgentSnapshot(combined));
 }
 
@@ -866,6 +884,12 @@ export function previewSyncProfile(doc: PixelDocument, path: string | null, prof
 
 export function publishSyncProfile(doc: PixelDocument, path: string | null, profile: ExportProfile, outputs: PlannedOutput[]) {
   return publishPacket(exportPacket(doc, path, profile, {}, outputs, true), profile);
+}
+
+export async function syncAllProfiles(doc: PixelDocument, path?: string, headers?: Record<string, string>): Promise<Result<ProfileExportResult[]>> {
+  const packet = tryEncodeProjectPacket(doc, path);
+  if (!packet.ok) return packet;
+  return { ok: true, value: await invoke<ProfileExportResult[]>("sync_all_profiles", packet.value, headers ? { headers } : undefined) };
 }
 
 export const previewBmfontOutput = (outputDir: string, fontName: string) =>

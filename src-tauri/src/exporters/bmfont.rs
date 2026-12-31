@@ -105,8 +105,8 @@ fn export_reviewed<P: AsRef<[u8]>>(
     render_font(project, output_dir, options, approved)
 }
 
-fn render_font<P: AsRef<[u8]>>(
-    project: &Project<P>,
+fn render_font<P: AsRef<[u8]>, T: AsRef<[u32]>>(
+    project: &Project<P, T>,
     output_dir: &Path,
     options: &BmfontExportOptions,
     approved: Vec<PlannedOutput>,

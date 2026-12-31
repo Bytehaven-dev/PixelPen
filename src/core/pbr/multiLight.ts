@@ -236,14 +236,13 @@ export function renderMultiLight(frame: PbrFrame, width: number, height: number,
     }
   }
   if (emission && scene.bloom) addEmissionBloom(output, emission, width, height, scene.bloom);
-  return scene.crt ? applyCrtFilter(output, width, height, scene.crt === true ? undefined : scene.crt) : output;
+  if (scene.crt) applyCrtInPlace(output, width, height, scene.crt === true ? undefined : scene.crt);
+  return output;
 }
 
-export function applyCrtFilter(
-  pixels: Pixels, width: number, height: number, { scanline = 0.18, grille = 0.09 }: CrtOptions = {},
+function applyCrtInPlace(
+  output: Pixels, width: number, height: number, { scanline = 0.18, grille = 0.09 }: CrtOptions = {},
 ): Pixels {
-  checkPixels(pixels, width, height);
-  const output = pixels.slice();
   for (let y = 0, i = 0; y < height; y++) {
     const row = y % 2 ? 1 - unit(scanline) : 1;
     const dim = row * (1 - unit(grille));
@@ -255,4 +254,11 @@ export function applyCrtFilter(
     }
   }
   return output;
+}
+
+export function applyCrtFilter(
+  pixels: Pixels, width: number, height: number, options: CrtOptions = {},
+): Pixels {
+  checkPixels(pixels, width, height);
+  return applyCrtInPlace(pixels.slice(), width, height, options);
 }

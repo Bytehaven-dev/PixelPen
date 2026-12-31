@@ -18,6 +18,45 @@ use serde_json::{json, Value};
 use crate::atlas::{Atlas, PackedFrame, Size};
 use crate::schema::{AnimationDirection, Layer, LayerKind, ProjectManifest, Slice9};
 
+pub(crate) const FNV1A64_OFFSET: u64 = 0xcbf29ce484222325;
+pub(crate) const FNV1A64_PRIME: u64 = 0x100000001b3;
+
+#[inline]
+pub(crate) fn fnv1a64_step(hash: u64, byte: u8) -> u64 {
+    (hash ^ u64::from(byte)).wrapping_mul(FNV1A64_PRIME)
+}
+
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().copied().fold(FNV1A64_OFFSET, fnv1a64_step)
+}
+
+/// Format a UTF-8 string as a JSON double-quoted string literal without fallible I/O.
+pub(crate) fn json_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let code = c as u32;
+                out.push_str("\\u00");
+                out.push(HEX[((code >> 4) & 0xf) as usize] as char);
+                out.push(HEX[(code & 0xf) as usize] as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum PaletteMode {

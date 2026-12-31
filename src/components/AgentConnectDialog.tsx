@@ -6,8 +6,7 @@ import * as bridge from "../core/bridge";
 import type { AgentConnectInfo } from "../core/bridge";
 import { agentDiagnostics, exportAgentDiagnostics } from "../core/agentRuntime";
 import type { AgentDiagnostics, AgentPhase } from "../core/agentRuntime";
-import artGuide from "../../plugins/agent-skill/SKILL.md?raw";
-import englishArtGuide from "../../plugins/agent-skill/en/SKILL.md?raw";
+import { loadArtGuideMarkdown } from "../core/skillGuideRaw";
 import { getLocale } from "../core/i18n";
 import { downloadBlob } from "../Artwork";
 import { recordDiagnostic } from "../core/diagnostics";
@@ -156,6 +155,9 @@ export function AgentConnectDialog({
   const [checking, setChecking] = useState(false);
   const [checkedAt, setCheckedAt] = useState<number | null>(null);
   const checkingRef = useRef(false);
+  const auditCheckingRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
   const runtime = isTauri();
   const [section, setSection] = useState<HubSection>(() => runtime && (tabs.length || drawings.size) ? "drawing" : "setup");
 
@@ -164,6 +166,8 @@ export function AgentConnectDialog({
     checkingRef.current = true;
     setChecking(true);
     if (!runtime) {
+      const skillMarkdown = await loadArtGuideMarkdown("zh");
+      if (!mountedRef.current) return;
       setInfo({
         executablePath: "PixelPen.exe",
         liveBridgeActive: false,
@@ -171,7 +175,7 @@ export function AgentConnectDialog({
         sessionFilePath: "%APPDATA%/com.pixel-pen.studio/live-session.json",
         version: __APP_VERSION__,
         platform: "windows",
-        skillMarkdown: artGuide,
+        skillMarkdown,
       });
       setCheckedAt(Date.now());
       checkingRef.current = false;
@@ -180,20 +184,24 @@ export function AgentConnectDialog({
     }
     try {
       const next = await bridge.agentConnectInfo();
+      if (!mountedRef.current) return;
       setInfo(next);
       // Use the existing hub refresh period. A failed diagnostics read
       // never changes the live connection indicator.
-      setMetrics(await agentDiagnostics().catch(error => {
+      const diag = await agentDiagnostics().catch(error => {
         recordDiagnostic("agent.metrics", error, null);
         return null;
-      }));
+      });
+      if (!mountedRef.current) return;
+      setMetrics(diag);
       setCheckedAt(Date.now());
       setConnectionError(null);
     } catch (err) {
+      if (!mountedRef.current) return;
       setConnectionError((err instanceof Error ? err.message : String(err)) || label("检查连接失败。", "Connection check failed."));
     } finally {
       checkingRef.current = false;
-      setChecking(false);
+      if (mountedRef.current) setChecking(false);
     }
   }, [runtime]);
 
@@ -203,13 +211,18 @@ export function AgentConnectDialog({
       setAudit([]);
       return;
     }
+    if (auditCheckingRef.current) return;
+    auditCheckingRef.current = true;
     try {
       const entries = await bridge.agentAuditLog();
+      if (!mountedRef.current) return;
       setAudit(Array.isArray(entries) ? entries : []);
       setAuditFailed(false);
     } catch (error) {
       recordDiagnostic("agent.audit", error, null);
-      setAuditFailed(true);
+      if (mountedRef.current) setAuditFailed(true);
+    } finally {
+      auditCheckingRef.current = false;
     }
   }, [runtime]);
 
@@ -343,7 +356,7 @@ export function AgentConnectDialog({
         const savedPath = await bridge.exportSkillFile(chosen, lang);
         setStatusMsg(label(`已导出 Skill 至 ${savedPath}`, `Exported SKILL.md to ${savedPath}`));
       } else {
-        const text = lang === "en" ? englishArtGuide : info.skillMarkdown || artGuide;
+        const text = lang === "en" ? await loadArtGuideMarkdown("en") : info.skillMarkdown || await loadArtGuideMarkdown("zh");
         downloadBlob(new Blob([text], { type: "text/markdown" }), "SKILL.md");
         setStatusMsg(label("已下载 SKILL.md", "Downloaded SKILL.md"));
       }
@@ -663,7 +676,12 @@ export function AgentConnectDialog({
               ]} />
           </div>
           {skillFormat === "copy" ? <button type="button" className="secondary" disabled={!info}
-            onClick={() => info && void copyText("skill", label(info.skillMarkdown || artGuide, englishArtGuide))}>
+            onClick={() => {
+              if (!info) return;
+              const en = getLocale() === "en-US";
+              void (en ? loadArtGuideMarkdown("en") : Promise.resolve(info.skillMarkdown || loadArtGuideMarkdown("zh")))
+                .then(text => copyText("skill", text));
+            }}>
             {copiedKey === "skill" ? <Check size={14} /> : <Copy size={14} />}
             {copiedKey === "skill" ? label("已复制", "Copied") : label("复制绘画指导", "Copy art guide")}
           </button> : <button type="button" className="secondary" disabled={!info}

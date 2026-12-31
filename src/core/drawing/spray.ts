@@ -23,15 +23,20 @@ export type JumbleOptions = Omit<PaintOptions, "symmetry"> & RandomOptions & {
   density?: number;
 };
 
-function circleOffsets(radius: number): Point[] {
+const circleOffsetCache = new Map<number, readonly Point[]>();
+
+function circleOffsets(radius: number): readonly Point[] {
   if (!Number.isInteger(radius) || radius < 2 || radius > 32) {
     throw new RangeError("Spray and Jumble radius must be an integer from 2 to 32.");
   }
+  const cached = circleOffsetCache.get(radius);
+  if (cached) return cached;
   const offsets: Point[] = [];
   for (let y = -radius; y <= radius; y++) {
     const extent = Math.floor(Math.sqrt(radius * radius - y * y));
     for (let x = -extent; x <= extent; x++) offsets.push({ x, y });
   }
+  circleOffsetCache.set(radius, offsets);
   return offsets;
 }
 

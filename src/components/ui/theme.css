@@ -39,10 +39,19 @@
 
   --ease-crisp: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --dur-fast: 100ms;
   --dur-ui: 160ms;
   --dur-overlay: 175ms;
+
+  /* Semantic stacking ladder */
+  --z-canvas-overlay: 10;
+  --z-dock: 20;
+  --z-sticky: 30;
+  --z-drawer: 45;
+  --z-popover: 70;
+  --z-tooltip: 95;
+  --z-toast: 1100;
+  --z-critical: 10000;
 
   /* Keep the stage achromatic for judging color. Blur is reserved for overlays. */
   --bg-app: #222224;
@@ -60,7 +69,6 @@
   --field-bg: #00000024;
   --button-bg: #ffffff17;
   --button-hover: #ffffff23;
-  --glass-bg: #38383bdc;
   --popover-bg: #37373bed;
   --dialog-bg: #2c2c2e;
   --dialog-backdrop: #00000057;
@@ -91,7 +99,6 @@
   --accent-hover: #0663c9;
   --accent-active: #0056b3;
   --accent-fg: #ffffff;
-  --accent-dark: color-mix(in srgb, var(--accent) 19%, transparent);
   --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
   --accent-soft-hover: color-mix(in srgb, var(--accent) 23%, transparent);
   --accent-border: color-mix(in srgb, var(--accent) 44%, transparent);
@@ -117,9 +124,6 @@
   --info: var(--accent-text);
   --kbd-bg: var(--well);
   --kbd-shadow: inset 0 -1px 0 #00000026;
-  --scrollbar-thumb: #ffffff38;
-  --scrollbar-thumb-hover: #ffffff57;
-  --scrollbar-thumb-active: #ffffff7a;
   --ruler-major: #adadb5;
   --ruler-minor: #57575d;
 }
@@ -140,7 +144,6 @@
   --field-bg: #fffdf7d9;
   --button-bg: var(--raised);
   --button-hover: #f5f3ec;
-  --glass-bg: #faf9f4d9;
   --popover-bg: #fbfaf5f0;
   --dialog-bg: #f7f5ef;
   --dialog-backdrop: #17171b33;
@@ -178,16 +181,12 @@
   --warning: #985000;
   --kbd-bg: var(--field-bg);
   --kbd-shadow: inset 0 -1px 0 #1c1c1e12;
-  --scrollbar-thumb: #1c1c1e33;
-  --scrollbar-thumb-hover: #1c1c1e5c;
-  --scrollbar-thumb-active: #1c1c1e80;
   --ruler-major: #55555b;
   --ruler-minor: #9e9ea6;
 }
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   :root, :root[data-theme="light"] {
-    --glass-bg: var(--raised-solid);
     --popover-bg: var(--raised-solid);
     --tooltip-bg: var(--raised-solid);
     --material-blur: none;

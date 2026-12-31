@@ -271,6 +271,15 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
   const usage = useMemo(() => showCells ? countCelReferences({ ...doc, frames: celFrames }) : null,
     [celFrames, doc.layers, doc.normalMap, doc.materialMaps, doc.customBrushes, showCells]);
   const gaps = useMemo(() => showCells ? linkGaps(celFrames) : null, [celFrames, showCells]);
+  const lockedGroupByLayer = useMemo(() => {
+    const map = new Map<LayerId, string>();
+    for (let row = 0; row < doc.layers.length; row++) {
+      const layer = doc.layers[row];
+      const lockedGroup = layerAncestors(doc.layers, row).find(parent => parent !== layer && parent.locked);
+      if (lockedGroup) map.set(layer.id, lockedGroup.name);
+    }
+    return map;
+  }, [doc.layers]);
   const writableLayers = useMemo(() => writableCelLayers(doc.layers), [doc.layers]);
   const lockedCels = useMemo(() => {
     let count = 0;
@@ -1212,7 +1221,9 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
 
     <div id="timeline-frames" hidden={collapsed} className="pp-timeline-scroll" ref={scroller} onScroll={(event) => {
       const scroll = event.currentTarget;
-      setViewport({ left: scroll.scrollLeft, width: scroll.clientWidth, top: scroll.scrollTop, height: scroll.clientHeight });
+      const left = scroll.scrollLeft, width = scroll.clientWidth, top = scroll.scrollTop, height = scroll.clientHeight;
+      setViewport(prev => prev.left === left && prev.width === width && prev.top === top && prev.height === height
+        ? prev : { left, width, top, height });
     }} onPointerMove={move} onPointerUp={(event) => end(event)} onPointerCancel={(event) => end(event, true)}
       onLostPointerCapture={(event) => end(event, true)}>
       <div style={{ width: contentWidth }}>
@@ -1312,9 +1323,9 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
           {doc.layers.slice(firstRow, lastRow).map((layer, offset) => {
             const row = firstRow + offset;
             const access = row === activeRow ? currentAccess : null;
-            const lockedGroup = layerAncestors(doc.layers, row).find(parent => parent !== layer && parent.locked);
-            const inheritedLock = lockedGroup
-              ? uiLabel(`所在组「${lockedGroup.name}」已锁定`, `Locked by group “${lockedGroup.name}”`)
+            const lockedGroupName = lockedGroupByLayer.get(layer.id);
+            const inheritedLock = lockedGroupName !== undefined
+              ? uiLabel(`所在组「${lockedGroupName}」已锁定`, `Locked by group “${lockedGroupName}”`)
               : !layer.locked && access?.locked ? uiLabel("关联像素已锁定", "Linked pixels are locked") : "";
             const lock = [layer.locked && uiLabel("图层已锁定", "Layer locked"), inheritedLock].filter(Boolean).join(" · ");
             const alpha = layer.alphaLock ? uiLabel("透明度已锁定", "Alpha Lock")

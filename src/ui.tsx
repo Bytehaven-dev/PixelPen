@@ -136,9 +136,12 @@ function positionMenu(pane: HTMLElement, anchor: HTMLElement | MenuPoint, titleb
       x = rail.right + margin;
       y = Math.max(rail.top, button.top + (button.height - height) / 2);
     } else if (nested) {
-      x = rect.right - 2;
-      if (x + width + margin > innerWidth && rect.left > innerWidth - rect.right) x = rect.left - width + 2;
-      y = rect.top - 4;
+      const parentBox = anchor.closest(".popup")?.getBoundingClientRect() ?? rect;
+      x = parentBox.right + 4;
+      if (x + width + margin > innerWidth && parentBox.left > innerWidth - parentBox.right) {
+        x = parentBox.left - width - 4;
+      }
+      y = rect.top - 6;
     } else {
       x = align === "right" ? rect.right - width : rect.left;
       y = rect.bottom + 3;
@@ -158,7 +161,7 @@ function positionMenu(pane: HTMLElement, anchor: HTMLElement | MenuPoint, titleb
 type LiveMenuItems = readonly (NonNullable<MenuItem> & { commandId: string })[];
 
 function MenuPane({
-  items: baseItems, anchor, titlebar, nested = false, align, ariaLabel, badges, liveItems, onCloseAll, onCloseSelf, onRegisterBox, dismiss,
+  items: baseItems, anchor, titlebar, nested = false, depth = 0, align, ariaLabel, badges, liveItems, onCloseAll, onCloseSelf, onRegisterBox, onEnterSubmenu, dismiss,
 }: {
   items: MenuItem[];
   badges?: ReadonlyMap<string, ReactNode>;
@@ -166,19 +169,36 @@ function MenuPane({
   anchor: HTMLElement | MenuPoint;
   titlebar: Element | null;
   nested?: boolean;
+  depth?: number;
   align?: MenuState["align"];
   ariaLabel?: string;
   dismiss: () => void;
-  onCloseAll: () => void;
+  onCloseAll: (item?: NonNullable<MenuItem>) => void;
   onCloseSelf: () => void;
   onRegisterBox: (el: HTMLDivElement) => () => void;
+  onEnterSubmenu?: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [submenu, setSubmenu] = useState<SubmenuState | null>(null);
+  const hoverTimer = useRef<number | null>(null);
   const hasBadges = !!badges;
   // The open menu owns focus and scroll. Live commands can arrive or expire independently.
   const items = liveItems?.length ? [...baseItems, null, ...liveItems] : baseItems;
   const focusedCommand = useRef<string | undefined>(undefined);
+
+  function clearHoverTimer() {
+    if (hoverTimer.current !== null) {
+      window.clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+    }
+  }
+
+  function cancelPendingHover() {
+    clearHoverTimer();
+    onEnterSubmenu?.();
+  }
+
+  useEffect(() => clearHoverTimer, []);
 
   useLayoutEffect(() => {
     const id = focusedCommand.current;
@@ -199,6 +219,7 @@ function MenuPane({
       }
       positionMenu(element, anchor, titlebar, nested, align);
     };
+    clearHoverTimer();
     setSubmenu(null);
     element.scrollTop = 0;
     element.focus({ preventScroll: true });
@@ -209,15 +230,26 @@ function MenuPane({
     const rail = anchor instanceof HTMLElement && anchor.closest(".rail");
     if (rail) observer.observe(rail);
     if (titlebar) observer.observe(titlebar);
+    // Paging can move the trigger out of view. Keep focus on the scroller without undoing the scroll.
+    const fields = anchor instanceof HTMLElement ? anchor.closest<HTMLElement>(".control-fields") : null;
+    const left = fields?.scrollLeft, top = fields?.scrollTop;
+    const dismissOnScroll = () => {
+      if (!fields || (fields.scrollLeft === left && fields.scrollTop === top)) return;
+      if (element.contains(document.activeElement)) fields.focus({ preventScroll: true });
+      dismiss();
+    };
+    fields?.addEventListener("scroll", dismissOnScroll);
     window.addEventListener("resize", reposition);
     return () => {
       unregister();
       observer.disconnect();
+      fields?.removeEventListener("scroll", dismissOnScroll);
       window.removeEventListener("resize", reposition);
     };
   }, [anchor, align, baseItems, nested, titlebar, hasBadges, onRegisterBox, dismiss]);
 
   function openSubmenu(index: number, button: HTMLButtonElement, children: MenuItem[]) {
+    clearHoverTimer();
     setSubmenu({ index, trigger: button, items: children });
   }
 
@@ -226,25 +258,47 @@ function MenuPane({
   return <>
     <div
       className={"popup" + (nested ? " popup-sub" : titlebar ? " popup-titlebar" : "")}
+      style={depth > 0 ? { zIndex: 32 + depth } : undefined}
       ref={box}
       role="menu" aria-label={ariaLabel}
       tabIndex={-1}
+      onMouseEnter={() => { onEnterSubmenu?.(); }}
       onMouseMove={(event) => {
         // Keyboard scrolling can fire mouseenter under a stationary pointer.
         // Only actual movement should switch the highlighted command.
+        onEnterSubmenu?.();
         const button = (event.target as Element).closest<HTMLButtonElement>("button[data-menu-idx]");
         if (!button) return;
         const index = Number(button.dataset.menuIdx);
-        if (submenu?.index === index) return;
+        if (submenu?.index === index) {
+          clearHoverTimer();
+          return;
+        }
+        const pane = event.currentTarget;
         const children = items[index]?.children;
-        (button.disabled ? event.currentTarget : button).focus({ preventScroll: true });
-        if (children?.length && !button.disabled) openSubmenu(index, button, children);
-        else if (submenu) setSubmenu(null);
+        const activate = () => {
+          if (!button.isConnected) return;
+          if (children?.length && !button.disabled) openSubmenu(index, button, children);
+          else {
+            (button.disabled ? pane : button).focus({ preventScroll: true });
+            if (submenu) setSubmenu(null);
+          }
+        };
+        if (submenu) {
+          // Keep Enter in the open submenu until the pointer actually switches rows.
+          clearHoverTimer();
+          hoverTimer.current = window.setTimeout(() => {
+            hoverTimer.current = null;
+            activate();
+          }, 150);
+        } else activate();
       }}
       onMouseLeave={() => {
+        clearHoverTimer();
         if (!submenu) box.current?.focus({ preventScroll: true });
       }}
       onKeyDown={(event) => {
+        cancelPendingHover();
         if (event.key === "Tab") {
           // Native Tab/Shift+Tab must continue from the invoking control.
           event.stopPropagation();
@@ -304,8 +358,7 @@ function MenuPane({
               openSubmenu(i, event.currentTarget, item.children);
               return;
             }
-            onCloseAll();
-            item.action?.();
+            onCloseAll(item);
           }}
         >
           {hasLeadColumn && (
@@ -326,23 +379,27 @@ function MenuPane({
         items={submenu.items}
         anchor={submenu.trigger}
         nested
+        depth={depth + 1}
         titlebar={titlebar}
         ariaLabel={items[submenu.index]?.text}
         dismiss={dismiss}
         onCloseAll={onCloseAll}
         onCloseSelf={() => {
+          clearHoverTimer();
           setSubmenu(null);
           submenu.trigger.focus({ preventScroll: true });
           revealMenuItem(box.current!, submenu.trigger);
         }}
+        onEnterSubmenu={cancelPendingHover}
         onRegisterBox={onRegisterBox}
       />
     )}
   </>;
 }
 
-export function Popup({ menu, close, ariaLabel, badges, liveItems }: {
+export function Popup({ menu, close, isCurrent, ariaLabel, badges, liveItems }: {
   menu: MenuState; close: () => void; ariaLabel?: string; badges?: ReadonlyMap<string, ReactNode>;
+  isCurrent?: () => boolean;
   liveItems?: LiveMenuItems;
 }) {
   const boxes = useRef(new Set<HTMLDivElement>());
@@ -350,10 +407,11 @@ export function Popup({ menu, close, ariaLabel, badges, liveItems }: {
 
   // Restore before invoking a command so the command can focus a canvas or field.
   // Outside clicks and focus changes dismiss directly and keep their own target.
-  function closeFromMenu() {
+  function closeFromMenu(item?: NonNullable<MenuItem>) {
     const target = menu.anchor ?? previousFocus.current;
     close();
     if (target?.isConnected) target.focus({ preventScroll: true });
+    if (item?.action && (!isCurrent || isCurrent())) item.action();
   }
 
   useEffect(() => {
@@ -423,13 +481,17 @@ function trackDialogFooter(form: HTMLElement, footer: HTMLElement) {
   };
 }
 
-export function Dialog({ title, icon: TitleIcon, children, close, className = "", heading = true }: {
+export function Dialog({
+  title, icon: TitleIcon, children, close, className = "", heading = true, closeDisabled = false, closeLabel, localShortcuts = false,
+}: {
   title: string; icon?: LucideIcon; children: ReactNode; close: () => void; className?: string; heading?: boolean;
+  closeDisabled?: boolean; closeLabel?: string; localShortcuts?: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   useLayoutEffect(() => {
     const element = dialog.current!;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     element.showModal();
     // React runs autoFocus before a native dialog becomes focusable.
     const explicit = element.querySelector<HTMLElement>("[data-initial-focus]:not(:disabled)");
@@ -447,13 +509,20 @@ export function Dialog({ title, icon: TitleIcon, children, close, className = ""
     const field = explicit ?? (visible ? candidate : null);
     field?.focus({ preventScroll: true });
     if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) field.select();
-    return () => { stopTracking?.(); element.close(); };
+    return () => {
+      stopTracking?.();
+      element.close();
+      if (previousFocus?.isConnected && (!document.activeElement || document.activeElement === document.body || element.contains(document.activeElement))) {
+        previousFocus.focus({ preventScroll: true });
+      }
+    };
   }, []);
   return <dialog ref={dialog} className={"dialog " + className} aria-labelledby={titleId}
+    data-shortcuts-local={localShortcuts || undefined}
     onKeyDown={event => { if (event.key === "Escape" && event.repeat) event.preventDefault(); }}
     onCancel={(event) => { event.preventDefault(); close(); }}>
     {heading ? <div className="dialog-head"><h2 id={titleId}>{TitleIcon && <TitleIcon size={16} aria-hidden="true" />}{title}</h2>
-      <IconButton icon={X} title={label("关闭对话框", "Close dialog")} click={close} /></div> : <span id={titleId} hidden>{title}</span>}
+      <IconButton icon={X} title={closeLabel ?? label("关闭对话框", "Close dialog")} disabled={closeDisabled} click={close} /></div> : <span id={titleId} hidden>{title}</span>}
     {children}
   </dialog>;
 }
@@ -468,13 +537,26 @@ export function usePointerSort(axis: "x" | "y", onDrop: (source: string, target:
   const suppressClick = useRef(false);
   const latest = useRef(onDrop);
   latest.current = onDrop;
-  useEffect(() => {
+  const axisRef = useRef(axis);
+  axisRef.current = axis;
+  const detachRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    detachRef.current?.();
+    detachRef.current = null;
+    session.current = null;
+  }, []);
+
+  function attachListeners() {
+    if (detachRef.current) return;
     function targetAt(event: PointerEvent, list: HTMLElement): SortTarget | undefined {
       const row = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-sort-key]");
       const key = row?.dataset.sortKey;
       if (!row || !key || row.closest("[data-sort-list]") !== list) return;
       const rect = row.getBoundingClientRect();
-      const fraction = axis === "x" ? (event.clientX - rect.left) / rect.width : (event.clientY - rect.top) / rect.height;
+      const fraction = axisRef.current === "x"
+        ? (event.clientX - rect.left) / rect.width
+        : (event.clientY - rect.top) / rect.height;
       return { key, fraction };
     }
     function move(event: PointerEvent) {
@@ -487,17 +569,17 @@ export function usePointerSort(axis: "x" | "y", onDrop: (source: string, target:
       }
       event.preventDefault();
       const bounds = drag.list.getBoundingClientRect();
-      if (axis === "x" && event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
+      if (axisRef.current === "x" && event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
         if (event.clientX > bounds.right - 14) drag.list.scrollLeft += 14;
         if (event.clientX < bounds.left + 14) drag.list.scrollLeft -= 14;
       }
-      if (axis === "y" && event.clientX >= bounds.left && event.clientX <= bounds.right) {
+      if (axisRef.current === "y" && event.clientX >= bounds.left && event.clientX <= bounds.right) {
         if (event.clientY > bounds.bottom - 14) drag.list.scrollTop += 14;
         if (event.clientY < bounds.top + 14) drag.list.scrollTop -= 14;
       }
       const hit = targetAt(event, drag.list);
       const target = hit?.key;
-      const fraction = axis === "y" && hit ? hit.fraction : undefined;
+      const fraction = axisRef.current === "y" && hit ? hit.fraction : undefined;
       setActive((current) => current?.key === drag.key && current.target === target && current.fraction === fraction
         ? current : { key: drag.key, target, fraction });
     }
@@ -505,6 +587,8 @@ export function usePointerSort(axis: "x" | "y", onDrop: (source: string, target:
       const drag = session.current;
       if (!drag || event.pointerId !== drag.pointer) return;
       session.current = null;
+      detachRef.current?.();
+      detachRef.current = null;
       if (!drag.moving) return;
       const target = event.type === "pointerup" ? targetAt(event, drag.list) : undefined;
       if (drag.list.hasPointerCapture(event.pointerId)) drag.list.releasePointerCapture(event.pointerId);
@@ -516,18 +600,22 @@ export function usePointerSort(axis: "x" | "y", onDrop: (source: string, target:
     window.addEventListener("pointermove", move, { passive: false });
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", finish);
-    return () => {
+    detachRef.current = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
     };
-  }, [axis]);
+  }
+
   return {
     active,
     start(event: ReactPointerEvent<HTMLElement>, key: string) {
       if (event.button !== 0 || session.current) return;
       const list = event.currentTarget.closest<HTMLElement>("[data-sort-list]");
-      if (list) session.current = { pointer: event.pointerId, key, list, x: event.clientX, y: event.clientY, moving: false };
+      if (list) {
+        session.current = { pointer: event.pointerId, key, list, x: event.clientX, y: event.clientY, moving: false };
+        attachListeners();
+      }
     },
     guardClick(event: MouseEvent<HTMLElement>) {
       if (!suppressClick.current) return;

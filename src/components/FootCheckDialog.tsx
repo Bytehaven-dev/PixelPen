@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, Footprints, MapPin } from "lucide-react";
 import { Artwork } from "../Artwork";
 import { Dialog, label } from "../ui";
+import { VisualSelect } from "./ui/Controls";
 import { compositeFrame } from "../core/compositor";
 import { getSocketAtFrame } from "../core/metadata/index";
 import { emptyFootCheck, measureContacts, validateFootCheck } from "../core/motion/footContact";
@@ -78,15 +79,19 @@ export default function FootCheckDialog({ doc, variant, initial, onDone }: Props
     <div className="fc-content">
       <div className="fc-settings">
         {feet.map(foot => <label key={foot} className={`fc-${foot}`}><span>{footName(foot)}</span>
-          <select aria-label={footName(foot)} value={plan[foot].socketId} disabled={!sockets.length} onChange={e => {
-            delete anchor.current[foot];
-            setPlan({ ...plan, [foot]: { socketId: e.target.value, frames: [] } });
-          }}>
-            <option value="">{label("选择挂点", "Socket…")}</option>
-            {sockets.map(s => <option key={s.id} value={s.id} disabled={plan[foot === "left" ? "right" : "left"].socketId === s.id}>
-              {s.name}
-            </option>)}
-          </select>
+          <VisualSelect ariaLabel={footName(foot)} size="xs" value={plan[foot].socketId} disabled={!sockets.length}
+            onChange={socketId => {
+              delete anchor.current[foot];
+              setPlan({ ...plan, [foot]: { socketId, frames: [] } });
+            }}
+            options={[
+              { value: "", label: label("选择挂点", "Socket…") },
+              ...sockets.map(s => ({
+                value: s.id,
+                label: s.name,
+                disabled: plan[foot === "left" ? "right" : "left"].socketId === s.id,
+              })),
+            ]} />
         </label>)}
         <label title={label("向右为正，向左为负", "Positive to the right, negative to the left")}>
           {label("水平速度 (px/s)", "Speed X (px/s)")}

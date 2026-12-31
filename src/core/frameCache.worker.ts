@@ -4,9 +4,12 @@ import type { FrameReply, FrameRequest, FrameSource } from "./frameCache";
 let source: FrameSource | undefined;
 self.onmessage = ({ data: request }: MessageEvent<FrameRequest>) => {
   if (request.source) source = request.source;
-  const frame = request.frame;
+  const { frame, gen } = request;
   if (!source) {
-    self.postMessage({ frame, error: { code: "INTERNAL", message: "Missing frame source" } } satisfies FrameReply);
+    const reply: FrameReply = gen !== undefined
+      ? { frame, gen, error: { code: "INTERNAL", message: "Missing frame source" } }
+      : { frame, error: { code: "INTERNAL", message: "Missing frame source" } };
+    self.postMessage(reply);
     return;
   }
   const { doc, layer, variant } = source;
@@ -18,5 +21,6 @@ self.onmessage = ({ data: request }: MessageEvent<FrameRequest>) => {
     buffers.add(prefix.buffer);
     buffers.add(matte.buffer as ArrayBuffer);
   }
-  self.postMessage({ frame, data } satisfies FrameReply, { transfer: [...buffers] });
+  const reply: FrameReply = gen !== undefined ? { frame, gen, data } : { frame, data };
+  self.postMessage(reply, { transfer: [...buffers] });
 };

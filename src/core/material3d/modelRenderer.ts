@@ -1,90 +1,20 @@
 import {
-  BufferAttribute, BufferGeometry, ClampToEdgeWrapping, DataTexture, DirectionalLight, DoubleSide,
-  EdgesGeometry, HemisphereLight, LineBasicMaterial, LineSegments, LinearFilter, LinearMipmapLinearFilter,
-  Matrix4, Mesh, MeshBasicMaterial, MeshStandardMaterial, NearestFilter, NearestMipmapLinearFilter, PerspectiveCamera,
-  PMREMGenerator, Raycaster, RepeatWrapping, Scene, ShaderMaterial, SRGBColorSpace, Vector2, Vector3, WebGLRenderer,
+  BufferAttribute, BufferGeometry, DirectionalLight, DoubleSide,
+  EdgesGeometry, HemisphereLight, LineBasicMaterial, LineSegments,
+  Matrix4, Mesh, MeshBasicMaterial, MeshStandardMaterial, NearestFilter, PerspectiveCamera,
+  PMREMGenerator, Raycaster, Scene, ShaderMaterial, Vector2, Vector3, WebGLRenderer,
 } from "three";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import type { Material3DMaps } from "./types";
 import type { ModelGrid, ModelSurface } from "./modelGeometry";
 import type { ModelHit } from "./modelPaint";
 import { modelPicker, modelPixel } from "./modelPaint";
+import { atlasMipmaps } from "./mipmaps";
+import { modelMaterial, type ModelFilter } from "./modelMaterial";
 
-export type ModelFilter = "nearest" | "mipmap" | "smooth";
+export { atlasMipmaps, modelMaterial, type ModelFilter };
 const components = { normal: -1, ao: 0, roughness: 1, metallic: 2 } as const;
 export type ModelInspection = "lit" | "noNormal" | "fixedRoughness" | keyof typeof components;
-
-/** Stop before adjacent atlas cells mix. For odd-sized cells the last safe
- * level is the last one with an integral number of texels per cell. */
-export function atlasMipmaps(data: Uint8Array, width: number, height: number, size: number, srgb: boolean) {
-  const levels = [{ data, width, height }];
-  const linear = srgb ? Float32Array.from({ length: 256 }, (_, i) => (i/255) ** 2.2) : null;
-  while (size > 1 && !(size%2) && !(width%2) && !(height%2)) {
-    const next = new Uint8Array(width * height);
-    for (let y = 0; y < height; y += 2) {
-      for (let x = 0; x < width; x += 2) {
-        for (let c = 0; c < 4; c++) {
-          const i = (y*width+x)*4+c, j = i + width*4;
-          const a = data[i], b = data[i+4], d = data[j], e = data[j+4];
-          next[y*width+2*x+c] = Math.round(linear && c < 3
-            ? 255*((linear[a]+linear[b]+linear[d]+linear[e])/4)**(1/2.2)
-            : (a+b+d+e)/4);
-        }
-      }
-    }
-    size /= 2; width /= 2; height /= 2;
-    data = next;
-    levels.push({ data, width, height });
-  }
-  return levels;
-}
-
-export function modelMaterial(maps: Material3DMaps, atlasSize: number, filter: ModelFilter, preview = false) {
-  const { width, height } = maps;
-  let hasAlpha = false;
-  function texture(key: "base" | "normal" | "orm" | "emission") {
-    const pixels = maps[key];
-    const data = new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength).slice();
-    if (key === "base") {
-      for (let i = 0; i < data.length; i += 4) {
-        const alpha = data[i+3]/255;
-        if (alpha === 1) continue;
-        hasAlpha = true;
-        // Keep unpainted surfaces visible and pickable in the editor only.
-        if (preview) {
-          const gray = ((Math.floor(i/4/width/4) + Math.floor(i/4%width/4)) % 2) ? 112 : 127;
-          for (let c = 0; c < 3; c++) data[i+c] = data[i+c]*alpha + gray*(1-alpha);
-          data[i+3] = 255;
-        }
-      }
-    }
-    const tex = new DataTexture(data, width, height);
-    tex.name = key;
-    const srgb = key === "base" || key === "emission";
-    if (srgb) tex.colorSpace = SRGBColorSpace;
-    tex.wrapS = tex.wrapT = atlasSize ? ClampToEdgeWrapping : RepeatWrapping;
-    const smooth = filter === "smooth" && !atlasSize;
-    tex.magFilter = smooth ? LinearFilter : NearestFilter;
-    // GLB has no way to store a per-cell maximum LOD. Export atlases as point-filtered.
-    const mip = filter !== "nearest" && (!atlasSize || (preview && !(atlasSize%2)));
-    tex.minFilter = !mip ? NearestFilter : smooth ? LinearMipmapLinearFilter : NearestMipmapLinearFilter;
-    tex.anisotropy = smooth ? 4 : 1;
-    tex.generateMipmaps = mip && !atlasSize;
-    if (mip && atlasSize) tex.mipmaps = atlasMipmaps(data, width, height, atlasSize, srgb);
-    tex.needsUpdate = true;
-    return tex;
-  }
-  const map = texture("base"), normalMap = texture("normal"), orm = texture("orm"), emissiveMap = texture("emission");
-  const material = new MeshStandardMaterial({
-    map, normalMap, normalScale: new Vector2(1, -1), roughnessMap: orm, metalnessMap: orm,
-    aoMap: orm, roughness: 1, metalness: 1, emissiveMap, emissive: 0xffffff, transparent: hasAlpha && !preview,
-  });
-  material.name = "PixelPen";
-  return { material, dispose() {
-    for (const tex of [map, normalMap, orm, emissiveMap]) tex.dispose();
-    material.dispose();
-  } };
-}
 
 /** Reuse the preview textures (including atlas-safe mip levels) across comparisons.
  * GLB export always builds its own unmodified standard material. */

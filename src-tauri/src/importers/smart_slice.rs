@@ -22,85 +22,97 @@ pub fn import(path: &Path) -> FileResult<Project> {
 fn slice(sheet: &RgbaImage, name: String) -> FileResult<Project> {
     let width = sheet.width() as usize;
     let height = sheet.height() as usize;
+    let raw = sheet.as_raw();
     let mut visited = vec![0u64; (width * height).div_ceil(64)];
-    let alpha = |index: usize| sheet.as_raw()[index * 4 + 3];
-    let mut check = |index: usize| {
-        let bit = 1u64 << (index % 64);
-        let word = &mut visited[index / 64];
-        let new = *word & bit == 0 && alpha(index) != 0;
+    let mut check = |x: usize, y: usize| {
+        let index = y * width + x;
+        let bit = 1u64 << (index & 63);
+        let word = &mut visited[index >> 6];
+        let new = *word & bit == 0 && raw[index * 4 + 3] != 0;
         *word |= bit;
         new
     };
     let mut islands = Vec::new();
-    let mut queue = VecDeque::new();
-    let mut component = Vec::new();
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut component: Vec<(usize, usize)> = Vec::new();
     let (mut canvas_w, mut canvas_h) = (0, 0);
-    for first in 0..width * height {
-        if !check(first) {
-            continue;
+    for sy in 0..height {
+        if sy & 31 == 0 {
+            crate::project_io::checkpoint()?;
         }
-        if islands.len() == MAX_FRAMES {
-            return Err(Kind::Limit.error(format!(
-                "检测到至少 {} 帧，超过工程上限 {MAX_FRAMES} 帧。请分批导入。",
-                MAX_FRAMES + 1
-            )));
-        }
-        let (mut left, mut top) = (first % width, first / width);
-        let (mut right, mut bottom) = (left, top);
-        queue.push_back(first);
-        while let Some(index) = queue.pop_front() {
-            component.push(index);
-            let (x, y) = (index % width, index / width);
-            left = left.min(x);
-            right = right.max(x);
-            top = top.min(y);
-            bottom = bottom.max(y);
-            if right - left >= MAX_SIDE as usize || bottom - top >= MAX_SIDE as usize {
-                return Err(Kind::Limit.error(format!("单帧宽高不能超过 {MAX_SIDE} 像素。")));
+        for sx in 0..width {
+            if !check(sx, sy) {
+                continue;
             }
-            for row in y.saturating_sub(1)..=(y + 1).min(height - 1) {
-                for col in x.saturating_sub(1)..=(x + 1).min(width - 1) {
-                    let neighbor = row * width + col;
-                    if check(neighbor) {
-                        queue.push_back(neighbor);
+            if islands.len() == MAX_FRAMES {
+                return Err(Kind::Limit.error(format!(
+                    "检测到至少 {} 帧，超过工程上限 {MAX_FRAMES} 帧。请分批导入。",
+                    MAX_FRAMES + 1
+                )));
+            }
+            let (mut left, mut top) = (sx, sy);
+            let (mut right, mut bottom) = (sx, sy);
+            queue.push_back((sx, sy));
+            let mut visited_count = 0usize;
+            while let Some((x, y)) = queue.pop_front() {
+                visited_count += 1;
+                if visited_count & 16383 == 0 {
+                    crate::project_io::checkpoint()?;
+                }
+                component.push((x, y));
+                left = left.min(x);
+                right = right.max(x);
+                top = top.min(y);
+                bottom = bottom.max(y);
+                if right - left >= MAX_SIDE as usize || bottom - top >= MAX_SIDE as usize {
+                    return Err(Kind::Limit.error(format!("单帧宽高不能超过 {MAX_SIDE} 像素。")));
+                }
+                for row in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                    for col in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                        if check(col, row) {
+                            queue.push_back((col, row));
+                        }
                     }
                 }
             }
+            let (w, h) = ((right - left + 1) as u32, (bottom - top + 1) as u32);
+            canvas_w = canvas_w.max(w);
+            canvas_h = canvas_h.max(h);
+            if (islands.len() + 1) * (canvas_w * canvas_h) as usize > MAX_UNIQUE_CEL_PIXELS {
+                return Err(Kind::Limit.error("对齐后的精灵图集总像素数超出工程上限。"));
+            }
+            let iw = w as usize;
+            let mut island = vec![0u8; iw * h as usize * 4];
+            for (x, y) in component.drain(..) {
+                let src = (y * width + x) * 4;
+                let dst = ((y - top) * iw + (x - left)) * 4;
+                island[dst..dst + 4].copy_from_slice(&raw[src..src + 4]);
+            }
+            islands.push((top, left, w, h, island));
         }
-        let (w, h) = ((right - left + 1) as u32, (bottom - top + 1) as u32);
-        canvas_w = canvas_w.max(w);
-        canvas_h = canvas_h.max(h);
-        if (islands.len() + 1) * (canvas_w * canvas_h) as usize > MAX_UNIQUE_CEL_PIXELS {
-            return Err(Kind::Limit.error("对齐后的精灵图集总像素数超出工程上限。"));
-        }
-        let mut island = RgbaImage::new(w, h);
-        for index in component.drain(..) {
-            let (x, y) = (index % width, index / width);
-            island.put_pixel(
-                (x - left) as u32,
-                (y - top) as u32,
-                *sheet.get_pixel(x as u32, y as u32),
-            );
-        }
-        islands.push((top, left, island));
     }
     if islands.is_empty() {
         return Err(Kind::InvalidInput.error("PNG 图集中没有可切片的非透明像素。"));
     }
     validate_size(canvas_w, canvas_h, 1, islands.len()).map_err(|msg| Kind::Limit.error(msg))?;
-    islands.sort_by_key(|(top, left, _)| (*top, *left));
+    islands.sort_by_key(|(top, left, _, _, _)| (*top, *left));
     let mut project = image_project(name, canvas_w, canvas_h);
     project.manifest.palette = crate::project_io::PALETTE.iter().map(|c| (*c).to_owned()).collect();
-    for (_, _, island) in islands {
-        let mut padded = RgbaImage::new(canvas_w, canvas_h);
-        image::imageops::replace(
-            &mut padded,
-            &island,
-            i64::from((canvas_w - island.width()) / 2),
-            i64::from((canvas_h - island.height()) / 2),
-        );
+    let dst_stride = canvas_w as usize * 4;
+    for (_, _, iw, ih, island) in islands {
+        crate::project_io::checkpoint()?;
+        let mut padded = vec![0u8; dst_stride * canvas_h as usize];
+        let ox = ((canvas_w - iw) / 2) as usize * 4;
+        let oy = ((canvas_h - ih) / 2) as usize;
+        let src_row_bytes = iw as usize * 4;
+        for row in 0..ih as usize {
+            let src_start = row * src_row_bytes;
+            let dst_start = (oy + row) * dst_stride + ox;
+            padded[dst_start..dst_start + src_row_bytes]
+                .copy_from_slice(&island[src_start..src_start + src_row_bytes]);
+        }
         // Each island is independently editable, even if its pixels match.
-        append_image(&mut project, padded.into_raw(), IMAGE_DURATION_MS, false)?;
+        append_image(&mut project, padded, IMAGE_DURATION_MS, false)?;
     }
     Ok(project)
 }

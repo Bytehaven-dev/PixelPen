@@ -141,8 +141,8 @@
 .pp-agent-resume-dialog .dialog-footer { flex-wrap: wrap; }
 .pp-resume-destination, .pp-resume-source { display: grid; gap: 3px; }
 .pp-resume-details summary { color: var(--muted); cursor: pointer; width: fit-content; }
-.pp-resume-details summary:hover { color: var(--ink); }
+.pp-resume-details summary:hover { color: var(--text); }
 .pp-resume-source { padding-top: 8px; }
 .pp-resume-source code { font-size: inherit; }
 .pp-resume-source button { justify-self: start; margin-top: 4px; }
-.pp-resume-source [role=status] { color: var(--ink); }
+.pp-resume-source [role=status] { color: var(--text); }

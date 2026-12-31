@@ -104,6 +104,19 @@ fn next_frame(index: usize, duration_ms: u32) -> Frame {
 }
 
 fn append_image(project: &mut Project, pixels: Vec<u8>, duration_ms: u32, link_previous: bool) -> FileResult<()> {
+    append_image_cow(project, std::borrow::Cow::Owned(pixels), duration_ms, link_previous)
+}
+
+fn append_image_slice(project: &mut Project, pixels: &[u8], duration_ms: u32, link_previous: bool) -> FileResult<()> {
+    append_image_cow(project, std::borrow::Cow::Borrowed(pixels), duration_ms, link_previous)
+}
+
+fn append_image_cow(
+    project: &mut Project,
+    pixels: std::borrow::Cow<'_, [u8]>,
+    duration_ms: u32,
+    link_previous: bool,
+) -> FileResult<()> {
     if pixels.is_empty() || pixels.len() != project.manifest.cel_byte_len() {
         return Err(Kind::CorruptInput.error("导入动画的帧尺寸无效。"));
     }
@@ -117,13 +130,13 @@ fn append_image(project: &mut Project, pixels: Vec<u8>, duration_ms: u32, link_p
         .last()
         .and_then(|frame| frame.cels.get("import-layer"))
     {
-        Some(id) if link_previous && project.cel_store[id] == pixels => id.clone(),
+        Some(id) if link_previous && project.cel_store[id].as_slice() == pixels.as_ref() => id.clone(),
         _ => {
             if project.cel_store.len() >= MAX_UNIQUE_CEL_PIXELS / (pixels.len() / 4) {
                 return Err(Kind::Limit.error("导入动画的总像素数超出工程上限。"));
             }
             let id = format!("import-{index}");
-            project.cel_store.insert(id.clone(), pixels);
+            project.cel_store.insert(id.clone(), pixels.into_owned());
             id
         }
     };

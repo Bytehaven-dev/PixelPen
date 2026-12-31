@@ -4,7 +4,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { AppError, toAppError, type Result } from "./core/errors";
 import { getLocale, t } from "./core/i18n";
 import { PROJECT_EXTENSION } from "./core/types";
-import type { Pixels } from "./model";
+import type { Pixels } from "./core/types";
 import type { DocTab } from "./core/workspace";
 
 export const basename = (path: string) => path.split(/[\\/]/).at(-1) ?? path;

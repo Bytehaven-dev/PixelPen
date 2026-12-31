@@ -264,6 +264,31 @@ export function makeMaterial3DMaps(doc: PixelDocument, settings: Material3DSetti
   return result.value;
 }
 
+type ChannelCache = {
+  normal?: {
+    width: number; height: number; mode: "height" | "paint";
+    atlas: boolean; tileSize: number; strength: number;
+    pixels: Pixels | undefined; opacity: number; output: Pixels;
+  };
+  orm?: {
+    width: number; height: number;
+    ao: Pixels | undefined; aoOp: number;
+    rough: Pixels | undefined; roughOp: number;
+    metal: Pixels | undefined; metalOp: number;
+    output: Pixels;
+  };
+  emission?: {
+    width: number; height: number;
+    pixels: Pixels | undefined; opacity: number; output: Pixels;
+  };
+};
+const channelCache: ChannelCache = {};
+
+function layerOpacityOf(doc: PixelDocument, id: string): number {
+  const layer = doc.layers.find(item => item.id === id && item.kind === "raster");
+  return layer ? layer.opacity : -1;
+}
+
 /** Only known channel failures can fall back to the base layer. Compositor failures must propagate. */
 export function tryMakeMaterial3DMaps(doc: PixelDocument, settings: Material3DSettings, variantId?: string | null): Result<Material3DMaps> {
   const { width, height } = doc;
@@ -285,22 +310,71 @@ export function tryMakeMaterial3DMaps(doc: PixelDocument, settings: Material3DSe
     layer.id === settings.layers.base && !layer.visible ? { ...layer, visible: true } : layer);
   // Only a canvas preview supplies a skin. Never remap the data channels.
   const base = compositeFrame({ ...doc, layers }, doc.activeFrame, { forExport: true, variantId });
-  const normal = new Uint8ClampedArray(base.length), orm = new Uint8ClampedArray(base.length);
-  const emission = new Uint8ClampedArray(base.length);
-  const ao = source(doc, settings, "ao", inputs.ao), rough = source(doc, settings, "roughness", inputs.roughness);
-  const metal = source(doc, settings, "metallic", inputs.metallic), light = source(doc, settings, "emission", inputs.emission);
-  const paint = settings.normalSource === "paint" ? source(doc, settings, "normal", inputs.normal) : undefined;
-  if (!paint) heightNormals(doc, settings, normal, inputs.height);
-  for (let i = 0; i < base.length; i += 4) {
-    orm[i] = ao(i);
-    orm[i + 1] = rough(i);
-    orm[i + 2] = metal(i);
-    orm[i + 3] = emission[i + 3] = 255;
-    for (let c = 0; c < 3; c++) {
-      emission[i + c] = light(i, c);
-      if (paint) normal[i + c] = paint(i, c);
+
+  const normalOp = layerOpacityOf(doc, settings.normalSource === "paint" ? settings.layers.normal : settings.layers.height);
+  const normalSrc = settings.normalSource === "paint" ? inputs.normal : inputs.height;
+  const cachedNormal = channelCache.normal;
+  let normal: Pixels;
+  if (cachedNormal && cachedNormal.width === width && cachedNormal.height === height
+    && cachedNormal.mode === settings.normalSource
+    && cachedNormal.pixels === normalSrc && cachedNormal.opacity === normalOp
+    && (settings.normalSource === "paint"
+      || (cachedNormal.atlas === settings.atlas && cachedNormal.tileSize === settings.tileSize && cachedNormal.strength === settings.strength))) {
+    normal = cachedNormal.output;
+  } else {
+    normal = new Uint8ClampedArray(base.length);
+    if (settings.normalSource === "paint") {
+      const paint = source(doc, settings, "normal", inputs.normal);
+      for (let i = 0; i < base.length; i += 4) {
+        normal[i] = paint(i, 0); normal[i + 1] = paint(i, 1); normal[i + 2] = paint(i, 2); normal[i + 3] = 255;
+      }
+    } else {
+      heightNormals(doc, settings, normal, inputs.height);
     }
-    if (paint) normal[i + 3] = 255;
+    channelCache.normal = {
+      width, height, mode: settings.normalSource,
+      atlas: settings.atlas, tileSize: settings.tileSize, strength: settings.strength,
+      pixels: normalSrc, opacity: normalOp, output: normal,
+    };
   }
+
+  const aoOp = layerOpacityOf(doc, settings.layers.ao);
+  const roughOp = layerOpacityOf(doc, settings.layers.roughness);
+  const metalOp = layerOpacityOf(doc, settings.layers.metallic);
+  const cachedOrm = channelCache.orm;
+  let orm: Pixels;
+  if (cachedOrm && cachedOrm.width === width && cachedOrm.height === height
+    && cachedOrm.ao === inputs.ao && cachedOrm.aoOp === aoOp
+    && cachedOrm.rough === inputs.roughness && cachedOrm.roughOp === roughOp
+    && cachedOrm.metal === inputs.metallic && cachedOrm.metalOp === metalOp) {
+    orm = cachedOrm.output;
+  } else {
+    orm = new Uint8ClampedArray(base.length);
+    const ao = source(doc, settings, "ao", inputs.ao);
+    const rough = source(doc, settings, "roughness", inputs.roughness);
+    const metal = source(doc, settings, "metallic", inputs.metallic);
+    for (let i = 0; i < base.length; i += 4) {
+      orm[i] = ao(i); orm[i + 1] = rough(i); orm[i + 2] = metal(i); orm[i + 3] = 255;
+    }
+    channelCache.orm = {
+      width, height, ao: inputs.ao, aoOp, rough: inputs.roughness, roughOp, metal: inputs.metallic, metalOp, output: orm,
+    };
+  }
+
+  const emissionOp = layerOpacityOf(doc, settings.layers.emission);
+  const cachedEmission = channelCache.emission;
+  let emission: Pixels;
+  if (cachedEmission && cachedEmission.width === width && cachedEmission.height === height
+    && cachedEmission.pixels === inputs.emission && cachedEmission.opacity === emissionOp) {
+    emission = cachedEmission.output;
+  } else {
+    emission = new Uint8ClampedArray(base.length);
+    const light = source(doc, settings, "emission", inputs.emission);
+    for (let i = 0; i < base.length; i += 4) {
+      emission[i] = light(i, 0); emission[i + 1] = light(i, 1); emission[i + 2] = light(i, 2); emission[i + 3] = 255;
+    }
+    channelCache.emission = { width, height, pixels: inputs.emission, opacity: emissionOp, output: emission };
+  }
+
   return { ok: true, value: { width, height, base, normal, orm, emission } };
 }

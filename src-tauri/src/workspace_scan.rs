@@ -2,7 +2,10 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, LazyLock, Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -15,17 +18,18 @@ use crate::{
         tilemap::{layer_display, ordered_layers, sample_tile},
     },
     importers::{aseprite, extension, gif, open_png},
-    project_io::{FileResult, open_project, run_file},
+    project_io::{FileResult, LazyPxp, run_file},
     schema::{
         ExportTarget, LayerKind, MAX_UNIQUE_CEL_PIXELS, PROJECT_EXTENSION, Project, TILE_INDEX_MASK,
         WorkspaceAsset, WorkspaceAssetKind, WorkspaceOutputKey, WorkspaceProfile, WorkspaceSyncStatus,
     },
-    sync::{files_fresh, keyed_outputs, output_guard::output_identity, workspace_profile_outputs, ProfileOutputs},
+    sync::{files_fresh, keyed_outputs, output_guard::output_identity, workspace_profile_outputs_lazy, ProfileOutputs},
 };
 
 const THUMB_SIDE: u32 = 32;
 const RECENT_SIDE: u32 = 128;
-const CACHE_ENTRIES: usize = 128;
+const CACHE_ENTRIES: usize = 512;
+const MAX_SCAN_DEPTH: usize = 64;
 const MAX_CACHED_PLAN_BYTES: usize = 64 * 1024;
 static THUMBNAILS: LazyLock<Mutex<VecDeque<CachedThumbnail>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
@@ -99,45 +103,62 @@ pub(crate) struct AssetPath {
     length: u64,
 }
 
-pub(crate) fn asset_paths(root: &Path) -> Result<Vec<AssetPath>, String> {
-    let root = std::path::absolute(root).map_err(|error| error.to_string())?;
-    if !root.is_dir() {
-        return Err(format!("项目目录不存在：{}", root.display()));
+#[cfg(windows)]
+fn is_name_surrogate_reparse_point(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+    };
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    // Microsoft IsReparseTagNameSurrogate(tag): mount points, junctions and
+    // symlinks set bit 29; cloud placeholder folders (OneDrive, etc.) do not.
+    const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: wide is NUL-terminated and data is a valid writable WIN32_FIND_DATAW.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        // Fail closed if reparse tag cannot be inspected.
+        return Err(std::io::Error::last_os_error());
     }
-    let mut directories = vec![root];
+    // SAFETY: handle is valid and not INVALID_HANDLE_VALUE.
+    unsafe { FindClose(handle) };
+    Ok(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && data.dwReserved0 & IO_REPARSE_TAG_NAME_SURROGATE != 0)
+}
+
+fn scan_error(path: &Path, error: std::io::Error) -> String {
+    format!("Scan incomplete · 扫描未完成 · {} · {error}", path.display())
+}
+
+// Lint and sync use this listing for the entire folder. Never return an
+// apparently complete list when a directory or an asset could not be checked.
+pub(crate) fn asset_paths(root: &Path) -> Result<Vec<AssetPath>, String> {
+    let root = std::path::absolute(root).map_err(|error| scan_error(root, error))?;
+    let mut directories = vec![(root, 0usize)];
+    let mut children = Vec::new();
     let mut assets = Vec::new();
-    while let Some(directory) = directories.pop() {
-        let entries = fs::read_dir(&directory)
-            .map_err(|error| format!("无法扫描 {}：{error}", directory.display()))?;
+    while let Some((directory, depth)) = directories.pop() {
+        let entries = fs::read_dir(&directory).map_err(|error| scan_error(&directory, error))?;
+        let mut has_assets = false;
+        let mut has_settings = false;
+        let mut unreal = false;
         for entry in entries {
             crate::project_io::operation::checkpoint()?;
-            let entry = entry
-                .map_err(|error| format!("无法读取 {} 的目录项：{error}", directory.display()))?;
+            let entry = entry.map_err(|error| scan_error(&directory, error))?;
             let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|error| format!("无法检查 {}：{error}", path.display()))?;
+            let file_type = entry.file_type().map_err(|error| scan_error(&path, error))?;
             if file_type.is_symlink() {
                 continue;
             }
             if file_type.is_dir() {
-                if [".git", "node_modules", "target"]
-                    .into_iter()
-                    .any(|name| entry.file_name().eq_ignore_ascii_case(name))
-                {
-                    continue;
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    // Junctions and other reparse points can leave the selected directory or create cycles.
-                    let metadata = fs::symlink_metadata(&path)
-                        .map_err(|error| format!("无法检查 {}：{error}", path.display()))?;
-                    if metadata.file_attributes() & 0x400 != 0 {
-                        continue;
-                    }
-                }
-                directories.push(path);
+                let name = path.file_name().unwrap_or_default();
+                has_assets |= name.eq_ignore_ascii_case("Assets");
+                has_settings |= name.eq_ignore_ascii_case("ProjectSettings");
+                children.push(path);
             } else if file_type.is_file() {
                 let kind = if extension(&path, PROJECT_EXTENSION) {
                     WorkspaceAssetKind::Pxp
@@ -146,14 +167,11 @@ pub(crate) fn asset_paths(root: &Path) -> Result<Vec<AssetPath>, String> {
                 } else if extension(&path, "png") {
                     WorkspaceAssetKind::Png
                 } else {
+                    unreal |= extension(&path, "uproject") || extension(&path, "uplugin");
                     continue;
                 };
-                let metadata = entry
-                    .metadata()
-                    .map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
-                let modified = metadata
-                    .modified()
-                    .map_err(|error| format!("无法读取 {} 的修改时间：{error}", path.display()))?;
+                let metadata = entry.metadata().map_err(|error| scan_error(&path, error))?;
+                let modified = metadata.modified().map_err(|error| scan_error(&path, error))?;
                 assets.push(AssetPath {
                     path,
                     kind,
@@ -162,47 +180,137 @@ pub(crate) fn asset_paths(root: &Path) -> Result<Vec<AssetPath>, String> {
                 });
             }
         }
+        // Use sibling markers from the same directory pass. Ordinary artwork
+        // folders named Library or Saved are not engine caches.
+        let unity = has_assets && has_settings;
+        for path in children.drain(..) {
+            crate::project_io::operation::checkpoint()?;
+            let name = path.file_name().unwrap_or_default();
+            let matches = |names: &[&str]| names.iter().any(|s| name.eq_ignore_ascii_case(s));
+            if matches(&[".git", "node_modules", "target", ".godot", ".import"])
+                || (unity && matches(&["Library", "Temp", "Obj"]))
+                || (unreal && matches(&["Intermediate", "Saved", "Binaries"]))
+            {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                // Skip junctions and symlinks but allow cloud placeholder folders.
+                let metadata = fs::symlink_metadata(&path).map_err(|error| scan_error(&path, error))?;
+                if metadata.file_attributes() & 0x400 != 0
+                    && is_name_surrogate_reparse_point(&path).map_err(|error| scan_error(&path, error))?
+                {
+                    continue;
+                }
+            }
+            if depth >= MAX_SCAN_DEPTH {
+                return Err(format!(
+                    "Scan incomplete (depth limit {MAX_SCAN_DEPTH}) · 扫描未完成，目录超过 {MAX_SCAN_DEPTH} 层 · {}",
+                    path.display()
+                ));
+            }
+            directories.push((path, depth + 1));
+        }
     }
     assets.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(assets)
 }
 
+fn build_workspace_asset(root: &Path, asset: &AssetPath) -> WorkspaceAsset {
+    let display = |path: &Path| path.to_string_lossy().into_owned();
+    let mut summary = WorkspaceAsset {
+        path: display(&asset.path),
+        relative_path: display(asset.path.strip_prefix(root).unwrap_or(&asset.path)),
+        name: asset
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        kind: asset.kind,
+        modified_at_ms: asset
+            .modified
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        sync_status: WorkspaceSyncStatus::Unconfigured,
+        profiles: Vec::new(),
+        width: None,
+        height: None,
+        frame_count: None,
+        tag_count: None,
+        thumbnail_png: None,
+        error: None,
+    };
+    if let Err(error) = summarize(asset, &mut summary) {
+        summary.error = Some(error.to_string());
+    }
+    summary
+}
+
 pub fn scan(root: &Path) -> Result<Vec<WorkspaceAsset>, String> {
     let root = std::path::absolute(root).map_err(|error| error.to_string())?;
     let assets = asset_paths(&root)?;
-    Ok(assets
+    let workers = if assets.len() >= 4 {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(assets.len())
+            .min(8)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let mut results = Vec::with_capacity(assets.len());
+        for asset in &assets {
+            crate::project_io::operation::checkpoint()?;
+            results.push(build_workspace_asset(&root, asset));
+        }
+        return Ok(results);
+    }
+    let op = crate::project_io::operation::current();
+    let next = AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<WorkspaceAsset>>> =
+        Mutex::new((0..assets.len()).map(|_| None).collect());
+    let cancelled: Mutex<Option<String>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let op = op.clone();
+            let root = &root;
+            let assets = &assets;
+            let next = &next;
+            let slots = &slots;
+            let cancelled = &cancelled;
+            scope.spawn(move || {
+                crate::project_io::operation::with_inherited(op, || loop {
+                    if let Err(message) = crate::project_io::operation::checkpoint() {
+                        if let Ok(mut slot) = cancelled.lock() {
+                            slot.get_or_insert_with(|| message.to_owned());
+                        }
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= assets.len() {
+                        break;
+                    }
+                    let summary = build_workspace_asset(root, &assets[idx]);
+                    if let Ok(mut guard) = slots.lock() {
+                        guard[idx] = Some(summary);
+                    }
+                });
+            });
+        }
+    });
+    if let Ok(Some(message)) = cancelled.into_inner() {
+        return Err(message);
+    }
+    crate::project_io::operation::checkpoint()?;
+    Ok(slots
+        .into_inner()
+        .unwrap_or_default()
         .into_iter()
-        .map(|asset| {
-            let display = |path: &Path| path.to_string_lossy().into_owned();
-            let mut summary = WorkspaceAsset {
-                path: display(&asset.path),
-                relative_path: display(asset.path.strip_prefix(&root).unwrap_or(&asset.path)),
-                name: asset
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                kind: asset.kind,
-                modified_at_ms: asset
-                    .modified
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-                sync_status: WorkspaceSyncStatus::Unconfigured,
-                profiles: Vec::new(),
-                width: None,
-                height: None,
-                frame_count: None,
-                tag_count: None,
-                thumbnail_png: None,
-                error: None,
-            };
-            if let Err(error) = summarize(&asset, &mut summary) {
-                summary.error = Some(error.to_string());
-            }
-            summary
-        })
+        .flatten()
         .collect())
 }
 
@@ -211,21 +319,23 @@ fn decode_preview(asset: &AssetPath, current: &mut Option<ProfileOutputs>) -> Fi
         let image = open_png(&asset.path, MAX_UNIQUE_CEL_PIXELS as u64)?;
         return Ok(SourcePreview::plain(image_thumbnail(image, THUMB_SIDE)?));
     }
-    let project = match asset.kind {
-        WorkspaceAssetKind::Aseprite => aseprite::import_for_review(&asset.path)?.project,
-        _ => open_project(&asset.path)?,
-    };
-    let mut preview = SourcePreview::plain(project_thumbnail(&project, 0, THUMB_SIDE)?);
-    preview.tag_count = project.manifest.tags.len();
-    if asset.kind == WorkspaceAssetKind::Pxp {
-        let outputs = workspace_profile_outputs(&project, &asset.path, asset.modified);
-        if SourcePreview::fixed_plan(&outputs) {
-            preview.fixed_outputs = Some(outputs);
-        } else {
-            // Use this scan's plan once, without retaining it in the thumbnail cache.
-            *current = Some(outputs);
-            preview.fixed_outputs = None;
-        }
+    if asset.kind == WorkspaceAssetKind::Aseprite {
+        let project = aseprite::import_for_review(&asset.path)?.project;
+        let mut preview = SourcePreview::plain(project_thumbnail(&project, 0, THUMB_SIDE)?);
+        preview.tag_count = project.manifest.tags.len();
+        return Ok(preview);
+    }
+    let mut lazy = LazyPxp::open(&asset.path)?;
+    lazy.load_frame(0)?;
+    let mut preview = SourcePreview::plain(project_thumbnail(&lazy.project, 0, THUMB_SIDE)?);
+    preview.tag_count = lazy.project.manifest.tags.len();
+    let outputs = workspace_profile_outputs_lazy(&mut lazy, &asset.path, asset.modified)?;
+    if SourcePreview::fixed_plan(&outputs) {
+        preview.fixed_outputs = Some(outputs);
+    } else {
+        // Use this scan's plan once, without retaining it in the thumbnail cache.
+        *current = Some(outputs);
+        preview.fixed_outputs = None;
     }
     Ok(preview)
 }
@@ -244,7 +354,8 @@ fn summarize(asset: &AssetPath, summary: &mut WorkspaceAsset) -> FileResult<()> 
     let outputs = match preview.fixed_outputs.as_ref().or(current.as_ref()) {
         Some(outputs) => outputs,
         None => {
-            refreshed = workspace_profile_outputs(&open_project(&asset.path)?, &asset.path, asset.modified);
+            let mut lazy = LazyPxp::open(&asset.path)?;
+            refreshed = workspace_profile_outputs_lazy(&mut lazy, &asset.path, asset.modified)?;
             &refreshed
         }
     };
@@ -327,7 +438,10 @@ fn recent_thumbnail(path: &Path) -> FileResult<ProjectThumbnail> {
             } else if extension(path, "aseprite") || extension(path, "ase") {
                 aseprite::import_for_review(path)?.project
             } else {
-                open_project(path)?
+                let mut lazy = LazyPxp::open(path)?;
+                let active = lazy.project.manifest.active_frame;
+                lazy.load_frame(active)?;
+                lazy.project
             };
             let image = project_thumbnail(&project, project.manifest.active_frame, RECENT_SIDE)?;
             Ok(SourcePreview::plain(image))
@@ -437,19 +551,22 @@ fn sample_large_map(project: &Project, frame: usize, side: u32) -> RgbaImage {
         let Some((set, cells)) = entry else {
             continue;
         };
-        let tiles: HashMap<_, _> = set
+        let tiles: HashMap<u32, &[u8]> = set
             .tiles
             .iter()
-            .map(|tile| (tile.index, &tile.cel_id))
+            .filter_map(|tile| {
+                project
+                    .tile_pixel_store
+                    .get(&tile.cel_id)
+                    .map(|bytes| (tile.index, bytes.as_slice()))
+            })
             .collect();
         let map_cols = manifest.width.div_ceil(set.tile_w);
+        let opacity_u8 = (layer_opacity * 100.0).round() as u8;
         for (x, y, pixel) in thumb.enumerate_pixels_mut() {
             let (sx, sy) = (x * manifest.width / w, y * manifest.height / h);
             let raw = cells[(sy / set.tile_h * map_cols + sx / set.tile_w) as usize];
-            if let Some(tile) = tiles
-                .get(&(raw & TILE_INDEX_MASK))
-                .and_then(|id| project.tile_pixel_store.get(*id))
-            {
+            if let Some(&tile) = tiles.get(&(raw & TILE_INDEX_MASK)) {
                 let color = sample_tile(
                     tile,
                     set.tile_w,
@@ -461,7 +578,7 @@ fn sample_large_map(project: &Project, frame: usize, side: u32) -> RgbaImage {
                 *pixel = Rgba(crate::blend::blend_pixel(
                     pixel.0,
                     color.0,
-                    (layer_opacity * 100.0).round() as u8,
+                    opacity_u8,
                     layer.blend_mode,
                 ));
             }

@@ -11,9 +11,12 @@ import { ScrubNumber, SegmentedControl, ToggleSwitch } from "./ui/Controls";
 import "./panels.css";
 
 type CurrentFinding = (FileLintFindings & { tabId: string }) | null | Extract<Result<never>, { ok: false }>;
+export type HubLintDraft = Partial<Omit<LintRules, "requiredTags">> & { tagsText?: string };
 
 export type ProjectHubDrawerProps = AssetBrowserProps & {
   open: boolean;
+  lintDraft?: HubLintDraft;
+  onLintDraftChange?: (patch: HubLintDraft) => void;
   lintTarget?: { id: string; revision: number; frame?: number; synced: boolean };
   onLintCurrent?: (rules: LintRules, signal: AbortSignal) => CurrentFinding | Promise<CurrentFinding>;
   onLintWorkspace?: (rules: LintRules) => Promise<FileLintFindings[]>;
@@ -66,8 +69,10 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
   const latestClose = useRef(onClose);
   latestClose.current = onClose;
   const [hubTab, setHubTab] = useState<"assets" | "lint">("assets");
-  const [rules, setRules] = useState<LintRules>(defaultLintRules);
-  const [tagsText, setTagsText] = useState("");
+  const [localDraft, setLocalDraft] = useState<HubLintDraft>({});
+  const { tagsText = "", ...overrides } = props.lintDraft ?? localDraft;
+  const rules = { ...defaultLintRules(), ...overrides };
+  const changeRules = props.onLintDraftChange ?? ((patch: HubLintDraft) => setLocalDraft(prev => ({ ...prev, ...patch })));
   const [lintBusy, setLintBusy] = useState(false);
   const [lintError, setLintError] = useState<string | null>(null);
   const [findings, setLintResults] = useState<(FileLintFindings & { tabId?: string })[] | null>(null);
@@ -259,10 +264,10 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
           <div className="pp-lint-num-row">
             <ScrubNumber compact label={english ? "Max side" : "最大边长"} unit="px"
               value={rules.maxCanvasSide ?? 256} min={8} max={1024}
-              onChange={(maxCanvasSide) => setRules((r) => ({ ...r, maxCanvasSide }))} />
+              onChange={(maxCanvasSide) => changeRules({ maxCanvasSide })} />
             <ScrubNumber compact label={english ? "VRAM" : "图集预算"} unit="KB"
               value={rules.maxAtlasMemoryKb ?? 512} min={4} max={65536}
-              onChange={(maxAtlasMemoryKb) => setRules((r) => ({ ...r, maxAtlasMemoryKb }))} />
+              onChange={(maxAtlasMemoryKb) => changeRules({ maxAtlasMemoryKb })} />
           </div>
           <input
             type="text"
@@ -270,26 +275,26 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
             value={tagsText}
             placeholder={english ? "Required tags (e.g. idle, walk)" : "必填标签（逗号分隔，如 idle, walk）"}
             aria-label={english ? "Required tags" : "必填动画标签"}
-            onChange={(e) => setTagsText(e.currentTarget.value)}
+            onChange={(e) => changeRules({ tagsText: e.currentTarget.value })}
           />
           <ToggleSwitch checked={rules.forbidOutOfBoundsHitbox}
             label={english ? "Forbid out-of-bounds hitboxes" : "禁止判定框超出画布"}
-            onChange={(forbidOutOfBoundsHitbox) => setRules((r) => ({ ...r, forbidOutOfBoundsHitbox }))} />
+            onChange={(forbidOutOfBoundsHitbox) => changeRules({ forbidOutOfBoundsHitbox })} />
           <ToggleSwitch checked={rules.pivotInBounds ?? false}
             label={english ? "Pivot must be inside the canvas" : "锚点须在画布范围内"}
-            onChange={(pivotInBounds) => setRules((r) => ({ ...r, pivotInBounds }))} />
+            onChange={(pivotInBounds) => changeRules({ pivotInBounds })} />
           <ToggleSwitch checked={rules.socketFrameBounds ?? false}
             label={english ? "Socket keyframes must match frames" : "挂点关键帧须在帧范围内"}
-            onChange={(socketFrameBounds) => setRules((r) => ({ ...r, socketFrameBounds }))} />
+            onChange={(socketFrameBounds) => changeRules({ socketFrameBounds })} />
           <ToggleSwitch checked={rules.enforcePaletteOnly}
             label={english ? "Enforce palette colors only" : "严格限制在调色板内"}
-            onChange={(enforcePaletteOnly) => setRules((r) => ({ ...r, enforcePaletteOnly }))} />
+            onChange={(enforcePaletteOnly) => changeRules({ enforcePaletteOnly })} />
           {rules.enforcePaletteOnly && <small className="pp-lint-scope">{english
             ? "Checks source colors in all frames against the base palette, including hidden layers and placed tiles."
             : "对照主色板检查所有帧的源色，含隐藏层和已摆放的瓦片。"}</small>}
           <ToggleSwitch checked={rules.requireFreshSync}
             label={english ? "Require fresh engine sync" : "要求引擎同步为最新"}
-            onChange={(requireFreshSync) => setRules((r) => ({ ...r, requireFreshSync }))} />
+            onChange={(requireFreshSync) => changeRules({ requireFreshSync })} />
         </div>
         <div className="pp-lint-actions">
           <button type="button" className="primary pp-lint-run" disabled={!onLintCurrent || lintBusy} onClick={runCurrentLint}>
@@ -315,16 +320,20 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
             {checked?.project && target && lintResults[0] && <small className="pp-lint-scope pp-ellipsis" title={lintResults[0].path}>
               {english ? "Revision" : "版本"} {target.revision} · {lintResults[0].path.split(/[\\/]/).at(-1)}
             </small>}
+            {!checked?.project && <small className="pp-lint-scope">{english
+              ? "Folder checks exclude links, engine caches, .git, node_modules and target."
+              : "目录检查跳过链接、引擎缓存、.git、node_modules 和 target。"}</small>}
             {truncated && <small className="pp-lint-scope">{english
               ? `At least ${totalViolations} issues. Showing up to ${truncated.violations.length} per project.`
               : `至少 ${totalViolations} 项问题，每个工程最多显示 ${truncated.violations.length} 项。`}</small>}
-            {totalViolations === 0 ? (
+            {!lintResults.length ? (
+              <p className="pp-hub-state">{english ? "No projects to check" : "没有可检查的工程"}</p>
+            ) : totalViolations === 0 ? (
               <div className="pp-lint-pass">
                 <CheckCircle2 size={20} aria-hidden="true" />
-                <strong>{!lintResults.length
-                  ? (english ? "No projects to check" : "没有可检查的工程")
-                  : english ? `All checks passed · ${lintResults.length} ${lintResults.length === 1 ? "project" : "projects"}`
-                  : `${lintResults.length} 个工程全部质检通过`}</strong>
+                <strong>{english
+                  ? `No issues found · ${lintResults.length} ${lintResults.length === 1 ? "project" : "projects"} checked`
+                  : `已检查 ${lintResults.length} 个工程，未发现问题`}</strong>
               </div>
             ) : (
               <ul className="pp-hub-list" aria-label={english ? "Lint violations" : "质检问题列表"}>

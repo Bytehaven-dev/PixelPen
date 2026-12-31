@@ -275,15 +275,65 @@ export function projectHeaderBytes(doc: PixelDocument, destination?: string, dis
 }
 
 function headerBytes(manifest: WireManifest, destination?: string, diskVersion?: string) {
-  const { layers, frames, tilesets } = manifest;
+  const { layers, frames, tilesets, exportProfiles, paletteVariants, customBrushes, tags } = manifest;
   manifest.layers = [];
   manifest.frames = [];
   if (tilesets) manifest.tilesets = [];
+  if (exportProfiles) manifest.exportProfiles = [];
+  if (paletteVariants) manifest.paletteVariants = [];
+  if (customBrushes) manifest.customBrushes = [];
+  if (tags) manifest.tags = [];
   return jsonBytes({ manifest, destination, diskVersion }) + arrayContentBytes(layers) + arrayContentBytes(frames)
-    + (tilesets ? arrayContentBytes(tilesets) : 0);
+    + (tilesets ? arrayContentBytes(tilesets) : 0)
+    + (exportProfiles ? arrayContentBytes(exportProfiles) : 0)
+    + (paletteVariants ? arrayContentBytes(paletteVariants) : 0)
+    + (customBrushes ? arrayContentBytes(customBrushes) : 0)
+    + (tags ? arrayContentBytes(tags) : 0);
 }
 
 type SaveTarget = { id?: string; path?: string | null; diskVersion?: string; doc?: PixelDocument };
+
+type VerifiedSnapshot = {
+  width: number; height: number;
+  layersLen: number; framesLen: number;
+  celSize: number; tilemapSize: number; tilePixelSize: number;
+  headerBytes: number;
+};
+const verifiedDocs = new WeakMap<PixelDocument, VerifiedSnapshot>();
+
+function canReuseVerifiedBudget(doc: PixelDocument, prev: PixelDocument, target: SaveTarget): boolean {
+  const snap = verifiedDocs.get(prev);
+  if (!snap || (doc.celStore === prev.celStore && doc.tilemapStore === prev.tilemapStore
+    && doc.tilePixelStore === prev.tilePixelStore)) return false;
+  // The wire manifest forwards new fields automatically. Compare all immutable
+  // header inputs, including normalMap, and check only the three stores separately.
+  const keys = Object.keys(doc) as (keyof PixelDocument)[];
+  if (keys.length !== Object.keys(prev).length) return false;
+  for (const key of keys) {
+    if (!Object.hasOwn(prev, key)) return false;
+    if (key === "celStore" || key === "tilemapStore" || key === "tilePixelStore") continue;
+    if (doc[key] !== prev[key]) return false;
+  }
+  if (doc.width !== snap.width || doc.height !== snap.height
+    || doc.layers.length !== snap.layersLen || doc.frames.length !== snap.framesLen) return false;
+  const extra = Math.max(envelopeBytes(target.path ?? undefined, target.diskVersion), envelopeBytes(target.id));
+  if (snap.headerBytes + extra > MAX_MANIFEST_BYTES) return false;
+  const checkStore = <T extends { byteLength: number; length: number }>(
+    next: ReadonlyMap<CelId, T> | undefined, previous: ReadonlyMap<CelId, T> | undefined, expectedSize: number,
+  ) => {
+    if (next === previous) return (next?.size ?? 0) === expectedSize;
+    if (!next || !previous || next.size !== expectedSize || previous.size !== expectedSize) return false;
+    for (const [id, data] of next) {
+      const old = previous.get(id);
+      if (data === old) continue;
+      if (!old || data.byteLength !== old.byteLength || data.length !== old.length) return false;
+    }
+    return true;
+  };
+  return checkStore(doc.celStore, prev.celStore, snap.celSize)
+    && checkStore(doc.tilemapStore, prev.tilemapStore, snap.tilemapSize)
+    && checkStore(doc.tilePixelStore, prev.tilePixelStore, snap.tilePixelSize);
+}
 
 const EMPTY_ENVELOPE_BYTES = jsonBytes({ manifest: null });
 function envelopeBytes(destination?: string, diskVersion?: string) {
@@ -311,6 +361,10 @@ export function tryProjectHeaderBudget(doc: PixelDocument, target: SaveTarget = 
 
 /** Check the entire proposed edit before recording history or publishing preview data. */
 export function tryProjectBudget(doc: PixelDocument, target: SaveTarget = {}): Result<void> {
+  if (target.doc && canReuseVerifiedBudget(doc, target.doc, target)) {
+    verifiedDocs.set(doc, verifiedDocs.get(target.doc)!);
+    return { ok: true, value: undefined };
+  }
   const maps = projectMaps(doc);
   if (!maps.ok) return maps;
   const measured = tryProjectBufferLayout(doc, maps.value);
@@ -328,7 +382,36 @@ export function tryProjectBudget(doc: PixelDocument, target: SaveTarget = {}): R
       }
     }
   }
-  return tryProjectHeaderBudget(doc, target);
+  const manifest = tryProjectWireManifest(doc);
+  if (!manifest.ok) return manifest;
+  const bytes = headerBytes(manifest.value);
+  const extra = Math.max(envelopeBytes(target.path ?? undefined, target.diskVersion), envelopeBytes(target.id));
+  if (bytes + extra <= MAX_MANIFEST_BYTES) {
+    if (bytes + 4096 <= MAX_MANIFEST_BYTES) {
+      verifiedDocs.set(doc, {
+        width: doc.width, height: doc.height,
+        layersLen: doc.layers.length, framesLen: doc.frames.length,
+        celSize: doc.celStore.size, tilemapSize: doc.tilemapStore?.size ?? 0, tilePixelSize: doc.tilePixelStore?.size ?? 0,
+        headerBytes: bytes,
+      });
+      return { ok: true, value: undefined };
+    }
+    if (target.doc) {
+      const previous = tryProjectWireManifest(target.doc);
+      if (!previous.ok) return previous;
+      if (bytes <= headerBytes(previous.value)) {
+        verifiedDocs.set(doc, {
+          width: doc.width, height: doc.height,
+          layersLen: doc.layers.length, framesLen: doc.frames.length,
+          celSize: doc.celStore.size, tilemapSize: doc.tilemapStore?.size ?? 0, tilePixelSize: doc.tilePixelStore?.size ?? 0,
+          headerBytes: bytes,
+        });
+        return { ok: true, value: undefined };
+      }
+    }
+  }
+  return limit("工程描述接近或超过 16 MiB 上限，未应用更改。请减少内嵌参考图或其他工程数据。",
+    "The project header is near or above the 16 MiB limit. Changes were not applied. Reduce embedded references or other project data.");
 }
 
 /** Compatibility for callers that require the original value or an AppError. */

@@ -12,7 +12,7 @@ export function observeCanvasSize(measure: () => void, ...targets: Element[]) {
 
 /** Measure the grid after the controls take their own track. Never overwrite a preferred
  * dock or ratio just because the window temporarily became smaller. */
-export function useCanvasLayout(split: SplitView | undefined, preferredDock: ControlBarPosition) {
+export function useCanvasLayout(split: SplitView | undefined, preferredDock: ControlBarPosition, practiceReference = false) {
   const stage = useRef<HTMLDivElement>(null);
   const panes = useRef<HTMLDivElement>(null);
   const enabled = !!split?.enabled;
@@ -30,9 +30,9 @@ export function useCanvasLayout(split: SplitView | undefined, preferredDock: Con
     return observeCanvasSize(measure, shell, grid);
   }, [observe]);
 
-  // In one pane only fall back when reopening the inspector leaves less than 64px
-  // beyond the 28px ruler and 168px dock. Normal single-pane fit stays unchanged.
-  const cramped = enabled ? size.width < 410 || size.height < 190 : size.width < 260;
+  // The lesson also needs room for its reference and an editable 11×11 grid.
+  // Keep the saved dock untouched so closing the guide restores it immediately.
+  const cramped = enabled ? size.width < 410 || size.height < 190 : size.width < (practiceReference ? 520 : 260);
   const dock = vertical && cramped ? "bottom" : preferredDock;
   // The ratio describes the divider's centre. Leave room for the ruler, artwork and
   // auxiliary toolbar at both extremes, even with the inspector manually reopened.

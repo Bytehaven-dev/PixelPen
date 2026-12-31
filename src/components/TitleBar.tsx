@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, RefObject } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { setSnapOverlayRect } from "../core/bridge";
 import { Cpu, Download, History, Menu, Minimize2, Moon, PanelLeftOpen, Redo2, RefreshCw, Search, Sun, Undo2 } from "lucide-react";
 import { getLocale, t } from "../core/i18n";
 import { trackSubscription } from "../app/subscription";
@@ -69,7 +69,7 @@ export type TitleBarProps = {
 };
 
 /** Integrated custom titlebar supporting Windows Win32 framing, Win11 Snap Layouts, and macOS Overlay. */
-export function TitleBar(props: TitleBarProps) {
+export const TitleBar = memo(function TitleBar(props: TitleBarProps) {
   const {
     runtime,
     platform,
@@ -150,14 +150,14 @@ export function TitleBar(props: TitleBarProps) {
       const button = maxButtonRef.current;
       if (!button || overlayBlocked || fullscreen) {
         setMaxButtonState((state) => state.hover || state.active ? { hover: false, active: false } : state);
-        void invoke("set_snap_overlay_rect", { rect: null }).catch(error => recordDiagnostic("titlebar.hideSnap", error, null));
+        void setSnapOverlayRect(null).catch(error => recordDiagnostic("titlebar.hideSnap", error, null));
         return;
       }
       const box = button.getBoundingClientRect();
       const rect = box.width > 0 && box.height > 0 && box.left >= 0 && box.right <= edge
         ? { x: box.left, y: box.top, width: box.width, height: box.height }
         : null;
-      void invoke("set_snap_overlay_rect", { rect }).catch(error => recordDiagnostic("titlebar.snapRect", error, null));
+      void setSnapOverlayRect(rect).catch(error => recordDiagnostic("titlebar.snapRect", error, null));
     };
 
     layout();
@@ -178,7 +178,7 @@ export function TitleBar(props: TitleBarProps) {
   useEffect(() => {
     if (!runtime || platform !== "windows") return;
     return () => {
-      void invoke("set_snap_overlay_rect", { rect: null }).catch(error => recordDiagnostic("titlebar.clearSnap", error, null));
+      void setSnapOverlayRect(null).catch(error => recordDiagnostic("titlebar.clearSnap", error, null));
     };
   }, [runtime, platform]);
 
@@ -260,7 +260,6 @@ export function TitleBar(props: TitleBarProps) {
           <button
             type="button"
             className="titlebar-menu-button"
-            data-tour="main-menu"
             data-titlebar-menu="compact"
             aria-haspopup="menu"
             aria-expanded={props.expandedMenu === "compact"}
@@ -271,7 +270,7 @@ export function TitleBar(props: TitleBarProps) {
             <Menu size={15} aria-hidden="true" />
           </button>
         ) : (
-          <nav className="titlebar-nav" data-tour="main-menu" aria-label={t("titlebar.mainMenu")}>
+          <nav className="titlebar-nav" aria-label={t("titlebar.mainMenu")}>
             {menus.map(([text, items]) => (
               <button
                 key={text}
@@ -293,6 +292,7 @@ export function TitleBar(props: TitleBarProps) {
         <button
           type="button"
           className="titlebar-command"
+          data-tour="command-search"
           aria-label={props.shortcutTitle(t("palette.title"), "commandPalette")}
           data-tip={props.shortcutTitle(t("palette.title"), "commandPalette")}
           onClick={props.onOpenCommandPalette}
@@ -448,4 +448,4 @@ export function TitleBar(props: TitleBarProps) {
       </div>
     </header>
   );
-}
+});
