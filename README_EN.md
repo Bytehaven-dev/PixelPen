@@ -421,7 +421,7 @@ Build outputs are generated in `dist/` and `src-tauri/target/release/` (NSIS ins
 
 > **Versioning and releases** Tauri reads the version from the root `package.json` and Vite injects it into the UI. After editing the version, run `npm run version:sync` to update the Cargo manifest and both lockfiles, then verify them with `npm run version:check`. Pushing the matching `v<version>` tag triggers the [release workflow](.github/workflows/release.yml). It tests, builds and signs Windows x64 and macOS Apple Silicon releases in parallel. Once both platforms pass verification, the Windows runner generates `latest.json` and `SHA256SUMS.txt` and publishes the release.
 >
-> If publication is interrupted, choose **Re-run all jobs** in GitHub Actions so both platforms are verified in the same attempt. A rerun can only reuse an unpublished draft for the same commit.
+> If publication is interrupted, choose **Re-run all jobs** in GitHub Actions so both platforms are verified in the same attempt. A rerun reuses the draft for the same commit and skips edits when its title and body match. If the draft lost its tag (`untagged-*`), the workflow restores it only for a single GitHub Actions draft with the expected commit, title, and body. Conflicts stop the run and leave the drafts intact for review.
 
 ### Tests & Cross-Runtime Verification
 

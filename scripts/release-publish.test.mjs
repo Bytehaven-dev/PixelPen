@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { releaseNames } from "./release-manifest.mjs";
-import { publishRelease } from "./release-publish.mjs";
+import { prepareDraft, publishRelease } from "./release-publish.mjs";
 
 const env = {
   GITHUB_REPOSITORY: "test/PixelPen", GITHUB_RUN_ID: "23", GITHUB_RUN_ATTEMPT: "2",
@@ -14,6 +14,74 @@ const mac = {
   status: "completed", conclusion: "success",
 };
 const names = releaseNames(env.APP_VERSION);
+
+test("retry reuses the same draft after a lost response and pins the tag on edits and recovery", async () => {
+  const api = "https://api.github.com/repos/test/PixelPen/releases";
+  const older = Array.from({ length: 100 }, (_, i) => ({ tag_name: "old-" + i }));
+  const writes = [];
+  let draft;
+  async function request(url, { method, body }) {
+    if (!method) {
+      if (url === api + "?per_page=100&page=1") return Response.json(older);
+      assert.equal(url, api + "?per_page=100&page=2");
+      return Response.json(draft ? [draft] : []);
+    }
+    writes.push(method);
+    const fields = JSON.parse(body);
+    assert.equal(fields.tag_name, env.APP_TAG);
+    assert.equal(fields.target_commitish, env.GITHUB_SHA);
+    if (method === "POST") {
+      assert.equal(url, api);
+      assert.equal(fields.draft, true);
+      assert.equal(draft, undefined);
+      draft = { ...fields, id: 41, author: { login: "github-actions[bot]" } };
+      throw new Error("Lost POST response");
+    }
+    assert.equal(method, "PATCH");
+    assert.equal(url, api + "/41");
+    assert.equal(fields.draft, undefined);
+    Object.assign(draft, fields);
+    return Response.json(draft);
+  }
+  const prepare = body => prepareDraft(env, body, { request });
+  await assert.rejects(prepare("First\nnotes"), /Lost POST/);
+  draft.assets = [{ id: 12 }];
+  assert.equal((await prepare("First\r\nnotes")).id, 41);
+  assert.deepEqual(writes, ["POST"]);
+  assert.equal((await prepare("Updated")).body, "Updated");
+  draft.tag_name = "untagged-0026e610d8a8c752f4c9";
+  assert.equal((await prepare("Updated")).tag_name, env.APP_TAG);
+  assert.deepEqual((await prepare("Updated")).assets, [{ id: 12 }]);
+  assert.deepEqual(writes, ["POST", "PATCH", "PATCH"]);
+});
+
+test("preparation refuses ambiguous or unrelated releases and checks GitHub's reply before building", async () => {
+  const draft = { id: 41, name: "PixelPen " + env.APP_TAG, tag_name: env.APP_TAG,
+    draft: true, target_commitish: env.GITHUB_SHA, body: "Notes" };
+  const orphan = { ...draft, tag_name: "untagged-abc", author: { login: "github-actions[bot]" } };
+  for (const items of [
+    [draft, orphan], [draft, draft], [orphan, orphan], [{ ...draft, draft: false }],
+    [{ ...draft, target_commitish: "other" }], [{ ...orphan, target_commitish: "other" }],
+    [{ ...orphan, author: { login: "maintainer" } }], [{ ...orphan, body: "Edited" }],
+  ]) {
+    let writes = 0;
+    await assert.rejects(prepareDraft(env, draft.body, { request: async (_, { method }) => {
+      if (method) writes++;
+      return Response.json(items);
+    } }), /Ambiguous|published|expected commit|Check untagged/);
+    assert.equal(writes, 0);
+  }
+  for (const changed of [{ tag_name: "untagged-abc" }, { target_commitish: "other" },
+    { id: 42 }, { body: "Stale" }, { draft: false }]) {
+    const writes = [];
+    await assert.rejects(prepareDraft(env, draft.body, { request: async (_, { method }) => {
+      if (!method) return Response.json([orphan]);
+      writes.push(method);
+      return Response.json({ ...draft, ...changed });
+    } }), /published|expected commit|Unexpected draft/);
+    assert.deepEqual(writes, ["PATCH"]);
+  }
+});
 
 // Deliberately start with all seven files: uploads can precede macOS verification.
 function fixture(...statuses) {

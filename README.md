@@ -426,7 +426,7 @@ npm run tauri -- build --bundles app,dmg
 
 > **版本与发布** 以根目录 `package.json` 为准，Tauri 直接引用该文件，Vite 将版本注入界面。手动修改版本后用 `npm run version:sync` 同步 Cargo 清单和两份锁文件，再用 `npm run version:check` 核对。推送对应的 `v<版本号>` 标签会触发[发布工作流](.github/workflows/release.yml)，并行测试、构建并签名 Windows x64 和 macOS Apple Silicon 版本。两端检查通过后，由 Windows 构建机生成 `latest.json` 和 `SHA256SUMS.txt` 并发布。
 >
-> 发布中断后，在 GitHub Actions 选择 **Re-run all jobs**，让两端在同一轮完成校验。重跑只能复用指向同一提交的未发布草稿。
+> 发布中断后，在 GitHub Actions 选择 **Re-run all jobs**，让两端在同一轮完成校验。重跑会复用同一提交的草稿，标题和正文未变时跳过改写。若之前的草稿变成 `untagged-*`，只有在能唯一确认它由 GitHub Actions 创建，且提交、标题和正文都匹配时，才会恢复版本标签。遇到冲突会停止，保留现有草稿供核对。
 
 ### 运行测试与跨端校验
 

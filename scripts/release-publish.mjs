@@ -7,6 +7,70 @@ import {
 
 const macJob = "build (macos-arm64)";
 
+function releaseApi(env) {
+  const { GITHUB_REPOSITORY: repo, GITHUB_SHA: commit, GITHUB_TOKEN: token,
+    APP_VERSION: version, APP_TAG: tag } = env;
+  if (!repo || !commit || !token || !version || tag !== `v${version}`) {
+    throw new Error("Missing or inconsistent release inputs.");
+  }
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github+json",
+    "User-Agent": "PixelPen-Release-Pipeline",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  return { repo, commit, version, tag, headers, api: `https://api.github.com/repos/${repo}` };
+}
+
+export async function prepareDraft(env, body, { request = fetch } = {}) {
+  const { api, commit, tag, headers } = releaseApi(env);
+  if (!body?.trim()) throw new Error(`Missing release notes for ${tag}.`);
+  body = body.replaceAll("\r\n", "\n");
+  const name = `PixelPen ${tag}`;
+  const url = `${api}/releases`;
+  const matches = [];
+  for (let page = 1; ; page++) {
+    const response = await request(`${url}?per_page=100&page=${page}`, { headers });
+    if (!response.ok) throw new Error(`Failed to list releases: ${response.status}`);
+    const releases = await response.json();
+    matches.push(...releases.filter(item => item.tag_name === tag ||
+      (item.draft && item.name === name && item.tag_name?.startsWith("untagged-"))));
+    if (releases.length < 100) break;
+  }
+  if (matches.length > 1) throw new Error(`Ambiguous releases for ${tag}.`);
+
+  const [existing] = matches;
+  const sameNotes = release => release.name === name && release.body?.replaceAll("\r\n", "\n") === body;
+  if (existing) {
+    if (!Number.isSafeInteger(existing.id)) throw new Error(`Missing draft ID for ${tag}.`);
+    if (existing.tag_name === tag) {
+      requireDraft(existing, tag, commit);
+      // A normal retry is read-only, even after a lost POST response.
+      if (sameNotes(existing)) return existing;
+    } else if (existing.draft !== true || existing.target_commitish !== commit ||
+        existing.author?.login !== "github-actions[bot]" || !sameNotes(existing)) {
+      // Never claim an unrelated draft or create a second copy next to it.
+      throw new Error(`Check untagged draft ${existing.id} for ${tag} before retrying.`);
+    }
+  }
+
+  // A metadata-only PATCH dropped tag_name on a previous GitHub draft.
+  // Pin both fields on every write. Only creation sets the publication state.
+  const fields = { tag_name: tag, target_commitish: commit, name, body };
+  const response = await request(existing ? `${url}/${existing.id}` : url, {
+    method: existing ? "PATCH" : "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify(existing ? fields : { ...fields, draft: true, prerelease: false }),
+  });
+  if (!response.ok) throw new Error(`Failed to prepare draft: ${response.status} ${await response.text()}`);
+  const saved = await response.json();
+  requireDraft(saved, tag, commit);
+  if (!Number.isSafeInteger(saved.id) || (existing && saved.id !== existing.id) || !sameNotes(saved)) {
+    throw new Error(`Unexpected draft ID or notes for ${tag}.`);
+  }
+  return saved;
+}
+
 // A previous attempt can leave a complete set of files even when hdiutil failed.
 // Wait for the job conclusion, including post steps, before touching the draft.
 async function waitForMac({ url, headers, env, request, pause }) {
@@ -57,20 +121,11 @@ async function waitForMac({ url, headers, env, request, pause }) {
 }
 
 export async function publishRelease(env, { request = fetch, pause = sleep } = {}) {
-  const { GITHUB_REPOSITORY: repo, GITHUB_SHA: commit, GITHUB_RUN_ID: runId,
-    GITHUB_RUN_ATTEMPT: attempt, GITHUB_TOKEN: token, RELEASE_ID: id,
-    APP_VERSION: version, APP_TAG: tag, KEEP_DRAFT: keepDraft } = env;
-  if (!repo || !commit || !runId || !attempt || !token || !id || !version ||
-      tag !== `v${version}` || !["true", "false"].includes(keepDraft)) {
+  const { repo, commit, version, tag, headers, api } = releaseApi(env);
+  const { GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: attempt, RELEASE_ID: id, KEEP_DRAFT: keepDraft } = env;
+  if (!runId || !attempt || !id || !["true", "false"].includes(keepDraft)) {
     throw new Error("Missing or inconsistent release inputs.");
   }
-  const headers = {
-    Authorization: `Bearer ${token}`,
-    Accept: "application/vnd.github+json",
-    "User-Agent": "PixelPen-Release-Pipeline",
-    "X-GitHub-Api-Version": "2022-11-28",
-  };
-  const api = `https://api.github.com/repos/${repo}`;
   const releaseUrl = `${api}/releases/${id}`;
   await waitForMac({
     url: `${api}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`,
