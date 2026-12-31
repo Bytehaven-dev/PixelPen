@@ -9,10 +9,23 @@ export type UpdateToastProps = {
   onDismiss: () => void;
 };
 
+function retainUpdateFocus(toast: HTMLElement | null) {
+  if (!toast) return;
+  return () => {
+    if (!toast.contains(document.activeElement)) return;
+    const version = document.querySelector<HTMLButtonElement>(".titlebar-version-pill.has-update");
+    // The compact title bar hides the version. Tab reaches the toast from the language button.
+    const target = version?.getClientRects().length ? version : document.querySelector<HTMLButtonElement>(".language-button");
+    target?.focus({ preventScroll: true });
+  };
+}
+
 export function UpdateToast({ version, currentVersion, locale, onView, onDismiss }: UpdateToastProps) {
   const english = locale === "en-US";
   return (
     <aside
+      ref={retainUpdateFocus}
+      data-shortcuts-local
       className="pp-update-toast"
       role="status"
       aria-live="polite"

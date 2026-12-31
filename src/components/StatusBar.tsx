@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
+import { forwardRef, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import type { Ref } from "react";
 import { AlertCircle, Ellipsis, History, X } from "lucide-react";
 import { formatColor, packRgba } from "../core/palette/color";
@@ -11,6 +11,7 @@ import { basename, tabTitle } from "../native";
 import { label } from "../ui";
 import { t } from "../core/i18n";
 import { DiagnosticExport } from "./DiagnosticExport";
+import { usePopupPresence } from "./ui/anchoredPanel";
 import "./statusBar.css";
 
 export type ShowCursor = (point: Point | null, sample?: string) => void;
@@ -125,6 +126,16 @@ function issueKey(issue: StatusIssue) {
     issue.save?.as, issue.save?.path, issue.source === "general" && issue.text]);
 }
 
+// The final dismissal or a successful retry removes the button that close() focused.
+function retainIssueFocus(button: HTMLButtonElement | null) {
+  if (!button) return;
+  return () => {
+    const bar = button.closest(".status");
+    if (document.activeElement !== button && !(button.ariaExpanded === "true" && bar?.querySelector(".status-detail:focus-within"))) return;
+    bar?.querySelector<HTMLButtonElement>(".status-action, .language-button")?.focus({ preventScroll: true });
+  };
+}
+
 function IssueDetails({ props, issue, close }: { props: StatusProps; issue: StatusIssue; close: () => void }) {
   const owner = props.tabs.find(tab => tab.id === issue.tabId);
   const current = owner && owner.id === props.active?.id;
@@ -163,6 +174,7 @@ function IssueDetails({ props, issue, close }: { props: StatusProps; issue: Stat
 export function StatusBar(props: StatusProps) {
   const { active, action, diff, wrap, file, fileDetail, issues, locale } = props;
   const [panel, setPanel] = useState<"action" | "issues" | "file" | null>(null);
+  const { ref, displayed, closing } = usePopupPresence(panel);
   const bar = useRef<HTMLElement>(null);
   const origin = useRef<HTMLButtonElement | null>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -184,6 +196,7 @@ export function StatusBar(props: StatusProps) {
   const viewDraft = label("查看草稿", "View draft");
   const draftTitle = draft && [viewDraft, draft.name, draft.count > 1 && `+${draft.count - 1}`].filter(Boolean).join(" · ");
   const hasAction = !!active || action.kind === "notice";
+  const available = displayed === "issues" ? !!issue : displayed === "action" ? hasAction : !!active;
   const urgent = action.kind === "transform" || action.kind === "selection" || action.kind === "agent";
   const reason = issue && syncFeedback(issue)?.reason;
   const showReason = issue && !background && !urgent && action.kind !== "notice" && (issue.profileName || reason || issue.text);
@@ -210,9 +223,9 @@ export function StatusBar(props: StatusProps) {
       focused.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
   }, [panel, issues]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!panel) return;
-    if ((panel === "issues" && !issue) || (panel === "action" && !hasAction)) {
+    if (!available) {
       setPanel(null);
       return;
     }
@@ -225,7 +238,7 @@ export function StatusBar(props: StatusProps) {
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("focusin", outside, true);
     };
-  }, [panel, !!issue, hasAction]);
+  }, [panel, available]);
 
   return <footer ref={bar} className={"status" + (props.focus ? " focus-mode" : "")}
     onKeyDown={event => {
@@ -241,7 +254,7 @@ export function StatusBar(props: StatusProps) {
     <div className={"status-cell status-main status-hint" + (issue ? " field-error" : "")}
       role="status" aria-live={action.kind === "agent" && !issue ? "off" : "polite"}
       data-mode={action.kind} data-issues={issue ? "true" : undefined} data-diff={diff ? "true" : undefined}>
-      {issue && <button type="button" className="status-problem" {...trigger("issues")}
+      {issue && <button type="button" ref={retainIssueFocus} className="status-problem" {...trigger("issues")}
         aria-label={issueTitle} data-tip={panel ? undefined : issueTitle}>
         <span className="status-error-badge" data-severity={issue.severity}>
           <AlertCircle size={14} aria-hidden />
@@ -279,17 +292,18 @@ export function StatusBar(props: StatusProps) {
         {locale === "zh-CN" ? "简体中文 / EN" : "EN / 简体中文"}
       </button>
     </div>
-    {panel && <div id={id} className="status-detail" role="dialog" data-shortcuts-local aria-labelledby={id + "-title"}>
+    {displayed && available && <div ref={ref} id={id} className="status-detail" role="dialog" data-shortcuts-local
+      inert={closing} aria-hidden={closing || undefined} aria-labelledby={id + "-title"}>
       <header>
-        <h2 id={id + "-title"}>{panel === "issues" ? label("错误详情", "Error details") : panel === "file" ? fileLabel : actionTitle}</h2>
+        <h2 id={id + "-title"}>{displayed === "issues" ? label("错误详情", "Error details") : displayed === "file" ? fileLabel : actionTitle}</h2>
         <button className="status-close" ref={closeButton} aria-label={t("common.close")} onClick={close}><X size={15} /></button>
       </header>
       <div className="status-detail-body">
-        {panel === "issues" ? <>
+        {displayed === "issues" ? <>
           {list.map(item => <IssueDetails key={issueKey(item)} props={props} issue={item} close={close} />)}
           <DiagnosticExport />
         </>
-          : panel === "file" ? <>{active && !active.path && <strong>{tabTitle(active)}</strong>}
+          : displayed === "file" ? <>{active && !active.path && <strong>{tabTitle(active)}</strong>}
             {fileDetail && fileDetail !== active?.path && (file !== "dirty" || active?.recovery?.sourcePath) && <p>{fileDetail}</p>}
             {active?.path && <p className="status-path">{active.path}</p>}</>
           : <><p>{detail}</p>{wrap && <p>{wrap.detail}</p>}{diff && <p>{diff.detail}</p>}</>}

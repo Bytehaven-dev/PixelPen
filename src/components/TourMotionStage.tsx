@@ -238,9 +238,9 @@ function renderScene(stepId: string, en: boolean, commandKey?: string) {
           {/* Lint checklist */}
           <g transform="translate(126, 22)">
             {[0, 1, 2].map((i) => (
-              <g key={i} transform={`translate(0, ${i * 19})`} className="ms-lint-row" style={{ animationDelay: `${(i * 0.45).toFixed(2)}s` }}>
+              <g key={i} transform={`translate(0, ${i * 19})`} className="ms-lint-row">
                 <rect x="0" y="0" width="84" height="14" rx="3" className="ms-card" />
-                <circle cx="9" cy="7" r="4" className="ms-ok-dot" />
+                <circle cx="9" cy="7" r="4" className="ms-ok-dot" style={{ animationDelay: `${i * 450}ms` }} />
                 <rect x="18" y="5" width={40 + (i % 2) * 14} height="4" rx="1" className="ms-muted-fill" />
               </g>
             ))}

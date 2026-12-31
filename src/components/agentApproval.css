@@ -118,6 +118,9 @@
   background: var(--accent-soft);
   border-color: var(--accent-border);
 }
+.pp-agent-confirm .pp-button:is([aria-selected="true"], [aria-pressed="true"]):enabled:active {
+  background-color: var(--accent-soft-hover);
+}
 @media (max-width: 500px) {
   .pp-brush-review-list .pp-button { grid-template-columns: 1fr 1fr; height: auto; gap: 3px; }
 }

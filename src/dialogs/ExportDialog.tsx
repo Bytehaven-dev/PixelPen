@@ -141,11 +141,11 @@ function exportFailure(cause: unknown, fallback: ErrorCode = "IO"): ExportStatus
   return { text: invalidName ? exportNameMessage() : toUserMessage(error), error: true };
 }
 
-function ExportActions({ confirm, saveWithExport, nameCopy, working, disabled, close, execute, status, summary }: {
+function ExportActions({ confirm, saveWithExport, nameCopy, working, disabled, closeDisabled, close, execute, status, summary }: {
   status?: ExportStatus;
   summary?: string;
   confirm?: ExportConfirmation; saveWithExport: boolean; nameCopy: () => void;
-  working?: ExportAction; disabled: boolean; close: () => void; execute: (action: ExportAction) => void;
+  working?: ExportAction; disabled: boolean; closeDisabled: boolean; close: () => void; execute: (action: ExportAction) => void;
 }) {
   const focus = useConfirmFocus(!!confirm);
   const guard = useConfirmationGuard(!!confirm);
@@ -159,14 +159,14 @@ function ExportActions({ confirm, saveWithExport, nameCopy, working, disabled, c
       : status ? <output className={status.error ? "export-result field-error" : "export-result"} role={status.error ? "alert" : "status"}>{status.text}</output>
       : summary && <span className="export-summary">{summary}</span>}
     {confirm ? <>
-      <button ref={focus.cancel} type="button" className="secondary" disabled={!!working} onClick={close}
+      <button ref={focus.cancel} type="button" className="secondary" disabled={closeDisabled} onClick={close}
         onKeyDown={guard.onCancelKeyDown}>{label("取消", "Cancel")}</button>
       {confirm.warning && <button type="button" className="secondary" disabled={disabled || guard.guarded} onClick={nameCopy}>
         {label("另存单次副本…", "Name a copy…")}</button>}
       <button type="button" className={confirm.overwrite ? "danger" : "primary"} disabled={disabled || guard.guarded} onClick={() => execute("confirm")}>
         {working ? label("正在导出…", "Exporting…") : confirmText}</button>
     </> : <>
-      <button type="button" className="secondary export-close" disabled={working === "export" || working === "save-export"}
+      <button type="button" className="secondary export-close" disabled={closeDisabled}
         onClick={close}>{label("关闭", "Close")}</button>
       <button className="secondary" type="button" disabled={disabled} onClick={() => execute("preview")}
         aria-description={label("检查文件路径、尺寸和同名冲突", "Check file paths, sizes and name conflicts")}>
@@ -252,6 +252,7 @@ export function ExportDialog({ doc, path, frame, selectedTagId, lightingView, pr
   const [status, setStatus] = useState<ExportStatus>();
   const [working, setWorking] = useState<ExportAction>();
   const busy = Boolean(working);
+  const closeDisabled = working === "export" || working === "save-export" || working === "confirm";
   const [review, setReview] = useState<OutputReview>();
   const requestId = useRef(0);
   const publishing = useRef(false);
@@ -669,11 +670,13 @@ export function ExportDialog({ doc, path, frame, selectedTagId, lightingView, pr
       onChange={(val) => { setStatus(undefined); setOneOff({ ...oneOff, variantId: val || undefined }); }} /></label>;
 
   return <Dialog title={currentPng ? label("导出当前帧 PNG", "Export current frame as PNG") : label("导出与引擎预设", "Export and engine profiles")}
-    icon={currentPng ? FileImage : Download} close={close} className={currentPng ? "export-dialog export-current-png" : "export-dialog"}>
-    <form className="dialog-form" onSubmit={(event) => {
-      event.preventDefault();
-      if (!review?.confirm) void execute(saveWithExport ? "save-export" : "export");
-    }}>
+    icon={currentPng ? FileImage : Download} close={close} closeDisabled={closeDisabled}
+    className={currentPng ? "export-dialog export-current-png" : "export-dialog"}>
+    <form className="dialog-form" onKeyDownCapture={event => { if (event.repeat && event.key === "Enter") event.preventDefault(); }}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!review?.confirm) void execute(saveWithExport ? "save-export" : "export");
+      }}>
       <div className="export-body">
       <div className="dialog-scroll" aria-busy={busy}>
         <fieldset className="export-fields" disabled={busy || choosing}>
@@ -995,7 +998,7 @@ export function ExportDialog({ doc, path, frame, selectedTagId, lightingView, pr
       </aside>}
       </div>
       <ExportActions status={status} summary={summary} confirm={review?.confirm} saveWithExport={saveWithExport} nameCopy={nameCopy}
-        working={working} disabled={!canRun || busy || choosing} close={close} execute={execute} />
+        working={working} disabled={!canRun || busy || choosing} closeDisabled={closeDisabled} close={close} execute={execute} />
     </form>
   </Dialog>;
 }

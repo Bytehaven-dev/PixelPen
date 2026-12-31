@@ -29,7 +29,7 @@ type AgentTransport = Pick<typeof import("../core/bridge"), "confirmAgentRequest
 
 type AgentBridgeContext = {
   bridge: AgentTransport;
-  agent: Pick<ReturnType<typeof useAgentDrawings>, "current" | "accepted" | "assigned" | "acceptStep" | "play" | "speed">;
+  agent: Pick<ReturnType<typeof useAgentDrawings>, "current" | "accepted" | "assigned" | "acceptStep" | "play" | "playbackSpeed">;
   workspace: Ref<WorkspaceState>;
   closeState: Ref<CloseState>;
   fileQueues: Ref<ReadonlyMap<string, { liveWrite?: boolean }>>;
@@ -886,7 +886,7 @@ export function createAgentBridge(ctx: AgentBridgeContext) {
       }
 
       const response = await beforeCommit(() => bridge.tryCompleteAgentOpRequest(payload, beforeDoc, snapshot,
-        agent.speed !== "instant", writeScope, checkSnapshot));
+        agent.playbackSpeed !== "instant", writeScope, checkSnapshot));
       if (!response.ok) return response;
       const result = response.value;
       if (!result) return "answeredByNative" as const;

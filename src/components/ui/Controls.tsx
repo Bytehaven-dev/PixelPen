@@ -1,10 +1,30 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import type { CSSProperties, FocusEvent, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronRight } from "lucide-react";
 import { tryParseColor } from "../../core/palette/color";
 import { computeScrubValue, sliderFillPercent } from "../../core/uiControlMath";
+import { settleToolbarMotion } from "./useToolbarMotion";
+import { bindPanelDismissal, finishPanelEntrance, observePanelPosition, usePopupPresence } from "./anchoredPanel";
 import "./controls.css";
+
+// A width change can remove the focused control, or the intended Tab target
+// before it receives focus. Leave a successful handoff (including canvas clicks) alone.
+function retainToolbarFocus(control: HTMLElement) {
+  const row = control.closest<HTMLElement>(".control-fields");
+  if (row) queueMicrotask(() => {
+    if (!control.isConnected && row.isConnected && document.activeElement === document.body) row.focus({ preventScroll: true });
+  });
+}
+
+function useControlRef<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  useLayoutEffect(() => () => {
+    const node = ref.current;
+    if (node?.contains(document.activeElement)) retainToolbarFocus(node);
+  }, []);
+  return ref;
+}
 
 export type SegmentOption<T extends string> = {
   value: T;
@@ -34,7 +54,7 @@ export function SegmentedControl<T extends string>({
   className?: string;
   disabled?: boolean;
 }) {
-  const railRef = useRef<HTMLDivElement>(null);
+  const railRef = useControlRef<HTMLDivElement>();
   const btnRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [indicator, setIndicator] = useState<{ left: number; width: number; ready: boolean }>({
     left: 0,
@@ -75,7 +95,8 @@ export function SegmentedControl<T extends string>({
       className={`pp-seg pp-seg-${size}${fullWidth ? " pp-seg-full" : ""}${className ? " " + className : ""}`}
       data-disabled={disabled || undefined}
       onKeyDown={(event) => {
-        if (disabled) return;
+        if (disabled || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         event.preventDefault();
         const enabledIndices = options
@@ -181,8 +202,10 @@ export function ToggleChip({
   disabled?: boolean;
   className?: string;
 }) {
+  const buttonRef = useControlRef<HTMLButtonElement>();
   return (
     <button
+      ref={buttonRef}
       type="button"
       className={`pp-chip${checked ? " is-on" : ""}${className ? " " + className : ""}`}
       aria-pressed={checked}
@@ -205,7 +228,7 @@ export type VisualSelectOption<T extends string> = {
   description?: string;
   disabled?: boolean;
   /** A command such as reopening the custom matrix editor can run without changing the value. */
-  onReselect?: () => void;
+  allowReselect?: boolean;
 };
 
 /** Custom dark-styled dropdown replacing native <select>, supporting icons, glyphs, groups, and top-layer dialogs. */
@@ -233,7 +256,7 @@ export function VisualSelect<T extends string>({
   focusAfterSelect?: "trigger" | "canvas";
 }) {
   const [open, setOpen] = useState(false);
-  const [highlight, setHighlight] = useState(-1);
+  const [{ index: highlight, fromMouse }, setHighlight] = useState({ index: -1, fromMouse: false });
   const [position, setPosition] = useState<{ left: number; top: number; minWidth: number; maxHeight: number; upward: boolean }>({
     left: 0,
     top: 0,
@@ -241,8 +264,10 @@ export function VisualSelect<T extends string>({
     maxHeight: 280,
     upward: false,
   });
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useControlRef<HTMLButtonElement>();
+  const { ref: listRef, displayed: portalHost, closing } = usePopupPresence(
+    open ? (triggerRef.current?.closest("dialog") ?? document.body) : null,
+  );
   const handledPointer = useRef<number | null>(null);
   const listId = useId();
 
@@ -264,14 +289,7 @@ export function VisualSelect<T extends string>({
 
   const groupHeaderCount = grouped.filter((section) => Boolean(section.group)).length;
 
-  function computeGeometry(measuredWidth?: number, measuredHeight?: number) {
-    const trigger = triggerRef.current;
-    if (!trigger) return null;
-    const dialogHost = trigger.closest("dialog");
-    if (dialogHost && typeof dialogHost.getAnimations === "function") {
-      for (const anim of dialogHost.getAnimations()) anim.finish();
-    }
-    const rect = trigger.getBoundingClientRect();
+  function computeGeometry(rect: DOMRect, measuredWidth?: number, measuredHeight?: number) {
     const minWidth = Math.round(Math.max(rect.width, 132));
     const spaceBelow = window.innerHeight - rect.bottom - 10;
     const spaceAbove = rect.top - 10;
@@ -293,20 +311,34 @@ export function VisualSelect<T extends string>({
     if (!trigger || trigger.matches(":disabled")) return;
     // Pointer down suppresses native focus. Keep all listbox keys on the combobox.
     trigger.focus({ preventScroll: true });
-    const nextPos = computeGeometry();
-    if (nextPos) setPosition(nextPos);
+    settleToolbarMotion(trigger);
+    finishPanelEntrance(trigger.closest("dialog"), "pp-dialog-in");
+    finishPanelEntrance(trigger.closest(".hub-dock"), "transform");
+    setPosition(computeGeometry(trigger.getBoundingClientRect()));
     const currentIndex = options.findIndex((opt) => opt.value === value && !opt.disabled);
-    setHighlight(currentIndex >= 0 ? currentIndex : options.findIndex((opt) => !opt.disabled));
+    setHighlight({
+      index: currentIndex >= 0 ? currentIndex : options.findIndex((opt) => !opt.disabled),
+      fromMouse: false,
+    });
     setOpen(true);
   }
+
+  useLayoutEffect(() => {
+    // A quick reopen can reuse a list scrolled to the last group. Start from
+    // its heading before revealing the selected option below.
+    if (open && listRef.current) listRef.current.scrollTop = 0;
+  }, [open]);
 
   useLayoutEffect(() => {
     const trigger = triggerRef.current;
     const list = listRef.current;
     if (!open || !trigger || !list) return;
-    const reposition = () => {
-      const nextPos = computeGeometry(list.offsetWidth, list.offsetHeight);
-      if (!nextPos) return;
+    const dismiss = () => setOpen(false);
+    if (disabled) return dismiss();
+    const listeners = bindPanelDismissal(list, trigger, dismiss);
+    const { signal } = listeners;
+    observePanelPosition(trigger, list, rect => {
+      const nextPos = computeGeometry(rect, list.offsetWidth, list.offsetHeight);
       setPosition((prev) => (
         prev.left === nextPos.left
         && prev.top === nextPos.top
@@ -316,52 +348,18 @@ export function VisualSelect<T extends string>({
           ? prev
           : nextPos
       ));
-    };
-    reposition();
-    const observer = new ResizeObserver(reposition);
-    observer.observe(trigger);
-    observer.observe(list);
-    return () => observer.disconnect();
-  }, [open, align, options.length, groupHeaderCount]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onOutside = (event: Event) => {
-      const target = event.target as Node;
-      if (triggerRef.current?.contains(target) || listRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const pages = triggerRef.current?.closest<HTMLElement>(".control-pages .control-fields, .pp-timeline-tools-inner");
-    const openingRect = triggerRef.current?.getBoundingClientRect();
+    }, dismiss, signal);
+    const pages = trigger.closest<HTMLElement>(".control-pages .control-fields, .pp-timeline-tools-inner");
     // Wheel intent still dismisses the list at the last page, where no scroll event fires.
-    const onPageWheel = (event: WheelEvent) => {
-      if ((event.deltaX || event.deltaY) && !event.ctrlKey && !event.defaultPrevented) setOpen(false);
-    };
-    const onScroll = (event: Event) => {
-      // The fixed list only loses its anchor when an ancestor moves the trigger.
-      // Scrolling it into view can queue an event *before* the press, even in a dialog.
-      const trigger = triggerRef.current;
-      if (!trigger || !(event.target instanceof Node) || !event.target.contains(trigger)) return;
-      const rect = trigger.getBoundingClientRect();
-      if (rect.left !== openingRect?.left || rect.top !== openingRect?.top) setOpen(false);
-    };
-    const onResize = () => setOpen(false);
-    document.addEventListener("pointerdown", onOutside, true);
-    document.addEventListener("focusin", onOutside, true);
-    pages?.addEventListener("wheel", onPageWheel, { passive: true });
-    document.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onResize);
-    return () => {
-      document.removeEventListener("pointerdown", onOutside, true);
-      document.removeEventListener("focusin", onOutside, true);
-      pages?.removeEventListener("wheel", onPageWheel);
-      document.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onResize);
-    };
-  }, [open]);
+    pages?.addEventListener("wheel", event => {
+      if ((event.deltaX || event.deltaY) && !event.ctrlKey && !event.defaultPrevented) dismiss();
+    }, { passive: true, signal });
+    return () => listeners.abort();
+  }, [open, disabled, align, options.length, groupHeaderCount]);
 
   useLayoutEffect(() => {
-    if (!open || highlight < 0) return;
+    // Reveal the initial or keyboard target, but keep rows still under the mouse.
+    if (!open || highlight < 0 || fromMouse) return;
     const list = listRef.current;
     const item = list?.querySelector<HTMLButtonElement>(`[data-vs-idx="${highlight}"]`);
     if (!list || !item) return;
@@ -369,7 +367,7 @@ export function VisualSelect<T extends string>({
     const bottom = top + item.offsetHeight;
     if (top < list.scrollTop) list.scrollTop = top;
     else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
-  }, [open, highlight]);
+  }, [open, highlight, fromMouse]);
 
   function moveHighlight(step: number) {
     if (!options.length) return;
@@ -377,7 +375,7 @@ export function VisualSelect<T extends string>({
     for (let tries = 1; tries <= options.length; tries++) {
       const candidate = (base + step * tries + options.length) % options.length;
       if (!options[candidate].disabled) {
-        setHighlight(candidate);
+        setHighlight({ index: candidate, fromMouse: false });
         return;
       }
     }
@@ -387,14 +385,11 @@ export function VisualSelect<T extends string>({
     const opt = options[idx];
     if (!opt || opt.disabled || triggerRef.current?.matches(":disabled")) return;
     const changed = opt.value !== value;
-    if (changed) onChange(opt.value);
-    else opt.onReselect?.();
+    if (changed || opt.allowReselect) onChange(opt.value);
     setOpen(false);
     // pickTool focuses the active canvas only if the tool switch succeeds.
     if (!changed || focusAfterSelect === "trigger") triggerRef.current?.focus({ preventScroll: true });
   }
-
-  const portalHost = open ? (triggerRef.current?.closest("dialog") ?? document.body) : null;
 
   return (
     <>
@@ -431,7 +426,9 @@ export function VisualSelect<T extends string>({
           else openMenu();
         }}
         onKeyDown={(event) => {
-          if (disabled) return;
+          if (disabled || event.nativeEvent?.isComposing || event.nativeEvent?.keyCode === 229) return;
+          // Let the editor resolve assigned chords while the list is closed.
+          if (!open && (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey)) return;
           // Native undo can refocus the last edited field even after it has blurred.
           if (open && (event.ctrlKey || event.metaKey) && !event.altKey && /^[zy]$/i.test(event.key)) {
             event.preventDefault();
@@ -462,16 +459,19 @@ export function VisualSelect<T extends string>({
         <span className="pp-select-value">{current?.label ?? placeholder ?? ""}</span>
         <ChevronDown className="pp-select-caret" size={12} aria-hidden="true" />
       </button>
-      {open && portalHost && createPortal(
+      {portalHost && createPortal(
         <div
           ref={listRef}
+          inert={closing}
+          aria-hidden={closing || undefined}
           id={listId}
           role="listbox"
           aria-label={ariaLabel}
-          className={"pp-select-popover" + (position.upward ? " is-upward" : "")}
+          className="pp-select-popover"
+          data-side={position.upward ? "top" : "bottom"}
           // Padding and group labels must keep keyboard focus on the combobox too.
           onMouseDown={(event) => event.preventDefault()}
-          onMouseLeave={() => setHighlight(-1)}
+          onMouseLeave={() => { if (fromMouse) setHighlight({ index: -1, fromMouse: false }); }}
           style={{
             left: position.left,
             top: position.top,
@@ -501,7 +501,9 @@ export function VisualSelect<T extends string>({
                       + (focused ? " is-highlighted" : "")
                     }
                     // Opening or scrolling the list under a stationary pointer must not change Enter's target.
-                    onMouseMove={() => { if (!option.disabled && highlight !== index) setHighlight(index); }}
+                    onMouseMove={() => {
+                      if (!option.disabled && highlight !== index) setHighlight({ index, fromMouse: true });
+                    }}
                     onClick={() => selectIndex(index)}
                   >
                     {option.icon && <span className="pp-select-opt-icon" aria-hidden="true">{option.icon}</span>}
@@ -533,6 +535,97 @@ function guardNativeWheel(input: HTMLInputElement | null) {
   return () => input.removeEventListener("wheel", guard);
 }
 
+function leaveNumberField(field: HTMLInputElement) {
+  // Keep editing shortcuts away from the canvas without trapping normal tool shortcuts.
+  const owner = field.parentElement;
+  field.blur();
+  if (owner && document.activeElement === document.body) owner.focus({ preventScroll: true });
+}
+
+// Dimensions update both axes live. Other numbers can have a cancellable text
+// draft. Share the pointer lifetime and keyboard handoff, not value validation.
+export function useNumberScrub({ startValue, min, max, step = 1, disabled, change, cancel, commit }: {
+  startValue: number; min: number; max: number; step?: number; disabled?: boolean;
+  change: (value: number) => void;
+  cancel: (field: HTMLInputElement, start: number | undefined) => boolean;
+  commit?: (field: HTMLInputElement) => void;
+}) {
+  const container = useControlRef<HTMLSpanElement>();
+  const input = useRef<HTMLInputElement>(null);
+  const [scrubbing, setScrubbing] = useState(false);
+  const dragRef = useRef<{
+    handle: HTMLSpanElement; pointerId: number; startX: number; startValue: number; moved: boolean; editing: boolean;
+  } | null>(null);
+
+  function finish(event?: ReactPointerEvent<HTMLSpanElement>) {
+    const drag = dragRef.current;
+    if (!drag || (event && drag.pointerId !== event.pointerId)) return;
+    dragRef.current = null;
+    setScrubbing(false);
+    if (drag.handle.hasPointerCapture(drag.pointerId)) drag.handle.releasePointerCapture(drag.pointerId);
+    const field = input.current;
+    if (event && !drag.editing && field && document.activeElement === field) leaveNumberField(field);
+  }
+
+  useLayoutEffect(() => {
+    if (scrubbing && (disabled || input.current?.closest("[inert]"))) finish();
+  });
+
+  function onPointerDown(event: ReactPointerEvent<HTMLSpanElement>) {
+    const field = input.current;
+    if (!field || disabled || !Number.isFinite(startValue) || event.button !== 0 || dragRef.current
+      || field.matches(":disabled") || field.closest("[inert]")) return;
+    event.preventDefault();
+    // A toolbar drag isn't text entry. Keep tool and document shortcuts available.
+    const editing = document.activeElement === field;
+    if (!editing) (field.closest(".control-fields") ? container.current : field)?.focus({ preventScroll: true });
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragRef.current = { handle: event.currentTarget, pointerId: event.pointerId, startX: event.clientX, startValue, moved: false, editing };
+    setScrubbing(true);
+  }
+
+  function onPointerMove(event: ReactPointerEvent<HTMLSpanElement>) {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.handle.hasPointerCapture(drag.pointerId) || drag.handle.closest("[inert]")) return finish();
+    const dx = event.clientX - drag.startX;
+    if (!drag.moved && Math.abs(dx) < 2) return;
+    drag.moved = true;
+    change(computeScrubValue(drag.startValue, dx, min, max, step, event.shiftKey ? 2 : event.altKey ? 14 : 6));
+  }
+
+  function onBlur(event: FocusEvent<HTMLInputElement>) {
+    finish();
+    commit?.(event.currentTarget);
+    const next = event.relatedTarget;
+    if (next && next instanceof HTMLElement) retainToolbarFocus(next);
+  }
+
+  function handleKey(event: KeyboardEvent<HTMLElement>, field: HTMLInputElement) {
+    if (event.nativeEvent?.isComposing || event.nativeEvent?.keyCode === 229 || (event.key !== "Enter" && event.key !== "Escape")) return;
+    if (event.key === "Escape" && !event.repeat) {
+      // Leaving a lesson replaces its toolbar. End the drag before handing Escape to the lesson.
+      if (event.currentTarget === container.current && document.querySelector(".pp-practice-strip")) return finish();
+      if (!cancel(field, dragRef.current?.startValue)) return;
+    }
+    event.preventDefault();
+    event.stopPropagation?.();
+    if (event.repeat) return;
+    finish();
+    leaveNumberField(field);
+  }
+
+  function onControlKeyDown(event: KeyboardEvent<HTMLSpanElement>) {
+    if (event.target === event.currentTarget && input.current && (dragRef.current || event.repeat)) handleKey(event, input.current);
+  }
+
+  return {
+    scrubbing, input, onBlur, onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => handleKey(event, event.currentTarget),
+    container: { ref: container, tabIndex: disabled ? undefined : -1, onKeyDown: onControlKeyDown, onBlur: () => finish() },
+    handle: { onPointerDown, onPointerMove, onPointerUp: finish, onPointerCancel: finish, onLostPointerCapture: finish },
+  };
+}
+
 /** Scrubbable numeric capsule (drag label horizontally or wheel/type for precision). */
 export function ScrubNumber({
   label,
@@ -544,6 +637,8 @@ export function ScrubNumber({
   max,
   step = 1,
   onChange,
+  commitOnRelease = false,
+  onScrubPreview,
   resetValue,
   validation,
   disabled = false,
@@ -559,6 +654,9 @@ export function ScrubNumber({
   max: number;
   step?: number;
   onChange: (value: number) => void;
+  /** Keep drag samples out of document history. Text, wheel and reset remain independent edits. */
+  commitOnRelease?: boolean;
+  onScrubPreview?: (value: number | null) => void;
   resetValue?: number;
   /** Opt in when clamping or rounding could change the meaning of the setting. */
   validation?: { invalid: boolean; description: string; onInvalidChange: (invalid: boolean) => void; explicitMin?: boolean };
@@ -567,8 +665,7 @@ export function ScrubNumber({
   className?: string;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
-  const [scrubbing, setScrubbing] = useState(false);
-  const dragRef = useRef<{ pointerId: number; startX: number; startValue: number; moved: boolean } | null>(null);
+  const [preview, setPreview] = useState<number | null>(null);
 
   const clampAndRound = (raw: number) => {
     const clamped = Math.min(max, Math.max(min, raw));
@@ -577,6 +674,7 @@ export function ScrubNumber({
   };
 
   function commitText(input: HTMLInputElement) {
+    if (preview !== null) return;
     const raw = input.value;
     if (draft === null && raw === String(value)) return;
     const parsed = Number(raw);
@@ -590,38 +688,42 @@ export function ScrubNumber({
     setDraft(null);
   }
 
-  function handleHandleDown(event: ReactPointerEvent<HTMLSpanElement>) {
-    if (disabled || event.button !== 0) return;
-    event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    dragRef.current = { pointerId: event.pointerId, startX: event.clientX, startValue: value, moved: false };
-    setScrubbing(true);
-  }
-
-  function handleHandleMove(event: ReactPointerEvent<HTMLSpanElement>) {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const dx = event.clientX - drag.startX;
-    if (!drag.moved && Math.abs(dx) < 2) return;
-    drag.moved = true;
-    const pps = event.shiftKey ? 2 : event.altKey ? 14 : 6;
-    const next = computeScrubValue(drag.startValue, dx, min, max, step, pps);
-    if (next !== value) onChange(next);
-  }
-
-  function handleHandleUp(event: ReactPointerEvent<HTMLSpanElement>) {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    dragRef.current = null;
-    setScrubbing(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+  const typed = draft?.trim() ? Number(draft) : NaN;
+  const scrub = useNumberScrub({
+    startValue: Number.isFinite(typed) && typed === clampAndRound(typed) ? typed : value,
+    min, max, step, disabled, commit: commitText,
+    change(next) {
+      // Keep a typed edit cancellable until Enter or blur. Ordinary drags stay live.
+      if (draft !== null) setDraft(String(next));
+      else if (commitOnRelease) setPreview(next);
+      else if (next !== value) onChange(next);
+    },
+    cancel(field, start) {
+      // An untouched initial field must not consume the dialog's Escape shortcut.
+      if (start === undefined && draft === null && field.closest("dialog[open]")) return false;
+      field.value = String(value);
+      if (commitOnRelease) setPreview(null);
+      else if (draft === null && start !== undefined && start !== value) onChange(start);
+      return true;
+    },
+  });
+  useEffect(() => guardNativeWheel(scrub.input.current), [scrub.input]);
+  useLayoutEffect(() => {
+    if (scrub.scrubbing && onScrubPreview) return () => onScrubPreview(null);
+  }, [scrub.scrubbing]);
+  useLayoutEffect(() => {
+    if (preview === null) return;
+    if (scrub.scrubbing) onScrubPreview?.(preview);
+    else {
+      setPreview(null);
+      if (!disabled && preview !== value) onChange(preview);
     }
-  }
+  }, [preview, scrub.scrubbing]);
 
   return (
     <span
-      className={`pp-scrub${compact ? " pp-scrub-compact" : ""}${scrubbing ? " is-scrubbing" : ""}${disabled ? " is-disabled" : ""}${className ? " " + className : ""}`}
+      {...scrub.container}
+      className={`pp-scrub${compact ? " pp-scrub-compact" : ""}${scrub.scrubbing ? " is-scrubbing" : ""}${disabled ? " is-disabled" : ""}${className ? " " + className : ""}`}
     >
       {(prefix || label) && (
         <span
@@ -632,10 +734,7 @@ export function ScrubNumber({
             setDraft(null);
             onChange(resetValue);
           }}
-          onPointerDown={handleHandleDown}
-          onPointerMove={handleHandleMove}
-          onPointerUp={handleHandleUp}
-          onPointerCancel={handleHandleUp}
+          {...scrub.handle}
         >
           {prefix}
           {label && <span className="pp-scrub-label">{label}</span>}
@@ -644,7 +743,7 @@ export function ScrubNumber({
       <input
         type="number"
         className="pp-scrub-input mono"
-        ref={guardNativeWheel}
+        ref={scrub.input}
         aria-label={ariaLabel ?? label ?? unit ?? "value"}
         aria-invalid={validation?.invalid || undefined}
         aria-describedby={validation?.description}
@@ -652,22 +751,10 @@ export function ScrubNumber({
         max={max}
         step={step}
         disabled={disabled}
-        value={draft ?? (Number.isFinite(value) ? value : "")}
+        value={draft ?? preview ?? (Number.isFinite(value) ? value : "")}
         onChange={(event) => setDraft(event.currentTarget.value)}
-        onBlur={(event) => commitText(event.currentTarget)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") {
-            event.preventDefault();
-            event.currentTarget.blur();
-          } else if (event.key === "Escape") {
-            // An untouched initial field must not consume the dialog's Escape shortcut.
-            if (draft === null && event.currentTarget.closest("dialog[open]")) return;
-            event.preventDefault();
-            event.stopPropagation();
-            event.currentTarget.value = String(value);
-            event.currentTarget.blur();
-          }
-        }}
+        onBlur={scrub.onBlur}
+        onKeyDown={scrub.onKeyDown}
         onWheel={(event) => {
           if (disabled || document.activeElement !== event.currentTarget || !event.deltaY || draft !== null) return;
           const mult = event.shiftKey ? 5 : 1;

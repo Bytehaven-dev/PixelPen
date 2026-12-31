@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 import { Dialog } from "../ui";
 import { ReleaseButton } from "./ReleaseButton";
@@ -120,6 +120,14 @@ export function UpdateDialog({
 }: UpdateDialogProps) {
   const english = locale === "en-US";
   const locked = state.kind === "downloading" || state.kind === "installing";
+  const status = useRef<HTMLDivElement>(null);
+  const checkButton = useRef<HTMLButtonElement>(null);
+  const checkResult = state.kind === "upToDate" || state.kind === "error" ? state : null;
+  // Installing removes the focused button. Move focus once, not on every progress update.
+  useLayoutEffect(() => {
+    if (locked) status.current?.focus({ preventScroll: true });
+    else if (checkResult && document.activeElement === status.current) checkButton.current?.focus({ preventScroll: true });
+  }, [locked, checkResult]);
   const [selection, setSelection] = useState<{ scope: string; key: string } | null>(null);
   const [localChangelog, setLocalChangelog] = useState<ChangelogEntry[] | "loading" | "failed">(
     () => cachedLocalChangelog ?? "loading",
@@ -186,7 +194,7 @@ export function UpdateDialog({
   const selectedItem = changelogItems.find((item) => item.key === activeKey) ?? null;
 
   return <Dialog title={t("update.title")} icon={RefreshCw} className="pp-dialog pp-update-dialog"
-    heading={!locked} close={() => { if (!locked) onClose(); }}>
+    heading={!locked} closeDisabled={locked} close={onClose}>
     {locked && <div className="dialog-head"><h2><RefreshCw size={16} aria-hidden />{t("update.title")}</h2></div>}
 
     <div className="pp-update-layout">
@@ -196,7 +204,7 @@ export function UpdateDialog({
           {installInfo && <span className="pp-update-badge">{installKindLabel(installInfo.installKind, english)}</span>}
         </div>
 
-        <div className="pp-update-body">
+        <div className="pp-update-body" ref={status} tabIndex={-1}>
           {state.kind === "checking" && <p className="pp-update-status" role="status">{t("update.checking")}</p>}
 
           {state.kind === "upToDate" && <p className="pp-update-status" role="status">{t("update.upToDate")}</p>}
@@ -275,8 +283,12 @@ export function UpdateDialog({
       <ReleaseButton key={releaseUrl} className="pp-button" disabled={locked} open={onOpenRelease}
         url={releaseUrl} text={t("update.openRelease")} />
 
-      {(state.kind === "upToDate" || state.kind === "error") && <button type="button" className="pp-button" onClick={onCheck}>
-        <RefreshCw size={13} aria-hidden="true" /> {state.kind === "error" ? t("update.retry") : t("update.check")}
+      {checkResult && <button type="button" className="pp-button" ref={checkButton}
+        onClick={() => {
+          status.current?.focus({ preventScroll: true });
+          onCheck();
+        }}>
+        <RefreshCw size={13} aria-hidden="true" /> {checkResult.kind === "error" ? t("update.retry") : t("update.check")}
       </button>}
 
       <button type="button" className="pp-button" disabled={locked} onClick={onClose}>

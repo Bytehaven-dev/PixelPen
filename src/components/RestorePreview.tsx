@@ -16,6 +16,7 @@ export const restoreDate = (ms: number) => new Date(ms).toLocaleString(getLocale
 export const restoreError = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 export function useRestorePreview(id?: string, version?: number, source?: RecoverySnapshot) {
+  const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<{ id: string; version?: number; source?: object; doc?: PixelDocument; error?: string }>();
   useEffect(() => {
     setResult(undefined);
@@ -32,8 +33,9 @@ export function useRestorePreview(id?: string, version?: number, source?: Recove
       });
     }, 75);
     return () => { stale = true; clearTimeout(timer); };
-  }, [id, version, source]);
-  return result && result.id === id && result.version === version && result.source === source ? result : undefined;
+  }, [id, version, source, attempt]);
+  if (!result || result.id !== id || result.version !== version || result.source !== source) return;
+  return { ...result, retry: result.error !== undefined ? () => setAttempt(n => n + 1) : undefined };
 }
 
 export function RestorePreview({ doc, title, current }: { doc: PixelDocument; title: string; current?: PixelDocument }) {

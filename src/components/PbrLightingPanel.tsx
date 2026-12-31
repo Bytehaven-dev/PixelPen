@@ -25,6 +25,7 @@ import { NormalBallPicker } from "./NormalBallPicker";
 import { FillSlider, ScrubNumber, SegmentedControl, ToggleChip, ToggleSwitch, VisualSelect } from "./ui/Controls";
 import type { VisualSelectOption } from "./ui/Controls";
 import "./panels.css";
+import "./materialTools.css";
 
 const rows: CSSProperties = { display: "grid", gap: 8 };
 const row: CSSProperties = { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", minHeight: 24 };
@@ -111,12 +112,14 @@ function LightingViewport({
           top: Math.min(100, Math.max(0, 100 * light.ly / height)) + "%", transform: "translate(-50%, -50%)",
           borderRadius: "50%", width: 16, height: 16, padding: 0, background: normalRgbToHex(light.color),
           borderColor: selected === index ? "white" : "var(--top)", boxShadow: "0 0 0 1px var(--top)",
-          touchAction: "none", cursor: "grab",
+          touchAction: "none", cursor: "grab", transitionProperty: "border-color, box-shadow",
         }}
         onClick={() => onSelect(index)}
         onPointerDown={(event) => {
           if (event.button !== 0 || drag.current) return;
           event.preventDefault();
+          // Pointer capture suppresses native focus. Commit the old light's field before switching.
+          event.currentTarget.focus({ preventScroll: true });
           drag.current = { id: event.pointerId, light: index };
           surface.current?.setPointerCapture(event.pointerId);
           onSelect(index);
@@ -225,9 +228,9 @@ export function PbrLightingPanel({ doc, controls, pixels, previewError, trial, v
               checked={trial.active} disabled={!canPreview || !trial.available || generatingNormals} onChange={trial.setActive} />
           </div>
         </div>
-        {trial.active && !trial.pixels && !previewError && <span className="pp-section-caption" role="status">
-          {trial.pending ? uiLabel("正在生成预览…", "Preparing preview…")
-            : uiLabel("当前帧没有可见轮廓。", "No visible silhouette in this frame.")}
+        {trial.active && <span className="pp-section-caption pp-normal-trial-status" role="status">
+          {!trial.pixels && !previewError && (trial.pending ? uiLabel("正在生成预览…", "Preparing preview…")
+            : uiLabel("当前帧没有可见轮廓。", "No visible silhouette in this frame."))}
         </span>}
         <SegmentedControl
           className="pp-material-options"
@@ -251,7 +254,7 @@ export function PbrLightingPanel({ doc, controls, pixels, previewError, trial, v
         displayValue={String(generation.alphaThreshold ?? 1)} onChange={(alphaThreshold) => updateGeneration({ alphaThreshold })} />
       {(layer?.kind === "raster" || layer?.kind === "tilemap" || layer?.kind === "group")
         && !isLayerEffectivelyLocked(doc.layers, doc.activeLayer) &&
-        <ScrubNumber compact label={uiLabel("当前图层高度偏差", "Layer height bias")} ariaLabel={uiLabel("当前图层高度偏差", "Layer height bias")}
+        <ScrubNumber key={layer.id} compact commitOnRelease label={uiLabel("当前图层高度偏差", "Layer height bias")} ariaLabel={uiLabel("当前图层高度偏差", "Layer height bias")}
           value={layer.heightBias ?? 0} min={-16} max={16} disabled={trial.active}
           onChange={(heightBias) => onDocumentChange((current) => ({ ...current,
             layers: current.layers.map((item) => item.id === layer.id ? { ...item, heightBias } : item) }),
@@ -366,7 +369,7 @@ export function PbrLightingPanel({ doc, controls, pixels, previewError, trial, v
         <summary>{uiLabel(`点光源 ${points.length} / 3`, `Point Lights ${points.length} / 3`)}</summary>
         <div style={{ ...rows, marginTop: 5 }}>
           <div style={row}>
-            {points.map((_, index) => <button key={index} type="button" className="pp-chip-btn" aria-pressed={selected === index}
+            {points.map((_, index) => <button key={index} type="button" className="pp-chip" aria-pressed={selected === index}
               onClick={() => setSelectedLight(index)}>{uiLabel("点光 " + (index + 1), `Light ${index + 1}`)}</button>)}
             <button type="button" className="pp-panel-btn" disabled={points.length >= 3} onClick={() => {
               setSelectedLight(points.length);
@@ -376,7 +379,7 @@ export function PbrLightingPanel({ doc, controls, pixels, previewError, trial, v
             {point && <button type="button" className="pp-panel-btn" onClick={() => updateScene({ points: points.filter((_, index) => index !== selected) })}>{uiLabel("移除点光", "Remove light")}</button>}
           </div>
           {point && <>
-            <div style={columns}>
+            <div key={selected} style={columns}>
               <ScrubNumber compact label="X" ariaLabel="X" value={Math.round(point.lx)} min={-width} max={width * 2}
                 onChange={(lx) => updatePoint(selected, { lx })} />
               <ScrubNumber compact label="Y" ariaLabel="Y" value={Math.round(point.ly)} min={-height} max={height * 2}

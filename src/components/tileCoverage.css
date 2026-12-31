@@ -1,10 +1,10 @@
-.tile-coverage {
+.tile-coverage, .tile-coverage .tc-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
-  gap: var(--space-sm);
-  font-size: var(--font-control);
 }
+.tile-coverage { font-size: var(--font-control); }
+.tile-coverage .tc-body { gap: var(--space-sm); padding-top: var(--space-sm); }
 .tile-coverage .tc-toggle { justify-content: flex-start; gap: var(--space-sm); }
 .tile-coverage .tc-toggle .tc-warn { margin-left: auto; }
 .tile-coverage .tc-counts, .tile-coverage .tc-pages, .tile-coverage .tc-detail {
@@ -36,7 +36,7 @@
 }
 .tile-coverage .tc-grid button span:not(:empty) { margin-left: 3px; }
 .tile-coverage .tc-grid button:not([aria-pressed="true"]) { background: var(--well); }
-.tile-coverage .tc-grid button:hover { border-color: var(--accent-border); }
+.tile-coverage .tc-grid button:is([aria-pressed="true"], :enabled:hover) { border-color: var(--accent-border); }
 .tile-coverage .tc-grid button[data-issue], .tile-coverage .tc-warn { color: var(--warning); }
 .tile-coverage .tc-detail {
   border-radius: var(--radius-sm);

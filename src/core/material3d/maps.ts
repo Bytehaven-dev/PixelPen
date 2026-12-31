@@ -289,8 +289,36 @@ function layerOpacityOf(doc: PixelDocument, id: string): number {
   return layer ? layer.opacity : -1;
 }
 
+/** Single-entry cache for one model pane's immutable document snapshots.
+ * Compare the projected stack, including ordinary artwork, after hiding data
+ * layers and forcing the base visible. Exports and mutable drafts bypass it. */
+export function createMaterial3DPreviewMaps() {
+  let cached: { inputs: unknown[]; base: Pixels } | undefined;
+  function readBase(view: PixelDocument) {
+    const { width, height, activeFrame, layers } = view;
+    const { cels } = view.frames[activeFrame];
+    const inputs: unknown[] = [width, height, activeFrame];
+    for (const layer of layers) {
+      inputs.push(layer.id, layer.kind, layer.parentId, layer.visible, layer.opacity, layer.blendMode,
+        layer.clippingMask, layer.groupMode, layer.frameOrder?.[activeFrame], layer.liveFx);
+      const cel = Object.hasOwn(cels, layer.id) ? cels[layer.id] : undefined;
+      if (layer.kind === "raster") inputs.push(cel, cel === undefined ? null : view.celStore.get(cel));
+      if (layer.kind === "tilemap") inputs.push(cel, layer.tilesetId, view.tilesets, view.tilemapStore, view.tilePixelStore);
+    }
+    if (cached && cached.inputs.length === inputs.length && cached.inputs.every((item, i) => item === inputs[i])) return cached.base;
+    const base = compositeFrame(view, activeFrame, { forExport: true });
+    cached = { inputs, base };
+    return base;
+  }
+  return (doc: PixelDocument, settings: Material3DSettings) => buildMaterial3DMaps(doc, settings, readBase);
+}
+
 /** Only known channel failures can fall back to the base layer. Compositor failures must propagate. */
 export function tryMakeMaterial3DMaps(doc: PixelDocument, settings: Material3DSettings, variantId?: string | null): Result<Material3DMaps> {
+  return buildMaterial3DMaps(doc, settings, view => compositeFrame(view, view.activeFrame, { forExport: true, variantId }));
+}
+
+function buildMaterial3DMaps(doc: PixelDocument, settings: Material3DSettings, readBase: (view: PixelDocument) => Pixels): Result<Material3DMaps> {
   const { width, height } = doc;
   const ids = materialSourceIds(doc, settings);
   if (!ids.ok) return ids;
@@ -309,7 +337,7 @@ export function tryMakeMaterial3DMaps(doc: PixelDocument, settings: Material3DSe
   const layers = doc.layers.filter(layer => !dataIds.has(layer.id)).map(layer =>
     layer.id === settings.layers.base && !layer.visible ? { ...layer, visible: true } : layer);
   // Only a canvas preview supplies a skin. Never remap the data channels.
-  const base = compositeFrame({ ...doc, layers }, doc.activeFrame, { forExport: true, variantId });
+  const base = readBase({ ...doc, layers });
 
   const normalOp = layerOpacityOf(doc, settings.normalSource === "paint" ? settings.layers.normal : settings.layers.height);
   const normalSrc = settings.normalSource === "paint" ? inputs.normal : inputs.height;

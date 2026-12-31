@@ -42,7 +42,12 @@ const modes: ReadonlyArray<[TilemapEditMode, string, string]> = [
   ["stamp", "贴图刷", "Stamp"], ["pixel", "原地改像素", "Edit pixels"], ["terrain", "地形刷", "Terrain"],
 ];
 
-type Drag = { pointerId: number; first: number; last: number };
+type Drag = { pointerId: number; first: number; last: number; x: number; y: number; moved: boolean };
+
+function isTileDrag(drag: Drag, event: PointerEvent<HTMLDivElement>) {
+  // The coverage panel can move the grid beneath a stationary pointer.
+  return drag.moved || Math.hypot(event.clientX - drag.x, event.clientY - drag.y) >= 5;
+}
 
 function insideSelection(slot: number, first: number, last: number, columns: number): boolean {
   const x = slot % columns, y = Math.floor(slot / columns);
@@ -230,7 +235,9 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
     if (event.button !== 0 || pointer.current) return;
     const slot = pointerSlot(event);
     if (slot === undefined) return;
-    const selection = { pointerId: event.pointerId, first: slot, last: slot };
+    const selection = {
+      pointerId: event.pointerId, first: slot, last: slot, x: event.clientX, y: event.clientY, moved: false,
+    };
     event.currentTarget.setPointerCapture(event.pointerId);
     pointer.current = selection;
     setDrag(selection);
@@ -239,9 +246,10 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
   function move(event: PointerEvent<HTMLDivElement>) {
     const current = pointer.current;
     if (!current || current.pointerId !== event.pointerId) return;
-    const last = pointerSlot(event);
-    if (last === undefined || last === current.last) return;
-    pointer.current = { ...current, last };
+    if (!isTileDrag(current, event)) return;
+    const last = pointerSlot(event) ?? current.last;
+    if (current.moved && last === current.last) return;
+    pointer.current = { ...current, last, moved: true };
     setDrag(pointer.current);
   }
 
@@ -250,7 +258,7 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
     if (!current || current.pointerId !== event.pointerId) return;
     pointer.current = null;
     setDrag(null);
-    if (apply) setSelection(current.first, pointerSlot(event) ?? current.last);
+    if (apply) setSelection(current.first, isTileDrag(current, event) ? pointerSlot(event) ?? current.last : current.first);
   }
 
   function selectAddedTile(next: PixelDocument) {
@@ -324,14 +332,18 @@ export function TilemapPalette({ doc, view, onViewChange, onSelectLayer, onDocum
           onPointerDown={start} onPointerMove={move} onPointerUp={(event) => end(event, true)}
           onPointerCancel={(event) => end(event, false)} onLostPointerCapture={(event) => end(event, false)}
           style={{ display: "grid", gridTemplateColumns: "repeat(" + columns + ", minmax(0, 1fr))", gap: 3, touchAction: "none" }}>
-          {visibleTiles.map((tile, slot) => <button key={tile.index} type="button" data-tile-slot={slot}
-            aria-label={uiLabel("瓦片 " + tile.index, "Tile " + tile.index)} title={uiLabel("瓦片 " + tile.index, "Tile " + tile.index)}
-            aria-pressed={drag ? insideSelection(slot, drag.first, drag.last, columns) : selected.has(tile.index)}
-            style={{ aspectRatio: "1", display: "grid", placeItems: "center", padding: 1, minWidth: 0,
-              borderColor: selected.has(tile.index) ? "var(--accent)" : "var(--rule)" }}
-            onClick={(event) => { if (event.detail === 0) setSelection(slot, slot); }}>
-            <TileThumbnail pixels={doc.tilePixelStore?.get(tile.celId)} tileW={tileset.tileW} tileH={tileset.tileH} />
-          </button>)}
+          {visibleTiles.map((tile, slot) => {
+            const pressed = drag ? insideSelection(slot, drag.first, drag.last, columns) : selected.has(tile.index);
+            return <button key={tile.index} type="button" data-tile-slot={slot}
+              aria-label={uiLabel("瓦片 " + tile.index, "Tile " + tile.index)} title={uiLabel("瓦片 " + tile.index, "Tile " + tile.index)}
+              aria-pressed={pressed}
+              style={{ aspectRatio: "1", display: "grid", placeItems: "center", padding: 1, minWidth: 0,
+                transition: drag ? "none" : undefined,
+                borderColor: pressed ? "var(--accent)" : "var(--rule)" }}
+              onClick={(event) => { if (event.detail === 0) setSelection(slot, slot); }}>
+              <TileThumbnail pixels={doc.tilePixelStore?.get(tile.celId)} tileW={tileset.tileW} tileH={tileset.tileH} />
+            </button>;
+          })}
         </div>}
         {pageCount > 1 && <div style={row}>
           <button type="button" className="pp-panel-btn" disabled={page === 0} onClick={() => setManualPage(page - 1)}>{uiLabel("上一页", "Prev")}</button>

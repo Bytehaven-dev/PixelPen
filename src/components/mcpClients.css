@@ -39,7 +39,8 @@
 }
 .pp-mcp-name > svg { flex: none; color: var(--muted); }
 .pp-mcp-name[aria-expanded="true"] > svg { transform: rotate(90deg); }
-.pp-mcp-name:hover, .pp-mcp-name:hover > svg { color: var(--accent-text); }
+.pp-mcp-name:enabled:is(:hover, :focus-visible, [aria-expanded="true"]),
+.pp-mcp-name:enabled:is(:hover, :focus-visible, [aria-expanded="true"]) > svg { color: var(--accent-text); }
 .pp-mcp-name span { overflow-wrap: anywhere; }
 .pp-mcp-status { text-align: end; }
 .pp-mcp-status[data-receipt="verified"], .pp-mcp-instructions { color: var(--accent-text); }
@@ -50,6 +51,16 @@
 }
 .pp-mcp-clients .pp-panel-btn.is-accent:enabled:hover { background: var(--accent-soft-hover); }
 .pp-mcp-info { gap: 6px; padding: 0 10px 11px 30px; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: no-preference) {
+  .pp-agent-body[data-switched] { transition: opacity var(--dur-fast) var(--ease-crisp); }
+  @starting-style {
+    .pp-agent-body[data-switched] { opacity: 0; }
+  }
+  .pp-mcp-name > svg {
+    transition: transform var(--dur-ui) var(--ease-spring), color var(--dur-fast) var(--ease-crisp);
+  }
+  .pp-mcp-info { animation: pp-fade-in var(--dur-ui) var(--ease-crisp) backwards; }
+}
 .pp-mcp-info code { user-select: text; font-size: inherit; white-space: pre-wrap; }
 .pp-mcp-actions { flex-wrap: wrap; }
 .pp-mcp-manual summary { width: fit-content; cursor: pointer; padding: 3px 0; }

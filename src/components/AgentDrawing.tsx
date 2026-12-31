@@ -22,13 +22,13 @@ import { forgetAgentArchive, recordAgentArchive } from "../core/agentRecovery";
 import { withRebasedAttachments } from "../core/metadata/assetPaths";
 
 const speedKey = "pixelpen.agentDrawingSpeed";
+const reducedMotionQuery = "(prefers-reduced-motion: reduce)";
 
-function initialSpeed(): DrawingSpeed {
+function initialSpeed(): DrawingSpeed | undefined {
   try {
     const value = localStorage.getItem(speedKey);
     if (value === "instant" || value === "slow" || value === "normal" || value === "fast") return value;
   } catch (error) { recordDiagnostic("agent.speed.load", error, null); }
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "normal";
 }
 
 type StreamEvents = {
@@ -47,7 +47,12 @@ export function interruptDrawing(job: AgentDrawing | undefined) {
 export function useAgentDrawings(activeId: string | null, tabs: readonly DocTab[], events: StreamEvents) {
   const handlers = useRef(events);
   handlers.current = events;
-  const [speed, setSpeed] = useState(initialSpeed);
+  const [selectedSpeed, setSelectedSpeed] = useState(initialSpeed);
+  const [reduced, setReduced] = useState(() => !selectedSpeed && window.matchMedia(reducedMotionQuery).matches);
+  const speed: DrawingSpeed = selectedSpeed ?? (reduced ? "instant" : "normal");
+  // An earlier render's request can still be waiting for approval or preparing strokes.
+  const playbackSpeed = useRef(speed);
+  useLayoutEffect(() => { playbackSpeed.current = speed; }, [speed]);
   const [assigned, assign] = useState<string | null>(null);
   const [unseen, setUnseen] = useState<Set<string>>(() => new Set());
   // A short acknowledgement belongs to a specific committed revision. The
@@ -71,6 +76,18 @@ export function useAgentDrawings(activeId: string | null, tabs: readonly DocTab[
     });
   }
   const jobs = useRef(new Map<string, AgentDrawing>());
+  useEffect(() => {
+    if (selectedSpeed) return;
+    const motion = window.matchMedia(reducedMotionQuery);
+    const sync = () => {
+      setReduced(motion.matches);
+      if (!motion.matches) return;
+      for (const job of jobs.current.values()) if (job.kind === "playback") job.skip();
+    };
+    motion.addEventListener("change", sync);
+    sync();
+    return () => motion.removeEventListener("change", sync);
+  }, [selectedSpeed]);
   // The owner may already be publishing an archive. Read requests can only
   // observe the last immutable step that finished publishing successfully.
   const acceptedSteps = useRef(new Map<string, StreamDrawing>());
@@ -288,7 +305,7 @@ export function useAgentDrawings(activeId: string | null, tabs: readonly DocTab[
   }
 
   function changeSpeed(value: DrawingSpeed) {
-    setSpeed(value);
+    setSelectedSpeed(value);
     try { localStorage.setItem(speedKey, value); } catch (error) { recordDiagnostic("agent.speed.save", error, null); }
   }
 
@@ -296,14 +313,15 @@ export function useAgentDrawings(activeId: string | null, tabs: readonly DocTab[
     metadata?: string, signal?: AbortSignal): Promise<DrawingOutcome | "instant" | AgentFailure> {
     if (signal?.aborted) return agentFailure("CANCELLED", "Drawing withdrawn before playback.");
     if (jobs.current.has(id)) return agentFailure("BUSY", "This tab is already drawing.");
-    if (!metadata || speed === "instant") return "instant";
+    const currentSpeed = playbackSpeed.current;
+    if (!metadata || currentSpeed === "instant") return "instant";
     let strokes: ReturnType<typeof decodeStrokes>;
     try {
       strokes = decodeStrokes(metadata, before, after);
     } catch (error) {
       return { ok: false, error: toAppError(error, "INVALID_RESPONSE") };
     }
-    const duration = drawingDuration(strokes.length, speed, request.durationMs);
+    const duration = drawingDuration(strokes.length, currentSpeed, request.durationMs);
     if (!duration) return "instant";
     if (Date.now() + duration >= request.expiresAtMs - 400) {
       return agentFailure("BUSY", "Retry after the current drawing finishes.", { reason: "playbackDeadline", duration });
@@ -345,6 +363,7 @@ export function useAgentDrawings(activeId: string | null, tabs: readonly DocTab[
   }
   return {
     speed, changeSpeed, assigned, assign, unseen, drawings, displayedDraft, play, forget, acceptStep, stopBrush, current,
+    get playbackSpeed() { return playbackSpeed.current; },
     accepted: (id: string) => acceptedSteps.current.get(id),
     cancel: (id: string, expected: AgentDrawing) => { void current(id, expected)?.cancel(); },
     interrupt: (id: string, expected?: AgentDrawing) => interruptDrawing(current(id, expected)),

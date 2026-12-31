@@ -30,11 +30,15 @@
   display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .save-rows { flex: 1; overflow-y: auto; overscroll-behavior: contain; }
-.save-row { min-height: 58px; padding: 3px 6px 3px 10px; border: 1px solid transparent; border-radius: var(--radius-sm); margin-bottom: 3px; }
-.save-row:hover { background: var(--hover-fill); }
+.save-row {
+  min-height: 58px; padding: 3px 6px 3px 10px; border: 1px solid transparent; border-radius: var(--radius-sm); margin-bottom: 3px;
+  transition: background-color var(--dur-fast) var(--ease-crisp), border-color var(--dur-fast) var(--ease-crisp);
+}
+.save-row:hover:has(> .save-pick:enabled) { background: var(--hover-fill); }
 .save-row[data-active="true"] { border-color: var(--accent-border); background: var(--accent-soft); }
+.save-row[data-active="true"]:hover:has(> .save-pick:enabled) { background: var(--accent-soft-hover); }
 .save-row .save-pick { flex: 1; min-width: 0; background: none; border: none; text-align: left; padding: 3px; gap: 9px; }
-.save-row .save-pick:hover { background: none; }
+.save-row .save-pick:enabled:is(:hover, :active) { background: none; }
 .save-pick .checker { flex: none; width: 38px; height: 38px; overflow: hidden; border-radius: var(--radius-sm); }
 .save-pick svg { flex: none; color: var(--accent-text); }
 .save-caption { flex: 1; min-width: 0; }

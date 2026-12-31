@@ -25,6 +25,11 @@
   max-height: calc(100% - 12px);
 }
 .stage-shell[data-split-dock] .pp-split { container: auxiliary / inline-size; }
+@media (prefers-reduced-motion: no-preference) {
+  .pp-split-toolbar, .ref-board-picked, .canvas-viewport .canvas-return {
+    animation: pp-fade-in var(--dur-fast) var(--ease-crisp) backwards;
+  }
+}
 @container auxiliary (max-width: 155px) {
   .pp-split .pp-split-toolbar { padding: 3px 2px; gap: 2px; justify-content: center; }
   .pp-split-toolbar .pp-seg-xs .pp-seg-btn { padding-inline: 3px; }

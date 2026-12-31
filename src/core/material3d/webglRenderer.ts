@@ -13,6 +13,7 @@ export type ModelInspection = "lit" | "noNormal" | "fixedRoughness" | "normal" |
 const INSPECT_ID: Record<ModelInspection, number> = {
   lit: 0, noNormal: 1, fixedRoughness: 2, normal: 3, ao: 4, roughness: 5, metallic: 6,
 };
+const usesLighting = (mode: ModelInspection) => INSPECT_ID[mode] < INSPECT_ID.normal;
 const CHANNELS = ["base", "normal", "orm", "emission"] as const;
 type ChannelKey = (typeof CHANNELS)[number];
 
@@ -520,12 +521,12 @@ export function createModelRenderer(canvas: HTMLCanvasElement) {
   }
 
   function uploadChannel(key: ChannelKey, maps: Material3DMaps, atlasSize: number, filter: ModelFilter, forceFull = false) {
-    if (lost) return;
+    if (lost) return false;
     const slot = textures[key];
     const pixels = maps[key];
     const sameConfig = !forceFull && !!slot.handle && slot.width === maps.width && slot.height === maps.height
       && slot.atlasSize === atlasSize && slot.filter === filter;
-    if (sameConfig && slot.pixels === pixels) return;
+    if (sameConfig && slot.pixels === pixels) return false;
 
     const srgb = key === "base" || key === "emission";
     const internalFormat = srgb ? gl!.SRGB8_ALPHA8 : gl!.RGBA8;
@@ -583,6 +584,7 @@ export function createModelRenderer(canvas: HTMLCanvasElement) {
     slot.height = maps.height;
     slot.atlasSize = atlasSize;
     slot.filter = filter;
+    return true;
   }
 
   function updateCamera() {
@@ -666,7 +668,7 @@ export function createModelRenderer(canvas: HTMLCanvasElement) {
     gl!.drawArrays(gl!.TRIANGLES, 0, meshVertexCount);
 
     // Draw face highlights (fill + wireframe outline). Hide tint in raw channel inspection modes.
-    const showFill = INSPECT_ID[inspection] < 3;
+    const showFill = usesLighting(inspection);
     const drawHighlight = (h: HighlightBuffer) => {
       if (!h.fillCount && !h.lineCount) return;
       gl!.useProgram(lineProg);
@@ -819,8 +821,9 @@ export function createModelRenderer(canvas: HTMLCanvasElement) {
       lastFilter = filter;
       const smooth = filter === "smooth" && !atlasSize;
       nearest = !smooth ? { width: maps.width, height: maps.height, atlas: !!atlasSize, tileSize: atlasSize } : null;
-      for (const key of CHANNELS) uploadChannel(key, maps, atlasSize, filter);
-      update();
+      let changed = false;
+      for (const key of CHANNELS) if (uploadChannel(key, maps, atlasSize, filter)) changed = true;
+      if (changed) update();
     },
     inspect(mode: ModelInspection) {
       if (inspection === mode) return;
@@ -844,7 +847,7 @@ export function createModelRenderer(canvas: HTMLCanvasElement) {
     moveLight(dx: number, dy: number) {
       lightX += dx * 0.015;
       lightY = clamp(lightY - dy * 0.015, 1.56);
-      update();
+      if (usesLighting(inspection)) update();
     },
     pan(dx: number, dy: number) {
       updateCamera();

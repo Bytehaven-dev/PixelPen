@@ -66,48 +66,79 @@
   --tile: 8px;
 }
 .controls.is-vertical :is(.stamp-library-trigger, .stamp-capture) { white-space: normal; height: auto; min-height: 26px; }
-.brush-library {
-  position: fixed; z-index: 1100; width: min(336px, calc(100vw - 12px));
+.tool-library {
+  --library-row-height: 46px;
+  --library-list-height: calc(7 * var(--library-row-height));
+  position: fixed; inset: auto; margin: 0; z-index: var(--z-popover); width: min(336px, calc(100vw - 12px));
   max-height: calc(100vh - 12px); overscroll-behavior: contain;
   display: flex; flex-direction: column; gap: var(--space-md); padding: 10px;
   border: 1px solid var(--border-control); border-radius: var(--radius-md); outline: none;
   background: var(--popover-bg); color: var(--text);
   backdrop-filter: var(--material-blur); box-shadow: var(--shadow-float);
 }
-.brush-library header, .brush-library form, .brush-row, .brush-library .brush-pick {
+.tool-library:focus-visible { outline: var(--focus-ring); outline-offset: -2px; }
+@media (forced-colors: active) {
+  .tool-library:focus-visible { outline: var(--focus-inner); }
+}
+.tool-library header, .brush-library form, .tool-library :is(.brush-row, .stamp-row, .brush-pick, .stamp-pick) {
   display: flex; align-items: center; gap: 5px; min-width: 0;
 }
-.brush-library > :not(.brush-list) { flex-shrink: 0; }
-.brush-library header { padding-left: 4px; white-space: nowrap; }
-.brush-library header strong { font-weight: var(--weight-heading); }
+.tool-library > :not(.brush-list, .stamp-list) { flex-shrink: 0; }
+.tool-library header { padding-left: 4px; white-space: nowrap; }
+.tool-library header :is(strong, h2) { font: inherit; font-weight: var(--weight-heading); }
+.tool-library header h2 { margin-right: auto; }
 .brush-library header span {
   margin-right: auto; margin-left: var(--space-xs); color: var(--muted); font-size: var(--font-control);
   overflow: hidden; text-overflow: ellipsis;
 }
 .brush-library .brush-favorite[aria-pressed=true] { background: transparent; color: var(--accent-text); }
 .brush-library .brush-favorite[aria-pressed=true] svg { fill: currentColor; }
-.brush-list { max-height: 322px; overflow: hidden auto; overscroll-behavior: contain; min-height: 0; }
-.brush-list p { text-align: center; padding: 18px 0; color: var(--muted); }
-.brush-row { height: 46px; padding: 2px 4px; gap: 2px; border-radius: var(--radius-sm); }
-.brush-row:hover, .brush-row:focus-within { background: var(--hover-fill); }
-.brush-row[data-current] { background: var(--accent-soft); }
-.brush-library .brush-pick {
-  flex: 1; height: 100%; padding: 0 3px; border: 0; background: none;
-  color: var(--text); text-align: left; gap: 11px;
+.tool-library :is(.brush-list, .stamp-list) {
+  /* Use the largest category for layout, and shrink only to fit the available dock space. */
+  flex: 0 1 var(--library-list-height);
+  min-height: var(--library-row-height); max-height: var(--library-list-height);
+  overflow: hidden auto; overscroll-behavior: contain;
 }
+.brush-list p { text-align: center; padding: 18px 0; color: var(--muted); }
+.tool-library :is(.brush-row, .stamp-row) {
+  min-height: var(--library-row-height); padding: 2px 4px; gap: 2px; border-radius: var(--radius-sm);
+  transition: background-color var(--dur-fast) var(--ease-crisp);
+}
+.tool-library :is(.brush-row, .stamp-row)[data-current] {
+  background-color: var(--accent-soft); --library-row-hover: var(--accent-soft-hover);
+}
+.tool-library :is(.brush-row, .stamp-row):is(:focus-within, :has(> button:enabled:hover)) {
+  background-color: var(--library-row-hover, var(--hover-fill));
+}
+.tool-library :is(.brush-pick, .stamp-pick) {
+  flex: 1; justify-content: flex-start; text-align: left; padding: 0 3px; gap: 11px;
+}
+/* Only the row paints the highlight. Keep the action buttons independent. */
+.tool-library :is(.brush-pick, .stamp-pick):is(:hover, :active) { background-color: transparent; }
+.tool-library [data-current] > :is(.brush-pick, .stamp-pick) { color: var(--accent-text); }
+.tool-library :is(.brush-row, .stamp-row):has(> :is(.brush-pick, .stamp-pick):enabled:active) {
+  background-color: var(--library-row-hover, var(--active-fill));
+}
+.brush-row { height: var(--library-row-height); }
+.brush-library .brush-pick { height: 100%; border: 0; background: none; color: var(--text); }
 .brush-swatch {
   width: min(90px, 46%); height: auto; aspect-ratio: 3; flex: none; border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle); image-rendering: pixelated; background: #1b2728;
 }
 .brush-pick span { display: grid; min-width: 0; gap: 2px; }
 .brush-pick b, .brush-pick small { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
-.brush-pick b { font-weight: 500; }
+.brush-pick b { font-weight: var(--weight-control); }
 .brush-pick small { color: var(--muted); }
-.brush-library .brush-save, .brush-library .brush-confirm {
-  display: flex; align-items: center; justify-content: center; flex: none; gap: 5px;
+.tool-library :is(.brush-save, .brush-confirm, .stamp-actions .primary) {
+  display: flex; align-items: center; justify-content: center; gap: 5px;
   padding: 0 9px; height: 28px; background: var(--accent-soft); border: 1px solid var(--accent-border);
   border-radius: var(--radius-sm); color: var(--accent-text);
+  font-weight: var(--weight-heading); line-height: var(--line-control);
 }
-.brush-library .brush-save:hover, .brush-library .brush-confirm:hover { background: var(--accent-soft-hover); }
-.brush-library .brush-remove { color: var(--danger); padding: 4px 6px; background: var(--danger-soft); }
+.tool-library :is(.brush-save, .brush-confirm, .stamp-actions .primary):not(:disabled):is(:hover, :active) {
+  background: var(--accent-soft-hover); border-color: var(--accent-border); color: var(--accent-text);
+}
+.brush-library .brush-remove { padding: 4px 6px; }
+/* Cover the former delete and star slots so a second click lands on Cancel. */
+.brush-library .brush-remove + .secondary { min-width: calc(2 * var(--control-xs) + 2px); }
 .brush-library form input { flex: 1; min-width: 0; height: 28px; padding: 0 7px; }

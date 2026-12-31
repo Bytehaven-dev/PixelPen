@@ -7,7 +7,7 @@ import { ArrowLeft, ArrowRight, Check, Compass, FileImage, PaintBucket, Palette,
 import type { HEART_INK, HeartProgress } from "../core/heartPractice";
 import type { FoxSwatch } from "../core/foxPractice";
 import { computeSpotlightRect, computeTourPopoverPosition, HOME_TOUR_STEPS, MATERIAL_ONBOARDING_STEPS, ONBOARDING_STEPS } from "../core/onboarding";
-import type { TourRect, TourStep } from "../core/onboarding";
+import type { TourPlacement, TourRect, TourStep } from "../core/onboarding";
 import type { Locale } from "../core/settings";
 import { activeBindings, shortcutLabel } from "../shortcuts";
 import type { Tool } from "../shortcuts";
@@ -42,7 +42,7 @@ type PracticeProps = {
   onComplete: () => void;
   onExport: () => void;
   playing: boolean;
-  onTogglePlay: () => void;
+  onTogglePlay?: () => void;
   onPlayAll?: () => void;
   swatches?: readonly FoxSwatch[];
   onRestorePalette?: () => void;
@@ -69,9 +69,9 @@ function guardGuideEnter(event: KeyboardEvent) {
   window.addEventListener("blur", () => held.abort(), { signal: held.signal });
 }
 
-function PracticeSteps({ step, en, title }: { step: number; en: boolean; title: string }) {
+function PracticeSteps({ step, total = 3, en, title }: { step: number; total?: number; en: boolean; title: string }) {
   return <span key={step} className="pp-practice-steps">
-    <span className="mono" aria-label={en ? `Step ${step} of 3` : `第 ${step} 步，共 3 步`}>{step} / 3</span>
+    <span className="mono" aria-label={en ? `Step ${step} of ${total}` : `第 ${step} 步，共 ${total} 步`}>{step} / {total}</span>
     <strong>{title}</strong>
   </span>;
 }
@@ -143,8 +143,10 @@ function FoxPractice({ practice, locale, playing, onTogglePlay, onPlayAll, swatc
     const buttons = actions.querySelectorAll<HTMLButtonElement>("button:enabled");
     [...buttons].find(button => button.getClientRects().length)?.focus({ preventScroll: true });
   }, [practice]);
-  const step = practice === "scarf" ? 1 : practice === "play" ? 2 : 3;
-  const title = step === 1 ? (en ? "Scarf" : "围巾换色") : step === 2 ? (en ? "Preview" : "预览") : (en ? "Export" : "导出");
+  const play = onPlayAll ?? onTogglePlay;
+  const total = play ? 3 : 2;
+  const step = practice === "scarf" ? 1 : practice === "play" ? 2 : total;
+  const title = practice === "scarf" ? (en ? "Scarf" : "围巾换色") : practice === "play" ? (en ? "Preview" : "预览") : (en ? "Export" : "导出");
   useLayoutEffect(() => {
     if (practice !== "scarf") return;
     const colors = document.querySelector(".inspector-colors");
@@ -163,11 +165,12 @@ function FoxPractice({ practice, locale, playing, onTogglePlay, onPlayAll, swatc
   return <section className="pp-practice-strip pp-fox-practice" data-step={practice} data-recovery={!swatches?.length || !!onPlayAll || undefined}
     aria-label={en ? "Forest Courier practice" : "林间邮差跟练"}>
     <div className="pp-practice-guide" role="status" aria-atomic="true">
-      <PracticeSteps step={step} en={en} title={title} />
+      <PracticeSteps step={step} total={total} en={en} title={title} />
       <span className="pp-practice-hint">
         {onRestorePalette ? (en ? "This palette can’t recolor the scarf." : "当前配色无法给围巾换色。")
           : !swatches?.length ? (en ? "Show the scarf layer or pick another frame." : "请显示围巾图层或换一帧。")
           : practice === "scarf" ? (en ? "Pick a color here or in Palette skin." : "选一个颜色，也可以在调色板里切换皮肤。")
+          : !play ? (en ? "Only one frame remains. Export it as a PNG." : "只剩一帧，可以直接导出 PNG。")
           : onPlayAll ? (en ? "Only one frame is selected. Play all to preview." : "当前只播放一帧，点「全部播放」预览动画。")
           : practice === "play" ? (en ? "Play the animation to see the new scarf." : "播放动画，看看换色后的围巾。")
           : playing ? (en ? "Pause on a frame you like." : "看到喜欢的一帧就暂停。")
@@ -190,8 +193,8 @@ function FoxPractice({ practice, locale, playing, onTogglePlay, onPlayAll, swatc
       {practice === "export" && <button className="primary pp-tour-btn" type="button" onClick={onExport}>
         <FileImage size={14} aria-hidden />{en ? "Export PNG" : "导出当前帧 PNG"}
       </button>}
-      {practice !== "scarf" && <button type="button" className={(pause || practice === "export" ? "secondary" : "primary") + " pp-tour-btn pp-practice-play"}
-        onClick={onPlayAll ?? onTogglePlay}>
+      {practice !== "scarf" && play && <button type="button" className={(pause || practice === "export" ? "secondary" : "primary") + " pp-tour-btn pp-practice-play"}
+        onClick={play}>
         {pause ? <Pause size={14} aria-hidden /> : <Play size={14} aria-hidden />}{playLabel}
       </button>}
       <PracticeExit en={en} onComplete={onComplete} />
@@ -299,6 +302,7 @@ function TourDialog({ home, material3d, locale, onComplete, onSample, onHeart }:
   const [paused, setPaused] = useState(false);
   const layer = useRef<HTMLDialogElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
+  const lastPlacement = useRef<{ step: TourStep; side: TourPlacement; width: number; height: number } | null>(null);
   const nextRef = useRef<HTMLButtonElement>(null);
   const index = Math.max(0, steps.findIndex(item => item.id === selected));
   const step = steps[index];
@@ -393,23 +397,36 @@ function TourDialog({ home, material3d, locale, onComplete, onSample, onHeart }:
       card.toggleAttribute("data-compact-practice", compactPractice);
       card.style.maxWidth = room && side ? room.width + "px" : "";
       card.style.maxHeight = room && !side ? Math.max(compactPractice ? 136 : 196, room.height) + "px" : "";
-      const pos = computeTourPopoverPosition(rect, card.offsetWidth, card.offsetHeight, innerWidth, innerHeight, step.placement);
+      const width = card.offsetWidth, height = card.offsetHeight;
+      const pos = computeTourPopoverPosition(rect, width, height, innerWidth, innerHeight, step.placement);
+      // A larger card or a move to another side can pass over the spotlight.
+      // Repeated measurements of the same layout should keep a slide in progress.
+      const previous = lastPlacement.current;
+      const canSlide = !!rect && !reducedMotion.matches && previous?.side === pos.actualPlacement
+        && previous.width === width && previous.height === height;
+      if (!canSlide || previous?.step !== step) dialog.toggleAttribute("data-slide", canSlide);
+      lastPlacement.current = { step, side: pos.actualPlacement, width, height };
       card.style.left = pos.left + "px";
       card.style.top = pos.top + "px";
       setTargetRect(old => old?.x === rect?.x && old?.y === rect?.y && old?.width === rect?.width
         && old?.height === rect?.height ? old : rect);
+    };
+    const resize = () => {
+      lastPlacement.current = null;
+      measure();
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(card);
     const target = step.selector && document.querySelector(step.selector);
     if (target) observer.observe(target);
-    observer.observe(dialog);
     reducedMotion.addEventListener("change", measure);
+    window.addEventListener("resize", resize);
     window.addEventListener("scroll", measure, true);
     return () => {
       observer.disconnect();
       reducedMotion.removeEventListener("change", measure);
+      window.removeEventListener("resize", resize);
       window.removeEventListener("scroll", measure, true);
     };
   }, [step]);

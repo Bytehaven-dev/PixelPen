@@ -43,9 +43,13 @@
 .fc-grid button { font-size: var(--font-control); color: var(--muted); border-radius: 4px; min-width: 0; padding: 4px 2px; }
 .fc-number[aria-current=true] { color: var(--accent); font-weight: var(--weight-heading); box-shadow: inset 0 -2px var(--accent); }
 .fc-track button { background: var(--border-subtle); }
-.fc-track button[aria-pressed=true] { background: color-mix(in srgb,var(--foot) 22%,transparent); color: var(--foot); box-shadow: inset 0 0 0 1px var(--foot); }
-.fc-track button[data-issue=true] { color: var(--danger, #db694c); font-weight: var(--weight-heading); box-shadow: inset 0 0 0 1px currentColor; }
-.fc-row:hover, .fc-grid button:not(:disabled):hover { background: var(--accent-ring); }
+.fc-track button[aria-pressed=true],
+.fc-track button[aria-pressed=true]:enabled:is(:hover, :active) {
+  background: color-mix(in srgb,var(--foot) 22%,transparent);
+  color: var(--contact-color, var(--foot)); box-shadow: inset 0 0 0 1px currentColor;
+}
+.fc-track button[data-issue=true] { --contact-color: var(--danger, #db694c); font-weight: var(--weight-heading); }
+.fc-row:hover, .fc-grid button:enabled:not([aria-pressed=true]):hover { background: var(--accent-ring); }
 @media (max-width: 680px) {
   .fc-settings { grid-template-columns: 1fr 1fr; }
   .fc-vector { display: none; }

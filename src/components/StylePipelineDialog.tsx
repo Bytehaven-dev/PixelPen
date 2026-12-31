@@ -7,7 +7,7 @@ import type { AssetOutput, StylePipelineOptions, StylePipelineProgress } from ".
 import { retryStyleBatch, type StyleBatch } from "../core/stylePipeline";
 import type { OutlineMode, PixelDocument } from "../core/types";
 import { Dialog, label } from "../ui";
-import { ColorChipInput, ScrubNumber, SegmentedControl, ToggleSwitch } from "./ui/Controls";
+import { CollapsibleSection, ColorChipInput, ScrubNumber, SegmentedControl, ToggleSwitch } from "./ui/Controls";
 
 export type StylePipelineDialogProps = {
   doc?: PixelDocument | null;
@@ -28,6 +28,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
   const [addOutline, setAddOutline] = useState(true);
   const [outlineMode, setOutlineMode] = useState<OutlineMode>("selOut");
   const [outlineColor, setOutlineColor] = useState("#181425");
+  const solidOutline = addOutline && outlineMode === "solid";
   const [autoTrim, setAutoTrim] = useState(false);
   const [exportPng, setExportPng] = useState(true);
   const [working, setWorking] = useState<"preview" | "run" | "retry">();
@@ -123,6 +124,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
       title={label("批量整理素材", "Batch process assets")}
       icon={Images}
       close={() => { if (!running) onClose(); }}
+      closeDisabled={running}
       className="pp-pipeline-dialog"
     >
       <form
@@ -181,7 +183,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
               label={label("限制最长边", "Limit longest side")}
               onChange={setUseTargetSize}
             />
-            {useTargetSize && (
+            <CollapsibleSection open={useTargetSize}>
               <SegmentedControl
                 size="xs"
                 ariaLabel={label("最长边上限", "Maximum side length")}
@@ -195,7 +197,7 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
                 ]}
                 onChange={(v) => setTargetSide(Number(v))}
               />
-            )}
+            </CollapsibleSection>
           </div>
 
           <div className="two-fields">
@@ -228,28 +230,32 @@ export function StylePipelineDialog({ doc, onClose, onDone }: StylePipelineDialo
             />
           </div>
 
-          <div className="pp-pipeline-opt-row">
-            <ToggleSwitch
-              checked={addOutline}
-              label={label("1 px 描边", "1 px outline")}
-              onChange={setAddOutline}
-            />
-            {addOutline && (
-              <SegmentedControl
-                size="xs"
-                ariaLabel={label("描边风格", "Outline style")}
-                value={outlineMode}
-                options={[
-                  { value: "selOut", label: label("自适应", "Adaptive") },
-                  { value: "solid", label: label("纯色", "Solid") },
-                ]}
-                onChange={(v) => setOutlineMode(v as OutlineMode)}
+          <div>
+            <div className="pp-pipeline-opt-row">
+              <ToggleSwitch
+                checked={addOutline}
+                label={label("1 px 描边", "1 px outline")}
+                onChange={setAddOutline}
               />
-            )}
+              <CollapsibleSection open={addOutline}>
+                <SegmentedControl
+                  size="xs"
+                  ariaLabel={label("描边风格", "Outline style")}
+                  value={outlineMode}
+                  options={[
+                    { value: "selOut", label: label("自适应", "Adaptive") },
+                    { value: "solid", label: label("纯色", "Solid") },
+                  ]}
+                  onChange={(v) => setOutlineMode(v as OutlineMode)}
+                />
+              </CollapsibleSection>
+            </div>
+            <CollapsibleSection open={solidOutline}>
+              <div style={{ paddingTop: 8 }}>
+                <ColorChipInput label={label("描边颜色", "Outline color")} value={outlineColor} onChange={setOutlineColor} disabled={!solidOutline} />
+              </div>
+            </CollapsibleSection>
           </div>
-          {addOutline && outlineMode === "solid" && (
-            <ColorChipInput label={label("描边颜色", "Outline color")} value={outlineColor} onChange={setOutlineColor} />
-          )}
 
           <div className="two-fields">
             <ToggleSwitch

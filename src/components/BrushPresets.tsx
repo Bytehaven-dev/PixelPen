@@ -5,6 +5,9 @@ import { Artwork } from "../Artwork";
 import { IconButton, label } from "../ui";
 import { toolName } from "../shortcuts";
 import { SegmentedControl } from "./ui/Controls";
+import { libraryEscape, ToolLibraryList } from "./ui/ToolLibrary";
+import { bindAnchoredPanel, usePopupPresence } from "./ui/anchoredPanel";
+import { settleToolbarMotion } from "./ui/useToolbarMotion";
 import { applyBrushPreset, builtins, changeToolBrush, defaultBrushForTool, removePreset, validateBrushSettings } from "../core/drawing/brushPresets";
 import { paintFreehand } from "../core/drawing/freehand";
 import type { BrushLibrary, BrushPreset, FreehandTool } from "../core/drawing/brushPresets";
@@ -77,16 +80,18 @@ function placeBrushLibrary(button: HTMLElement, panel: HTMLElement, anchor: DOMR
   const list = panel.querySelector<HTMLElement>(".brush-list")!;
   // Reserve the same space when switching filters, even if the current list is empty.
   const fixed = panel.offsetHeight - list.offsetHeight;
-  const idealHeight = fixed + parseFloat(getComputedStyle(list).maxHeight);
+  const listStyle = getComputedStyle(list);
+  const idealHeight = fixed + parseFloat(listStyle.maxHeight);
   const above = anchor.top - gap - top, below = bottom - anchor.bottom - gap;
-  const minHeight = Math.min(fixed + 46, Math.max(above, below));
-  const choices: { left: number; y: number; width: number; height: number; up: boolean; overlap: number; distance: number }[] = [];
-  function add(left: number, y: number, width: number, height: number, up: boolean) {
+  const minHeight = Math.min(fixed + parseFloat(listStyle.minHeight), Math.max(above, below));
+  type Side = "top" | "bottom" | "left" | "right";
+  const choices: { left: number; y: number; width: number; height: number; side: Side; overlap: number; distance: number }[] = [];
+  function add(left: number, y: number, width: number, height: number, side: Side) {
     if (width < minWidth || height < minHeight) return;
     const overlap = art ? Math.max(0, Math.min(left + width, art.right) - Math.max(left, art.left))
       * Math.max(0, Math.min(y + height, art.bottom) - Math.max(y, art.top)) : 0;
     const distance = Math.max(0, left - anchor.right, anchor.left - left - width, y - anchor.bottom, anchor.top - y - height);
-    choices.push({ left, y, width, height, up, overlap, distance });
+    choices.push({ left, y, width, height, side, overlap, distance });
   }
   // Try the trigger first, then the free strips around the visible board.
   const strips = [[gap, right, top, bottom]];
@@ -98,28 +103,31 @@ function placeBrushLibrary(button: HTMLElement, panel: HTMLElement, anchor: DOMR
     for (const x of [anchor.left, anchor.right - width]) {
       const left = Math.max(start, Math.min(x, end - width));
       const height = Math.min(upEnd - minY, idealHeight);
-      add(left, upEnd - height, width, height, true);
-      add(left, downStart, width, Math.min(maxY - downStart, idealHeight), false);
+      add(left, upEnd - height, width, height, "top");
+      add(left, downStart, width, Math.min(maxY - downStart, idealHeight), "bottom");
     }
   }
   const height = Math.min(bottom - top, idealHeight);
   const up = above > below;
   const y = Math.max(top, Math.min(up ? anchor.bottom - height : anchor.top, bottom - height));
   const leftWidth = Math.min(idealWidth, anchor.left - 2 * gap);
-  add(anchor.left - gap - leftWidth, y, leftWidth, height, up);
-  add(anchor.right + gap, y, Math.min(idealWidth, right - anchor.right - gap), height, up);
+  add(anchor.left - gap - leftWidth, y, leftWidth, height, "left");
+  add(anchor.right + gap, y, Math.min(idealWidth, right - anchor.right - gap), height, "right");
   const best = choices.sort((a, b) => a.overlap - b.overlap || a.distance - b.distance || b.height - a.height
     || Number(a.left < railEnd) - Number(b.left < railEnd) || b.width - a.width)[0];
   panel.style.left = Math.round(best.left) + "px";
   panel.style.width = Math.floor(best.width) + "px";
   panel.style.maxHeight = Math.floor(best.height) + "px";
-  panel.style[best.up ? "bottom" : "top"] = Math.round(best.up ? innerHeight - best.y - best.height : best.y) + "px";
+  panel.dataset.side = best.side;
+  // A side placement keeps its nearest corner pinned when the list shrinks.
+  const pinBottom = best.side === "top" || (best.side !== "bottom" && up);
+  panel.style[pinBottom ? "bottom" : "top"] = Math.round(pinBottom ? innerHeight - best.y - best.height : best.y) + "px";
 }
 
 export function BrushPresets({ tool, select, library, setLibrary }: Props) {
   const trigger = useRef<HTMLButtonElement>(null);
-  const panel = useRef<HTMLDivElement>(null);
   const [anchor, setAnchor] = useState<DOMRect>();
+  const { ref: panel, displayed, closing } = usePopupPresence(anchor ?? null);
   const [filter, setFilter] = useState<Filter>("all");
   const [editing, setEditing] = useState<{ id?: string; name: string }>();
   const [deleting, setDeleting] = useState<string>();
@@ -135,32 +143,7 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
   useLayoutEffect(() => {
     if (!anchor || !trigger.current || !panel.current) return;
     placeBrushLibrary(trigger.current, panel.current, anchor);
-    panel.current.focus({ preventScroll: true });
-    function outside(event: Event) {
-      const target = event.target as Node;
-      if (!trigger.current?.contains(target) && !panel.current?.contains(target)) dismiss();
-    }
-    function dismissForLayout() {
-      if (panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
-      dismiss();
-    }
-    function onScroll(event: Event) {
-      const button = trigger.current;
-      if (!button || !(event.target instanceof Node) || !event.target.contains(button)) return;
-      const rect = button.getBoundingClientRect();
-      if (rect.left === anchor?.left && rect.top === anchor.top) return;
-      dismissForLayout();
-    }
-    document.addEventListener("pointerdown", outside, true);
-    document.addEventListener("focusin", outside);
-    document.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", dismissForLayout);
-    return () => {
-      document.removeEventListener("pointerdown", outside, true);
-      document.removeEventListener("focusin", outside);
-      document.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", dismissForLayout);
-    };
+    return bindAnchoredPanel(panel.current, trigger.current, dismiss);
   }, [anchor]);
   function save() {
     const name = editing?.name.trim();
@@ -178,7 +161,7 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
     panel.current?.focus();
   }
   const all = [...library.saved, ...builtins];
-  const currentId = anchor && library.recent.find((id) => {
+  const currentId = displayed && library.recent.find((id) => {
     const item = all.find((entry) => entry.id === id);
     return item?.tool === tool && JSON.stringify(item.brush) === JSON.stringify(brush);
   });
@@ -186,17 +169,19 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
   return <>
     <button ref={trigger} type="button" className={"pp-chip brush-trigger" + (anchor ? " is-on" : "")}
       aria-label={title} aria-haspopup="dialog" aria-expanded={!!anchor} data-tip={title}
-      onClick={() => anchor ? dismiss() : setAnchor(trigger.current!.getBoundingClientRect())}>
+      onClick={event => {
+        if (anchor) return dismiss();
+        settleToolbarMotion(event.currentTarget);
+        setAnchor(event.currentTarget.getBoundingClientRect());
+      }}>
       <SwatchBook size={13} /><span>{label("预设", "Presets")}</span>
     </button>
-    {anchor && createPortal(
-      <div ref={panel} role="dialog" aria-label={title} tabIndex={-1} data-shortcuts-local className="brush-library"
+    {displayed && createPortal(
+      <div ref={panel} inert={closing} role="dialog" aria-label={title} tabIndex={-1} data-shortcuts-local className="tool-library brush-library"
         onWheel={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
-          if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
-          e.preventDefault();
-          e.stopPropagation();
-          if (editing || deleting) { setEditing(undefined); setDeleting(undefined); panel.current?.focus(); }
+          if (!libraryEscape(e)) return;
+          if (editing || deleting) { setEditing(undefined); setDeleting(undefined); panel.current?.focus({ preventScroll: true }); }
           else { dismiss(); trigger.current?.focus(); }
         }}>
         <header><strong>{title}</strong>
@@ -210,7 +195,7 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
           options={[{ value: "all", label: label("全部", "All") }, { value: "favorites", label: label("收藏", "Favorites") },
             { value: "recent", label: label("最近使用", "Recent") }]}
           onChange={(next) => { setFilter(next as Filter); setDeleting(undefined); }} />
-        <div key={filter} className="brush-list">
+        <ToolLibraryList category={filter} className="brush-list">
           {presets.map((item) => {
             const { id, tool: mode, brush: settings } = item;
             const name = label(item.name, item.english ?? item.name);
@@ -229,10 +214,13 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
                   : checked.error.message}</small></span>
               </button>
               {deleting === id ? <>
-                <button type="button" className="brush-remove" onClick={() => {
+                <button type="button" className="brush-remove danger" onClick={event => {
+                  if (event.detail > 1) return;
                   setLibrary(removePreset(library, id)); setDeleting(undefined); panel.current?.focus();
                 }}>{label("确认删除", "Remove")}</button>
-                <IconButton icon={X} title={label("取消", "Cancel")} click={() => setDeleting(undefined)} />
+                <button type="button" className="secondary" aria-label={label("取消", "Cancel")} onClick={() => {
+                  setDeleting(undefined); panel.current?.focus({ preventScroll: true });
+                }}>{label("取消", "Cancel")}</button>
               </> : <>
                 {!item.english && <>
                   <IconButton icon={Pencil} title={label("重命名 ", "Rename ") + name} click={() => setEditing({ id, name })} />
@@ -254,7 +242,7 @@ export function BrushPresets({ tool, select, library, setLibrary }: Props) {
           })}
           {!presets.length && <p>{filter === "recent" ? label("尚未使用预设", "No recent presets")
             : label("点星标收藏预设", "Star a preset to save it here")}</p>}
-        </div>
+        </ToolLibraryList>
         {!current.ok && !editing?.id && <output role="alert">{current.error.message}</output>}
         {editing ? <form onSubmit={(e) => { e.preventDefault(); save(); }}>
           <input key={editing.id} autoFocus aria-label={label("预设名称", "Preset name")} placeholder={label("预设名称", "Preset name")}

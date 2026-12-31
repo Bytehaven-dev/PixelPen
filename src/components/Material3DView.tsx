@@ -31,7 +31,7 @@ export type Material3DViewProps = {
   onError: (message: string) => void;
   en: boolean;
   sessionKey?: object;
-  onLocate?: (pixel: ModelPixel) => void;
+  onLocate?: (pixel: ModelPixel | undefined) => void;
 };
 
 type Tool = "orbit" | "light" | "pick" | "paint" | "tile";
@@ -143,8 +143,12 @@ function ModelView({ maps, atlas, tileSize, tile, channel, paintKey = maps, onPa
   }, []);
   useLayoutEffect(() => {
     renderer.current?.surface(model);
-    setWhere(null); setAllowShared(false); setBlocked(false);
+    setAllowShared(false); setBlocked(false);
   }, [model]);
+  // Switching a plane/sphere cell changes the UV under the pick. On assignable
+  // meshes the selected tile is only a destination, so keep the selected face.
+  useLayoutEffect(() => { setWhere(null); }, [model, previewTile, count.x, count.y]);
+  useLayoutEffect(() => { onLocate?.(where?.pixel); }, [where?.pixel]);
   useLayoutEffect(() => {
     if (!atlas || model.shape === "plane" || model.shape === "sphere") {
       setModelUV(model, grid, previewTile, atlas ? { x: 1, y: 1 } : { x: count.x, y: count.y });
@@ -307,7 +311,7 @@ function ModelView({ maps, atlas, tileSize, tile, channel, paintKey = maps, onPa
     const pixel = modelPixel({ u, v }, grid);
     setWhere({ face: edit.face, pixel, others: [] });
     trackSession();
-    setAllowShared(false); onLocate?.(pixel); updateUV();
+    setAllowShared(false); updateUV();
   }
   function locate(pixel: ModelPixel, preferred?: number, additional?: Set<number>) {
     const ids = facesAt.current!(pixel);
@@ -315,7 +319,7 @@ function ModelView({ maps, atlas, tileSize, tile, channel, paintKey = maps, onPa
     additional?.forEach(other => ids.add(other));
     if (id !== null) ids.delete(id);
     setWhere({ pixel, face: id, others: [...ids] });
-    setBlocked(false); setNote(""); onLocate?.(pixel);
+    setBlocked(false); setNote("");
   }
   function down(event: ReactPointerEvent<HTMLCanvasElement>) {
     if (busy || drag.current || !renderer.current || event.button > 2) return;

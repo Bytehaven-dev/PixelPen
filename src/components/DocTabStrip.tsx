@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { CSSProperties, MutableRefObject, PointerEvent as ReactPointerEvent, ReactNode, SyntheticEvent, WheelEvent as ReactWheelEvent } from "react";
+import type { CSSProperties, MouseEvent as ReactMouseEvent, MutableRefObject, PointerEvent as ReactPointerEvent, ReactNode, WheelEvent as ReactWheelEvent } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import type { AgentDrawing } from "../core/agentDrawing";
@@ -26,6 +26,7 @@ type TabDragState = {
   height: number;
   metrics: readonly DragItemMetric[];
   moved: boolean;
+  cancel: () => void;
   cleanup: () => void;
 };
 
@@ -80,8 +81,7 @@ export const DocTabStrip = memo(function DocTabStrip(props: DocTabStripProps) {
   const tabDragRef = useRef<TabDragState | null>(null);
   const tabGhostRef = useRef<HTMLDivElement>(null);
   const edgeScrollRafRef = useRef(0);
-  const suppressTabClickRef = useRef(false);
-  const suppressTabClickTimerRef = useRef(0);
+  const suppressTabClickRef = useRef<number | null>(null);
   const latestTabs = useRef(tabs);
   const latestReorder = useRef(onReorder);
   latestTabs.current = tabs;
@@ -91,13 +91,14 @@ export const DocTabStrip = memo(function DocTabStrip(props: DocTabStripProps) {
   const [tabDrop, setTabDrop] = useState<{ slot: number; x: number } | null>(null);
 
   const tabOrder = tabs.map(item => item.id).join("\0");
+  const dragging = tabGhost !== null;
 
   useLayoutEffect(() => {
     const docbar = strip.current?.closest<HTMLElement>(".docbar");
     if (!docbar) return;
-    if (tabGhost) docbar.setAttribute("data-dragging-tab", "true");
+    if (dragging) docbar.setAttribute("data-dragging-tab", "true");
     else docbar.removeAttribute("data-dragging-tab");
-  }, [tabGhost]);
+  }, [dragging]);
 
   useLayoutEffect(() => {
     const el = strip.current;
@@ -114,33 +115,33 @@ export const DocTabStrip = memo(function DocTabStrip(props: DocTabStripProps) {
   useLayoutEffect(() => {
     const el = strip.current;
     if (!el) return;
+    // The saved slots belong to this tab order and these untransformed widths.
+    tabDragRef.current?.cancel();
     const reveal = () => el.querySelector(".doc-tab.current")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     reveal();
-    const observer = new ResizeObserver(reveal);
+    const cards = el.querySelectorAll<HTMLElement>(".doc-tab");
+    const observer = new ResizeObserver(() => {
+      const drag = tabDragRef.current;
+      if (drag && drag.metrics.some(({ left, width }, i) => cards[i]?.offsetLeft !== left || cards[i].offsetWidth !== width)) drag.cancel();
+      reveal();
+      updateTabDrop();
+    });
     observer.observe(el);
-    el.querySelectorAll(".doc-tab").forEach(item => observer.observe(item));
+    cards.forEach(item => observer.observe(item));
     return () => observer.disconnect();
   }, [activeTabId, tabOrder, hasActivity]);
 
   useEffect(() => () => {
     tabDragRef.current?.cleanup();
     cancelAnimationFrame(edgeScrollRafRef.current);
-    if (suppressTabClickTimerRef.current) {
-      window.clearTimeout(suppressTabClickTimerRef.current);
-      suppressTabClickTimerRef.current = 0;
-    }
   }, []);
 
   useEffect(() => {
-    if (!tabGhost) return;
+    if (!dragging) return;
     const prevCursor = document.body.style.cursor;
     document.body.style.cursor = "grabbing";
-    return () => {
-      cancelAnimationFrame(edgeScrollRafRef.current);
-      edgeScrollRafRef.current = 0;
-      document.body.style.cursor = prevCursor;
-    };
-  }, [tabGhost]);
+    return () => { document.body.style.cursor = prevCursor; };
+  }, [dragging]);
 
   function computeTabDrop(
     clientX: number,
@@ -166,6 +167,14 @@ export const DocTabStrip = memo(function DocTabStrip(props: DocTabStripProps) {
     return { slot, x };
   }
 
+  // The wheel and edge auto-scroll both move the strip under a stationary pointer.
+  function updateTabDrop() {
+    const drag = tabDragRef.current;
+    if (!drag?.moved) return;
+    const next = computeTabDrop(drag.x, drag);
+    setTabDrop(prev => prev?.slot === next?.slot && prev?.x === next?.x ? prev : next);
+  }
+
   function ensureEdgeAutoScroll() {
     if (edgeScrollRafRef.current) return;
     const tick = () => {
@@ -178,29 +187,19 @@ export const DocTabStrip = memo(function DocTabStrip(props: DocTabStripProps) {
       if (!dx) return;
       const prevScroll = scroller.scrollLeft;
       scroller.scrollLeft += dx;
-      if (scroller.scrollLeft !== prevScroll) {
-        const nextDrop = computeTabDrop(drag.x, drag);
-        if (nextDrop) {
-          setTabDrop((prev) => (prev && prev.slot === nextDrop.slot && prev.x === nextDrop.x ? prev : nextDrop));
-        }
-        edgeScrollRafRef.current = requestAnimationFrame(tick);
-      }
+      if (scroller.scrollLeft !== prevScroll) edgeScrollRafRef.current = requestAnimationFrame(tick);
     };
     edgeScrollRafRef.current = requestAnimationFrame(tick);
   }
 
   function startTabDrag(event: ReactPointerEvent<HTMLButtonElement>, item: DocTab, index: number, title: string) {
     if (event.button !== 0 || tabDragRef.current || latestTabs.current.length <= 1) return;
-    if (suppressTabClickTimerRef.current) {
-      window.clearTimeout(suppressTabClickTimerRef.current);
-      suppressTabClickTimerRef.current = 0;
-    }
-    suppressTabClickRef.current = false;
+    const { currentTarget: source, pointerId } = event;
     const scroller = strip.current;
     const metrics: DragItemMetric[] = Array.from(scroller?.querySelectorAll<HTMLElement>(".doc-tab") ?? [])
       .map((el) => ({ left: el.offsetLeft, width: el.offsetWidth }));
     if (metrics.length <= 1 || !metrics[index]) return;
-    const card = event.currentTarget.closest<HTMLElement>(".doc-tab")?.getBoundingClientRect();
+    const card = source.closest<HTMLElement>(".doc-tab")?.getBoundingClientRect();
     const offsetX = card ? event.clientX - card.left : metrics[index].width / 2;
     const offsetY = card ? event.clientY - card.top : 12;
     const width = card ? card.width : metrics[index].width;
@@ -215,16 +214,13 @@ export const DocTabStrip = memo(function DocTabStrip(props: DocTabStripProps) {
       if (!drag.moved) {
         if (Math.hypot(drag.x - drag.originX, drag.y - drag.originY) < 4) return;
         drag.moved = true;
-        suppressTabClickRef.current = true;
+        source.setPointerCapture(drag.pointerId);
       }
       moveEvent.preventDefault();
       const bar = strip.current?.closest<HTMLElement>(".docbar") ?? strip.current;
       const barRect = bar?.getBoundingClientRect();
       const outside = barRect ? (drag.y < barRect.top - 44 || drag.y > barRect.bottom + 44) : false;
-      const nextDrop = computeTabDrop(drag.x, drag);
-      if (nextDrop) {
-        setTabDrop((prev) => (prev && prev.slot === nextDrop.slot && prev.x === nextDrop.x ? prev : nextDrop));
-      }
+      if (!outside) updateTabDrop();
       if (tabGhostRef.current) {
         tabGhostRef.current.style.transform = `translate3d(${Math.round(drag.x - drag.offsetX)}px, ${Math.round(drag.y - drag.offsetY)}px, 0)`;
       }
@@ -238,7 +234,10 @@ export const DocTabStrip = memo(function DocTabStrip(props: DocTabStripProps) {
             }
       ));
       const el = strip.current;
-      if (el && el.scrollWidth > el.clientWidth) {
+      if (outside) {
+        cancelAnimationFrame(edgeScrollRafRef.current);
+        edgeScrollRafRef.current = 0;
+      } else if (el && el.scrollWidth > el.clientWidth) {
         const rect = el.getBoundingClientRect();
         if (drag.x < rect.left + 20 || drag.x > rect.right - 20) ensureEdgeAutoScroll();
       }
@@ -254,13 +253,8 @@ export const DocTabStrip = memo(function DocTabStrip(props: DocTabStripProps) {
       edgeScrollRafRef.current = 0;
       setTabGhost(null);
       setTabDrop(null);
-      if (drag.moved) {
-        if (suppressTabClickTimerRef.current) window.clearTimeout(suppressTabClickTimerRef.current);
-        suppressTabClickTimerRef.current = window.setTimeout(() => {
-          suppressTabClickRef.current = false;
-          suppressTabClickTimerRef.current = 0;
-        }, 50);
-      }
+      // Escape can precede the matching release by an arbitrary amount of time.
+      if (drag.moved || cancelled) suppressTabClickRef.current = drag.pointerId;
       if (cancelled || !drag.moved || !endEvent) return;
       const bar = strip.current?.closest<HTMLElement>(".docbar") ?? strip.current;
       const barRect = bar?.getBoundingClientRect();
@@ -273,39 +267,51 @@ export const DocTabStrip = memo(function DocTabStrip(props: DocTabStripProps) {
     };
 
     const onUp = (upEvent: PointerEvent) => finish(upEvent, false);
-    const onCancel = (cancelEvent: PointerEvent) => finish(cancelEvent, true);
-    const onBlur = () => finish(null, true);
+    const onCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.type === "lostpointercapture" && cancelEvent.target !== source) return;
+      finish(cancelEvent, true);
+    };
+    const cancel = () => finish(null, true);
+    const onKeyDown = (key: KeyboardEvent) => {
+      if (key.key !== "Escape" || key.isComposing || key.keyCode === 229 || key.defaultPrevented) return;
+      key.preventDefault();
+      key.stopPropagation();
+      cancel();
+    };
     const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
-      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("blur", cancel);
+      window.removeEventListener("keydown", onKeyDown, true);
+      source.removeEventListener("lostpointercapture", onCancel);
+      if (source.hasPointerCapture(pointerId)) source.releasePointerCapture(pointerId);
     };
 
     tabDragRef.current = {
-      pointerId: event.pointerId, id: item.id, from: index, title, dirty,
+      pointerId, id: item.id, from: index, title, dirty,
       originX: event.clientX, originY: event.clientY, x: event.clientX, y: event.clientY,
-      offsetX, offsetY, width, height, metrics, moved: false, cleanup,
+      offsetX, offsetY, width, height, metrics, moved: false, cancel, cleanup,
     };
     window.addEventListener("pointermove", onMove, { passive: false });
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
-    window.addEventListener("blur", onBlur);
+    window.addEventListener("blur", cancel);
+    window.addEventListener("keydown", onKeyDown, true);
+    source.addEventListener("lostpointercapture", onCancel);
   }
 
-  function guardTabClick(event: SyntheticEvent) {
-    if (!suppressTabClickRef.current) return;
-    suppressTabClickRef.current = false;
-    if (suppressTabClickTimerRef.current) {
-      window.clearTimeout(suppressTabClickTimerRef.current);
-      suppressTabClickTimerRef.current = 0;
-    }
+  function guardTabClick(event: ReactMouseEvent) {
+    const pointer = suppressTabClickRef.current;
+    if (pointer === null || event.detail === 0 || (event.nativeEvent instanceof PointerEvent && event.nativeEvent.pointerId !== pointer)) return;
+    suppressTabClickRef.current = null;
     event.preventDefault();
     event.stopPropagation();
   }
 
   return <>
-    <div className="doc-tabs" role="tablist" aria-label={label("工程标签", "Project tabs")} ref={strip} onWheel={onWheel}
+    <div className="doc-tabs" role="tablist" aria-label={label("工程标签", "Project tabs")} ref={strip} onWheel={onWheel} onScroll={updateTabDrop}
+      onPointerDownCapture={event => { if (suppressTabClickRef.current === event.pointerId) suppressTabClickRef.current = null; }}
       data-sortable={tabs.length > 1 ? "true" : undefined} onClickCapture={guardTabClick}>
       {tabs.map((item, index) => {
         const selected = item.id === activeTabId;

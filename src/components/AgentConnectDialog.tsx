@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronRight, Copy, Cpu, Download, Lock, Play, RefreshCw, Unlock, Wifi, WifiOff } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -34,7 +34,7 @@ export type AgentConnectDialogProps = {
   drawings: ReadonlyMap<string, AgentDrawing>;
   onReveal: (id: string) => void;
   drawingActions: (id: string, job: AgentDrawing) => DrawingAction[];
-  onStopBrush?: (tabId: string, streamId: string, brushId: string) => void;
+  onStopBrush?: (tabId: string, streamId: string, brushId: string) => string | undefined;
   brushSelection?: (tabId: string, streamId: string) => BrushSelection;
   brushLimit?: number;
   onBrushLimitChange?: (value: number) => void;
@@ -149,43 +149,47 @@ export function AgentConnectDialog({
     requestAnimationFrame(() => manual.current?.scrollIntoView({ block: "start" }));
   }
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyRequest = useRef(0);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [skillFormat, setSkillFormat] = useState("zip");
   const [checking, setChecking] = useState(false);
   const [checkedAt, setCheckedAt] = useState<number | null>(null);
   const checkingRef = useRef(false);
+  const refreshQueued = useRef(false);
   const auditCheckingRef = useRef(false);
   const mountedRef = useRef(true);
   useEffect(() => () => { mountedRef.current = false; }, []);
   const runtime = isTauri();
   const [section, setSection] = useState<HubSection>(() => runtime && (tabs.length || drawings.size) ? "drawing" : "setup");
+  const [switchedSection, setSwitchedSection] = useState(false);
 
-  const refreshInfo = useCallback(async () => {
-    if (checkingRef.current) return;
+  const refreshInfo = useCallback(async (mode: "refresh" | "poll" = "refresh") => {
+    if (mode === "refresh") setChecking(true);
+    if (checkingRef.current) {
+      // The poll may already have read connection state and be waiting on diagnostics.
+      if (mode === "refresh") refreshQueued.current = true;
+      return;
+    }
     checkingRef.current = true;
-    setChecking(true);
-    if (!runtime) {
-      const skillMarkdown = await loadArtGuideMarkdown("zh");
-      if (!mountedRef.current) return;
-      setInfo({
+    try {
+      const next = runtime ? await bridge.agentConnectInfo() : {
         executablePath: "PixelPen.exe",
         liveBridgeActive: false,
         liveBridgePort: null,
         sessionFilePath: "%APPDATA%/com.pixel-pen.studio/live-session.json",
         version: __APP_VERSION__,
         platform: "windows",
-        skillMarkdown,
-      });
-      setCheckedAt(Date.now());
-      checkingRef.current = false;
-      setChecking(false);
-      return;
-    }
-    try {
-      const next = await bridge.agentConnectInfo();
+        skillMarkdown: await loadArtGuideMarkdown("zh"),
+      };
       if (!mountedRef.current) return;
       setInfo(next);
+      setCheckedAt(Date.now());
+      setConnectionError(null);
+      if (!next.liveBridgeActive) {
+        setMetrics(null);
+        return;
+      }
       // Use the existing hub refresh period. A failed diagnostics read
       // never changes the live connection indicator.
       const diag = await agentDiagnostics().catch(error => {
@@ -194,14 +198,16 @@ export function AgentConnectDialog({
       });
       if (!mountedRef.current) return;
       setMetrics(diag);
-      setCheckedAt(Date.now());
-      setConnectionError(null);
     } catch (err) {
       if (!mountedRef.current) return;
+      setMetrics(null);
       setConnectionError((err instanceof Error ? err.message : String(err)) || label("检查连接失败。", "Connection check failed."));
     } finally {
       checkingRef.current = false;
-      if (mountedRef.current) setChecking(false);
+      if (mountedRef.current && refreshQueued.current) {
+        refreshQueued.current = false;
+        void refreshInfo();
+      } else if (mountedRef.current) setChecking(false);
     }
   }, [runtime]);
 
@@ -245,7 +251,7 @@ export function AgentConnectDialog({
   useEffect(() => {
     void refreshInfo();
     if (!runtime) return;
-    const timer = window.setInterval(() => void refreshInfo(), 5000);
+    const timer = window.setInterval(() => void refreshInfo("poll"), 5000);
     return () => window.clearInterval(timer);
   }, [refreshInfo, runtime]);
 
@@ -275,9 +281,12 @@ export function AgentConnectDialog({
   const targetDetails = target && layer
     ? [target.path ?? target.recovery?.sourcePath ?? displayTabName(target), `${target.doc.width}×${target.doc.height}`, layer.name, `r${target.revision}`].join(" · ")
     : undefined;
-  useEffect(() => {
+  useLayoutEffect(() => {
+    // A previous clipboard write can finish after the drawing target or instructions changed.
+    copyRequest.current++;
     setCopiedKey(null);
-  }, [section, tab, skillFormat, target?.id, target?.revision, target?.activeFrame, target?.activeLayer, readOnly, locked, scope]);
+  }, [section, tab, skillFormat, exePath, target?.id, target?.revision, target?.activeFrame, target?.activeLayer,
+    readOnly, locked, scope, agentConfirmWrites, scopedApproval]);
   useEffect(() => {
     if (!copiedKey) return;
     const timer = window.setTimeout(() => setCopiedKey(null), 1800);
@@ -327,8 +336,11 @@ export function AgentConnectDialog({
     : `echo 'export PATH="$PATH:${exeDir}"' >> ~/.zshrc && source ~/.zshrc`;
 
   async function copyText(key: string, text: string) {
+    const request = ++copyRequest.current;
     setStatusMsg(null);
-    setCopiedKey(await onCopyText(text) ? key : null);
+    setCopiedKey(null);
+    const copied = await onCopyText(text);
+    if (mountedRef.current && request === copyRequest.current) setCopiedKey(copied ? key : null);
   }
 
   async function exportSkill(bundle = false) {
@@ -364,6 +376,19 @@ export function AgentConnectDialog({
       setStatusMsg(err instanceof Error ? err.message : String(err));
     }
   }
+
+  const liveStages = section !== "setup" && !!metrics?.tabs?.length && <div className="pp-live-stages">
+    {metrics.tabs.map(row => {
+      const item = tabs.find(t => t.id === row.tabId);
+      if (!item) return null;
+      const stages = new Set(metrics.active.filter(job => job.tabId === item.id).map(job => phaseName(job.phase)));
+      return <div key={row.tabId} className="pp-live-stage">
+        <strong>{displayTabName(item)}</strong>
+        <span>{Array.from(stages).join(" · ")}</span>
+        <span className="mono">{label(row.inFlight + " 项", row.inFlight + " active")}</span>
+      </div>;
+    })}
+  </div>;
 
   return (
     <Dialog
@@ -405,7 +430,8 @@ export function AgentConnectDialog({
             {connectionError}
           </p>}
           {runtime && <SegmentedControl<HubSection> className="pp-agent-nav" size="md" fullWidth
-            ariaLabel={label("连接中心", "Connection hub")} value={section} onChange={setSection}
+            ariaLabel={label("连接中心", "Connection hub")} value={section}
+            onChange={next => { setSwitchedSection(true); setSection(next); }}
             options={[
               { value: "drawing", label: label("作画设置", "Drawing") },
               { value: "setup", label: label("客户端配置", "Client setup") },
@@ -413,19 +439,8 @@ export function AgentConnectDialog({
             ]} />}
         </div>
 
-        <div className="pp-agent-body" key={section}>
-          {section !== "setup" && !!metrics?.tabs?.length && <div className="pp-live-stages">
-            {metrics.tabs.map(row => {
-              const item = tabs.find(t => t.id === row.tabId);
-              if (!item) return null;
-              const stages = new Set(metrics.active.filter(job => job.tabId === item.id).map(job => phaseName(job.phase)));
-              return <div key={row.tabId} className="pp-live-stage">
-                <strong>{displayTabName(item)}</strong>
-                <span>{Array.from(stages).join(" · ")}</span>
-                <span className="mono">{label(row.inFlight + " 项", row.inFlight + " active")}</span>
-              </div>;
-            })}
-          </div>}
+        <div className="pp-agent-body" key={section} data-switched={switchedSection || undefined}>
+          {section === "audit" && liveStages}
           {section === "drawing" && <div className="pp-agent-status-card">
             {(info?.liveBridgeActive || drawings.size > 0) && <>
               {drawings.size > 0 && <div className="pp-agent-jobs">
@@ -447,6 +462,8 @@ export function AgentConnectDialog({
                   </div>;
                 })}
               </div>}
+              {/* Keep brush actions above polling results so a retry stays on the same row. */}
+              {liveStages}
               {!tabs.length && !readOnly && <div className="pp-agent-target" style={{ whiteSpace: "normal" }}>
                 {label("告诉已连接的助手想画什么，它可以新建画布并读取内置绘画指导，无需安装技能。续画请先打开工程。",
                   "Your connected assistant can start a canvas and read the built-in guide without installing a skill. Describe your drawing or open an existing project to continue.")}

@@ -83,13 +83,16 @@ export function MacroDialog({
   const t: Translate = (zh, en) => locale === "en-US" ? en : zh;
   const fileInput = useRef<HTMLInputElement>(null);
   const batchButton = useRef<HTMLButtonElement>(null);
+  const runButton = useRef<HTMLButtonElement>(null);
+  const status = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLElement | "batch" | "run" | null>(null);
   const job = useRef(false);
   const folderJob = useRef<AbortController | null>(null);
   const normalJob = useRef<AbortController | null>(null);
   const [stopping, setStopping] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, updateBusy] = useState(false);
   const [result, setResult] = useState<{ text: string; error?: boolean; entries?: FolderMacroReport["entries"] } | null>(null);
-  const [prompt, setPrompt] = useState<Prompt | null>(null);
+  const [prompt, updatePrompt] = useState<Prompt | null>(null);
   const [folderReview, setFolderReview] = useState<{ root: string; entries: FolderMacroEntry[] }>();
   const [query, setQuery] = useState("");
   const [source, setSource] = useState(initial);
@@ -109,6 +112,37 @@ export function MacroDialog({
   const stepCount = (n: number) => t(`${n} 步`, `${n} ${n === 1 ? "step" : "steps"}`);
 
   useEffect(() => () => { folderJob.current?.abort(); normalJob.current?.abort(); }, []);
+
+  // Footer buttons remount after review. Editor controls stay mounted but become inert.
+  function rememberTrigger() {
+    const active = document.activeElement;
+    if (trigger.current || !(active instanceof HTMLElement)) return;
+    trigger.current = active === batchButton.current ? "batch" : active === runButton.current ? "run" : active;
+  }
+
+  function setPrompt(next: Prompt | null) {
+    if (next) rememberTrigger();
+    updatePrompt(next);
+  }
+
+  function setBusy(next: boolean) {
+    if (next) rememberTrigger();
+    updateBusy(next);
+  }
+
+  useLayoutEffect(() => {
+    if (prompt || folderReview) return;
+    if (busy) {
+      status.current?.focus({ preventScroll: true });
+      return;
+    }
+    const previous = trigger.current;
+    trigger.current = null;
+    const target = previous === "batch" ? batchButton.current : previous === "run" ? runButton.current : previous;
+    if (target?.isConnected && (document.activeElement === document.body || document.activeElement === status.current)) {
+      target.focus({ preventScroll: true });
+    }
+  }, [prompt, folderReview, busy]);
 
   useLayoutEffect(() => {
     const steps = draft.steps;
@@ -342,20 +376,23 @@ export function MacroDialog({
   }
 
   return <Dialog className="pp-dialog pp-macro" icon={Package} title={t("动作扩展库", "Action library")}
-    close={close} closeDisabled={busy} closeLabel={closeLabel} localShortcuts>
+    close={close} closeDisabled={busy} closeLabel={closeLabel} localShortcuts
+    cancelDisabled={busy && !normalJob.current && (!folderJob.current || stopping)}>
     {folderReview ? <FolderMacroReview {...folderReview} t={t} modifies={!!transforms.steps.length} exportsFiles={hasExport} normals={hasNormals}
       onCancel={() => setFolderReview(undefined)} onConfirm={(selected) => {
         setFolderReview(undefined);
         void run(async () => {
           const controller = new AbortController();
           folderJob.current = controller;
-          setStopping(false);
           try {
             const report = await onRunFolder(folderReview.root, definition, selected, controller.signal);
             if (!report.ok) return report.error.kind === "cancelled" ? null : showIssue(report.error);
             setResult({ ...report.value, error: report.value.entries.some(item => item.status === "failed") });
             return null;
-          } finally { folderJob.current = null; }
+          } finally {
+            folderJob.current = null;
+            setStopping(false);
+          }
         });
       }} /> : <>
     <div className="macro-layout" inert={busy || !!prompt}>
@@ -438,7 +475,8 @@ export function MacroDialog({
           <button className={prompt.fill ? "pp-button" : "primary"} onClick={() => { setPrompt(null); prompt.accept(); }}>{prompt.confirm}</button>
         </div>
       </div> : <>
-        {(busy || result) && <div className="macro-status" role={result?.error ? "alert" : "status"} data-error={result?.error}>
+        {(busy || result) && <div className="macro-status" ref={status} tabIndex={-1}
+          role={result?.error ? "alert" : "status"} data-error={result?.error}>
           {busy ? t("处理中…", "Working…") : result?.text}
         </div>}
         {result?.entries ? <button type="button" className="primary" autoFocus onClick={close}>{t("完成", "Done")}</button> : <>
@@ -447,7 +485,7 @@ export function MacroDialog({
             ? <button className="pp-button" disabled={stopping} onClick={close}>{stopping
               ? t("正在完成当前文件…", "Finishing current file…") : t("停止批处理", "Stop batch")}</button>
             : <button ref={batchButton} className="pp-button" disabled={busy || !canRun} onClick={chooseFolder}><Folder />{t("文件夹批处理…", "Batch folder…")}</button>}
-          <button className="primary" disabled={busy || !canRun || !doc || (!!transforms.steps.length && !current?.after)}
+          <button ref={runButton} className="primary" disabled={busy || !canRun || !doc || (!!transforms.steps.length && !current?.after)}
             onClick={runCurrent}><Play size={14} />{t("对当前工程运行", "Run on project")}</button>
         </>}
       </>}

@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useLayoutEffect, useMemo, useRef } from "react";
+import type { RefObject } from "react";
 import { Bookmark, Camera, Plus, X } from "lucide-react";
 import { Artwork } from "../Artwork";
 import type { HistorySnapshot, HistorySnapshotSlot, HistorySnapshotSlots, HistoryStack } from "../core/history";
@@ -6,11 +7,13 @@ import type { Locale } from "../core/settings";
 import "./panels.css";
 
 export type HistoryPanelProps = {
+  panelRef: RefObject<HTMLElement | null>;
+  closing: boolean;
   history: HistoryStack;
   snapshots: HistorySnapshotSlots;
   comparingSlot: HistorySnapshotSlot | null;
   anchor?: HTMLElement | null;
-  onJump: (index: number) => void;
+  onJump?: (index: number) => void;
   onRestorePoints?: () => void;
   onSaveSnapshot: (slot: HistorySnapshotSlot) => void;
   onCompareSnapshot: (slot: HistorySnapshotSlot | null) => void;
@@ -18,7 +21,7 @@ export type HistoryPanelProps = {
   locale?: Locale;
 };
 
-type ComparisonPress = { pointerId: number; start: number; previous: HistorySnapshotSlot | null };
+type ComparisonPress = { target: HTMLButtonElement; pointerId: number; start: number; previous: HistorySnapshotSlot | null };
 const SLOTS = [0, 1, 2] as const;
 const HOLD_MS = 200;
 
@@ -27,10 +30,10 @@ function SnapshotThumbnail({ snapshot }: { snapshot: HistorySnapshot }) {
 }
 
 export function HistoryPanel({
-  history, snapshots, comparingSlot, anchor, onJump, onRestorePoints, onSaveSnapshot, onCompareSnapshot, onClose, locale = "zh-CN",
+  panelRef: panel, closing, history, snapshots, comparingSlot, anchor, onJump, onRestorePoints,
+  onSaveSnapshot, onCompareSnapshot, onClose, locale = "zh-CN",
 }: HistoryPanelProps) {
   const english = locale === "en-US";
-  const panel = useRef<HTMLElement>(null);
   const current = useRef<HTMLButtonElement>(null);
   const press = useRef<ComparisonPress | null>(null);
   const latestClose = useRef<() => void>(() => {});
@@ -46,23 +49,28 @@ export function HistoryPanel({
   latestClose.current = dismiss;
 
   useLayoutEffect(() => {
+    if (closing) return;
     const element = panel.current!;
     const previous = document.activeElement;
-    current.current?.focus({ preventScroll: true });
+    const step = current.current;
+    (step && !step.disabled ? step : element).focus({ preventScroll: true });
     return () => {
+      const held = press.current;
+      press.current = null;
+      if (held?.target.hasPointerCapture(held.pointerId)) held.target.releasePointerCapture(held.pointerId);
       if (element.contains(document.activeElement)) {
         const restore = anchor?.getClientRects().length && !anchor.matches(":disabled") ? anchor : previous;
         if (restore instanceof HTMLElement) restore.focus({ preventScroll: true });
       }
     };
-  }, [anchor]);
+  }, [anchor, closing, panel]);
 
   useLayoutEffect(() => {
-    current.current?.scrollIntoView({ block: "nearest" });
-  }, [cursor]);
+    if (!closing) current.current?.scrollIntoView({ block: "nearest" });
+  }, [cursor, closing]);
 
   useLayoutEffect(() => {
-    if (!anchor) return;
+    if (closing || !anchor) return;
     const element = panel.current!;
     const titlebar = anchor.closest(".titlebar");
     const place = () => {
@@ -95,9 +103,10 @@ export function HistoryPanel({
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [anchor, entries.length, locale]);
+  }, [anchor, closing, entries.length, locale, panel]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (closing) return;
     function clickOutside(event: PointerEvent) {
       if (!(event.target instanceof Node) || panel.current?.contains(event.target)) return;
       if (anchor?.contains(event.target)) {
@@ -109,7 +118,7 @@ export function HistoryPanel({
     }
     document.addEventListener("pointerdown", clickOutside);
     return () => document.removeEventListener("pointerdown", clickOutside);
-  }, [anchor]);
+  }, [anchor, closing, panel]);
 
   function endComparison(pointerId: number, slot: HistorySnapshotSlot, cancelled: boolean) {
     const started = press.current;
@@ -121,12 +130,18 @@ export function HistoryPanel({
 
   const title = english ? "History" : "历史记录";
   return <section ref={panel} className="pp-history" role="dialog" aria-label={title} tabIndex={-1}
+    inert={closing} aria-hidden={closing || undefined}
     onBlur={event => {
+      // An Agent can start while a history step has focus. Keep the panel usable.
+      if (!closing && !event.relatedTarget && event.target.matches("button:disabled")) {
+        event.currentTarget.focus({ preventScroll: true });
+        return;
+      }
       // A blur to the document body has no following focusin.
-      if (document.hasFocus() && !event.currentTarget.contains(event.relatedTarget)) dismiss();
+      if (!closing && document.hasFocus() && !event.currentTarget.contains(event.relatedTarget)) dismiss();
     }}
     onKeyDown={event => {
-      if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+      if (closing || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -163,7 +178,7 @@ export function HistoryPanel({
               onPointerDown={(event) => {
                 if (event.button !== 0 || press.current) return;
                 event.currentTarget.setPointerCapture(event.pointerId);
-                press.current = { pointerId: event.pointerId, start: performance.now(), previous: comparingSlot };
+                press.current = { target: event.currentTarget, pointerId: event.pointerId, start: performance.now(), previous: comparingSlot };
                 onCompareSnapshot(slot);
               }}
               onPointerUp={(event) => endComparison(event.pointerId, slot, false)}
@@ -199,7 +214,7 @@ export function HistoryPanel({
           : english ? "Earliest state" : "最早状态";
         return <li key={index}>
           <button type="button" ref={cursor === index ? current : null} aria-current={cursor === index ? "step" : undefined}
-            data-future={index > cursor} onClick={() => { onCompareSnapshot(null); onJump(index); }}>
+            data-future={index > cursor} disabled={!onJump} onClick={() => onJump?.(index)}>
             {entry?.label && <span className="pp-history-index" aria-hidden="true">{index}</span>}
             <span className="pp-ellipsis" title={title}>{title}</span>
             {entry?.timestamp !== undefined && Number.isFinite(entry.timestamp) && Math.abs(entry.timestamp) <= 8.64e15 &&

@@ -73,7 +73,7 @@ import { Dialog, IconButton, label, Popup, scrollToolbar, syncProfilesLabel, tem
 import type { MenuItem, MenuState, OpenMenu, TemplateKind } from "./ui";
 import { TitleBar } from "./components/TitleBar";
 import { confirmationEvents } from "./components/confirmation";
-import { OverlayBoundary, PanelBoundary } from "./components/PanelBoundary";
+import { ModalBoundary, OverlayBoundary, PanelBoundary } from "./components/PanelBoundary";
 import { readSession, restoreView, scheduleRecovery, SESSION_KEY, sessionTab } from "./core/session";
 import type { SessionTab } from "./core/session";
 import { pointCopy, recoveryItems } from "./core/restorePoints";
@@ -138,6 +138,7 @@ import { applySyncOutcomes, clearIssues, clearOpenIssues, fileStatus, frameDiffM
 import type { NoticeOptions, OpenRequest, SaveRequest, StatusIssue, StatusNotice, SyncOutcome } from "./core/statusBar";
 import { StatusBar } from "./components/StatusBar";
 import type { ShowCursor, StatusAction } from "./components/StatusBar";
+import { usePopupPresence } from "./components/ui/anchoredPanel";
 import type { PreviewLoop } from "./core/timeline/playback";
 import { createPlaybackPlan, MAX_DEFAULT_FPS, nextPlaybackFrames, normalizeDurationMs, resolvePreviewLoop, retainPreviewLoop, startPlayback } from "./core/timeline/playback";
 import { applyPositionPlan, insertFrame, writeRasterCels } from "./core/timeline/ops";
@@ -212,6 +213,34 @@ import {
 const brushKey = "pixelpen.brushes.v1";
 const colorKey = "pixelpen.colors.v1";
 const OPEN_EXTENSIONS = [PROJECT_EXTENSION, "png", "ase", "aseprite", "gif"];
+
+// A lazy surface has no handlers until its first render commits. Anchored
+// panels also dismiss on an outside interaction while their module loads.
+function PendingPanel({ anchor, close }: { anchor?: HTMLElement; close: () => void }) {
+  useLayoutEffect(() => {
+    const cancel = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) close();
+    };
+    const outside = (event: Event) => {
+      if (anchor && event.target instanceof Node && !anchor.contains(event.target)) close();
+    };
+    document.addEventListener("keydown", cancel, true);
+    if (anchor) {
+      document.addEventListener("pointerdown", outside, true);
+      document.addEventListener("focusin", outside, true);
+    }
+    return () => {
+      document.removeEventListener("keydown", cancel, true);
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside, true);
+    };
+  }, [anchor, close]);
+  return null;
+}
+
 export function App() {
   const [state, setState] = useState(createWorkspace);
   const workspace = useRef(state);
@@ -236,6 +265,7 @@ export function App() {
   const installInfoRef = useRef<InstallInfo | null>(null);
   const [updateState, setUpdateState] = useState<UpdateDialogState>({ kind: "idle" });
   const [showConflicts, setShowConflicts] = useState(true);
+  const [pendingSaveReview, setPendingSaveReview] = useState<string>();
   const conflicts = state.tabs.filter((item) => item.diskConflict);
   const agentReviews = useRef(new Map<string, AgentReview>());
   const [agentLockedTabs, setAgentLockedTabs] = useState<ReadonlySet<string>>(() => new Set());
@@ -378,6 +408,7 @@ export function App() {
   const [hubOpen, setHubOpen] = useState(false);
   const [hubMounted, setHubMounted] = useState(false);
   const [hubVisible, setHubVisible] = useState(false);
+  const closeHub = useCallback(() => setHubOpen(false), []);
   const [hub, setHub] = useState<HubState>({ root: null, assets: [], query: "", activity: "idle" });
   const [hubLintDrafts, setHubLintDrafts] = useState(() => new Map<string, HubLintDraft>());
   const hubRequest = useRef(0);
@@ -456,6 +487,8 @@ export function App() {
       ? label("恢复副本 · 来源 ", "Recovered copy · Source ") + item.recovery.sourcePath : undefined);
   }
   const tabId = active?.id ?? "";
+  const historyPopup = usePopupPresence<string, HTMLElement>(historyAnchor ? tabId : null);
+  const closeHistory = useCallback(() => { setHistoryAnchor(null); setComparingSlot(null); }, []);
   const practiceTabId = practice?.tabId === tabId ? tabId : undefined;
   const layoutControls = useWorkspaceLayout(practiceTabId);
   const { layout, adjust, preset, followInspector } = layoutControls;
@@ -473,6 +506,7 @@ export function App() {
   // Never render an old form with the newly opened document's callbacks.
   const modal = owner && (owner.id !== tabId || (owner.target && !matchesEditTarget(active, owner.target)))
     ? { kind: "changedTarget" as const, id: owner.id } : pendingModal;
+  const stampShelf = usePopupPresence<string, HTMLDialogElement>(modal?.kind === "brushes" ? tabId : null);
   const staleEdit = modal?.kind === "changedTarget" || (modal?.kind === "motionPreview" ? !matchesEditTarget(active, modal.snapshot)
     : modal?.kind === "sprites" ? !!modal.snapshot && !matchesEditTarget(active, modal.snapshot)
     : modal?.kind === "alignFrames" && modal.tabId !== tabId);
@@ -509,6 +543,10 @@ export function App() {
     [doc?.width, doc?.height, tabId]);
   const lightView = editor?.pbr ?? fallbackLighting;
   const showMaterial3D = !!doc?.material3d && !editor?.materialHidden && !active?.splitView.enabled;
+  // A relief drag feeds the previews only. Exports and history read the committed document.
+  const [reliefDraft, setReliefDraft] = useState<{ doc: PixelDocument; strength: number } | null>(null);
+  const reliefSettings = useMemo(() => editing3D && doc?.material3d && reliefDraft?.doc === doc
+    ? { ...doc.material3d, strength: reliefDraft.strength } : undefined, [editing3D, doc, reliefDraft]);
   const canvasLayout = useCanvasLayout(active?.splitView, resolveControlBarPosition(settings.controlBarPosition), !!heart && refBoardOpen);
   const timelineCollapsed = editor?.timelineMode === "auto" ? doc?.frames.length === 1 && layoutControls.preset !== "animation"
     : editor?.timelineMode ? editor.timelineMode === "collapsed" : layout.collapseTimeline;
@@ -537,9 +575,11 @@ export function App() {
   const readFoxGuide = useMemo(() => foxPalette && active?.doc ? createFoxPracticeGuide(foxPalette, active.doc) : undefined,
     [foxPalette, active?.doc]);
   const foxGuide = readFoxGuide?.(frame);
+  const canPreviewFox = !!doc && doc.frames.length > 1;
   const practiceStep = practice?.tabId !== tabId ? undefined
     : heart ? "heart" : !foxGuide?.swatches.some(swatch => swatch.id === variant) ? "scarf"
-    : practice.playedSkin === variant ? "export" : "play";
+    : !canPreviewFox || practice.playedSkin === variant ? "export" : "play";
+  const practiceVisible = !!practiceStep && !focus;
   const sidebarOpen = practiceStep ? practice?.sidebarOpen ?? (sidebarVisible || practiceStep === "scarf") : sidebarVisible;
   function setSidebarOpen(open: boolean) {
     if (!practiceStep) setSidebarVisible(open);
@@ -673,6 +713,10 @@ export function App() {
     if (!hubOpen) {
       hubNavigation.current++;
       setHubVisible(false);
+      if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+        setHubMounted(false);
+        return;
+      }
       // Unmount the drawer after its close transition finishes so closed hubs do not linger in DOM.
       const timer = window.setTimeout(() => setHubMounted(false), 220);
       return () => window.clearTimeout(timer);
@@ -894,8 +938,8 @@ export function App() {
       patchEditor({ solo: null }, item.id);
       updateDocument(item.id, result.doc, result.history);
     }
-    // Keep timeline undo/redo local so the next edit cannot clear canvas pixels.
-    if (!timelineHost.current?.contains(document.activeElement)) view.current?.focus();
+    // Local undo must not dismiss the stamp shelf or move timeline shortcuts to the canvas.
+    if (modalRef.current?.kind !== "brushes" && !timelineHost.current?.contains(document.activeElement)) view.current?.focus();
   }
 
   function toggleHistory() {
@@ -907,8 +951,8 @@ export function App() {
   }
 
   function jumpHistory(index: number) {
-    // Opening the panel settles the edit. A later callback must not discard a new float.
-    if (floatRef.current) return;
+    // A float or Agent job can start before the open panel renders the new state.
+    if (floatRef.current || agent.current(tabId) || workspace.current.activeTabId !== tabId) return;
     view.current?.cancel();
     setPlaying(false);
     setComparingSlot(null);
@@ -1754,6 +1798,16 @@ export function App() {
     showModal({ kind: "saves", focusId, review: !!focusId && !!tab(focusId)?.diskConflict });
   }
 
+  // A save can finish after the user has started editing another dialog.
+  useEffect(() => {
+    if (!pendingSaveReview || pendingModal || modalRef.current || nativeDialog || nativeDialogRef.current
+      || macro || paletteOpen || finalizing) return;
+    setPendingSaveReview(undefined);
+    if (tab(pendingSaveReview)?.diskConflict && !closeState.current.closing && !closeState.current.quitting) {
+      openSaves(pendingSaveReview);
+    }
+  }, [pendingSaveReview, pendingModal, nativeDialog, macro, paletteOpen, finalizing]);
+
   function checkWritePath(path: string, owner?: string): Result<string> {
     const key = pathKey(path);
     if (writingPaths.current.has(key)) {
@@ -1864,8 +1918,13 @@ export function App() {
     }
     const result = await writeDocument(id, { as, path });
     if (!result.ok) {
-      if (result.review) openSaves(id);
-      else if (result.error.severity === "info" && result.error.kind !== "cancelled") tell(result.error, true, { tabId: id });
+      if (result.review) {
+        if (!modalRef.current && !nativeDialogRef.current) openSaves(id);
+        else if (modalRef.current?.kind !== "saves") {
+          setShowConflicts(true);
+          setPendingSaveReview(id);
+        }
+      } else if (result.error.severity === "info" && result.error.kind !== "cancelled") tell(result.error, true, { tabId: id });
       return false;
     }
     return result.value.saved;
@@ -2089,13 +2148,21 @@ export function App() {
       notice: text => tell(text), issue: issue => setIssues(old => reportIssue(old, issue)) });
   }
 
+  const historyOpenAttempts = useRef(new Map<string, symbol>());
   async function openFromHistory(request: OpenRequest) {
     const { path, relocatedFrom, closed } = request;
+    // Retry and Relocate share the original path, even when they read different files.
+    const key = pathKey(relocatedFrom ?? path);
+    const attempt = Symbol();
+    historyOpenAttempts.current.set(key, attempt);
+    const stillWanted = () => historyOpenAttempts.current.get(key) === attempt;
     try {
-      const opened = await openFile(path, relocatedFrom, { closed });
-      if (!opened.ok) reportOpenFailure(request, opened.error);
+      const opened = await openFile(path, relocatedFrom, { closed, stillWanted });
+      if (!opened.ok && stillWanted()) reportOpenFailure(request, opened.error);
     } catch (error) {
-      reportOpenFailure(request, error);
+      if (stillWanted()) reportOpenFailure(request, error);
+    } finally {
+      if (stillWanted()) historyOpenAttempts.current.delete(key);
     }
   }
 
@@ -2730,12 +2797,13 @@ export function App() {
     setBrushLimit(next);
     saveBrushLimit(next);
   }
-  function stopAgentBrush(id: string, streamId: string, brushId: string) {
+  function stopAgentBrush(id: string, streamId: string, brushId: string): string | undefined {
     const current = agent.current(id);
     if (current?.kind !== "stream" || current.streamId !== streamId) return;
     if (!agent.stopBrush(id, streamId, brushId)) {
-      tell(label("正在保存这一步，请稍后再停笔。", "Saving this step. Try stopping the brush again shortly."), false, { tabId: id });
-      return;
+      return current !== agent.accepted(id)
+        ? label("保存时未能停笔，请重试。", "Couldn’t stop while saving. Try again.")
+        : label("画笔状态已变化，未能停笔。", "The brush changed. Couldn’t stop it.");
     }
     // A minimized prompt still belongs to the old allocation. Release just
     // that request, without cancelling any other brush or another tab.
@@ -3368,6 +3436,9 @@ export function App() {
     setMenu(null);
     setPaletteOpen(false);
     setHistoryAnchor(null);
+    // Remove the outgoing drawer before the tour measures the home cards or tool rail.
+    closeHub();
+    setHubMounted(false);
     setFocus(false);
     setTour({ tabId, firstRun: false });
   }
@@ -3671,8 +3742,9 @@ export function App() {
   const lightingScene = useMemo(() => requestedScene && sceneForNormalSource(requestedScene, sourceInvertY),
     [requestedScene, sourceInvertY]);
   const needsSurface = editing3D && (!!lightingScene || (editChannel === "normal" && materialDisplay !== "channel"));
-  const readSurface = useMemo(() => needsSurface && rawDoc ? createMaterialPreviewReader(rawDoc, layer, variant) : undefined,
-    [needsSurface, rawDoc, layer, variant]);
+  const readSurface = useMemo(() => needsSurface && rawDoc
+    ? createMaterialPreviewReader(reliefSettings ? { ...rawDoc, material3d: reliefSettings } : rawDoc, layer, variant) : undefined,
+    [needsSurface, rawDoc, layer, variant, reliefSettings]);
   const surfaceFrame = useMemo(() => {
     if (!readSurface || !doc) return;
     // Agent playback can advance in place. Use the matching draft frame from
@@ -4383,6 +4455,15 @@ export function App() {
     } else patchEditor({ inspector });
   }
 
+  const splitDrag = useRef<{ pointerId: number; ratio: number } | null>(null);
+  useLayoutEffect(() => { splitDrag.current = null; }, [tabId, active?.splitView.enabled]);
+  function finishSplitDrag(divider: HTMLDivElement, pointerId: number, cancel: boolean) {
+    const drag = splitDrag.current;
+    if (!drag || drag.pointerId !== pointerId) return;
+    splitDrag.current = null;
+    if (divider.hasPointerCapture(pointerId)) divider.releasePointerCapture(pointerId);
+    if (cancel && active && active.splitView.ratio !== drag.ratio) changeSplit({ ...active.splitView, ratio: drag.ratio });
+  }
   function changeSplit(splitView: SplitView) {
     // Transfer focus before removing its owner. The main viewport stays mounted.
     if (!splitView.enabled && canvasLayout.panes.current?.querySelector(".pp-split:focus-within, .split-divider:focus")) {
@@ -4654,6 +4735,21 @@ export function App() {
     if (saved) return tab(tabId)?.revision;
   }
 
+  // Focusing during an editor's native modal lifetime is ignored. Wait for
+  // the tool switch and leave destructive canvas shortcuts behind a real click.
+  const focusStampButton = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusStampButton.current) return;
+    focusStampButton.current = false;
+    if (pendingModal) return;
+    // The dock may be paged or absent (for example on a tile layer).
+    const button = document.querySelector<HTMLElement>(".controls .stamp-library-trigger");
+    button?.focus();
+    if (!button || document.activeElement !== button) {
+      document.querySelector<HTMLElement>(".titlebar-command")?.focus({ preventScroll: true });
+    }
+  }, [pendingModal]);
+
   function loadStamp(source: string | StampInk, mode?: "rememberSource") {
     if (mode === "rememberSource" && typeof source !== "string") {
       // Saving a captured stamp keeps the library open and the current tool unchanged.
@@ -4669,14 +4765,18 @@ export function App() {
     setStamp({ w: saved.w, h: saved.h, pixels: pixels.slice(),
       source: typeof source === "string" ? { shelf: "project", id: source } : source.source });
     patchBrush({ stampSpacing: saved.spacing, stampTint: saved.tintMode }, "stamp");
+    focusStampButton.current = true;
     setModal(null);
-    pickTool("stamp");
+    setHubOpen(false);
+    pickTool("stamp", false, { focus: false });
   }
 
-  function removeStamp(id: string) {
+  function removeStamp(id: string, revision: number) {
+    const current = tab();
+    if (current?.id !== tabId || current.revision !== revision) return;
     const changed = editDocument((doc) => {
       const removed = doc.customBrushes?.find((brush) => brush.id === id);
-      if (!removed) return doc;
+      if (!removed) return { ok: false, error: new AppError("NOT_FOUND", label("印章已移除。", "Stamp removed.")) };
       const customBrushes = doc.customBrushes!.filter((brush) => brush.id !== id);
       const keep = customBrushes.some(({ celId }) => celId === removed.celId) || referencedCelIds(doc).includes(removed.celId);
       const celStore = keep ? doc.celStore : new Map(doc.celStore);
@@ -4887,11 +4987,22 @@ export function App() {
     view.current?.focus();
   }
 
+  function exitPractice() {
+    // Keep Delete and Cut off the artwork when the exit button disappears.
+    const current = strip.current?.querySelector<HTMLElement>(".doc-tab.current .doc-name");
+    current?.focus();
+    if (!current || document.activeElement !== current) {
+      document.querySelector<HTMLElement>(".titlebar-command")?.focus({ preventScroll: true });
+    }
+    setPlaying(false);
+    setPractice(null);
+  }
+
   function cancelInteraction() {
     if (tour?.firstRun) { finishTour(); return; }
     // Sampling and panning can own pointer capture while the Agent keeps drawing.
     if (view.current?.cancel()) return;
-    if (practiceStep && !drawing && !floatRef.current && !selection) { setPlaying(false); setPractice(null); return; }
+    if (practiceStep && !drawing && !floatRef.current && !selection) { exitPractice(); return; }
     if (drawing) {
       if (drawing.kind === "playback") agent.cancel(tabId, drawing);
       else if (drawing.target.requiresConfirmation || agentConfirmWritesRef.current) agent.interrupt(tabId, drawing);
@@ -4919,6 +5030,11 @@ export function App() {
     setPaletteOpen(mode);
   }
 
+  function stampCaptureLabel(compact = false) {
+    if (takingStamp) return label("取消框选印章", "Cancel stamp capture");
+    if (selection || floating) return label("选区转印章", compact ? "Use selection" : "Make stamp from selection");
+    return label("框选印章", "Capture stamp");
+  }
   const keys: ShortcutActions = {
     blocked: () => Boolean(menu || modal || macro || historyAnchor || paletteOpen || nativeDialogRef.current || closeState.current.finalizing || splashOpen || tourModalOpen),
     available: (id) => hubOpen ? id === "projectHub"
@@ -5181,9 +5297,8 @@ export function App() {
         { text: label("跨帧批量变换…", "Batch cel transform…"), icon: Layers, action: () => showModal({ kind: "batch" }), disabled: rasterUnavailable },
       ] },
       { text: label("印章与素材", "Stamps & library"), icon: Stamp, children: [
-        { text: takingStamp ? label("取消框选印章", "Cancel stamp capture") : selection || floating
-          ? label("选区转印章", "Make stamp from selection") : label("框选印章", "Capture stamp"),
-          keywords: "捕获印章笔刷 Capture stamp", icon: Stamp, action: () => takingStamp ? setStampRequest(null) : captureStamp(),
+        { text: stampCaptureLabel(),
+          keywords: "捕获印章笔刷 Capture stamp", icon: Stamp, action: keys.captureBrush,
           keys: shortcut("captureBrush"), disabled: noDoc },
         { text: label("印章库…", "Stamp library…"), keywords: "工程印章笔刷 笔刷槽 Project stamps", icon: Brush,
           action: () => showModal({ kind: "brushes" }), disabled: noDoc },
@@ -5601,7 +5716,7 @@ export function App() {
     }
     if (layerPick !== null) return { title: label("临时选层", "Pick layer"),
       hints: [layerPick || label("点击像素选层", "Click a pixel"), label("松开返回原工具", "Release to resume")] };
-    const cancel = drawing || floating || (selection && !selection.bounds.w) ? shortcut("cancel") : "";
+    const cancel = drawing || floating || takingStamp || (selection && !selection.bounds.w) ? shortcut("cancel") : "";
     const cancelHint = [cancel, t("common.cancel")].filter(Boolean).join(" ");
     if (drawing) {
       const progress = drawing.kind !== "stream" ? drawing.info.label
@@ -5684,8 +5799,8 @@ export function App() {
     editRamp: () => showModal({ kind: "ramp" }),
     transform: (action: TransformAction) => transform(action),
     changeSelection: (patch: Partial<SelectionOptions>) => setSelectionOptions((prev) => ({ ...prev, ...patch })),
-    manageBrushes: () => showModal({ kind: "brushes" }),
-    captureBrush: () => takingStamp ? setStampRequest(null) : captureStamp(),
+    manageBrushes: () => modalRef.current?.kind === "brushes" ? closeModal() : showModal({ kind: "brushes" }),
+    captureBrush: keys.captureBrush,
     pixelText: () => showModal({ kind: "pixelText" }),
     annotationMode: (mode: AnnotationMode) => selectAnnotationMode(mode),
     annotationName: (annotationName: string) => patchEditor({ annotationName }),
@@ -5779,13 +5894,11 @@ export function App() {
     select: actions.editChannel, open: actions.showMaterial, setDisplay: actions.setMaterialDisplay, setBrush: actions.setNormalBrush,
   }), [editing3D, editChannel, materialEnabled, canLight, normalTrial.active, materialDisplay, editor?.normalBrush, actions]);
   const tourPanel = tourOpen && (
-    <OverlayBoundary close={() => setTour(null)}>
-      <LazyOnboardingTour key={noDoc ? "home" : "editor"} home={noDoc} material3d={!!doc?.material3d} firstRun={tour.firstRun} locale={settings.locale}
-        onComplete={finishTour} onStartTour={openTour} onSample={(signal, mode) => openSample("fox", { signal, mode })} onHeart={startHeartPractice} />
-    </OverlayBoundary>
+    <LazyOnboardingTour key={noDoc ? "home" : "editor"} home={noDoc} material3d={!!doc?.material3d} firstRun={tour.firstRun} locale={settings.locale}
+      onComplete={finishTour} onStartTour={openTour} onSample={(signal, mode) => openSample("fox", { signal, mode })} onHeart={startHeartPractice} />
   );
   const home = <ProjectHome
-    welcome={tour?.firstRun && tourPanel}
+    welcome={tour?.firstRun && <OverlayBoundary close={() => setTour(null)}>{tourPanel}</OverlayBoundary>}
     recentFiles={settings.recentFiles}
     pending={recoverySnapshots}
     onRecover={() => showModal({ kind: "recovery" })}
@@ -5801,6 +5914,9 @@ export function App() {
   />;
   // Before a workspace is selected, use the current project's folder or the unsaved workspace.
   const hubLintKey = hubMounted ? pathKey(hub.root ?? parentDirectory(active?.path) ?? "") : "";
+  // The drawer takes over Escape once both the entrance frames and its module are ready.
+  const pendingHub = hubOpen && !menu && !modal && !macro && !paletteOpen && !historyAnchor && !nativeDialog
+    && <PendingPanel close={closeHub} />;
   const shellClassName = "shell"
     + (windowFocused ? "" : " is-unfocused")
     + (windowFullscreen ? " is-fullscreen" : "")
@@ -5855,11 +5971,11 @@ export function App() {
         onToggleMaximize={handleWindowToggleMaximize}
         onClose={handleWindowClose}
       />
-      {practiceStep && !focus && <OverlayBoundary close={() => setPractice(null)}>
-        <LazyOnboardingTour practice={practiceStep} locale={settings.locale} onComplete={() => { setPlaying(false); setPractice(null); }}
-          playing={playing} onTogglePlay={togglePlayback} swatches={foxGuide?.swatches} onVariant={actions.setVariant}
+      {practiceVisible && <OverlayBoundary close={exitPractice}>
+        <LazyOnboardingTour practice={practiceStep} locale={settings.locale} onComplete={exitPractice}
+          playing={playing} onTogglePlay={canPreviewFox ? togglePlayback : undefined} swatches={foxGuide?.swatches} onVariant={actions.setVariant}
           onRestorePalette={foxGuide?.canRestore ? restoreFoxPalette : undefined}
-          onPlayAll={practiceStep === "play" && doc && doc.frames.length > 1 && motionRange && motionRange.from === motionRange.to
+          onPlayAll={practiceStep === "play" && motionRange && motionRange.from === motionRange.to
             ? playAllFoxFrames : undefined}
           heart={heartGuide ? {
             progress: heartGuide, tool, choose: chooseHeartInk,
@@ -5871,6 +5987,7 @@ export function App() {
           onExport={exportCurrentPng} />
       </OverlayBoundary>}
       <div className={"workspace" + (noDoc ? " home-mode" : focus || !sidebarOpen ? " focus-mode" : "")}>
+        {!hubVisible && pendingHub}
         {hubMounted && <div
           className="hub-overlay"
           data-open={hubVisible ? "true" : "false"}
@@ -5882,11 +5999,14 @@ export function App() {
             aria-hidden="true"
             onPointerDown={(event) => {
               event.preventDefault();
-              setHubOpen(false);
+              closeHub();
             }}
           />
           <div className="hub-dock">
-            <OverlayBoundary close={() => setHubOpen(false)} fallback={<div className="pp-hub-loading" role="status">{label("正在加载…", "Loading…")}</div>}>
+            <OverlayBoundary close={closeHub} fallback={<div className="pp-hub-loading" role="status">
+              {hubVisible && pendingHub}
+              {label("正在加载…", "Loading…")}
+            </div>}>
               <LazyProjectHub open={hubOpen && hubVisible} rootDir={hub.root} assets={hub.assets} query={hub.query} activePath={active?.path}
                 activity={hub.activity} message={hub.message} error={hub.error}
                 onQueryChange={(query) => setHub((current) => ({ ...current, query }))}
@@ -5908,7 +6028,7 @@ export function App() {
                 } : undefined}
                 onLintWorkspace={runtime && hub.root ? (rules) => bridge.validateWorkspace(hub.root!, rules) : undefined}
                 onJumpViolation={(path, issue, id) => { void openHubProject(path, issue, id).catch(fail); }}
-                onClose={() => setHubOpen(false)} locale={settings.locale} />
+                onClose={closeHub} locale={settings.locale} />
             </OverlayBoundary>
           </div>
         </div>}
@@ -5956,13 +6076,17 @@ export function App() {
                   </button>
                 : doc && !drawing && <span className="mono doc-dimensions">{doc.width}×{doc.height}</span>}
               <div className="canvas-action-list" ref={canvasShortcuts}>
-                {viewOptions.filter(item => item.quick).map(({ text, icon, checked, disabled, children, action }) =>
-                  <IconButton key={text} icon={icon} title={text} active={checked} disabled={disabled}
-                    click={children ? event => showMenu(event.currentTarget, children) : () => action?.()} />)}
+                {viewOptions.filter(item => item.quick).map(({ text, icon: Icon, checked, disabled, children, action }) =>
+                  children ? <button key={text} type="button" className="icon-button" disabled={disabled}
+                    data-canvas-menu={text} aria-haspopup="menu" aria-expanded={menu?.anchor?.dataset.canvasMenu === text}
+                    data-active={checked || undefined} aria-label={text} aria-description={children.find(item => item?.checked)?.text}
+                    data-tip={text} onClick={event => showMenu(event.currentTarget, children)}><Icon aria-hidden /></button>
+                  : <IconButton key={text} icon={Icon} title={text} active={checked} disabled={disabled} click={() => action?.()} />)}
               </div>
               <button type="button" className="icon-button canvas-more" aria-haspopup="menu"
                 aria-expanded={!!menu?.anchor?.classList.contains("canvas-more")}
                 data-active={!!wrapStatus || viewOptions.some(item => !item.quick && item.checked) || undefined}
+                data-quick-active={viewOptions.some(item => item.quick && item.checked) || undefined}
                 aria-label={label("画布选项", "Canvas options")} data-tip={label("画布选项", "Canvas options")}
                 onClick={event => openCanvasOptions(event.currentTarget)}><Ellipsis aria-hidden /></button>
               {!focus && <IconButton icon={PanelRight} title={label("显示或隐藏检查器", "Toggle inspector")}
@@ -6031,9 +6155,10 @@ export function App() {
                   className={active.valueCheck ? "value-check-art" : undefined} label={label("历史快照", "History snapshot")} maxSide={500} />
               </div>}
               {showMaterial3D && doc.material3d && <PanelBoundary key={"mat-" + tabId} name={label("材质视图", "Material view")}>
-                <Suspense fallback={null}><LazyMaterial3DPanel doc={doc} settings={doc.material3d} sessionKey={editor.materialSession}
+                <Suspense fallback={null}><LazyMaterial3DPanel doc={doc} settings={reliefSettings ?? doc.material3d} sessionKey={editor.materialSession}
                   tile={editor.materialTile ?? 0} selectTile={materialTile => patchEditor({ materialTile })}
-                  paintKey={!editing3D || playing || floating ? null : target} paint={paintOnSurface} locate={materialCursor => patchEditor({ materialCursor })}
+                  paintKey={!editing3D || playing || floating ? null : target} paint={paintOnSurface}
+                  locate={materialCursor => { if (materialCursor !== editor.materialCursor) patchEditor({ materialCursor }); }}
                   onError={message => tell(message)} onExport={() => showModal({ kind: "materialExport" })}
                   onHide={() => patchEditor({ materialHidden: true })} /></Suspense>
               </PanelBoundary>}
@@ -6043,15 +6168,28 @@ export function App() {
                   aria-valuemin={Math.round(canvasLayout.minimum * 100)} aria-valuemax={Math.round(canvasLayout.maximum * 100)}
                   aria-valuenow={Math.round(canvasLayout.ratio * 100)}
                   onKeyDown={(event) => {
+                    if (event.key === "Escape" && splitDrag.current && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+                      event.preventDefault(); event.stopPropagation();
+                      finishSplitDrag(event.currentTarget, splitDrag.current.pointerId, true);
+                      return;
+                    }
                     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
                     event.preventDefault(); event.stopPropagation();
                     const next = event.key === "Home" ? 0 : event.key === "End" ? 1
                       : canvasLayout.ratio + (event.key === "ArrowLeft" ? -0.05 : 0.05);
                     changeSplit({ ...active.splitView, ratio: canvasLayout.constrain(next) });
                   }}
-                  onPointerDown={(event) => { if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId); }}
+                  onPointerDown={(event) => {
+                    if (event.button !== 0 || splitDrag.current) return;
+                    event.currentTarget.focus({ preventScroll: true });
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    splitDrag.current = { pointerId: event.pointerId, ratio: active.splitView.ratio };
+                  }}
+                  onPointerUp={event => finishSplitDrag(event.currentTarget, event.pointerId, false)}
+                  onPointerCancel={event => finishSplitDrag(event.currentTarget, event.pointerId, true)}
+                  onLostPointerCapture={event => finishSplitDrag(event.currentTarget, event.pointerId, true)}
                   onPointerMove={(event) => {
-                    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+                    if (splitDrag.current?.pointerId !== event.pointerId || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
                     const bounds = event.currentTarget.parentElement!.getBoundingClientRect();
                     if (bounds.width) changeSplit({ ...active.splitView, ratio: canvasLayout.constrain((event.clientX - bounds.left) / bounds.width) });
                   }} />
@@ -6076,7 +6214,8 @@ export function App() {
                 transformTitle={transformTitle} canTransform={!transformBlocked} agentSelection={agentSelection}
                 selectionOptions={selectionOptions} changeSelection={actions.changeSelection}
                 onTool={actions.selectTool} onManageBrushes={actions.manageBrushes} onCaptureBrush={actions.captureBrush}
-                onText={actions.pixelText} stamp={stamp} takingStamp={takingStamp} hasSelection={!!selection} shortcut={shortcut}
+                stampLibraryOpen={modal?.kind === "brushes"}
+                onText={actions.pixelText} stamp={stamp} takingStamp={takingStamp} captureLabel={stampCaptureLabel(true)} shortcut={shortcut}
                 mode={editor.annotation} annotationName={editor.annotationName} hold={editor.hold} onMode={actions.annotationMode}
                 onName={actions.annotationName} onHold={actions.annotationHold}
                 zoom={zoom} view={canvasActions} showMenu={actions.showMenu}
@@ -6189,11 +6328,12 @@ export function App() {
                 { value: "surface", label: label("3D 材质", "3D material") },
                 { value: "sprite", label: label("2D 精灵光照", "2D sprite lighting") },
               ]} onChange={next => switchMaterialWorkspace(next === "sprite")} />}
-            {editing3D ? <LazyMaterialInspector doc={doc} controls={materialControls} normal={editor.materialNormal ?? FLAT_NORMAL_COLOR}
+            {editing3D ? <LazyMaterialInspector key={tabId} doc={doc} controls={materialControls} normal={editor.materialNormal ?? FLAT_NORMAL_COLOR}
               setNormal={materialNormal => patchEditor({ materialNormal, normalBrush: "direction" })}
               scalar={scalarValue} setScalar={n => setFg(formatColor(packRgba(n, n, n, 255)))}
               setSource={setNormalSource} hasSelection={!!selection?.bounds.w}
               copyHeight={scope => { void copyHeightNormals(scope).catch(fail); }}
+              previewStrength={strength => setReliefDraft(strength === null ? null : { doc, strength })}
               setStrength={strength => editDocument(prev => prev.material3d
                 ? { ...prev, material3d: { ...prev.material3d, strength } } : prev, tabId, label("法线起伏", "Normal strength"))} />
             : lightView && <LazyPbr doc={spriteDoc ?? doc} controls={materialControls} pixels={lit ?? materialFrame?.diffuse ?? rendered.diffuse}
@@ -6246,7 +6386,7 @@ export function App() {
         openActions={openActions} onRetrySave={(id, as, path) => { void saveDocument(id, as, path); }}
         onDismiss={issue => setIssues(previous => previous.filter(item => item !== issue))} />
     </div>
-    {menu && modal?.kind !== "home" && <Popup menu={menu} close={closeMenu} isCurrent={menuIsCurrent}
+    {modal?.kind !== "home" && <Popup menu={menu} close={closeMenu} isCurrent={menuIsCurrent}
       ariaLabel={contextTab ? displayTabName(contextTab) : undefined} badges={projectBadges}
       liveItems={projectListOpen ? projectApprovals() : undefined} />}
     <PixelTooltipHost />
@@ -6262,7 +6402,7 @@ export function App() {
         }}
       />
     )}
-    {!tour?.firstRun && tourPanel}
+    {tourModalOpen && <ModalBoundary kind="tour" close={() => setTour(null)}>{tourPanel}</ModalBoundary>}
     {showConflicts && conflicts.length > 0 && !modal && !macro && (
       <aside className="pp-update-toast" role="status" aria-live="polite">
         <div className="pp-update-toast-head">
@@ -6281,7 +6421,8 @@ export function App() {
         </div>
       </aside>
     )}
-    {updateState.kind === "available" && !(showConflicts && conflicts.length) && shouldShowUpdateToast({
+    {updateState.kind === "available" && !practiceVisible && !historyPopup.displayed && !stampShelf.displayed
+      && !(showConflicts && conflicts.length) && shouldShowUpdateToast({
       state: updateState,
       dismissedVersion: dismissedUpdateVersion,
       splashOpen,
@@ -6298,8 +6439,8 @@ export function App() {
         />
       </OverlayBoundary>
     )}
-    {paletteOpen && <OverlayBoundary close={() => setPaletteOpen(false)}>
-      <LazyCommandPalette key={paletteOpen} mode={paletteOpen} items={paletteItems} locale={settings.locale} bindings={bindings}
+    {paletteOpen && <ModalBoundary kind="palette" close={() => setPaletteOpen(false)}>
+      <LazyCommandPalette mode={paletteOpen} items={paletteItems} locale={settings.locale} bindings={bindings}
         onMode={openPalette} onClose={selection => {
           setPaletteOpen(false);
           // Reveal a chosen location or project. Cancelling search keeps the drawer open.
@@ -6308,21 +6449,27 @@ export function App() {
             view.current?.focus();
           }
         }} />
+    </ModalBoundary>}
+    {active && historyPopup.displayed === active.id && <OverlayBoundary close={closeHistory}
+      fallback={historyAnchor && <PendingPanel anchor={historyAnchor} close={closeHistory} />}>
+      <LazyHistory panelRef={historyPopup.ref} closing={historyPopup.closing}
+        history={active.history} snapshots={active.historySnapshots} comparingSlot={comparingSlot}
+        locale={settings.locale} anchor={historyAnchor} onJump={drawing ? undefined : jumpHistory}
+        onRestorePoints={runtime ? keys.restorePoints : undefined}
+        onCompareSnapshot={setComparingSlot} onClose={closeHistory}
+        onSaveSnapshot={(slot) => {
+          const { width, height } = active.doc;
+          updateWorkspace((state) => setTabSnapshot(state, active.id, slot, { width, height, pixels: rendered.diffuse,
+            frameIndex: frame, timestamp: Date.now(), label: active.doc.name }));
+        }} />
     </OverlayBoundary>}
-    {historyAnchor && active && <OverlayBoundary close={() => { setHistoryAnchor(null); setComparingSlot(null); }}><LazyHistory history={active.history} snapshots={active.historySnapshots} comparingSlot={comparingSlot}
-      locale={settings.locale} anchor={historyAnchor} onJump={jumpHistory} onRestorePoints={runtime ? keys.restorePoints : undefined}
-      onCompareSnapshot={setComparingSlot} onClose={() => { setHistoryAnchor(null); setComparingSlot(null); }}
-      onSaveSnapshot={(slot) => {
-        const { width, height } = active.doc;
-        updateWorkspace((state) => setTabSnapshot(state, active.id, slot, { width, height, pixels: rendered.diffuse,
-          frameIndex: frame, timestamp: Date.now(), label: active.doc.name }));
-      }} /></OverlayBoundary>}
-    <OverlayBoundary key={modal?.kind === "motionPreview" ? "motion" : modal?.kind ?? (macro ? "macro" : "none")} close={() => { closeModal(); setMacro(null); }}
-      fallback={<div className="app-overlay-loading" role="status">{label("正在加载…", "Loading…")}</div>}>
+    <ModalBoundary kind={modal?.kind === "motionPreview" ? "motion" : modal?.kind ?? (macro ? "macro" :
+      stampShelf.displayed === tabId ? "brushes" : "none")}
+      close={() => { closeModal(); setMacro(null); }}>
       {modal?.kind === "home" && <Dialog title={label("主页", "Home")} icon={FolderOpen} className="project-launcher"
         close={() => menu ? closeMenu() : closeModal()}>
         {home}
-        {menu && <Popup menu={menu} close={closeMenu} isCurrent={menuIsCurrent} />}
+        <Popup menu={menu} close={closeMenu} isCurrent={menuIsCurrent} />
       </Dialog>}
       {modal?.kind === "largeMap" && <LazyLargeMapPreview doc={modal.doc} close={closeModal} />}
       {(modal?.kind === "settings" || modal?.kind === "keys") && <LazyShortcutEditor initialTab={modal.kind === "keys" ? "keys" : "general"} settings={settings} commands={shortcutCommands()} onClose={closeModal}
@@ -6647,9 +6794,10 @@ export function App() {
         }
         setModal(null);
       }} />}
-    {modal?.kind === "brushes" && doc && active && <BrushDialog key={tabId} doc={doc} fg={brushFg} bg={bg}
+    {stampShelf.displayed === tabId && (!modal || modal.kind === "brushes") && doc && active &&
+      <BrushDialog key={tabId} popup={stampShelf.ref} closing={stampShelf.closing} doc={doc} fg={brushFg} bg={bg}
       current={stamp && { ...stamp, spacing: stampSettings.stampSpacing, tintMode: stampSettings.stampTint }}
-      capture={() => { closeModal(); captureStamp(); }} hasSelection={!!selection}
+      capture={() => { closeModal(); keys.captureBrush(); }} captureLabel={stampCaptureLabel(true)}
       revision={active.revision} undo={canUndo ? () => {
         const current = tab();
         if (current?.id === tabId && current.revision === active.revision) historyStep(false);
@@ -6669,7 +6817,7 @@ export function App() {
           if (openCreatedCopy({ ...doc, palette: colors.length ? [...colors] : doc.palette, celStore: new Map([[id, pixels]]),
             frames: [{ ...doc.frames[0], cels: { [layer]: id } }] })) setModal(null);
         }} />}
-    </OverlayBoundary>
+    </ModalBoundary>
     <Suspense fallback={null}>
       {resumedTab && resumeTargets.current.has(resumedTab.id) && <LazyAgentResumeDialog key={resumedTab.id}
         item={resumedTab} target={resumeTargets.current.get(resumedTab.id)!} job={agent.accepted(resumedTab.id)}

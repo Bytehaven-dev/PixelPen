@@ -9,6 +9,7 @@
   width: auto; min-width: var(--control-sm); padding-inline: 5px; color: var(--accent-text);
   font-size: var(--font-control); font-variant-numeric: tabular-nums; font-weight: 400;
 }
+.pp-brush-controls .pp-brush-trigger:enabled:hover { color: var(--accent-text); }
 .pp-brush-trigger[aria-expanded="true"] { background: var(--accent-soft); border-color: var(--accent-border); }
 @container editor (max-width: 550px) {
   .pp-brush-controls .pp-brush-trigger { min-width: var(--control-xs); padding-inline: 3px; }
@@ -35,6 +36,9 @@
 .pp-brush-count, .pp-brush-info span, .pp-brush-strokes { color: var(--muted); }
 .pp-brush-heading .icon-button { margin-inline-start: auto; }
 .pp-brush-list { overflow-y: auto; overscroll-behavior: contain; min-width: 0; }
+/* The retry message uses the existing heading, keeping even a scrolled row still. */
+.pp-brush-error:empty { display: none; }
+.pp-brush-error { color: var(--warning); font-size: var(--font-control); line-height: 14px; white-space: normal; }
 .pp-brush-row {
   display: grid; align-items: center; gap: 8px; grid-template-columns: minmax(0, 1fr) auto auto;
   min-width: 0; padding: 3px 4px 3px 0; line-height: 18px;

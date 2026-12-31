@@ -67,7 +67,9 @@ function Raster({ grant, frame, kind, after, brush, merged, maskColor }: {
   }, [grant, frame, kind, after, width, height, bounds, layerId, bits, brush, merged, maskColor]);
   const title = maskColor ? t("当前画笔允许区域", "Allowed brush area")
     : kind === "mask" ? t("青色为允许区域", "Teal marks the allowed area")
-    : kind === "before" ? t("原图", "Original") : kind === "after" ? t("草稿", "Draft") : t("差异", "Changes");
+    : kind === "before" ? (brush ? t("整层原图", "Original layer") : t("原图", "Original"))
+    : kind === "after" ? (brush ? t("整层草稿", "Draft layer") : t("草稿", "Draft"))
+    : brush ? t("当前画笔差异", "Brush changes") : t("差异", "Changes");
   return <figure><div className="checker checker-slate">
     <canvas ref={ref} aria-label={title} style={{ aspectRatio: width + " / " + height }} />
   </div><figcaption>{title}</figcaption></figure>;

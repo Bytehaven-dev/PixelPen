@@ -1288,8 +1288,8 @@ export function PixelateDialog({ palette, cancel, apply }: Buttons & {
         <Check label={label("使用工程调色板", "Use project palette")} checked={usePalette} change={setUsePalette} />
         {!usePalette && <NumberField label={label("自动色数", "Auto colors")} min={8} max={64} value={colors} change={setColors} />}
       </div>
-      {preview && <div className="dialog-art checker checker-slate">
-        <Artwork width={w} height={h} pixels={preview.pixels} label={label("像素化预览", "Pixelation preview")} maxSide={150} />
+      {job && <div className="dialog-art checker checker-slate" aria-busy={!preview && !error}>
+        {preview && <Artwork width={w} height={h} pixels={preview.pixels} label={label("像素化预览", "Pixelation preview")} maxSide={150} />}
       </div>}
       {(sizeIssue || error) && <output role="alert" className="field-error">{sizeIssue || error}</output>}
       <FormFooter cancel={cancel} label={label("导入像素稿", "Import pixel draft")} disabled={!source || !preview} />

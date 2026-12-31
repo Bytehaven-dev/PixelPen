@@ -1,5 +1,7 @@
-import { memo, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useToolbarPages } from "./components/ui/useToolbarPages";
+import { bindAnchoredPanel, usePopupPresence } from "./components/ui/anchoredPanel";
+import { useToolbarMotion } from "./components/ui/useToolbarMotion";
 import { createPortal } from "react-dom";
 import { PanelBoundary, retryableLazy as lazy } from "./components/PanelBoundary";
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
@@ -167,8 +169,8 @@ type ControlsProps = SelectionControlsProps & {
   mode: AnnotationMode; annotationName: string; hold: boolean; onMode: (mode: AnnotationMode) => void;
   onName: (name: string) => void; onHold: (hold: boolean) => void;
   zoom: number; view: ViewActions | null; showMenu: OpenMenu;
-  onTool: (tool: Tool) => void; onManageBrushes: () => void; onCaptureBrush: () => void;
-  onText: () => void; stamp: CapturedCustomBrush | null; takingStamp: boolean; hasSelection: boolean; shortcut: (id: ShortcutId) => string;
+  onTool: (tool: Tool) => void; onManageBrushes: () => void; onCaptureBrush: () => void; stampLibraryOpen: boolean;
+  onText: () => void; stamp: CapturedCustomBrush | null; takingStamp: boolean; captureLabel: string; shortcut: (id: ShortcutId) => string;
   dock: ControlBarPosition;
 };
 
@@ -221,8 +223,9 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
   const { tool, brush, changeBrush, floating, zoom, showMenu, view, dock } = props;
   const { tiles, size } = props.context;
   const vertical = dock === "left" || dock === "right";
+  const toolbar = useToolbarMotion(vertical);
   const selectAlign = dock === "right" ? "right" : "left";
-  if (props.takingStamp) return <section className={`controls stamp-taking${vertical ? " is-vertical" : " is-horizontal"}`}
+  if (props.takingStamp) return <section ref={toolbar} className={`controls stamp-taking${vertical ? " is-vertical" : " is-horizontal"}`}
     data-dock={dock} aria-label={label("框选印章", "Capture stamp")}>
     <span role="status"><Stamp size={14} />{label("拖框取印章", "Drag to capture")}</span>
     <button type="button" className="pp-chip" onClick={props.onCaptureBrush}>{label("取消", "Cancel")}</button>
@@ -262,7 +265,7 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
     { value: "checker", label: label("棋盘", "Checker"), icon: <DitherGlyph kind="checker" /> },
     { value: "diagonal", label: label("斜线", "Diagonal"), icon: <DitherGlyph kind="diagonal" /> },
     { value: "vertical", label: label("竖纹", "Vertical"), icon: <DitherGlyph kind="vertical" /> },
-    { value: "custom", label: label("自定义…", "Custom…"), icon: <DitherGlyph kind="custom" />, onReselect: props.customPattern },
+    { value: "custom", label: label("自定义…", "Custom…"), icon: <DitherGlyph kind="custom" />, allowReselect: true },
   ];
   const gradientDitherOptions: VisualSelectOption<BrushSettings["gradientDither"]>[] = [
     { value: "none", label: label("纯色阶", "Bands"), icon: <DitherGlyph kind="none" /> },
@@ -289,7 +292,7 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
     if (next) changeBrush({ pressure: next.pressure, pressureCurve: next.pressureCurve });
   }
 
-  return <section
+  return <section ref={toolbar}
     className={`controls${vertical ? " is-vertical" : " is-horizontal"}`}
     data-dock={dock} data-selection={selectTool || !!floating || undefined} data-transform={!!floating || undefined}
     data-brush={!floating && !tiles && (isFreehand(tool) || tool === "stamp") || undefined} data-pressure={pressure} data-region={!floating && fill ? tool : undefined}
@@ -352,13 +355,14 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
         value={brush.width} resetValue={defaultBrushForTool(tool).width} min={1} max={32} change={(width) => changeBrush({ width })} />}
       {normal && presets}
       {tool === "stamp" && <>
-        <button type="button" className="pp-chip stamp-library-trigger" onClick={props.onManageBrushes}>
+        <button type="button" className={"pp-chip stamp-library-trigger" + (props.stampLibraryOpen ? " is-on" : "")}
+          aria-haspopup="dialog" aria-expanded={props.stampLibraryOpen} onClick={props.onManageBrushes}>
           {props.stamp ? <Artwork width={props.stamp.w} height={props.stamp.h} pixels={props.stamp.pixels}
             maxSide={32} className="stamp-loaded checker checker-slate" /> : <SwatchBook size={13} />}{label("印章库", "Stamp library")}
         </button>
         <button type="button" className="pp-chip stamp-capture" onClick={props.onCaptureBrush}
-          data-tip-keys={props.shortcut("captureBrush")}><Scan size={13} />
-          {props.hasSelection ? label("选区转印章", "Use selection") : label("框选印章", "Capture stamp")}</button>
+          data-tip={props.captureLabel} data-tip-keys={props.shortcut("captureBrush")}><Scan size={13} />
+          {props.captureLabel}</button>
         {props.stamp && <>
         <SegmentedControl size="xs" fullWidth={vertical} ariaLabel={label("印章着色", "Stamp color")} value={brush.stampTint}
           options={[{ value: "original", label: label("原色", "Orig") }, { value: "fgTint", label: label("前景色", "FG") }]}
@@ -519,7 +523,7 @@ export const ToolControls = memo(function ToolControls(props: ControlsProps) {
     </div>}
     <div className="zoom-controls" aria-label={label("缩放画布", "Canvas zoom")}>
       <IconButton icon={Minus} title={label("缩小", "Zoom out")} click={() => view?.step(-1)} />
-      <button type="button" className="zoom-select mono" data-tip={label("选择缩放比例", "Choose zoom")} onClick={(e) => showMenu(e.currentTarget, [
+      <button type="button" className="zoom-select mono" aria-haspopup="menu" data-tip={label("选择缩放比例", "Choose zoom")} onClick={(e) => showMenu(e.currentTarget, [
         { text: label("适应窗口", "Fit view"), keys: props.shortcut("fit"), action: () => view?.fit() },
         { text: label("实际像素 · 100%", "Actual pixels · 100%"), checked: zoom === 1, keys: props.shortcut("actual"), action: () => view?.scale(1) }, null,
         ...SCALES.filter((ratio) => ratio >= 0.25 && (ratio < 1 || [2, 4, 8, 16, 32].includes(ratio))).map((ratio) =>
@@ -598,8 +602,8 @@ type PreviewTransport = { mode: "play"; from: number }
 
 function PreviewStage({ animated, active, renderTools }: { animated: boolean; active: boolean; renderTools: () => ReactNode }) {
   const trigger = useRef<HTMLButtonElement>(null);
-  const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const { ref: panel, displayed, closing } = usePopupPresence(open || null);
   const title = animated ? label("动画预览设置", "Animation preview settings") : label("实景图缩放", "Backdrop scale");
   useLayoutEffect(() => {
     const button = trigger.current, popup = panel.current;
@@ -610,36 +614,7 @@ function PreviewStage({ animated, active, renderTools }: { animated: boolean; ac
     popup.style.top = top + "px";
     popup.style.left = Math.max(8, sidebar.getBoundingClientRect().left - popup.offsetWidth - 8) + "px";
     popup.style.maxHeight = window.innerHeight - top - 8 + "px";
-    popup.focus({ preventScroll: true });
-    const outside = (event: Event) => {
-      const target = event.target as Node;
-      if (!popup.contains(target) && !button.contains(target)) setOpen(false);
-    };
-    const dismiss = () => {
-      setOpen(false);
-      button.focus({ preventScroll: true });
-    };
-    const scroll = (event: Event) => {
-      if (event.target instanceof Node && event.target.contains(button)) dismiss();
-    };
-    const key = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing) return;
-      event.preventDefault();
-      event.stopPropagation();
-      dismiss();
-    };
-    document.addEventListener("keydown", key);
-    document.addEventListener("pointerdown", outside, true);
-    document.addEventListener("focusin", outside);
-    document.addEventListener("scroll", scroll, true);
-    window.addEventListener("resize", dismiss);
-    return () => {
-      document.removeEventListener("keydown", key);
-      document.removeEventListener("pointerdown", outside, true);
-      document.removeEventListener("focusin", outside);
-      document.removeEventListener("scroll", scroll, true);
-      window.removeEventListener("resize", dismiss);
-    };
+    return bindAnchoredPanel(popup, button, () => setOpen(false));
   }, [open]);
   const Icon = animated ? Wind : SlidersHorizontal;
   return <>
@@ -648,14 +623,25 @@ function PreviewStage({ animated, active, renderTools }: { animated: boolean; ac
       aria-description={active ? label("已启用预览效果", "Preview effects enabled") : undefined} onClick={() => setOpen(!open)}>
       <Icon aria-hidden />
     </button>
-    {open && createPortal(<div ref={panel} className="pp-stage-panel" role="dialog" tabIndex={-1} aria-label={title}
-      data-shortcuts-local>{renderTools()}</div>, document.body)}
+    {displayed && createPortal(<div ref={panel} inert={closing} className="pp-stage-panel" role="dialog" tabIndex={-1} aria-label={title}
+      data-shortcuts-local onBlur={event => {
+        // A disappearing control can leave Escape and Delete targeted at the document.
+        if (open && !event.relatedTarget && document.hasFocus()) event.currentTarget.focus({ preventScroll: true });
+      }}>{renderTools()}</div>, document.body)}
   </>;
 }
 
-function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, variant, frameCache, blankPreview, valueCheck, themeChecker, layout, adjust }: LayoutControls & Pick<PanelProps,
+function observeVisibility(update: () => void) {
+  document.addEventListener("visibilitychange", update);
+  return () => document.removeEventListener("visibilitychange", update);
+}
+const pageHidden = () => document.hidden;
+
+function Preview({ maximized, agentJob, scrollPositions, doc, frame, pixels, litPreview, variant, frameCache, blankPreview, valueCheck, themeChecker, layout, adjust }: LayoutControls & { maximized: boolean } & Pick<PanelProps,
   "agentJob" | "scrollPositions" | "doc" | "frame" | "pixels" | "litPreview" | "variant" | "frameCache" | "blankPreview" | "valueCheck" | "themeChecker">) {
   const collapsed = layout.hidePreview;
+  const hidden = useSyncExternalStore(observeVisibility, pageHidden);
+  const suspended = collapsed || maximized || hidden;
   const animated = doc.frames.length > 1;
   const [saved] = useState(() => previewViews.get(doc.frames));
   const [size, setSize] = useState<number | "fit">(saved?.size ?? "fit");
@@ -663,6 +649,7 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, va
   const previewBackground = background ?? "checker-" + themeChecker;
   const [color, setColor] = useState(saved?.color ?? "#376f46");
   const [backdropUrl, setBackdropUrl] = useState<string | null>(null);
+  const [backdropAspect, setBackdropAspect] = useState(0);
   const [backdropScale, setBackdropScale] = useState<1 | 2 | 3>(1);
   const [scrollSpeed, setScrollSpeed] = useState(saved?.scrollSpeed ?? 0);
   const scrollOffsetRef = useRef(0);
@@ -678,7 +665,7 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, va
   const following = !!agentJob && followAgent;
   // A batch can add a frame and remove the old one, leaving a single new ID.
   const playback = agentJob?.kind === "playback";
-  const draftFrames = following && !collapsed ? agentJob.strokes.preview.frames : null;
+  const draftFrames = following && !suspended ? agentJob.strokes.preview.frames : null;
   const watchTip = !!draftFrames && (draftFrames.length > 1
     || (playback && (animated || draftFrames[0]?.id !== doc.frames[0]?.id)));
   const agent = useAgentDisplay(watchTip ? agentJob : undefined, doc, "live");
@@ -696,7 +683,20 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, va
     setFollowAgent(enabled);
   }
 
-  useEffect(() => () => { if (backdropUrl) URL.revokeObjectURL(backdropUrl); }, [backdropUrl]);
+  useLayoutEffect(() => {
+    if (!backdropUrl) return;
+    const image = new window.Image();
+    image.onload = () => setBackdropAspect(image.naturalWidth / image.naturalHeight);
+    image.onerror = () => {
+      setBackdropUrl(null);
+      setBackground(current => current === "backdrop" ? null : current);
+    };
+    image.src = backdropUrl;
+    return () => {
+      image.onload = image.onerror = null;
+      URL.revokeObjectURL(backdropUrl);
+    };
+  }, [backdropUrl]);
   useEffect(() => {
     previewViews.set(doc.frames, { size, background: background === "backdrop" ? null : background,
       color, tag, tagChain, scrollSpeed });
@@ -756,49 +756,71 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, va
     setTransport({ mode: "hold", id: doc.frames[last.frameIndex].id, occurrence: last, finished: true });
   });
   useLayoutEffect(() => {
-    if (!playing || collapsed) return;
+    if (!playing || suspended) return;
     return startPlayback(plan, {
       startStep: currentStep,
       onFrame: advancePreview,
       onFinish: finishPreview,
     });
-  }, [playing, transport, plan, collapsed]);
+  }, [playing, transport, plan, suspended]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = livePreviewRef.current;
-    if (!playing || collapsed || scrollSpeed === 0) {
-      if (el && scrollSpeed === 0) {
-        scrollOffsetRef.current = 0;
-        el.style.backgroundPositionX = "";
-      }
+    if (!el) return;
+    const backdrop = previewBackground === "backdrop";
+    if (!scrollSpeed || (!backdrop && !previewBackground.startsWith("checker-"))) {
+      scrollOffsetRef.current = 0;
+      el.style.backgroundPositionX = "";
       return;
     }
-    let raf = 0;
-    let last = performance.now();
+    if (suspended || (!playing && !scrollOffsetRef.current) || (backdrop && !backdropAspect)) return;
+    let raf = 0, last = 0, period = 0;
+    // Keep signed travel across zoom and resize. Only wrap the painted position.
+    const position = () => {
+      const offset = scrollOffsetRef.current % period;
+      el.style.backgroundPositionX = `${offset < 0 ? offset + period : offset}px`;
+    };
     const tick = (now: number) => {
-      const dt = Math.min(0.1, (now - last) / 1000);
-      last = now;
-      scrollOffsetRef.current = (scrollOffsetRef.current + scrollSpeed * dt) % 1024;
-      if (livePreviewRef.current) {
-        livePreviewRef.current.style.backgroundPositionX = `${Math.round(scrollOffsetRef.current)}px`;
-      }
+      // Match startPlayback's elapsed time even when a late tick skips frames.
+      const dt = Math.max(0, now - last) / 1000;
+      last = Math.max(last, now);
+      scrollOffsetRef.current += scrollSpeed * dt;
+      position();
       raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [playing, collapsed, scrollSpeed]);
+    // The checker uses a CSS length. A backdrop repeats at its intrinsic aspect
+    // times the scaled preview height, which can give a fractional tile width.
+    const observer = new ResizeObserver(([entry]) => {
+      const height = entry.contentRect.height;
+      const width = backdrop ? height * backdropAspect * backdropScale : parseFloat(getComputedStyle(el).backgroundSize);
+      period = height > 0 && width > 0 && Number.isFinite(width) ? width : 0;
+      if (!period) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+        return;
+      }
+      position();
+      if (playing && !raf) {
+        last = performance.now();
+        raf = requestAnimationFrame(tick);
+      }
+    });
+    observer.observe(el);
+    return () => { observer.disconnect(); cancelAnimationFrame(raf); };
+  }, [playing, suspended, scrollSpeed, previewBackground, backdropAspect, backdropScale]);
 
-  const liveInk = useAgentFrame(collapsed ? undefined : agentJob, displayDoc, displayed, variant);
+  const liveInk = useAgentFrame(suspended ? undefined : agentJob, displayDoc, displayed, variant);
   const hasLiveInk = !!liveInk;
   // Only the canvas-following preview can reuse its light result. An independent
   // preview must not flash a single lit frame when playback crosses the cursor.
-  const canvasLight = !transport && !tracking && displayed === frame ? litPreview : null;
-  const preview = useMemo(() => hasLiveInk ? null : displayed === frame ? blankPreview ? null : pixels
+  const canvasLight = !suspended && !transport && !tracking && displayed === frame ? litPreview : null;
+  const preview = useMemo(() => suspended || hasLiveInk ? null : displayed === frame ? blankPreview ? null : pixels
     : Object.keys(doc.frames[displayed].cels).length ? frameCache?.pixels(displayed) ?? compositeFrame(doc, displayed, { forExport: true, variantId: variant }) : null,
-    [hasLiveInk, doc, displayed, frame, pixels, variant, frameCache, blankPreview]);
+    [suspended, hasLiveInk, doc, displayed, frame, pixels, variant, frameCache, blankPreview]);
 
   function loadBackdrop(file: File) {
     const url = URL.createObjectURL(file);
+    setBackdropAspect(0);
     setBackdropUrl(url);
     setBackground("backdrop");
   }
@@ -849,7 +871,7 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, va
       <div ref={livePreviewRef} className={"live-preview" + (useBackdrop ? " is-backdrop" : " checker " + previewBackground) + (size === "fit" ? " fit" : "")}
         style={previewStyle}>
         <div className="preview-art" style={size !== "fit" ? { width: doc.width * size, height: doc.height * size } : undefined}>
-          <Artwork width={doc.width} height={doc.height} pixels={liveInk?.pixels ?? canvasLight ?? preview} className={valueCheck ? "value-check-art" : undefined}
+          <Artwork width={doc.width} height={doc.height} suspended={suspended} pixels={liveInk?.pixels ?? canvasLight ?? preview} className={valueCheck ? "value-check-art" : undefined}
             label={label("播放预览图像", "Playback preview image")} />
         </div>
       </div>
@@ -940,7 +962,10 @@ function Preview({ agentJob, scrollPositions, doc, frame, pixels, litPreview, va
           <div className="pp-stage-row">
             <span className="pp-stage-label"><ListVideo size={14} aria-hidden="true" />{label("播放队列", "Tag queue")}</span>
             {validChain.length > 0 && (
-              <button type="button" className="pp-chip-btn" onClick={() => selectRange(tag)}>
+              <button type="button" className="pp-chip-btn" onClick={event => {
+                event.currentTarget.closest<HTMLElement>(".pp-stage-panel")?.focus({ preventScroll: true });
+                selectRange(tag);
+              }}>
                 {label("清空", "Clear")}
               </button>
             )}
@@ -1106,10 +1131,17 @@ const PaletteCard = memo(function PaletteCard(props: PaletteCardProps) {
       }
       window.addEventListener("resize", clearInset, { signal: listeners.signal });
     }
-    if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      item.animate([{ outlineOffset: "2px", outlineWidth: "3px" }, { outlineOffset: "-1px", outlineWidth: "2px" }], { duration: 380 });
-    }
-    return clearInset;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+    if (reduced.matches) return clearInset;
+    const pulse = item.animate([{ outlineOffset: "2px", outlineWidth: "3px" }, { outlineOffset: "-1px", outlineWidth: "2px" }],
+      { duration: 380, easing: "ease-out" });
+    const cancel = () => pulse.cancel();
+    reduced.addEventListener("change", cancel);
+    return () => {
+      clearInset();
+      reduced.removeEventListener("change", cancel);
+      cancel();
+    };
   }, [reveal, bases, props.layout]);
   const extension = (file: File) => file.name.split(".").pop()?.toLowerCase();
   async function importPalette(file: File) {
@@ -1180,7 +1212,7 @@ const PaletteCard = memo(function PaletteCard(props: PaletteCardProps) {
       <IconButton icon={Link2} title={activeVariant ? label("仅默认皮肤可联动改色", "Live recolor is only available on the default skin") : label("联动改色", "Live recolor")}
         disabled={!!activeVariant} active={!activeVariant && props.liveRecolor} click={() => props.setLiveRecolor(!props.liveRecolor)} />
       <IconButton icon={slot < 0 ? Plus : Crosshair} title={action} click={addOrLocate} />
-      <IconButton icon={Ellipsis} title={label("调色板菜单", "Palette menu")} click={(event) => showMenu(event.currentTarget, menu())} /></header>
+      <IconButton popup="menu" icon={Ellipsis} title={label("调色板菜单", "Palette menu")} click={(event) => showMenu(event.currentTarget, menu())} /></header>
     <ColorRamp trigger={rampTrigger} dismiss={closeRamp} anchor={rampAnchor} secondary={secondary}
       fg={fg} bg={bg} choose={choose} addRamp={props.addRamp}
       setShadingRamp={props.setShadingRamp} setGradientRamp={props.setGradientRamp} />
@@ -1319,6 +1351,7 @@ const LayersCard = memo(function LayersCard(props: LayersCardProps) {
   const [focusSearch, setFocusSearch] = useState(false);
   const [cursor, setCursor] = useState<LayerId | null>(null);
   const list = useRef<HTMLDivElement>(null);
+  const visibleBeforeExpand = useRef<ReadonlySet<LayerId> | null>(null);
   const focusRow = useRef(false);
   const located = props.locatedLayer?.id === selected.id ? props.locatedLayer : undefined;
   const { order, rangeOrder, expanded, matches, filtering, children, channels, materialRoot, path, indexById } = props.layerList;
@@ -1373,6 +1406,24 @@ const LayersCard = memo(function LayersCard(props: LayersCardProps) {
       row.querySelector<HTMLButtonElement>(".layer-select")?.focus({ preventScroll: true });
     }
   }, [selected.id, props.renamingLayer, located, search, candidate, foldedAt]);
+  // Only an explicit disclosure should fade in children, not a search or tab remount.
+  useLayoutEffect(() => {
+    const before = visibleBeforeExpand.current;
+    visibleBeforeExpand.current = null;
+    if (!before || filtering || !list.current || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    for (const row of list.current.querySelectorAll<HTMLElement>(".layer-row")) {
+      if (before.has(row.dataset.sortKey!)) continue;
+      row.dataset.entering = "";
+      const clear = (event: AnimationEvent) => {
+        if (event.target !== row) return;
+        row.removeEventListener("animationend", clear);
+        row.removeEventListener("animationcancel", clear);
+        delete row.dataset.entering;
+      };
+      row.addEventListener("animationend", clear);
+      row.addEventListener("animationcancel", clear);
+    }
+  }, [order, filtering]);
   function closeSearch(jump = false) {
     setCursor(null);
     if (jump) {
@@ -1391,6 +1442,7 @@ const LayersCard = memo(function LayersCard(props: LayersCardProps) {
   }
   function toggleGroup(id: LayerId) {
     const closing = expanded.has(id);
+    visibleBeforeExpand.current = closing ? null : orderSet;
     const hidesSelection = closing && selectedIds.some(key => path(key).slice(1).some(parent => parent.id === id));
     props.patchLayerList({ layerFolds: new Map(layerFolds).set(id, closing),
       foldedAt: hidesSelection ? id : id === foldedAt ? null : foldedAt });
@@ -1444,6 +1496,51 @@ const LayersCard = memo(function LayersCard(props: LayersCardProps) {
     if (materialRoot && channels.has(key)) { key = materialRoot; fraction = 1; }
     edit((doc) => tryDropLayers(doc, moving, key, fraction), label("移动图层顺序", "Reorder layers"));
   });
+  useLayoutEffect(() => {
+    const active = layerSort.active;
+    const el = list.current;
+    if (!el || !active?.target || active.fraction == null || filtering) return;
+    const channel = channels.has(active.target);
+    const id = channel && materialRoot ? materialRoot : active.target;
+    const position = channel ? 1 : active.fraction;
+    const index = indexById.get(id);
+    if (index === undefined) return;
+    const inside = doc.layers[index].kind === "group" && position > .25 && position < .75;
+    const mark = inside ? "layer-drop" : position < .5 ? "layer-before" : "layer-after";
+    // The flat DOM follows the outline, including the synthetic PBR children.
+    const rowFor = (key: LayerId) => el.children.item(order.indexOf(key)) as HTMLElement | null;
+    let row = rowFor(id);
+    if (!row) return;
+    if (!inside) {
+      const bounds = el.getBoundingClientRect();
+      const pane = el.closest(".inspector-content")!.getBoundingClientRect();
+      const top = Math.max(bounds.top, pane.top), bottom = Math.min(bounds.bottom, pane.bottom);
+      if (mark === "layer-after" && expanded.has(id)) {
+        // Reverse sibling order puts the first child at the bottom. If the
+        // subtree runs off screen keep the cue on its header or visible map.
+        let tail = id;
+        while (expanded.has(tail)) {
+          const child = children.get(tail)?.[0];
+          if (!child) break;
+          tail = child.id;
+        }
+        const last = rowFor(tail);
+        if (last && last.getBoundingClientRect().bottom <= bottom) row = last;
+        else if (row.getBoundingClientRect().bottom <= top) row = rowFor(active.target) ?? row;
+      }
+      const box = row.getBoundingClientRect();
+      const inset = mark === "layer-after" ? box.bottom - bottom : top - box.top;
+      // The target's parent determines the indent, even on a descendant's edge.
+      row.style.setProperty("--layer-drop-depth", String(path(id).length - 1));
+      row.style.setProperty("--layer-drop-inset", Math.max(0, inset) + "px");
+    }
+    row.classList.add(mark);
+    return () => {
+      row.classList.remove(mark);
+      row.style.removeProperty("--layer-drop-depth");
+      row.style.removeProperty("--layer-drop-inset");
+    };
+  });
   function rows(parent: LayerId | null, depth: number, lockedGroup?: Layer): ReactNode[] {
     return [...(children.get(parent) ?? [])].reverse().flatMap((layer) => {
       if (!orderSet.has(layer.id)) return [];
@@ -1465,12 +1562,9 @@ const LayersCard = memo(function LayersCard(props: LayersCardProps) {
         ? label("关联像素的透明度已锁定", "Linked pixels have Alpha Lock") : "";
       const lockAction = (layer.locked ? label("解锁 ", "Unlock ") : label("锁定 ", "Lock ")) + layer.name;
       const renaming = props.renamingLayer === layer.id;
-      const position = layerSort.active?.target === layer.id ? isMap ? 1 : layerSort.active.fraction : undefined;
-      const drop = position == null ? "" : layer.kind === "group" && position > .25 && position < .75
-        ? " layer-drop" : position < .5 ? " layer-before" : " layer-after";
       const row = <div key={layer.id} className={"layer-row" + (isSelected ? " selected" : "") + (layer.id === selected.id ? " current" : "")
         + (isBase ? " material-base-row" : isMap ? " material-map-row" : "")
-        + (visible ? "" : " hidden-layer") + (layer.id === candidate ? " layer-search-hit" : "") + drop}
+        + (visible ? "" : " hidden-layer") + (layer.id === candidate ? " layer-search-hit" : "")}
         data-agent-drawing={drawingHere || undefined} data-agent-frame={drawingHere ? target?.frameIndex : undefined}
         data-sort-key={layer.id} data-selected={isSelected} onContextMenu={(event) => {
           event.preventDefault(); if (!isSelected) selectLayer(layer.id); showMenu({ x: event.clientX, y: event.clientY }, layerMenu(layer));
@@ -1487,7 +1581,7 @@ const LayersCard = memo(function LayersCard(props: LayersCardProps) {
           aria-label={(expanded.has(layer.id) ? label("收起 ", "Collapse ") : label("展开 ", "Expand ")) + (isBase ? label("PBR 通道", "PBR channels") : layer.name)}
           data-tip={isBase ? label("PBR 通道", "PBR channels") : layer.name}
           onClick={() => toggleGroup(layer.id)}>
-          {expanded.has(layer.id) ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
+          <CollapseChevron open={expanded.has(layer.id)} />
         </button>}
         <button type="button" className={renaming ? "layer-select renaming" : "layer-select"} aria-current={layer.id === selected.id} title={layer.name}
           aria-description={[drawingHere && agentHint, layer.locked && label("图层已锁定", "Layer locked"), inheritedLock,
@@ -1546,7 +1640,7 @@ const LayersCard = memo(function LayersCard(props: LayersCardProps) {
         disabled={overLimit} click={() => props.appendLayer()} />
       <IconButton icon={Folder} title={label("新建图层组", "New layer group")} disabled={overLimit} click={() => props.appendLayer(true)} />
       <IconButton icon={ImagePlus} title={label("导入参考图层", "Import reference layer")} disabled={overLimit} click={() => source.current?.click()} />
-      <IconButton icon={Ellipsis} title={label("图层菜单", "Layer menu")} click={(event) => showMenu(event.currentTarget, [
+      <IconButton popup="menu" icon={Ellipsis} title={label("图层菜单", "Layer menu")} click={(event) => showMenu(event.currentTarget, [
         ...layerMenu(selected), null,
         { text: label("固定图层面板", "Pin layers"), checked: layout.pinned, action: () => adjust({ pinned: !layout.pinned }) },
         { text: label("合并可见图层", "Merge visible layers"), action: () => props.runLayerCommand("visible"), disabled: !props.layerCommands.visible },
@@ -1670,6 +1764,9 @@ function rememberPanelScroll(node: HTMLElement, positions: InspectorPositions, k
   };
 }
 
+// A navigation request survives inspector remounts in the document view.
+const revealedLocations = new WeakSet<NonNullable<PanelProps["locatedLayer"]>>();
+
 export function Inspector(props: PanelProps) {
   const { doc, frame, pixels, variant, blankPreview, litPreview, valueCheck, themeChecker, tab, selectTab, locale } = props;
   const { layout, adjust } = props;
@@ -1684,6 +1781,15 @@ export function Inspector(props: PanelProps) {
   const [dollCollapsed, setDollCollapsed] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
   const colorsRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (tab !== "paint") return;
+    // LayersCard has already revealed the requested row. On short windows
+    // that also scrolls this outer pane, before its scroll listener is bound.
+    if (props.renamingLayer || (props.locatedLayer && !revealedLocations.has(props.locatedLayer))) {
+      props.scrollPositions.set(tab, contentRef.current!.scrollTop);
+      if (props.locatedLayer) revealedLocations.add(props.locatedLayer);
+    }
+  }, [tab, props.renamingLayer, props.locatedLayer, props.scrollPositions]);
   useLayoutEffect(() => {
     const main = rememberPanelScroll(contentRef.current!, props.scrollPositions, tab);
     const colors = colorsRef.current && pinned && !maximized
@@ -1717,7 +1823,7 @@ export function Inspector(props: PanelProps) {
   return <aside className={"inspector" + (maximized ? " layers-maximized" : "")} aria-label={label("检查器", "Inspector")}>
     <LayoutHandle size="width" title={label("调整侧栏宽度", "Resize sidebar")} layout={layout} adjust={adjust} />
     <PanelBoundary name={label("预览", "Preview")}>
-      <Preview agentJob={props.agentJob} scrollPositions={props.scrollPositions} layout={layout} adjust={adjust} frameCache={props.frameCache} doc={doc} frame={frame} pixels={pixels} litPreview={litPreview} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
+      <Preview maximized={maximized} agentJob={props.agentJob} scrollPositions={props.scrollPositions} layout={layout} adjust={adjust} frameCache={props.frameCache} doc={doc} frame={frame} pixels={pixels} litPreview={litPreview} variant={variant} blankPreview={blankPreview} valueCheck={valueCheck} themeChecker={themeChecker} />
     </PanelBoundary>
     <SegmentedControl className="inspector-tabs" fullWidth size="md" ariaLabel={label("检查器分页", "Inspector tabs")} value={tab} options={tabs} onChange={selectTab} />
     <div ref={contentRef} key={tab} className={"inspector-content" + (tab === "paint" && pinned ? " layers-pinned" : "")}

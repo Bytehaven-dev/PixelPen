@@ -18,6 +18,7 @@ export function AgentWriteScopeControl({ target, active, range, scope, busy, onC
   const layerId = scope?.mask.layerId ?? chosen;
   const options = doc.layers.flatMap((layer, index) => layer.kind === "raster"
     ? [{ value: layer.id, label: layer.name, description: layer.id, disabled: !writableAgentLayer(doc, index) }] : []);
+  const layerDisabled = !!scope || busy || !active || !options.length;
   const candidate = useMemo(() => active && !scope ? captureAgentScope(target, range, layerId) : null,
     [active, scope, target, range, layerId]);
   const info = agentScopeInfo(doc, scope ?? candidate ?? undefined);
@@ -33,9 +34,10 @@ export function AgentWriteScopeControl({ target, active, range, scope, busy, onC
   return <>
     <div className="pp-agent-target-row">
       <span>{label("限定图层", "Edit layer")}</span>
-      <VisualSelect size="md" ariaLabel={label("Agent 可写图层", "Agent writable layer")}
+      {/* A stream can take ownership while the portalled list is still open. */}
+      <VisualSelect key={layerDisabled ? "locked" : "editable"} size="md" ariaLabel={label("Agent 可写图层", "Agent writable layer")}
         value={layerId} options={options} onChange={choose}
-        placeholder={label("选择像素图层", "Choose raster layer")} disabled={!!scope || busy || !active || !options.length} />
+        placeholder={label("选择像素图层", "Choose raster layer")} disabled={layerDisabled} />
       <ToggleSwitch checked={!!scope} disabled={busy || (!scope && !candidate)}
         label={label("限定写入范围", "Limit writes")}
         onChange={checked => { if (!checked || candidate) onChange(target.id, checked ? candidate : null); }} />

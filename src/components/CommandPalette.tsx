@@ -12,6 +12,7 @@ import type { Locale } from "../core/settings";
 import type { PixelDocument } from "../core/types";
 import { displayChord, eventChord, paletteShortcut } from "../shortcuts";
 import type { ShortcutId } from "../shortcuts";
+import { focusOverlayInput } from "../ui";
 
 export type UiCommandPaletteItem = PaletteEntry & {
   icon?: LucideIcon;
@@ -87,7 +88,7 @@ export function CommandPalette({ mode, items, locale, bindings, onMode, onClose 
   const [index, setIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const previousFocus = useRef<Element | null>(null);
+  const returnFocus = useRef<(() => void) | null>(null);
   const [height, setHeight] = useState(340);
   const [scroll, setScroll] = useState(0);
   const available = useMemo(() => items.filter((entry) => !entry.disabled), [items]);
@@ -116,19 +117,18 @@ export function CommandPalette({ mode, items, locale, bindings, onMode, onClose 
   }
 
   function restoreFocus() {
-    const previous = previousFocus.current;
-    previousFocus.current = null;
-    if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+    const restore = returnFocus.current;
+    returnFocus.current = null;
+    restore?.();
   }
 
   useLayoutEffect(() => {
-    previousFocus.current = document.activeElement;
     const list = listRef.current!;
     const measure = () => measureList(list);
     const observer = new ResizeObserver(measure);
     observer.observe(list);
     measure();
-    inputRef.current?.focus({ preventScroll: true });
+    returnFocus.current = focusOverlayInput(inputRef.current!);
     return () => {
       observer.disconnect();
       restoreFocus();
@@ -152,6 +152,8 @@ export function CommandPalette({ mode, items, locale, bindings, onMode, onClose 
   }
 
   function switchMode(next: PaletteMode) {
+    // Keep the panel and its original focus target while starting a fresh search.
+    reset("all", "");
     onMode(next);
   }
 
@@ -214,7 +216,7 @@ export function CommandPalette({ mode, items, locale, bindings, onMode, onClose 
       }}
       onBlur={event => {
         // restoreFocus releases the guard before an action focuses its own destination.
-        if (previousFocus.current && !event.currentTarget.contains(event.relatedTarget) && !document.querySelector("dialog[open]")) {
+        if (returnFocus.current && !event.currentTarget.contains(event.relatedTarget) && !document.querySelector("dialog[open]")) {
           inputRef.current?.focus({ preventScroll: true });
         }
       }}>

@@ -15,6 +15,7 @@ type Props = {
   scalar: number;
   setScalar: (n: number) => void;
   setStrength: (n: number) => void;
+  previewStrength: (n: number | null) => void;
   setSource: (v: "height" | "paint") => void;
   hasSelection: boolean;
   copyHeight: (scope: "frame" | "selection") => void;
@@ -25,7 +26,7 @@ const channels: Record<Material3DChannel, [string, string]> = {
   roughness: ["粗糙度", "Roughness"], metallic: ["金属度", "Metallic"], ao: ["遮蔽", "AO"], emission: ["自发光", "Emission"],
 };
 
-export function MaterialInspector({ doc, controls, normal, setNormal, scalar, setScalar, setStrength, setSource, hasSelection, copyHeight }: Props) {
+export function MaterialInspector({ doc, controls, normal, setNormal, scalar, setScalar, setStrength, previewStrength, setSource, hasSelection, copyHeight }: Props) {
   if (!doc.material3d) return null;
   const { normalSource, strength } = doc.material3d;
   const channel = controls.channel === "diffuse" ? "base" : controls.channel;
@@ -57,7 +58,7 @@ export function MaterialInspector({ doc, controls, normal, setNormal, scalar, se
       {channel === "height" && normalSource === "paint" &&
         <output>{label("输出仍用手绘法线", "Output uses painted normals")}</output>}
       {normalSource === "height" && <ScrubNumber compact label={label("起伏", "Relief")}
-        value={strength} min={0} max={64} step={0.1} resetValue={2} onChange={setStrength} />}
+        value={strength} min={0} max={64} step={0.1} resetValue={2} commitOnRelease onScrubPreview={previewStrength} onChange={setStrength} />}
       <button type="button" className="pp-panel-btn" onClick={() => copyHeight("frame")}
         title={label("仅复制本帧的高度法线，所有帧改用手绘法线输出", "Copy this frame’s height normals only. All frames will use painted normals for output.")}>
         <Copy aria-hidden />{hasSelection ? label("整帧生成并精修", "Refine full frame") : label("从高度生成并精修", "Refine from height")}

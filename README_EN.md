@@ -19,7 +19,7 @@
 
 [简体中文](README.md) · **English**
 
-[Samples](#samples) · [Highlights](#highlights) · [Architecture](#architecture) · [Import & Export](#pipeline) · [Engine Plugins](#plugins) · [Headless CLI](#cli) · [Shortcuts](#shortcuts) · [Build from Source](#build) · [Artwork & licensing](#licensing)
+[Download](https://github.com/Bytehaven-dev/PixelPen/releases/latest) · [Changelog](CHANGELOG.md) · [Samples](#samples) · [Highlights](#highlights) · [Architecture](#architecture) · [Import & Export](#pipeline) · [Engine Plugins](#plugins) · [Headless CLI](#cli) · [Shortcuts](#shortcuts) · [Build from Source](#build) · [Artwork & licensing](#licensing)
 
 </div>
 
@@ -84,7 +84,7 @@ Samples and previews © 2026 PixelPen contributors, [CC BY 4.0](examples/LICENSE
       <ul>
         <li><b>Fill and Magic Wand</b> let you hold to preview, drag sideways for tolerance and release to apply. Include diagonal neighbors, bridge gaps in same-color horizontal or vertical strokes, or grow and shrink a region. Sample visible layers to color a separate layer.</li>
         <li><b>Brush presets and freehand drawing</b> include seven built-in brushes, custom favorites, recent presets, per-tool memory, four stabilization levels, pen pressure curves and optional 1 px stroke cleanup.</li>
-        <li><b>Stamp brushes</b> let you press <kbd>Ctrl+B</kbd>, drag a rectangle and release to start stamping. Draw or edit stamps on a separate canvas in the Stamp library. My stamps are available across projects on this device. Project stamps travel with the file, up to 16 per project.</li>
+        <li><b>Stamp brushes</b>　Press <kbd>Ctrl+B</kbd> to turn a selection into a stamp. With no selection, drag a rectangle and release to start stamping. With the Stamp tool active, click <b>Stamp library</b> on the toolbar to pick, draw or edit a stamp. <b>My stamps</b> are available across projects on this device. <b>Project</b> stores up to 16 stamps in the file.</li>
         <li><b>Drawing tools</b> include a pixel-perfect Pencil, a Brush with adjustable hardness and opacity, and an Eraser with adjustable hardness and strength. Also available are Dither, Spray, Shade, Jumble, Flood Fill, Pixel Gradient, Line, Bézier Curve, Pixel Text, Shapes, Symmetry, and Isometric Grid.</li>
         <li><b>Selection and transforms</b> include rectangular and elliptical marquees, lasso, magic wand, moving outlines, drag-to-copy, canvas alignment, precise position and size controls, <b>RotSprite</b> rotation and batch transforms across layers and frames.</li>
         <li><b>Rich Layer Stack</b>: Raster, Group, Reference, and Tilemap layers with clipping masks, alpha lock, 12 blend modes (pixel-identical between TypeScript and Rust), and non-destructive Live Outline FX (Solid / SelOut).</li>
@@ -97,7 +97,8 @@ Samples and previews © 2026 PixelPen contributors, [CC BY 4.0](examples/LICENSE
       <ul>
         <li><b>Dual-View Timeline</b>: Switch between Frame Strip and Cel Matrix with per-frame durations, linked cels, animation tags (Forward / Reverse / Ping-Pong, looping), and onion skinning.</li>
         <li><b>Motion Helpers</b>: Motion Paths (<code>A</code>), smear frames, secondary motion, and audio track sync for tight timing.</li>
-        <li><b>Flexible Workspace</b>: Dark / Light / System themes with smooth transitions, 4-edge dockable control bar (top/bottom/left/right), command palette (<code>Ctrl+K</code>), slide-over Project Assets drawer (<code>Ctrl+Shift+B</code>), split viewport (<code>Shift+V</code>), focus mode (<code>F4</code>), history snapshots, and customizable shortcuts (<code>F1</code>).</li>
+        <li><b>Workspace</b>　Dock the tool controls on any edge, compare two views (<kbd>Shift+V</kbd>) or enter focus mode (<kbd>F4</kbd>). Choose a light or dark theme or follow your system. Menus and panels respect the system’s reduced motion setting.</li>
+        <li><b>Quick access</b>　Search commands (<kbd>Ctrl+K</kbd>), browse project assets (<kbd>Ctrl+Shift+B</kbd>), review history snapshots or customize shortcuts (<kbd>F1</kbd>).</li>
         <li><b>Crash-Safe Storage</b>: Atomic <code>.pxp</code> saves plus scheduled crash-recovery snapshots.</li>
       </ul>
     </td>
@@ -190,7 +191,7 @@ Project saves record the material, draw-order and engine preset data used by the
 In **Layers**, expand the base color row marked **PBR** to edit its six subchannels. Selecting or searching for a channel reveals it. Collapsing the list keeps all seven raster layers intact. You can clear their pixels, but the material needs all seven layers.
 
 1. Press `Ctrl+N` and choose **3D material** for one repeating surface or **3D atlas** for a fixed grid. The tile size must divide both canvas dimensions.
-2. Paint base color and height in the **Material** sidebar. Adjust **Relief**. To touch up an edge, choose **Refine from height** and paint on the canvas or model. This copies the current frame into the painted normal layer and sets the project’s **Normal source** to **Painted**. Switch back to **From height** at any time. Both maps are retained. Browsing channels leaves the output source unchanged.
+2. Paint base color and height in the **Material** sidebar. Drag **Relief** to preview the surface as you adjust it. Press `Esc` to cancel the drag or `Ctrl+Z` once after releasing to undo the entire adjustment. To touch up an edge, choose **Refine from height** and paint on the canvas or model. This copies the current frame into the painted normal layer and sets the project’s **Normal source** to **Painted**. Switch back to **From height** at any time. Both maps are retained. Browsing channels leaves the output source unchanged.
 3. To refresh one brick, select it and choose **Update selection**. This preserves other painted normals and the current normal source. Choose **Painted** as the source to include your edits in exports.
 4. Drag to orbit or Shift-drag to move the light. Use **Inspect channels** to view individual maps, disable normals or hold roughness at 0.5 while tracking down seams. Return to **Full material** to check the result. Pick a point to locate its texel or paint directly on visible faces. For an atlas, pick a tile and apply it to a face. Check which faces share a texel before painting.
 5. Save the material layers to `.pxp` with `Ctrl+S`. Use the model view's download button to save a GLB copy with UV edits. Imports support uncompressed static GLB with UV0 up to 64 MB and 100,000 triangles. The copy bakes transforms into geometry and uses the current material.
@@ -273,11 +274,11 @@ Open **Agent → Client setup** to configure MCP for local Codex, Antigravity, o
 
 With no projects open, ask the assistant to draw a 64×64 chest with a six-frame opening animation. It can use `pixelpen_live_create` to start an unsaved tab in this window. Choose a path when you first save. With projects open, specify the target tab or explicitly ask for a new project. Connecting and checking status leave the workspace unchanged.
 
-For a local revision, choose a layer and frames, select the area and choose **Edit → Limit Agent to selection and copy instructions**. In a multi-brush review, you can choose which brushes to keep. A single `Ctrl+Z` undoes the applied changes together.
+For a local revision, choose a layer and frames, select the area and choose **Edit → Limit Agent to selection and copy instructions**. In a multi-brush review, switch between **Composite** and **Selected brush**. **Draft layer** shows the entire layer, and **Brush changes** highlights the selected brush’s contribution. Choose which brushes to keep and apply the draft. One `Ctrl+Z` undoes the whole edit.
 
 Right-click a project tab and choose “Assign tab to Agent”. Send drawing instructions as they are generated with `pixelpen_live_stream`, or pipe model text deltas directly into `pixelpen --cli live-stream`. Progress stays on that tab while you work in another project. Choose **Agent → Client setup → Copy read-only check**. Ask your assistant to report the project, frame, layer and revision. For a locked tab, copied instructions request a read-only review. Agents can inspect unsaved art, simulate edits on a copy and submit undoable edits with a revision check.
 
-**Built-in art guidance**  Starting with 1.7.2, a successful `pixelpen_live_status` call includes the entire [art overview](plugins/agent-skill/en/SKILL.md) in `artGuide.guide`. Use `{"lang":"en"}` for English. No local skill installation is required. For figure refinement, the assistant can call `pixelpen_art_guide` with `{"lang":"en","topics":["character","style","light"],"includeOverview":false}` to get the three references without repeating the overview. See the [Agent integration guide](docs/ai-agent-integration.md).
+**Built-in art guidance**  A successful `pixelpen_live_status` call includes the entire [art overview](plugins/agent-skill/en/SKILL.md) in `artGuide.guide`. Use `{"lang":"en"}` for English. No local skill installation is required. For figure refinement, the assistant can call `pixelpen_art_guide` with `{"lang":"en","topics":["character","style","light"],"includeOverview":false}` to get the three references without repeating the overview. See the [Agent integration guide](docs/ai-agent-integration.md).
 
 Choose **Export skill ZIP** in the hub to take the art guide, eight topic references and [installation instructions](plugins/agent-skill/INSTALL.md) offline. Extract the `pixelpen-studio` folder and install it in a client that supports skills.
 
@@ -342,7 +343,7 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 | | Rectangle / Ellipse (hold `Shift` to constrain) | `U` / `O` |
 | | Rectangle or ellipse marquee / Lasso / Magic Wand / Pan / Game Annotations | `M` / `Q` / `W` / `H` / `J` |
 | | Temporary eraser / Adjust size or radius / Reset size | Hold `E` / `Alt+right drag` / Double-click the size or radius label |
-| | Brush size / Capture stamp / Swap colors | `[` `]` / `Ctrl+B` / `X` |
+| | Brush size / Capture a stamp or use the current selection / Swap colors | `[` `]` / `Ctrl+B` / `X` |
 | | Temporary picker / Pick foreground or background / Cancel sampling | Hold `Alt` / Drag and release the left or right button with the eyedropper / `Esc` |
 | | Recent and favorite colors | Click to use, `Shift+Click` to set the background, right-click to toggle a favorite |
 | **Selection & Edit** | Free transform / Commit or play / Cancel | `Ctrl+T` / `Enter` / `Esc` |
@@ -375,7 +376,7 @@ Press **`F1`** inside PixelPen at any time to browse and customize all keybindin
 
 ## Download
 
-Download the latest release package for your platform from [GitHub Releases](https://github.com/Bytehaven-dev/PixelPen/releases):
+Choose the package for your platform on the [latest release page](https://github.com/Bytehaven-dev/PixelPen/releases/latest).
 
 - **Windows (x64)** Choose the **NSIS installer (`PixelPen_<version>_x64-setup.exe`)** (recommended) or the **portable executable (`PixelPen.exe`)**. Both require WebView2 Runtime. Make sure it is installed before going offline. The installer tries to download it if it is missing.
 - **macOS (Apple Silicon / M1+)**: **Disk image (`PixelPen_<version>_aarch64.dmg`)**. Drag `PixelPen.app` into Applications to install.

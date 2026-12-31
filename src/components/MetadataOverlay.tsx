@@ -114,6 +114,7 @@ type Action =
   | { kind: "newSocket" };
 type Drag = {
   pointerId: number;
+  rect: DOMRectReadOnly;
   origin: Point;
   base: GameMetadata;
   action: Action;
@@ -256,15 +257,14 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
   function clearDrag(drag: Drag) {
     dragRef.current = null;
     setPreview(null);
+    if (overlay.current?.hasPointerCapture(drag.pointerId)) overlay.current.releasePointerCapture(drag.pointerId);
     if (drag.action.kind === "motion") drag.action.onPreview?.(null);
   }
 
   useLayoutEffect(() => {
     // Cancelling capture before pointerup must not revive an earlier annotation drag.
     const drag = dragRef.current;
-    if (!props.readOnly || !drag) return;
-    clearDrag(drag);
-    if (overlay.current?.hasPointerCapture(drag.pointerId)) overlay.current.releasePointerCapture(drag.pointerId);
+    if (props.readOnly && drag) clearDrag(drag);
   }, [props.readOnly]);
 
   function isCurrent(drag: Drag) {
@@ -277,8 +277,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
     props.onSelectAnnotation?.(id);
   }
 
-  function localPoint(event: PointerEvent<SVGElement>): Point {
-    const rect = overlay.current!.getBoundingClientRect();
+  function localPoint(event: PointerEvent<SVGElement>, rect: DOMRectReadOnly): Point {
     return { x: (event.clientX - rect.left) * width / rect.width, y: (event.clientY - rect.top) * height / rect.height };
   }
 
@@ -286,8 +285,11 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
     if (!(action.kind === "motion" ? motionEditable : active) || event.button !== 0 || dragRef.current) return;
     event.preventDefault();
     event.stopPropagation();
-    const origin = localPoint(event);
-    const drag = { pointerId: event.pointerId, origin, base: metadata, action, frameIndex, width, height, mode };
+    // A split or resize can move and rescale the SVG before the next pointer sample.
+    const rect = overlay.current!.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const origin = localPoint(event, rect);
+    const drag = { pointerId: event.pointerId, rect, origin, base: metadata, action, frameIndex, width, height, mode };
     dragRef.current = drag;
     overlay.current!.focus({ preventScroll: true });
     overlay.current!.setPointerCapture(event.pointerId);
@@ -301,7 +303,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
     if (!drag || drag.pointerId !== event.pointerId) return;
     event.stopPropagation();
     if (isCurrent(drag)) {
-      const next = makePreview(drag, localPoint(event), event.shiftKey);
+      const next = makePreview(drag, localPoint(event, drag.rect), event.shiftKey);
       if (drag.action.kind === "motion") drag.action.onPreview?.(next.node ?? null);
       setPreview(next);
     }
@@ -313,7 +315,7 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
     event.stopPropagation();
     clearDrag(drag);
     if (cancelled || !isCurrent(drag)) return;
-    const point = localPoint(event);
+    const point = localPoint(event, drag.rect);
     const result = makePreview(drag, point, event.shiftKey);
     let next = result.metadata;
     const name = props.name?.trim();
@@ -421,6 +423,13 @@ export function MetadataOverlay(props: MetadataOverlayProps) {
       position: "absolute", inset: 0, width: "100%", height: "100%", overflow: "visible",
       pointerEvents: active ? "auto" : "none", touchAction: active ? "none" : undefined, outline: "none", zIndex: active ? 3 : undefined,
       cursor: active && mode !== "slice9" ? "crosshair" : undefined,
+    }}
+    onKeyDown={event => {
+      const drag = dragRef.current;
+      if (event.key !== "Escape" || !drag || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clearDrag(drag);
     }}
     onPointerDown={(event) => {
       if (mode === "pivot") begin(event, { kind: "pivot", pivot, place: true });

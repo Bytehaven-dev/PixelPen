@@ -207,12 +207,7 @@ export function MotionPanel({
     return english ? "Choose two different frames." : "请选择两个不同的帧。";
   }
 
-  return <section className="pp-motion" aria-label={title} onKeyDown={(event) => {
-    if (event.key !== "Escape") return;
-    event.preventDefault();
-    event.stopPropagation();
-    onClose();
-  }}>
+  return <section className="pp-motion" aria-label={title}>
     <header className="dialog-head">
       <h2>{title}</h2>
       <button type="button" className="pp-icon" aria-label={closeLabel} data-tip={closeLabel} onClick={onClose}>

@@ -45,10 +45,13 @@ export function InlineColorPicker({
   const pickerId = useId();
   const heading = useRef<HTMLButtonElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const svDrag = useRef<{ element: HTMLDivElement; pointerId: number } | null>(null);
   const [retained, setRetained] = useState<Partial<Record<ColorPickerTarget, RetainedPicker>>>({});
   const [input, setInput] = useState<{ target: ColorPickerTarget; text: string; original: string } | null>(null);
   const [view, setView] = useState<"recent" | "favorites">("recent");
   const [channels, setChannels] = useState<"rgb" | "hsv" | null>(null);
+  const [channelsOpen, setChannelsOpen] = useState(false);
+  const editingChannels = channelsOpen && !collapsed;
   const colors = { foreground, background };
   const color = tryNormalizeColor(colors[target]) ?? "#000000";
   const [r, g, b, alpha] = unpackRgba(parseColor(color));
@@ -69,6 +72,12 @@ export function InlineColorPicker({
   const addLabel = english ? "Add ramp to palette" : "添加整条色阶到调色板";
 
   useLayoutEffect(() => {
+    if (collapsed) {
+      const drag = svDrag.current;
+      svDrag.current = null;
+      if (drag?.element.hasPointerCapture(drag.pointerId)) drag.element.releasePointerCapture(drag.pointerId);
+      return;
+    }
     const element = canvas.current;
     const context = element?.getContext("2d");
     if (!element || !context) return;
@@ -86,6 +95,7 @@ export function InlineColorPicker({
   }, [h, collapsed]);
 
   function update(change: Partial<PickerValue>) {
+    if (collapsed) return;
     const value = { h, s, v, alpha, ...change };
     const hex = formatColor(packRgba(...hsvToRgb(value), value.alpha));
     setRetained((current) => ({ ...current, [target]: { hex, value } }));
@@ -171,14 +181,12 @@ export function InlineColorPicker({
       </div>
       <IconButton icon={Star} className="pp-star" title={starLabel} active={starred}
         click={() => { favorite(color); if (!starred) setView("favorites"); }} />
-      <IconButton icon={SlidersHorizontal} title={channelLabel} active={!collapsed && !!channels}
+      <IconButton icon={SlidersHorizontal} title={channelLabel} active={editingChannels}
         click={() => {
-          if (collapsed) {
-            onCollapsedChange(false);
-            if (!channels) setChannels("rgb");
-            return;
-          }
-          setChannels(channels ? null : "rgb");
+          if (collapsed) onCollapsedChange(false);
+          // Keep the current mode visible while closing. A fresh edit starts in RGB.
+          if (!channelsOpen) setChannels("rgb");
+          setChannelsOpen(collapsed || !channelsOpen);
         }} />
     </div>
     <CollapsibleSection id={pickerId} open={!collapsed}>
@@ -187,13 +195,17 @@ export function InlineColorPicker({
           <div className="pp-sv" role="group" tabIndex={0}
             aria-label={english ? "Saturation and value, use arrow keys to adjust" : "饱和度与明度，使用方向键调整"}
             onPointerDown={(event) => {
-              if (event.button !== 0 || !event.isPrimary) return;
+              if (collapsed || event.button !== 0 || !event.isPrimary) return;
               event.currentTarget.focus({ preventScroll: true });
               event.currentTarget.setPointerCapture(event.pointerId);
+              svDrag.current = { element: event.currentTarget, pointerId: event.pointerId };
               pickPosition(event);
             }}
+            onLostPointerCapture={event => {
+              if (svDrag.current?.pointerId === event.pointerId) svDrag.current = null;
+            }}
             onPointerMove={(event) => {
-              if (event.currentTarget.hasPointerCapture(event.pointerId)) pickPosition(event);
+              if (svDrag.current?.pointerId === event.pointerId && event.currentTarget.hasPointerCapture(event.pointerId)) pickPosition(event);
             }}
             onDoubleClick={() => onOpenFullPicker?.(target)}
             onContextMenu={(event) => {
@@ -222,21 +234,24 @@ export function InlineColorPicker({
               onChange={(event) => update({ alpha: event.currentTarget.valueAsNumber })} />
           </div>
         </div>
-        {channels && <div className="pp-channels" data-shortcuts-local>
-          <button type="button" className="pp-channel-mode" aria-label={english ? "Switch RGB / HSV" : "切换 RGB / HSV"}
-            data-tip={english ? "Switch RGB / HSV" : "切换 RGB / HSV"}
-            onClick={() => setChannels(channels === "rgb" ? "hsv" : "rgb")}>{channels.toUpperCase()}</button>
-          {(channels === "rgb" ? [r, g, b] : [Math.round(h), Math.round(s * 100), Math.round(v * 100)]).map((value, index) => {
-            const channel = channels.toUpperCase()[index];
-            return <ScrubNumber key={channel} compact label={channel} ariaLabel={channel} value={value} min={0}
-              max={channels === "rgb" ? 255 : index === 0 ? 360 : 100}
-              onChange={(next) => {
-                if (channels === "rgb") changeRGB(index, next);
-                else update(index === 0 ? { h: next } : index === 1 ? { s: next / 100 } : { v: next / 100 });
-              }} />;
-          })}
-          <ScrubNumber compact label="A" ariaLabel="Alpha" min={0} max={255} value={alpha} onChange={(next) => update({ alpha: next })} />
-        </div>}
+        <CollapsibleSection open={channelsOpen}>
+          {channels && <div className="pp-channels" data-shortcuts-local>
+            <button type="button" className="pp-channel-mode" aria-label={english ? "Switch RGB / HSV" : "切换 RGB / HSV"}
+              data-tip={english ? "Switch RGB / HSV" : "切换 RGB / HSV"}
+              onClick={() => setChannels(channels === "rgb" ? "hsv" : "rgb")}>{channels.toUpperCase()}</button>
+            {(channels === "rgb" ? [r, g, b] : [Math.round(h), Math.round(s * 100), Math.round(v * 100)]).map((value, index) => {
+              const channel = channels.toUpperCase()[index];
+              return <ScrubNumber key={channel} compact disabled={!editingChannels} label={channel} ariaLabel={channel} value={value} min={0}
+                max={channels === "rgb" ? 255 : index === 0 ? 360 : 100}
+                onChange={(next) => {
+                  if (channels === "rgb") changeRGB(index, next);
+                  else update(index === 0 ? { h: next } : index === 1 ? { s: next / 100 } : { v: next / 100 });
+                }} />;
+            })}
+            <ScrubNumber compact disabled={!editingChannels} label="A" ariaLabel="Alpha" min={0} max={255} value={alpha}
+              onChange={(next) => update({ alpha: next })} />
+          </div>}
+        </CollapsibleSection>
         {!ramp.ok ? <small role="alert">{ramp.error.message}</small> : <div className="pp-ramp" role="group" aria-label={rampLabel}>
           {ramp.value.map((hex, index) => <button type="button" key={index} className="pp-color-chip checker checker-slate"
             title={hex} aria-label={`${rampLabel} ${index + 1} · ${hex}`}

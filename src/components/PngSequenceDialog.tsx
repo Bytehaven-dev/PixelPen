@@ -9,7 +9,7 @@ import {
   type PngFrame, type PngSequence,
 } from "../core/pngSequence";
 import { createPlaybackPlan, MAX_DEFAULT_FPS, MIN_FRAME_MS, normalizeDurationMs, startPlayback } from "../core/timeline/playback";
-import type { PixelDocument } from "../core/types";
+import { MAX_FRAMES, type PixelDocument } from "../core/types";
 import { Dialog, IconButton, label as t, usePointerSort } from "../ui";
 import { ScrubNumber } from "./ui/Controls";
 import "./pngSequence.css";
@@ -28,6 +28,8 @@ export default function PngSequenceDialog({ paths, defaultFps, cancel, separate,
   const [done, setDone] = useState(0);
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState("");
+  // File names already determine the space needed for the gap notice.
+  const gaps = useMemo(() => paths.length <= MAX_FRAMES ? pngNumberGaps(paths) : [], [paths]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -66,7 +68,7 @@ export default function PngSequenceDialog({ paths, defaultFps, cancel, separate,
         setError(t("无法创建动画，请检查图片后重试。", "Could not create the animation. Check the images and retry."));
       }
     }}>
-      {sequence ? <SequenceEditor sequence={sequence} paths={paths} fps={fps}
+      {sequence ? <SequenceEditor sequence={sequence} fps={fps}
         change={(frames, nextFps) => {
           setError("");
           setSequence({ ...sequence, frames });
@@ -82,6 +84,11 @@ export default function PngSequenceDialog({ paths, defaultFps, cancel, separate,
           {t("重试", "Retry")}
         </button>}
       </div>}
+      {gaps.length > 0 && <div className="pp-size-warning png-gaps" role="status" title={gaps.join(", ")}
+        style={{ visibility: sequence ? undefined : "hidden" }}>
+        {t("编号不连续，仅导入所选文件。缺号 ", "Only selected files will be imported. Missing numbers ")}
+        {gaps.slice(0, 4).join(", ")}{gaps.length > 4 ? "…" : ""}
+      </div>}
       <div className="dialog-footer">
         <button type="button" className="secondary" onClick={cancel}>{t("取消", "Cancel")}</button>
         <button type="button" className="secondary" onClick={separate}>{t("分别打开", "Open separately")}</button>
@@ -91,16 +98,14 @@ export default function PngSequenceDialog({ paths, defaultFps, cancel, separate,
   </Dialog>;
 }
 
-function SequenceEditor({ sequence, paths, fps, change }: {
+function SequenceEditor({ sequence, fps, change }: {
   sequence: PngSequence;
-  paths: readonly string[];
   fps: number;
   change: (frames: PngFrame[], fps?: number) => void;
 }) {
   const { base: { width, height }, frames } = sequence;
   const [selected, select] = useState(0);
   const list = useRef<HTMLDivElement>(null);
-  const gaps = useMemo(() => pngNumberGaps(paths), [paths]);
   const empty = frames.filter(frame => frame.transparent).length;
   const duration = frames.reduce((sum, frame) => sum + frame.durationMs, 0);
   const reorder = (from: number, to: number) => {
@@ -182,10 +187,6 @@ function SequenceEditor({ sequence, paths, fps, change }: {
           onChange={durationMs => change(frames.map((frame, i) => i === selected ? { ...frame, durationMs } : frame))} />
       </div>
     </div>
-    {gaps.length > 0 && <div className="pp-size-warning png-gaps" role="status" title={gaps.join(", ")}>
-      {t("编号不连续，仅导入所选文件。缺号 ", "Only selected files will be imported. Missing numbers ")}
-      {gaps.slice(0, 4).join(", ")}{gaps.length > 4 ? "…" : ""}
-    </div>}
   </>;
 }
 

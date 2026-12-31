@@ -145,6 +145,7 @@ export function BmfontDialog({ doc, onClose, onDone }: BmfontDialogProps) {
       title={label("导出位图字体", "Export bitmap font")}
       icon={Type}
       close={() => { if (!busy) { if (review) setReview(undefined); else onClose(); } }}
+      closeDisabled={busy}
       className="pp-bmfont-dialog"
     >
       <form

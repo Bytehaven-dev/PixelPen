@@ -90,24 +90,30 @@ function loadSampleMotion(id: SampleKind) {
 }
 
 const SampleGallery = memo(function SampleGallery({ onSample, onError }: Pick<ProjectHomeProps, "onSample" | "onError">) {
+  const reducedMotion = useMemo(() => matchMedia("(prefers-reduced-motion: reduce)"), []);
   const [playing, setPlaying] = useState<SampleKind | null>(null);
   const [motions, setMotions] = useState<Partial<Record<SampleKind, string>>>({});
   const [busy, setBusy] = useState(false);
   useEffect(() => {
+    const stop = () => { if (reducedMotion.matches) setPlaying(null); };
+    reducedMotion.addEventListener("change", stop);
+    return () => reducedMotion.removeEventListener("change", stop);
+  }, [reducedMotion]);
+  useEffect(() => {
     if (!playing || motions[playing]) return;
     let cancelled = false;
     void loadSampleMotion(playing).then(src => {
-      if (!cancelled && src) setMotions(prev => ({ ...prev, [playing]: src }));
+      if (!cancelled && src && !reducedMotion.matches) setMotions(prev => ({ ...prev, [playing]: src }));
     });
     return () => { cancelled = true; };
-  }, [playing, motions]);
+  }, [playing, motions, reducedMotion]);
   const demos = [
     ["harbor", harbor, label(...sampleNames.harbor), label("8 帧海景 · 昼夜换色", "8 frames · Day and night")],
     ["fox", fox, label(...sampleNames.fox), label("6 帧动画 · 四色围巾", "6 frames · 4 scarf styles")],
     ["potion", potion, label(...sampleNames.potion), label("32×32 · 星芯自发光", "32×32 · Emissive star")],
   ] as const;
   const preview = (id: SampleKind) => {
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (reducedMotion.matches) return;
     setPlaying(id);
   };
   const copyHint = label("打开可编辑副本", "Open an editable copy");
@@ -163,20 +169,20 @@ const RecentProject = memo(function RecentProject({ file, folder, view, thumbnai
         </small>
       </span>
     </button>
-    <button type="button" className="recent-actions pp-icon" aria-label={label("管理最近项目 · ", "Recent options · ") + name}
+    <button type="button" className="recent-actions pp-icon" aria-haspopup="menu" aria-label={label("管理最近项目 · ", "Recent options · ") + name}
       aria-description={path} onClick={e => onRecentActions(e.currentTarget, file)}><Ellipsis size={16} /></button>
   </div>;
 });
 
 export function ProjectHome({ welcome, recentFiles, pending, onRecover, runtime, shortcut, onNew, onOpen, onOpenRecent, onRecentActions, onTemplate, ...gallery }: ProjectHomeProps) {
-  const [showSamples, setShowSamples] = useState(false);
+  const [collection, setCollection] = useState<"recent" | "samples">();
   const [view, setView] = useState<RecentView>(() => {
     try { return localStorage.getItem(viewKey) === "list" ? "list" : "grid"; }
     catch (error) { recordDiagnostic("home.viewRead", error, null); return "grid"; }
   });
   const newKey = shortcut("new");
   const hasRecent = recentFiles.length > 0;
-  const showRecent = hasRecent && !showSamples;
+  const showRecent = hasRecent && collection !== "samples";
   const { thumbnails, listRef } = useRecentThumbnails(recentFiles, runtime && showRecent);
   const folders = useMemo(() => projectFolders(recentFiles.map(file => file.path)), [recentFiles]);
   const sources = useMemo(() => new Set(pending.flatMap(row => !row.path && row.sourcePath ? [pathKey(row.sourcePath)] : [])), [pending]);
@@ -208,7 +214,7 @@ export function ProjectHome({ welcome, recentFiles, pending, onRecover, runtime,
       </section>
 
       {welcome}
-      <section className="project-home-recent" aria-labelledby="project-home-recent-title">
+      <section className="project-home-recent" data-collection={collection} aria-labelledby="project-home-recent-title">
         <div className="project-home-recent-head">
           <h2 id="project-home-recent-title">{showRecent ? label("最近项目", "Recent projects") : label("示例工程", "Sample projects")}</h2>
           {pending.length > 0 && <button type="button" className="secondary project-home-recover" onClick={onRecover}
@@ -216,8 +222,8 @@ export function ProjectHome({ welcome, recentFiles, pending, onRecover, runtime,
             <History size={15} aria-hidden />{label("待恢复", "Pending recovery")} · {pending.length}
             {unverified > 0 && <span>{label(`待核实 ${unverified}`, `${unverified} unverified`)}</span>}
           </button>}
-          {hasRecent && <button type="button" className="secondary sample-switch" onClick={() => setShowSamples(!showSamples)}>
-            {showSamples ? label("返回最近项目", "Back to recent") : label("示例工程", "Samples")}
+          {hasRecent && <button type="button" className="secondary sample-switch" onClick={() => setCollection(showRecent ? "samples" : "recent")}>
+            {showRecent ? label("示例工程", "Samples") : label("返回最近项目", "Back to recent")}
           </button>}
           {showRecent && <SegmentedControl<RecentView> value={view}
             ariaLabel={label("最近项目视图", "Recent project view")}

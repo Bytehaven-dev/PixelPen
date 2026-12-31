@@ -98,3 +98,9 @@
   .controls.is-vertical[data-material] .controls-tool-select { padding: 0; }
   .controls.is-vertical .material-tools { display: flex; }
 }
+
+/* Keep the sliders still while the normal preview is recalculated. */
+.pp-normal-trial-status { min-height: 1lh; }
+@media (prefers-reduced-motion: no-preference) {
+  .pp-normal-trial-status:not(:empty) { animation: pp-fade-in var(--dur-fast) var(--ease-crisp) backwards; }
+}

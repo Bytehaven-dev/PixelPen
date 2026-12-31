@@ -72,15 +72,16 @@ export function InlineNumber({ value, label, suffix, min, max, onCommit }: {
 
 export type MenuItem = { label: string; run(): void; disabled?: boolean };
 export type Menu = { x: number; y: number; items: MenuItem[] };
-export function ContextMenu({ menu, dismiss }: { menu: Menu; dismiss(): void }) {
-  const popup = useMemo(() => ({
+export function ContextMenu({ menu, dismiss }: { menu: Menu | null; dismiss(): void }) {
+  const popup = useMemo(() => menu && ({
     x: menu.x, y: menu.y,
     items: menu.items.map(({ label, run, disabled }) => ({ text: label, action: run, disabled })),
   }), [menu]);
   useEffect(() => {
+    if (!menu) return;
     window.addEventListener("blur", dismiss);
     return () => window.removeEventListener("blur", dismiss);
-  }, [dismiss]);
+  }, [menu, dismiss]);
   return createPortal(<Popup menu={popup} close={dismiss} ariaLabel={uiLabel("时间轴操作", "Timeline actions")} />, document.body);
 }
 
@@ -328,16 +329,23 @@ export function OnionControls({ enabled, playing, settings, change, layers, acti
     : uiLabel("全部帧", "All frames");
   const outsideRange = range && (frameIndex < range.from || frameIndex > range.to);
   const hint = hidden ? uiLabel("洋葱皮在播放时暂隐，暂停后恢复", "Onion skin is hidden during playback and returns on pause") : undefined;
-  return <div className="pp-timeline-onion">
+  return <div className="pp-timeline-onion" onBlur={event => {
+    if (details.current?.open && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+      details.current.open = false;
+    }
+  }} onKeyDown={event => {
+    // Shift+Tab from the summary can leave focus on the adjacent onion toggle.
+    if (event.key !== "Escape" || event.defaultPrevented || !details.current?.open) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return;
+    details.current.open = false;
+    details.current.querySelector("summary")?.focus({ preventScroll: true });
+  }}>
     <TimelineIcon title={uiLabel("洋葱皮", "Onion skin")} hint={hint} pressed={enabled} action={() => change(!enabled, settings)}>
       {hidden ? <EyeOff /> : <Layers />}
     </TimelineIcon>
-    <details ref={details} onKeyDown={(event) => {
-      if (event.key === "Escape" && details.current?.open) {
-        details.current.open = false;
-        event.stopPropagation();
-      }
-    }}>
+    <details ref={details}>
       <summary className="icon-button" data-tip={uiLabel("洋葱皮设置", "Onion skin settings")} aria-label={uiLabel("洋葱皮设置", "Onion skin settings")}><Settings2 /></summary>
       <div className="pp-timeline-onion-settings">
         <div className="pp-ghost-title">

@@ -156,8 +156,10 @@ export function MaterialExportDialog({ doc, path, isCurrent, settings, chooseDir
       running.current = null;
     }
   };
-  return <Dialog className="mat3d-export" title={label("导出 3D 材质", "Export 3D material")} close={() => { if (!busy) close(); }} icon={Download}>
-    <form className="dialog-form" onSubmit={event => { event.preventDefault(); if (!review) void execute(); }}>
+  return <Dialog className="mat3d-export" title={label("导出 3D 材质", "Export 3D material")}
+    close={() => { if (!busy) close(); }} closeDisabled={busy} icon={Download}>
+    <form className="dialog-form" onKeyDownCapture={event => { if (event.repeat && event.key === "Enter") event.preventDefault(); }}
+      onSubmit={event => { event.preventDefault(); if (!review) void execute(); }}>
       {desktop && <SegmentedControl fullWidth disabled={busy} value={target} ariaLabel={label("输出格式", "Output format")}
         options={[{ value: "godot", label: "Godot 4" }, { value: "unity", label: "Unity URP" },
           { value: "png", label: label("PNG 贴图", "PNG maps") }]}

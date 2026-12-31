@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { finishPanelEntrance } from "./anchoredPanel";
 import { computeTooltipPlacement, splitTooltipContent } from "../../core/uiControlMath";
 import type { TooltipSide } from "../../core/uiControlMath";
 import "./controls.css";
@@ -33,6 +34,8 @@ export function PixelTooltipHost() {
   const activeTargetRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
+    const modalSelector = CSS.supports("selector(dialog:modal)") ? "dialog:modal"
+      : "dialog.dialog[open], dialog[open][aria-modal=true]";
     const clearTimer = () => {
       if (openTimerRef.current !== null) {
         window.clearTimeout(openTimerRef.current);
@@ -43,6 +46,7 @@ export function PixelTooltipHost() {
     const hide = (recordWarm = true) => {
       clearTimer();
       if (activeTargetRef.current) {
+        changes.disconnect();
         activeTargetRef.current = null;
         if (recordWarm) lastClosedAtRef.current = performance.now();
         setTip(null);
@@ -56,11 +60,13 @@ export function PixelTooltipHost() {
       return el;
     };
 
-    const scheduleShow = (el: HTMLElement, immediate = false) => {
-      if (activeTargetRef.current === el) return;
-      clearTimer();
-      const raw = el.dataset.tip?.trim() ?? "";
-      if (!raw) return;
+    // Read after the hover delay, then follow only the visible target. Agent
+    // brush names and counts can change without a new pointer or focus event.
+    const refresh = () => {
+      const el = activeTargetRef.current;
+      if (!el) return;
+      const raw = el.dataset.tip?.trim();
+      if (!raw || !el.isConnected) return hide(false);
       const explicitKeys = el.dataset.tipKeys?.trim();
       const parsed = explicitKeys ? { text: raw, keys: explicitKeys } : splitTooltipContent(raw);
       const controlsDock = el.closest<HTMLElement>(".controls")?.dataset.dock;
@@ -72,13 +78,24 @@ export function PixelTooltipHost() {
       const preferred = (el.dataset.tipSide as TooltipSide | undefined)
         ?? dockTipSide
         ?? (el.closest(".rail") ? "right" : el.closest(".status") ? "top" : "bottom");
-      const portalHost = (el.closest("dialog") as HTMLElement | null) ?? document.body;
+      // Only a modal needs a portal in the top layer. A non-modal library's
+      // backdrop filter would make fixed coordinates relative to the library.
+      const portalHost = el.closest<HTMLElement>(modalSelector) ?? document.body;
+      setTip({ target: el, text: parsed.text, keys: parsed.keys, preferred, portalHost });
+    };
+    const changes = new MutationObserver(refresh);
 
+    const scheduleShow = (el: HTMLElement, immediate = false) => {
+      if (activeTargetRef.current === el) return;
+      clearTimer();
       const showNow = () => {
-        if (!document.contains(el)) return;
+        openTimerRef.current = null;
+        changes.disconnect();
+        // Keep an already visible bubble ready when moving between adjacent controls.
+        if (!tipRef.current) setCoords((prev) => ({ ...prev, ready: false }));
         activeTargetRef.current = el;
-        setCoords((prev) => ({ ...prev, ready: false }));
-        setTip({ target: el, text: parsed.text, keys: parsed.keys, preferred, portalHost });
+        changes.observe(el, { attributeFilter: ["data-tip", "data-tip-keys", "data-tip-side"] });
+        refresh();
       };
 
       const warm = activeTargetRef.current !== null || performance.now() - lastClosedAtRef.current < WARM_WINDOW_MS;
@@ -123,6 +140,7 @@ export function PixelTooltipHost() {
 
     return () => {
       clearTimer();
+      changes.disconnect();
       document.removeEventListener("pointerover", onPointerOver, true);
       document.removeEventListener("pointerout", onPointerOut, true);
       document.removeEventListener("focusin", onFocusIn, true);
@@ -136,23 +154,21 @@ export function PixelTooltipHost() {
 
   useLayoutEffect(() => {
     if (!tip || !tipRef.current || !document.contains(tip.target)) return;
-    if (tip.portalHost !== document.body && typeof tip.portalHost.getAnimations === "function") {
-      for (const anim of tip.portalHost.getAnimations()) anim.finish();
-    }
+    if (tip.portalHost !== document.body) finishPanelEntrance(tip.portalHost, "pp-dialog-in");
     const tooltip = tipRef.current;
     const rail = tip.target.closest(".rail");
     const place = () => {
       const anchor = tip.target.getBoundingClientRect();
       // Clear both tool columns and the overlapping swatches, keeping the trigger's vertical center.
       const bounds = rail?.getBoundingClientRect() ?? anchor;
-      const box = rail ? { width: tooltip.offsetWidth, height: tooltip.offsetHeight } : tooltip.getBoundingClientRect();
       const placed = computeTooltipPlacement(
         { left: bounds.left, top: anchor.top, width: bounds.width, height: anchor.height },
-        box,
+        { width: tooltip.offsetWidth, height: tooltip.offsetHeight },
         { width: window.innerWidth, height: window.innerHeight },
         tip.preferred,
       );
-      setCoords({ ...placed, ready: true });
+      setCoords(prev => prev.ready && prev.left === placed.left && prev.top === placed.top && prev.side === placed.side
+        ? prev : { ...placed, ready: true });
     };
     place();
     if (!rail) return;

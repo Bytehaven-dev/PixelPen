@@ -21,63 +21,22 @@
   z-index: 3;
   inset: -4px 0 auto;
   height: 8px;
-  background: transparent;
   cursor: ns-resize;
-  touch-action: none;
 }
 
 .pp-timeline-resize::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 4px;
+  inset: 4px 0 auto;
   height: 1px;
-  background: var(--border-strong);
-  opacity: 0;
-  transition: opacity 140ms var(--ease-crisp), background-color 140ms ease;
+  background: var(--grip-color, var(--border-strong));
+  opacity: var(--resize-line-opacity, 0);
 }
 
 .pp-timeline-resize::after {
-  content: "";
-  position: absolute;
   left: 50%;
   top: 2.5px;
   width: 36px;
   height: 3px;
-  border-radius: 999px;
-  background: var(--border-strong);
-  opacity: 0;
-  transform: translateX(-50%) scaleX(0.72);
-  transition: opacity 140ms var(--ease-crisp),
-              transform 160ms var(--ease-spring),
-              background-color 140ms ease;
-}
-
-.pp-timeline-resize:hover::before {
-  opacity: 0.7;
-}
-
-.pp-timeline-resize:hover::after {
-  opacity: 0.9;
-  transform: translateX(-50%) scaleX(1);
-}
-
-.pp-timeline-resize[data-resizing="true"]::before,
-.pp-timeline-resize:focus-visible::before {
-  background: var(--accent);
-  opacity: 0.85;
-}
-
-.pp-timeline-resize[data-resizing="true"]::after,
-.pp-timeline-resize:focus-visible::after {
-  background: var(--accent);
-  opacity: 1;
-  transform: translateX(-50%) scaleX(1.1);
-}
-
-.pp-timeline-resize:focus-visible {
-  outline: none;
+  transform: translateX(-50%) scaleX(var(--grip-scale));
 }
 
 .pp-timeline-head {
@@ -105,7 +64,10 @@
   color: var(--accent-text);
   background: var(--accent-soft);
 }
-.pp-timeline-agent:not(:disabled):hover { border-color: var(--accent-ring); }
+.pp-timeline-agent:enabled:is(:hover, :active) {
+  border-color: var(--accent-ring);
+  background: var(--accent-soft-hover);
+}
 .pp-timeline-agent b { font: var(--weight-heading) var(--font-caption)/13px var(--mono); }
 .pp-timeline-head .pp-timeline-agent svg { width: 12px; height: 12px; }
 .pp-timeline-pages {
@@ -301,7 +263,8 @@
   transform: none;
 }
 
-.pp-timeline-tag[aria-pressed="true"] {
+.pp-timeline-tag[aria-pressed="true"],
+.pp-timeline-tag[aria-pressed="true"]:enabled:is(:hover, :active) {
   border-color: var(--tag-color);
   box-shadow: inset 0 0 0 1px var(--tag-color);
 }
@@ -321,6 +284,13 @@
   border-bottom: 1px solid var(--rule);
 }
 
+/* Frame headers and the matrix selection follow the playhead in the same paint. */
+:is(.pp-timeline-frame-row[data-playing], .pp-frame-ruler[data-scrubbing] ~ .pp-timeline-frame-row)
+  :is(.pp-timeline-frame, .pp-timeline-pick, button.pp-timeline-number),
+:is(.pp-timeline-frame-row[data-playing], .pp-frame-ruler[data-scrubbing]) ~ * .pp-timeline-cel {
+  transition: none;
+}
+
 .pp-timeline-frame {
   position: absolute;
   top: 4px;
@@ -330,25 +300,17 @@
   background: var(--raised);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
-  transition: border-color var(--dur-fast) ease,
-              background-color var(--dur-fast) ease,
-              opacity var(--dur-fast) ease;
+  transition: border-color var(--dur-fast) var(--ease-crisp),
+              background-color var(--dur-fast) var(--ease-crisp),
+              opacity var(--dur-fast) var(--ease-crisp);
 }
 
 .pp-timeline[data-dragging-frame="true"] .pp-timeline-frame {
-  transition: border-color var(--dur-fast) ease,
-              background-color var(--dur-fast) ease,
-              opacity var(--dur-fast) ease,
-              transform 170ms var(--ease-spring);
+  transition: border-color var(--dur-fast) var(--ease-crisp),
+              background-color var(--dur-fast) var(--ease-crisp),
+              opacity var(--dur-fast) var(--ease-crisp),
+              transform var(--dur-ui) var(--ease-spring);
   will-change: transform;
-}
-
-.pp-timeline-frame[data-dragging="true"] {
-  opacity: 0.36;
-  border-style: dashed;
-  border-color: var(--accent-border);
-  background: var(--well);
-  box-shadow: none;
 }
 
 .pp-timeline-frame.matrix {
@@ -368,6 +330,15 @@
   background: var(--accent-soft);
   border-color: var(--accent);
   box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* Keep the source slot visible when lifting a selected or current frame. */
+.pp-timeline-frame[data-dragging="true"] {
+  opacity: 0.36;
+  border-style: dashed;
+  border-color: var(--accent-border);
+  background: var(--well);
+  box-shadow: none;
 }
 
 .pp-timeline-pick {
@@ -546,35 +517,10 @@ input.pp-timeline-number::-webkit-outer-spin-button {
 .pp-timeline-insertion::after { bottom: -2px; }
 
 /* Lifted floating frame drag preview */
-.pp-timeline-drag-ghost {
-  position: fixed;
-  top: 0;
-  left: 0;
-  z-index: 95;
-  pointer-events: none;
-  will-change: transform;
-}
-
 .pp-timeline-drag-ghost-card {
-  width: 100%;
-  height: 100%;
   overflow: hidden;
-  border-radius: var(--radius-sm);
-  border: 1.5px solid var(--accent);
-  background: var(--popover-bg);
-  backdrop-filter: var(--material-blur);
-  -webkit-backdrop-filter: var(--material-blur);
   color: var(--accent-text);
-  box-shadow: var(--shadow-dialog);
   transform: scale(1.06) rotate(-1.5deg);
-  transition: transform 140ms var(--ease-spring), opacity 120ms ease, border-color 120ms ease;
-}
-
-.pp-timeline-drag-ghost.is-outside .pp-timeline-drag-ghost-card {
-  opacity: 0.45;
-  border-color: var(--border-control);
-  color: var(--muted);
-  transform: scale(0.94) rotate(0deg);
 }
 
 .pp-timeline-ghost-ms {
@@ -617,6 +563,10 @@ button.pp-timeline-layer {
   padding-inline: 5px;
 }
 
+/* The sticky label still covers scrolled cels during hover and press. */
+.pp-timeline-layer:enabled:hover { background: color-mix(in srgb, var(--text) 6%, var(--raised)); }
+.pp-timeline-layer:enabled:active { background: color-mix(in srgb, var(--text) 11%, var(--raised)); }
+
 .pp-timeline-layer > span:first-child {
   flex: 1;
   min-width: 0;
@@ -655,7 +605,7 @@ button.pp-timeline-layer {
 }
 
 .pp-timeline-cel[data-selected="true"],
-.pp-timeline-cel[data-selected="true"]:hover {
+.pp-timeline-cel[data-selected="true"]:is(:hover, :active) {
   color: var(--accent-text);
   background: color-mix(in srgb, var(--accent) 18%, var(--panel));
 }
@@ -762,6 +712,18 @@ button.pp-timeline-layer {
 .pp-timeline-onion summary {
   cursor: pointer;
   list-style: none;
+  border-radius: var(--radius-sm);
+  transition: color var(--dur-fast) var(--ease-crisp),
+              background-color var(--dur-fast) var(--ease-crisp);
+}
+
+.pp-timeline-onion summary:hover { background: var(--hover-fill); }
+.pp-timeline-onion details[open] > summary.icon-button {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+.pp-timeline-onion details[open] > summary:is(:hover, :active) {
+  background: var(--accent-soft-hover);
 }
 
 .pp-timeline-onion summary::-webkit-details-marker {
@@ -782,7 +744,6 @@ button.pp-timeline-layer {
   display: grid;
   gap: 9px;
   padding: 11px;
-  animation: pp-popup-in 120ms var(--ease-spring) backwards;
 }
 
 .pp-timeline-range {
@@ -806,7 +767,7 @@ button.pp-timeline-layer {
   min-width: 0;
 }
 
-.pp-timeline-onion-settings input:not([type="range"]),
+.pp-timeline-onion-settings input:not([type="range"], [type="checkbox"]),
 .pp-timeline-onion-settings select {
   min-height: 25px;
   width: 100%;
@@ -1020,6 +981,11 @@ button.pp-timeline-layer {
   border: 1px solid var(--accent-border);
   background: var(--accent-soft);
 }
+.pp-timeline .pp-loop-active:enabled:is(:hover, :active) {
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+  background: var(--accent-soft-hover);
+}
 .pp-timeline-dropped {
   color: var(--warning);
   font-size: var(--font-caption);
@@ -1146,6 +1112,13 @@ button.pp-timeline-layer {
   height: 14px;
   accent-color: var(--accent);
   flex: none;
+}
+@media (forced-colors: active) {
+  .pp-timeline-onion > button[aria-pressed="true"]:enabled:not(:focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .pp-ghost-layers input[type="checkbox"] { appearance: auto; }
 }
 @container (max-width: 870px) {
   .pp-timeline-head { gap: 3px; padding-inline: 6px; }

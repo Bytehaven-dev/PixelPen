@@ -4,6 +4,8 @@ import { Check, ChevronRight, Search, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { TEMPLATE_SIZE } from "./core/canvasSize";
 import { getLocale } from "./core/i18n";
+import { settleToolbarMotion } from "./components/ui/useToolbarMotion";
+import { finishPanelEntrance, usePopupPresence } from "./components/ui/anchoredPanel";
 
 export function label(chinese: string, english: string): string {
   return getLocale() === "en-US" ? english : chinese;
@@ -43,7 +45,8 @@ type ButtonProps = {
   onContextMenu?: (event: MouseEvent<HTMLButtonElement>) => void;
 } & (
   | { active?: boolean; popup?: never; expanded?: never }
-  | { active?: never; popup: "dialog" | "menu"; expanded: boolean }
+  | { active?: never; popup: "dialog"; expanded: boolean }
+  | { active?: never; popup: "menu"; expanded?: boolean }
 );
 export function IconButton({ icon: Icon, title, click, active, popup, expanded, disabled, className = "", tourId, children, onContextMenu }: ButtonProps) {
   return <button type="button" className={"icon-button " + className} aria-label={title} data-tip={title} data-tour={tourId} onClick={click}
@@ -109,6 +112,28 @@ type SubmenuState = {
   items: MenuItem[];
 };
 
+// Keep the closing buttons for the fade, but never reuse them for another
+// command snapshot (e.g. the same row bound to a different frame). Native
+// click then requires a press and release on the same menu's button.
+function useMenuPresence<T>(menu: T | null) {
+  const [opening, setOpening] = useState({ menu, key: 0 });
+  if (opening.menu !== menu) setOpening({ menu, key: opening.key + 1 });
+  const { ref, displayed, closing } = usePopupPresence(menu === null ? null : opening);
+  return { ref, displayed: displayed?.menu, key: displayed?.key, closing };
+}
+
+// Project the latest movement onto the near edge of the open child. Moving
+// vertically between rows or back away from the child keeps the normal delay.
+function headingToSubmenu(child: HTMLElement | null, from: MenuPoint | null, to: MenuPoint) {
+  if (!child || !from || from.x === to.x) return false;
+  const rect = child.getBoundingClientRect();
+  const edge = child.dataset.side === "left" ? rect.right : rect.left;
+  const distance = (edge - from.x) / (to.x - from.x);
+  if (distance < 1) return false;
+  const y = from.y + (to.y - from.y) * distance;
+  return y >= rect.top && y <= rect.bottom;
+}
+
 // Keep keyboard navigation local to the menu, even over a scrollable workspace.
 function revealMenuItem(pane: HTMLElement, button: HTMLElement) {
   const top = button.offsetTop;
@@ -119,6 +144,8 @@ function revealMenuItem(pane: HTMLElement, button: HTMLElement) {
 
 function positionMenu(pane: HTMLElement, anchor: HTMLElement | MenuPoint, titlebar: Element | null,
   nested: boolean, align?: MenuState["align"]) {
+  // Recent project actions can open by button or by coordinates inside Home.
+  finishPanelEntrance(pane.closest("dialog"), "pp-dialog-in");
   const margin = 6;
   // Never move a titlebar menu (including a nested pane) over a hover target.
   const minY = titlebar ? Math.ceil(titlebar.getBoundingClientRect().bottom) : margin;
@@ -126,32 +153,41 @@ function positionMenu(pane: HTMLElement, anchor: HTMLElement | MenuPoint, titleb
   const width = pane.offsetWidth;
   const height = pane.offsetHeight;
   let x: number, y: number;
+  let side: "top" | "bottom" | "left" | "right" = "bottom";
   if (anchor instanceof HTMLElement) {
-    const rect = anchor.getBoundingClientRect();
+    settleToolbarMotion(anchor);
     const slot = anchor.closest(".rail .tool-family");
-    const rail = slot?.closest(".rail")?.getBoundingClientRect();
+    const rail = slot?.closest(".rail");
     if (slot && rail) {
+      // A keyboard shortcut can open a group before the rail has entered the workspace.
+      finishPanelEntrance(rail, "pp-rail-enter");
       // Both the tool and its corner keep their own focus, but share the same flyout origin.
+      const bounds = rail.getBoundingClientRect();
       const button = slot.getBoundingClientRect();
-      x = rail.right + margin;
-      y = Math.max(rail.top, button.top + (button.height - height) / 2);
+      side = "right";
+      x = bounds.right + margin;
+      y = Math.max(bounds.top, button.top + (button.height - height) / 2);
     } else if (nested) {
-      const parentBox = anchor.closest(".popup")?.getBoundingClientRect() ?? rect;
-      x = parentBox.right + 4;
-      if (x + width + margin > innerWidth && parentBox.left > innerWidth - parentBox.right) {
-        x = parentBox.left - width - 4;
-      }
-      y = rect.top - 6;
+      // Fixed sibling panes share layout coordinates even while the parent slides in.
+      const parent = anchor.closest<HTMLElement>(".popup")!;
+      const left = parent.offsetLeft, right = left + parent.offsetWidth;
+      side = right + 4 + width + margin > innerWidth && left > innerWidth - right ? "left" : "right";
+      x = side === "left" ? left - width - 4 : right + 4;
+      y = parent.offsetTop + parent.clientTop + anchor.offsetTop - parent.scrollTop - 6;
     } else {
+      const rect = anchor.getBoundingClientRect();
       x = align === "right" ? rect.right - width : rect.left;
       y = rect.bottom + 3;
       if (!titlebar && y + height + margin > innerHeight && rect.top - 3 > innerHeight - rect.bottom) {
+        side = "top";
         y = rect.top - 3 - height;
       }
     }
   } else {
     ({ x, y } = anchor);
+    if (y + height / 2 > innerHeight - margin) side = "top";
   }
+  pane.dataset.side = side;
   pane.style.left = Math.round(Math.max(margin, Math.min(x, innerWidth - width - margin))) + "px";
   pane.style.top = Math.round(Math.max(minY, Math.min(y, innerHeight - height - margin))) + "px";
   const focused = document.activeElement;
@@ -161,8 +197,10 @@ function positionMenu(pane: HTMLElement, anchor: HTMLElement | MenuPoint, titleb
 type LiveMenuItems = readonly (NonNullable<MenuItem> & { commandId: string })[];
 
 function MenuPane({
-  items: baseItems, anchor, titlebar, nested = false, depth = 0, align, ariaLabel, badges, liveItems, onCloseAll, onCloseSelf, onRegisterBox, onEnterSubmenu, dismiss,
+  items: baseItems, anchor, titlebar, box, closing, nested = false, depth = 0, align, ariaLabel, badges, liveItems, onCloseAll, onCloseSelf, onRegisterBox, onEnterSubmenu, dismiss,
 }: {
+  box: RefObject<HTMLDivElement | null>;
+  closing: boolean;
   items: MenuItem[];
   badges?: ReadonlyMap<string, ReactNode>;
   liveItems?: LiveMenuItems;
@@ -178,17 +216,19 @@ function MenuPane({
   onRegisterBox: (el: HTMLDivElement) => () => void;
   onEnterSubmenu?: () => void;
 }) {
-  const box = useRef<HTMLDivElement>(null);
   const [submenu, setSubmenu] = useState<SubmenuState | null>(null);
-  const hoverTimer = useRef<number | null>(null);
+  const hoverTimer = useRef<{ button: HTMLButtonElement; timer: number } | null>(null);
+  const pointer = useRef<MenuPoint | null>(null);
   const hasBadges = !!badges;
   // The open menu owns focus and scroll. Live commands can arrive or expire independently.
   const items = liveItems?.length ? [...baseItems, null, ...liveItems] : baseItems;
+  const child = useMenuPresence(submenu && items[submenu.index]?.children === submenu.items ? submenu : null);
+  const branch = child.displayed;
   const focusedCommand = useRef<string | undefined>(undefined);
 
   function clearHoverTimer() {
     if (hoverTimer.current !== null) {
-      window.clearTimeout(hoverTimer.current);
+      window.clearTimeout(hoverTimer.current.timer);
       hoverTimer.current = null;
     }
   }
@@ -198,22 +238,31 @@ function MenuPane({
     onEnterSubmenu?.();
   }
 
-  useEffect(() => clearHoverTimer, []);
-
   useLayoutEffect(() => {
     const id = focusedCommand.current;
-    if (!id || liveItems?.some(item => item.commandId === id)) return;
+    if (closing || !id || liveItems?.some(item => item.commandId === id)) return;
     focusedCommand.current = undefined;
     // A removed button loses focus to the body. Never activate its replacement.
     if (document.activeElement === document.body) box.current?.focus({ preventScroll: true });
-  }, [liveItems]);
+  }, [liveItems, closing, box]);
 
   useLayoutEffect(() => {
+    if (closing) return;
     const element = box.current!;
     const unregister = onRegisterBox(element);
+    // The shared launcher also serves standalone buttons outside React menu state.
+    const launcher = !nested && anchor instanceof HTMLElement && anchor.matches('[aria-haspopup="menu"]:not([aria-expanded])')
+      ? anchor : null;
+    launcher?.setAttribute("aria-expanded", "true");
     const reposition = () => {
       // Responsive titlebars can replace the trigger with a compact menu.
       if (anchor instanceof HTMLElement && !anchor.getClientRects().length) {
+        if (!nested && document.activeElement?.closest(".popup")) {
+          const replacement = anchor.hasAttribute("data-canvas-menu") ? ".canvas-more" : ".titlebar-menu-button";
+          const target = document.querySelector<HTMLElement>(replacement)
+            ?? document.querySelector<HTMLElement>(".titlebar-command");
+          target?.focus({ preventScroll: true });
+        }
         dismiss();
         return;
       }
@@ -241,15 +290,18 @@ function MenuPane({
     fields?.addEventListener("scroll", dismissOnScroll);
     window.addEventListener("resize", reposition);
     return () => {
+      clearHoverTimer();
+      launcher?.removeAttribute("aria-expanded");
       unregister();
       observer.disconnect();
       fields?.removeEventListener("scroll", dismissOnScroll);
       window.removeEventListener("resize", reposition);
     };
-  }, [anchor, align, baseItems, nested, titlebar, hasBadges, onRegisterBox, dismiss]);
+  }, [anchor, align, baseItems, nested, titlebar, hasBadges, onRegisterBox, dismiss, closing, box]);
 
   function openSubmenu(index: number, button: HTMLButtonElement, children: MenuItem[]) {
     clearHoverTimer();
+    if (submenu?.trigger === button && submenu.items === children) return;
     setSubmenu({ index, trigger: button, items: children });
   }
 
@@ -260,6 +312,8 @@ function MenuPane({
       className={"popup" + (nested ? " popup-sub" : titlebar ? " popup-titlebar" : "")}
       style={depth > 0 ? { zIndex: 32 + depth } : undefined}
       ref={box}
+      inert={closing}
+      aria-hidden={closing || undefined}
       role="menu" aria-label={ariaLabel}
       tabIndex={-1}
       onMouseEnter={() => { onEnterSubmenu?.(); }}
@@ -267,8 +321,14 @@ function MenuPane({
         // Keyboard scrolling can fire mouseenter under a stationary pointer.
         // Only actual movement should switch the highlighted command.
         onEnterSubmenu?.();
+        const from = pointer.current;
+        const to = { x: event.clientX, y: event.clientY };
+        pointer.current = to;
         const button = (event.target as Element).closest<HTMLButtonElement>("button[data-menu-idx]");
-        if (!button) return;
+        if (!button || (submenu && event.buttons)) {
+          clearHoverTimer();
+          return;
+        }
         const index = Number(button.dataset.menuIdx);
         if (submenu?.index === index) {
           clearHoverTimer();
@@ -286,14 +346,17 @@ function MenuPane({
         };
         if (submenu) {
           // Keep Enter in the open submenu until the pointer actually switches rows.
+          if (hoverTimer.current?.button === button && !headingToSubmenu(child.ref.current, from, to)) return;
           clearHoverTimer();
-          hoverTimer.current = window.setTimeout(() => {
+          const timer = window.setTimeout(() => {
             hoverTimer.current = null;
             activate();
           }, 150);
+          hoverTimer.current = { button, timer };
         } else activate();
       }}
       onMouseLeave={() => {
+        pointer.current = null;
         clearHoverTimer();
         if (!submenu) box.current?.focus({ preventScroll: true });
       }}
@@ -341,7 +404,6 @@ function MenuPane({
           key={i < baseItems.length ? i : item.commandId}
           onFocus={liveItems ? () => { focusedCommand.current = i < baseItems.length ? undefined : item.commandId; } : undefined}
           data-menu-idx={i}
-          data-submenu-open={submenu?.index === i ? "true" : undefined}
           role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
           aria-checked={item.checked}
           aria-description={item.description}
@@ -350,9 +412,12 @@ function MenuPane({
           aria-expanded={item.children?.length ? submenu?.index === i : undefined}
           disabled={item.disabled}
           onMouseDown={(event) => {
-            if (item.children?.length) event.preventDefault();
+            // A press cancelled by dragging back must leave Enter in the child.
+            cancelPendingHover();
+            if (submenu || item.children?.length) event.preventDefault();
           }}
           onClick={(event) => {
+            if (closing) return;
             if (item.children?.length) {
               event.stopPropagation();
               openSubmenu(i, event.currentTarget, item.children);
@@ -374,21 +439,24 @@ function MenuPane({
         </button>
       ) : <hr key={i} />)}
     </div>
-    {submenu && items[submenu.index]?.children === submenu.items && (
+    {branch && (
       <MenuPane
-        items={submenu.items}
-        anchor={submenu.trigger}
+        key={child.key}
+        box={child.ref}
+        closing={closing || child.closing}
+        items={branch.items}
+        anchor={branch.trigger}
         nested
         depth={depth + 1}
         titlebar={titlebar}
-        ariaLabel={items[submenu.index]?.text}
+        ariaLabel={items[branch.index]?.text}
         dismiss={dismiss}
         onCloseAll={onCloseAll}
         onCloseSelf={() => {
           clearHoverTimer();
           setSubmenu(null);
-          submenu.trigger.focus({ preventScroll: true });
-          revealMenuItem(box.current!, submenu.trigger);
+          branch.trigger.focus({ preventScroll: true });
+          revealMenuItem(box.current!, branch.trigger);
         }}
         onEnterSubmenu={cancelPendingHover}
         onRegisterBox={onRegisterBox}
@@ -397,24 +465,27 @@ function MenuPane({
   </>;
 }
 
-export function Popup({ menu, close, isCurrent, ariaLabel, badges, liveItems }: {
-  menu: MenuState; close: () => void; ariaLabel?: string; badges?: ReadonlyMap<string, ReactNode>;
+export function Popup({ menu: current, close, isCurrent, ariaLabel, badges, liveItems }: {
+  menu: MenuState | null; close: () => void; ariaLabel?: string; badges?: ReadonlyMap<string, ReactNode>;
   isCurrent?: () => boolean;
   liveItems?: LiveMenuItems;
 }) {
   const boxes = useRef(new Set<HTMLDivElement>());
   const previousFocus = useRef<HTMLElement | null>(null);
+  const { ref, displayed: menu, closing, key } = useMenuPresence(current);
 
   // Restore before invoking a command so the command can focus a canvas or field.
   // Outside clicks and focus changes dismiss directly and keep their own target.
   function closeFromMenu(item?: NonNullable<MenuItem>) {
-    const target = menu.anchor ?? previousFocus.current;
+    if (!current) return;
+    const target = current.anchor ?? previousFocus.current;
     close();
     if (target?.isConnected) target.focus({ preventScroll: true });
     if (item?.action && (!isCurrent || isCurrent())) item.action();
   }
 
   useEffect(() => {
+    if (!current) return;
     const dismiss = (event: Event) => {
       const target = event.target as Node;
       for (const el of boxes.current) {
@@ -428,7 +499,7 @@ export function Popup({ menu, close, isCurrent, ariaLabel, badges, liveItems }: 
       document.removeEventListener("pointerdown", dismiss, true);
       document.removeEventListener("focusin", dismiss, true);
     };
-  }, [close]);
+  }, [close, current]);
 
   const registerBox = useRef((el: HTMLDivElement) => {
     const active = document.activeElement;
@@ -439,8 +510,12 @@ export function Popup({ menu, close, isCurrent, ariaLabel, badges, liveItems }: 
     return () => { boxes.current.delete(el); };
   });
 
+  if (!menu) return null;
   return (
     <MenuPane
+      key={key}
+      box={ref}
+      closing={closing}
       ariaLabel={ariaLabel ?? menu.anchor?.getAttribute("aria-label") ?? menu.anchor?.textContent ?? undefined}
       items={menu.items}
       badges={badges}
@@ -481,18 +556,67 @@ function trackDialogFooter(form: HTMLElement, footer: HTMLElement) {
   };
 }
 
+const dialogOrigins = new Map<HTMLDialogElement, HTMLElement | null>();
+
+function activeControl() {
+  return document.activeElement instanceof HTMLElement ? document.activeElement : null;
+}
+
+// A loading dialog may be replaced underneath another confirmation.
+// Pass its opener on before the old focus target is disconnected.
+function passDialogFocus(element: HTMLElement, origin: HTMLElement | null) {
+  for (const [open, target] of dialogOrigins) {
+    if (target && element.contains(target)) dialogOrigins.set(open, origin);
+  }
+}
+
+export function focusOverlayInput(input: HTMLInputElement) {
+  // A non-native palette can finish loading behind a native confirmation.
+  // Let the last dialog to close focus its input, then return to the opener.
+  const covering = dialogOrigins.keys().next().value;
+  const origin = covering ? dialogOrigins.get(covering) ?? null : activeControl();
+  if (covering) dialogOrigins.set(covering, input);
+  else input.focus({ preventScroll: true });
+  return () => {
+    passDialogFocus(input, origin);
+    if (origin?.isConnected) origin.focus({ preventScroll: true });
+  };
+}
+
+function guardDialogEscape(event: KeyboardEvent) {
+  if (event.key !== "Escape") return;
+  // Cancelling a child edit can blur the field. A held key then targets body,
+  // bypassing the dialog's React handlers and sending a native cancel.
+  const target = event.target === document.body ? document.elementFromPoint(0, 0) : event.target;
+  const dialog = target instanceof Element && target.closest<HTMLDialogElement>("dialog[open]");
+  if (!dialog || !dialogOrigins.has(dialog)) return;
+  if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) {
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
+  requestAnimationFrame(() => {
+    if (dialog.open && document.activeElement === document.body && document.hasFocus()) {
+      dialog.focus({ preventScroll: true });
+    }
+  });
+}
+
 export function Dialog({
-  title, icon: TitleIcon, children, close, className = "", heading = true, closeDisabled = false, closeLabel, localShortcuts = false,
+  title, icon: TitleIcon, children, close, className = "", heading = true, closeDisabled = false,
+  cancelDisabled = closeDisabled, closeLabel, localShortcuts = false,
 }: {
   title: string; icon?: LucideIcon; children: ReactNode; close: () => void; className?: string; heading?: boolean;
-  closeDisabled?: boolean; closeLabel?: string; localShortcuts?: boolean;
+  closeDisabled?: boolean; cancelDisabled?: boolean; closeLabel?: string; localShortcuts?: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   useLayoutEffect(() => {
     const element = dialog.current!;
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const origin = activeControl();
     element.showModal();
+    dialogOrigins.set(element, origin);
+    if (dialogOrigins.size === 1) document.addEventListener("keydown", guardDialogEscape, true);
     // React runs autoFocus before a native dialog becomes focusable.
     const explicit = element.querySelector<HTMLElement>("[data-initial-focus]:not(:disabled)");
     // Keep first focus near the top. In long forms a focused field behind the
@@ -511,16 +635,31 @@ export function Dialog({
     if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) field.select();
     return () => {
       stopTracking?.();
+      const previousFocus = dialogOrigins.get(element) ?? null;
+      dialogOrigins.delete(element);
+      if (!dialogOrigins.size) document.removeEventListener("keydown", guardDialogEscape, true);
+      passDialogFocus(element, previousFocus);
       element.close();
       if (previousFocus?.isConnected && (!document.activeElement || document.activeElement === document.body || element.contains(document.activeElement))) {
         previousFocus.focus({ preventScroll: true });
       }
     };
   }, []);
+  // A repeated platform close request can deliver a non-cancelable cancel
+  // event. Block it at the native dialog, even when a disabled button lost focus.
   return <dialog ref={dialog} className={"dialog " + className} aria-labelledby={titleId}
+    closedby={cancelDisabled ? "none" : undefined}
     data-shortcuts-local={localShortcuts || undefined}
-    onKeyDown={event => { if (event.key === "Escape" && event.repeat) event.preventDefault(); }}
-    onCancel={(event) => { event.preventDefault(); close(); }}>
+    onKeyDown={event => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      // Native search fields clear their current query on the first Escape.
+      if (event.target instanceof HTMLInputElement && event.target.type === "search" && event.target.value) return;
+      // A close handler can go back one step. Repeated native cancel requests
+      // can force-close the whole dialog even when that handler kept it open.
+      event.preventDefault();
+      if (!event.repeat && !cancelDisabled) close();
+    }}
+    onCancel={(event) => { event.preventDefault(); if (!cancelDisabled) close(); }}>
     {heading ? <div className="dialog-head"><h2 id={titleId}>{TitleIcon && <TitleIcon size={16} aria-hidden="true" />}{title}</h2>
       <IconButton icon={X} title={closeLabel ?? label("关闭对话框", "Close dialog")} disabled={closeDisabled} click={close} /></div> : <span id={titleId} hidden>{title}</span>}
     {children}
@@ -549,6 +688,8 @@ export function usePointerSort(axis: "x" | "y", onDrop: (source: string, target:
 
   function attachListeners() {
     if (detachRef.current) return;
+    let lastMove: PointerEvent | undefined;
+    let resize: ResizeObserver | undefined;
     function targetAt(event: PointerEvent, list: HTMLElement): SortTarget | undefined {
       const row = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-sort-key]");
       const key = row?.dataset.sortKey;
@@ -559,6 +700,19 @@ export function usePointerSort(axis: "x" | "y", onDrop: (source: string, target:
         : (event.clientY - rect.top) / rect.height;
       return { key, fraction };
     }
+    function refresh(event?: Event) {
+      const drag = session.current;
+      if (!drag?.moving || !lastMove) return;
+      if (event?.type === "scroll" && event.target instanceof Node && !event.target.contains(drag.list)) return;
+      // Re-hit the stationary pointer without triggering another edge scroll.
+      const hit = targetAt(lastMove, drag.list);
+      const target = hit?.key;
+      const fraction = axisRef.current === "y" ? hit?.fraction : undefined;
+      // A resize can reveal the end of a subtree without changing the hit row.
+      const moved = event?.type === "pointermove";
+      setActive((current) => moved && current?.key === drag.key && current.target === target && current.fraction === fraction
+        ? current : { key: drag.key, target, fraction });
+    }
     function move(event: PointerEvent) {
       const drag = session.current;
       if (!drag || event.pointerId !== drag.pointer) return;
@@ -566,7 +720,10 @@ export function usePointerSort(axis: "x" | "y", onDrop: (source: string, target:
         if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
         drag.moving = true;
         drag.list.setPointerCapture(event.pointerId);
+        resize = new ResizeObserver(() => refresh());
+        resize.observe(drag.list);
       }
+      lastMove = event;
       event.preventDefault();
       const bounds = drag.list.getBoundingClientRect();
       if (axisRef.current === "x" && event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
@@ -577,30 +734,40 @@ export function usePointerSort(axis: "x" | "y", onDrop: (source: string, target:
         if (event.clientY > bounds.bottom - 14) drag.list.scrollTop += 14;
         if (event.clientY < bounds.top + 14) drag.list.scrollTop -= 14;
       }
-      const hit = targetAt(event, drag.list);
-      const target = hit?.key;
-      const fraction = axisRef.current === "y" && hit ? hit.fraction : undefined;
-      setActive((current) => current?.key === drag.key && current.target === target && current.fraction === fraction
-        ? current : { key: drag.key, target, fraction });
+      refresh(event);
     }
-    function finish(event: PointerEvent) {
+    function finish(event?: PointerEvent) {
       const drag = session.current;
-      if (!drag || event.pointerId !== drag.pointer) return;
+      if (!drag || (event && event.pointerId !== drag.pointer)) return;
       session.current = null;
       detachRef.current?.();
       detachRef.current = null;
       if (!drag.moving) return;
-      const target = event.type === "pointerup" ? targetAt(event, drag.list) : undefined;
-      if (drag.list.hasPointerCapture(event.pointerId)) drag.list.releasePointerCapture(event.pointerId);
+      const target = event?.type === "pointerup" ? targetAt(event, drag.list) : undefined;
+      if (drag.list.hasPointerCapture(drag.pointer)) drag.list.releasePointerCapture(drag.pointer);
+      // Escape can precede the corresponding click by an arbitrary amount of time.
       suppressClick.current = true;
-      window.setTimeout(() => { suppressClick.current = false; }, 0);
+      drag.list.addEventListener("pointerdown", () => { suppressClick.current = false; }, { capture: true, once: true });
       setActive(undefined);
       if (target && target.key !== drag.key) latest.current(drag.key, target);
     }
+    function escape(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || !session.current?.moving) return;
+      event.preventDefault();
+      event.stopPropagation();
+      finish();
+    }
+    window.addEventListener("keydown", escape, true);
+    window.addEventListener("scroll", refresh, true);
+    window.addEventListener("resize", refresh);
     window.addEventListener("pointermove", move, { passive: false });
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", finish);
     detachRef.current = () => {
+      resize?.disconnect();
+      window.removeEventListener("keydown", escape, true);
+      window.removeEventListener("scroll", refresh, true);
+      window.removeEventListener("resize", refresh);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
@@ -618,7 +785,7 @@ export function usePointerSort(axis: "x" | "y", onDrop: (source: string, target:
       }
     },
     guardClick(event: MouseEvent<HTMLElement>) {
-      if (!suppressClick.current) return;
+      if (!suppressClick.current || event.detail === 0) return;
       event.preventDefault();
       event.stopPropagation();
     },

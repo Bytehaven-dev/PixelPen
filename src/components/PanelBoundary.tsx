@@ -89,3 +89,36 @@ export function OverlayBoundary({ children, close, fallback = null }: {
 }) {
   return <PanelBoundary close={close}><Suspense fallback={fallback}>{children}</Suspense></PanelBoundary>;
 }
+
+/** Keep the native modal barrier in place while the requested window is loading. */
+export function ModalBoundary({ children, close, kind }: {
+  children: ReactNode; close: () => void; kind: string;
+}) {
+  const slot = useRef<HTMLDivElement>(null);
+  const pending = useRef<HTMLDivElement>(null);
+  const previous = useRef(kind);
+  useLayoutEffect(() => {
+    // "Other formats" can also switch directly when both modules are cached.
+    const handoff = previous.current === "materialExport" && kind === "export";
+    slot.current?.toggleAttribute("data-keep-backdrop", handoff || !!pending.current);
+    pending.current?.toggleAttribute("data-keep-backdrop", handoff);
+    previous.current = kind;
+  }, [kind]);
+
+  const title = label("正在加载…", "Loading…");
+  if (kind === "none") {
+    const status = <div className="app-overlay-loading" role="status">{title}</div>;
+    return <OverlayBoundary key={kind} close={close} fallback={status}>{children}</OverlayBoundary>;
+  }
+  // No tab stops yet. Keep focus in the native dialog until a form takes over or Escape cancels.
+  const loading = <div className="app-modal-slot" ref={pending} onKeyDown={event => {
+    if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) event.preventDefault();
+  }}>
+    <Dialog className="app-loading-dialog" title={title} heading={false} localShortcuts close={close}>
+      <span role="status">{title}</span>
+    </Dialog>
+  </div>;
+  return <div className="app-modal-slot" ref={slot}>
+    <OverlayBoundary key={kind} close={close} fallback={loading}>{children}</OverlayBoundary>
+  </div>;
+}

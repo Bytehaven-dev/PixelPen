@@ -10,7 +10,7 @@
   border: 1px solid var(--border-control);
   border-radius: var(--radius-md);
   color: var(--text);
-  animation: pp-pane-fade 180ms var(--ease-crisp) backwards;
+  animation: pp-fade-in var(--dur-ui) var(--ease-crisp) backwards;
 }
 .pp-coach-copy { min-width: 0; }
 .pp-coach-copy strong { font-size: var(--font-heading); font-weight: var(--weight-heading); }
@@ -36,8 +36,13 @@
   color: var(--accent-text);
   border-color: var(--accent-border);
 }
-.pp-coach-actions .pp-coach-primary:not(:disabled):hover,
-.pp-tour-choices .pp-tour-continue:not(:disabled):hover { background: var(--accent-soft-hover); }
+.pp-coach-actions .pp-coach-primary:enabled:is(:hover, :active),
+.pp-tour-choices .pp-tour-continue:enabled:is(:hover, :active),
+.pp-practice-ref.is-active:enabled:is(:hover, :active) {
+  background: var(--accent-soft-hover);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
 .pp-tour-choices { flex-wrap: wrap; }
 .pp-tour-copy .pp-tour-heart { justify-self: start; }
 @container editor (width > 840px) {
@@ -115,7 +120,7 @@
 .pp-practice-steps {
   flex: none;
   white-space: nowrap;
-  animation: pp-pane-fade 160ms var(--ease-crisp);
+  animation: pp-fade-in var(--dur-ui) var(--ease-crisp);
 }
 .pp-practice-steps .mono {
   padding: 2px 7px;

@@ -4,35 +4,49 @@
   font-size: var(--font-control); overflow: auto;
 }
 .dialog.stamp-library.with-editor { width: min(572px, calc(100vw - 24px)); }
+/* A stroke uses its initial canvas rect until release. Keep that rect still from the first frame. */
+.dialog.stamp-library:has(> .stamp-workspace) { animation-name: pp-fade-in; }
 .stamp-library > .dialog-head { margin: 0; flex-shrink: 0; }
-.stamp-library > :not(.stamp-list, .stamp-workspace) { flex-shrink: 0; }
+.dialog.stamp-library > :not(.stamp-workspace) { flex-shrink: 0; }
 .stamp-library .stamp-workspace { min-height: 100px; overflow: auto; }
 .stamp-library .stamp-workspace[hidden] { display: none; }
-.stamp-library .stamp-current, .stamp-row, .stamp-pick, .stamp-save label, .stamp-actions {
+.stamp-library .stamp-current, .stamp-save label, .stamp-actions {
   display: flex; align-items: center; min-width: 0; gap: 6px;
 }
-.stamp-library .stamp-current { padding: 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--well); }
+.stamp-library .stamp-current { height: var(--stamp-card-height); padding: 0 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--well); }
 .stamp-library .stamp-thumbnail {
   display: grid; place-items: center; flex: none; width: 58px; height: 40px; border-radius: var(--radius-sm); overflow: hidden;
 }
 .stamp-thumbnail canvas { image-rendering: pixelated; width: 100%; height: 100%; object-fit: contain; max-height: 40px; }
-.stamp-library .stamp-list { min-height: 56px; max-height: min(354px, 46dvh); overflow: auto; overscroll-behavior: contain; }
-.stamp-library .stamp-empty { display: grid; place-items: center; text-align: center; min-height: 76px; padding: 8px; color: var(--muted); }
-.stamp-library .stamp-row { min-height: 54px; padding: 3px 6px 3px 2px; border-radius: var(--radius-sm); }
-.stamp-library .stamp-row:hover, .stamp-library .stamp-row:focus-within { background: var(--hover); }
-.stamp-library .stamp-row[data-current] { background: var(--accent-soft); }
+.tool-library.stamp-library {
+  --stamp-gap: var(--space-md); --stamp-card-height: 54px; --stamp-empty-height: 56px;
+  --stamp-list-size: max(var(--stamp-empty-height), min(7, var(--stamp-rows)) * var(--library-row-height));
+  --library-list-height: calc(var(--stamp-list-size) + var(--stamp-spare, 0px));
+  gap: var(--stamp-gap); overflow: hidden auto;
+}
+/* A matching stamp lives in the list. Share its card's space with the list and save notice. */
+.tool-library.stamp-library[data-has-current]:not(:has(> .stamp-current)) {
+  --stamp-spare: calc(var(--stamp-card-height) + var(--stamp-gap) - var(--stamp-notice-size, 0px));
+}
+.tool-library.stamp-library:has(> .stamp-notice) { --stamp-notice-size: calc(var(--control-sm) + var(--stamp-gap)); }
+.tool-library.stamp-library[data-compact] {
+  --stamp-gap: 2px; --stamp-card-height: 42px; --stamp-empty-height: var(--library-row-height);
+  padding-block: var(--space-xs);
+}
+.tool-library.stamp-library .stamp-list { min-height: calc(var(--library-row-height) + var(--stamp-spare, 0px)); }
+.stamp-library[data-compact] .stamp-empty { padding-block: var(--space-xs); }
+.stamp-library .stamp-empty { display: grid; place-items: center; text-align: center; min-height: var(--stamp-empty-height); padding: 8px; color: var(--muted); }
 .stamp-library .stamp-pick > svg { color: var(--accent); flex-shrink: 0; }
-.stamp-library .stamp-pick { flex: 1; justify-content: flex-start; text-align: left; padding: 3px; }
 .stamp-library :is(.stamp-pick, .stamp-current, .stamp-save label) > span:last-of-type {
   min-width: 0; flex: 1; display: grid; gap: 2px; text-align: left;
 }
-.stamp-library strong { font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.stamp-library small { color: var(--muted); font-variant-numeric: tabular-nums; }
+.stamp-library strong { font-weight: var(--weight-control); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.stamp-library small { font-size: var(--font-control); color: var(--muted); font-variant-numeric: tabular-nums; }
 .stamp-library .stamp-save { display: grid; gap: 14px; }
 .stamp-library .stamp-save label { gap: 10px; }
 .stamp-library .stamp-save input { min-width: 0; width: 100%; height: 30px; padding-inline: 8px; }
-.stamp-library .stamp-actions { padding-top: 12px; border-top: 1px solid var(--border-subtle); }
-.stamp-library .stamp-actions button { flex: 1; }
+.stamp-library .stamp-actions button { flex: 1; height: 28px; }
+.stamp-notice { display: flex; align-items: center; justify-content: space-between; min-height: var(--control-sm); color: var(--muted); }
 .stamp-library .dialog-footer { display: flex; flex-wrap: wrap; margin: 0; gap: 8px; }
 .stamp-library .dialog-footer > :first-child { margin-right: auto; }
 .stamp-library [role=alert] { color: var(--danger); overflow-wrap: anywhere; }

@@ -137,7 +137,7 @@ export default function RecoveryDialog({ snapshots, initialId, cancel, refresh, 
       </div>
     </Dialog>;
   }
-  return <Dialog title={heading} icon={History} close={close} className="pp-dialog restore-center restore-session">
+  return <Dialog title={heading} icon={History} close={close} closeDisabled={working} className="pp-dialog restore-center restore-session">
     <div className="restore-layout">
       <section className="restore-list">
         <div className="restore-heading">
@@ -162,7 +162,10 @@ export default function RecoveryDialog({ snapshots, initialId, cancel, refresh, 
               if (next.has(row.docId)) next.delete(row.docId); else next.add(row.docId);
               return next;
             })} />
-          <button disabled={blocked} aria-pressed={item?.docId === row.docId} onClick={() => setFocus(row.docId)}>
+          <button disabled={blocked} aria-pressed={item?.docId === row.docId} onClick={() => {
+            if (row === item) preview?.retry?.();
+            setFocus(row.docId);
+          }}>
             <b>{title(row, i)}</b>
             <span>{row.path ? t("已保存的工程", "Saved project") : row.unverified ? t("版本待核实", "Versions unverified") : (row.docId.startsWith("agent-")
               ? t("Agent 作画草稿", "Agent draft") : t("自动快照", "Autosave")) + " · " + recoveryVersions(row).length}</span>
@@ -179,7 +182,10 @@ export default function RecoveryDialog({ snapshots, initialId, cancel, refresh, 
           {item.sourcePath && <span className="restore-path" title={item.sourcePath}>{item.sourcePath}</span>}
           {!item.unverified && <div className="restore-choices">
             {recoveryVersions(item).map((v) => <button key={v.version} aria-pressed={v.version === version} disabled={blocked}
-              onClick={() => setChoices((prev) => new Map(prev).set(item, v.version))}>
+              onClick={() => {
+                if (v.version === version) preview?.retry?.();
+                setChoices((prev) => new Map(prev).set(item, v.version));
+              }}>
               <b>{v.version === (item.version ?? 0) ? t("最新", "Latest") : t("较早 ", "Earlier ") + v.version}</b>
               <small>{restoreDate(v.modifiedAtMs)}</small>
             </button>)}

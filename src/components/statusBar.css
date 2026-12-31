@@ -159,6 +159,7 @@
 .status-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
 .status-buttons button { min-height: var(--control-sm); background: var(--button-bg); scroll-margin-block: 4px; }
 .status-buttons button:not(:last-child) { color: var(--accent-text); background: var(--accent-soft); }
+.status-buttons button:not(:last-child):enabled:is(:hover, :active) { background-color: var(--accent-soft-hover); }
 @media (max-width: 950px) {
   .status-wide, .status-problem:not(:only-child) .status-context { display: none; }
   .status-main[data-mode="transform"] :is(.status-diff, .status-wrap) { display: none; }

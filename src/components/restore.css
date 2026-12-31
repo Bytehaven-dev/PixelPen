@@ -22,7 +22,8 @@
 .restore-detail { padding-inline-start: 16px; overflow-y: auto; }
 .restore-heading { flex: none; min-height: 24px; }
 .restore-heading b { font-weight: var(--weight-heading); }
-.restore-heading label { color: var(--muted); margin-left: auto; display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.restore-heading label { color: var(--muted); margin-left: auto; display: flex; align-items: center; gap: 5px; }
+.restore-heading label:has(input:enabled) { cursor: pointer; }
 .restore-heading small, .restore-heading .pp-button { margin-left: auto; flex: none; }
 .restore-heading small, .restore-path, .restore-total, .restore-frames span { font: var(--font-control)/1.4 var(--mono); color: var(--muted); }
 .restore-total { padding-inline-start: 3px; }
@@ -49,10 +50,14 @@
 .point-item[aria-pressed=true] :is(svg,b), .recovery-project[data-active=true] b, .restore-choices button[aria-pressed=true] b {
   color: var(--accent-text);
 }
-.point-item[aria-pressed=true]:hover, .recovery-project[data-active=true]:hover { background: var(--accent-soft-hover); }
+.recovery-project {
+  transition: background-color var(--dur-fast) var(--ease-crisp), border-color var(--dur-fast) var(--ease-crisp);
+}
+.recovery-project:hover:has(> button:enabled) { background: var(--hover-fill); }
+.point-item[aria-pressed=true]:enabled:hover,
+.recovery-project[data-active=true]:hover:has(> button:enabled) { background: var(--accent-soft-hover); }
 .recovery-project button { border: none; padding: 0; background: none; }
-.recovery-project button:not(:disabled):hover { background: none; }
-.recovery-project:hover { background: var(--hover-fill); }
+.restore-rows .recovery-project button:enabled:is(:hover, :active) { background: none; color: var(--muted); }
 .recovery-project input[type=checkbox] { margin-top: 2px; }
 .recovery-discard {
   display: grid; gap: 5px; padding: 10px 0; border-bottom: 1px solid var(--rule);

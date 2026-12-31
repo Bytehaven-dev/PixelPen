@@ -117,6 +117,7 @@ export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, na
   const [flipH, setFlipH] = useState(false);
   const [pickMode, setPickMode] = useState(false);
   const [pickedHint, setPickedHint] = useState<string | null>(null);
+  const pickedHintTimer = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const board = useRef<HTMLElement>(null);
   const request = useRef(0);
@@ -150,11 +151,15 @@ export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, na
   }, [open]);
 
   useLayoutEffect(() => {
+    if (!open) setPickedHint(null);
     if (open && !presetImage && !document.querySelector("dialog[open], [aria-modal=true]") &&
         !document.activeElement?.closest("input, textarea, [contenteditable=true], [role=textbox]")) {
       board.current?.focus({ preventScroll: true });
     }
-    return () => { request.current++; };
+    return () => {
+      request.current++;
+      window.clearTimeout(pickedHintTimer.current);
+    };
   }, [open]);
 
   const showingPreset = open && !!presetImage && !loaded;
@@ -312,8 +317,9 @@ export function ReferenceBoard({ open, onClose, onPickColor, readNativeImage, na
     if (x < 0 || x >= image.width || y < 0 || y >= image.height) return;
     const hex = sampleHex({ kind: "visible", pixels: image.pixels }, image.width, { x: flipH ? image.width - 1 - x : x, y });
     onPickColor(hex, event.button === 2);
+    window.clearTimeout(pickedHintTimer.current);
     setPickedHint(hex);
-    window.setTimeout(() => setPickedHint((curr) => (curr === hex ? null : curr)), 1400);
+    pickedHintTimer.current = window.setTimeout(() => setPickedHint(null), 1400);
   }
 
   return (

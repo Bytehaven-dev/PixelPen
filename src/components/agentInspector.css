@@ -1,3 +1,7 @@
+/* Two-line Agent tabs can use the strip's top inset without moving the canvas. */
+.editor:has(> .docbar[data-has-activity="true"] > .doc-tabs) { --docbar-h: inherit; }
+.docbar[data-has-activity="true"] .doc-tab[data-has-status="true"] { height: var(--docbar-h); }
+
 /* Leave selection, search, visibility and drag feedback on the row itself. */
 .layers-card .layer-row[data-agent-drawing] .layer-thumb {
   border-color: var(--accent);

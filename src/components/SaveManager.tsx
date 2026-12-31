@@ -246,7 +246,7 @@ export default function SaveManager({ tabs, initialId, review, issues, save, syn
   }
 
   return <Dialog title={review && conflicts ? t("核对磁盘版本", "Review disk version") : t("批量保存", "Save multiple projects")}
-    icon={Save} close={close} className="pp-dialog save-manager">
+    icon={Save} close={close} closeDisabled={working} className="pp-dialog save-manager">
     <div className="save-layout">
       <section className="save-browser">
         <div className="save-title">

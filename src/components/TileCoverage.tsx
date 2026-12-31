@@ -1,5 +1,6 @@
-import { useLayoutEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronLeft, ChevronRight, Crosshair } from "lucide-react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Crosshair } from "lucide-react";
+import { CollapseChevron, CollapsibleSection } from "./ui/Controls";
 import { coverageNeighborhood, type CoverageRow, type TerrainCoverage } from "../core/tiles/coverage";
 import { label } from "../ui";
 import "./tileCoverage.css";
@@ -58,7 +59,20 @@ const filters = {
 };
 
 export function TileCoverage({ report, atlas, locate, locateUnassigned }: Props) {
-  const [open, setOpen] = useState(false);
+  const id = useId();
+  const [phase, setPhase] = useState<"closed" | "open" | "closing">("closed");
+  const open = phase === "open";
+  // Keep the preview for the collapse, then stop redrawing it during canvas edits.
+  useLayoutEffect(() => {
+    if (phase !== "closing") return;
+    const animations = document.getElementById(id)?.getAnimations() ?? [];
+    if (!animations.length) return setPhase("closed");
+    let cancelled = false;
+    void Promise.allSettled(animations.map(animation => animation.finished)).then(() => {
+      if (!cancelled) setPhase("closed");
+    });
+    return () => { cancelled = true; };
+  }, [id, phase]);
   const [picked, setPicked] = useState<{ mask: number; index?: number }>();
   const [unassigned, setUnassigned] = useState(0);
   const [filter, setFilter] = useState<keyof typeof filters>();
@@ -81,13 +95,8 @@ export function TileCoverage({ report, atlas, locate, locateUnassigned }: Props)
     setPicked({ mask: target.slot.mask, index });
     if (index !== undefined) locate(target, index);
   }
-  return <div className="tile-coverage">
-    <button type="button" className="pp-panel-btn tc-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
-      {open ? <ChevronDown /> : <ChevronRight />}
-      {label("组合检查", "Coverage")} <span className="mono">{painted}/{rows.length}</span>
-      {issues > 0 && <span className="tc-warn">{label("待查 ", "Review ")}{issues}</span>}
-    </button>
-    {open && <>
+  const content = phase !== "closed" && (
+    <div className="tc-body">
       <div className="tc-counts" role="group" aria-label={label("筛选组合", "Filter patterns")}>
         {!atlas && chip("missing", label("? 缺掩码", "? Missing"))}
         {chip("empty", label("○ 全透明", "○ Transparent"))}
@@ -131,6 +140,15 @@ export function TileCoverage({ report, atlas, locate, locateUnassigned }: Props)
         locateUnassigned(noMask);
         setUnassigned((unassigned + 1) % report.unassigned.length);
       }}><Crosshair />{label("未设掩码", "Unassigned")} ({report.unassigned.length}) · #{noMask}</button>}
-    </>}
+    </div>
+  );
+  return <div className="tile-coverage">
+    <button type="button" className="pp-panel-btn tc-toggle" aria-expanded={open} aria-controls={id}
+      onClick={() => setPhase(open ? "closing" : "open")}>
+      <CollapseChevron open={open} />
+      {label("组合检查", "Coverage")} <span className="mono">{painted}/{rows.length}</span>
+      {issues > 0 && <span className="tc-warn">{label("待查 ", "Review ")}{issues}</span>}
+    </button>
+    <CollapsibleSection id={id} open={open}>{content}</CollapsibleSection>
   </div>;
 }

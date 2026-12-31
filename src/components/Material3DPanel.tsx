@@ -3,7 +3,7 @@ import { Box, Download, Maximize2, Minimize2 } from "lucide-react";
 import { Artwork } from "../Artwork";
 import { label } from "../ui";
 import { getLocale } from "../core/i18n";
-import { tryMakeMaterial3DMaps } from "../core/material3d/maps";
+import { createMaterial3DPreviewMaps } from "../core/material3d/maps";
 import { toUserMessage } from "../core/errorMessages";
 import type { Material3DSettings } from "../core/material3d/types";
 import { materialChannel } from "../core/material3d/workspace";
@@ -21,7 +21,7 @@ type Props = {
   selectTile: (index: number) => void;
   paintKey: object | null;
   paint: (points: Point[], breaks: readonly number[]) => void;
-  locate: (point: Point) => void;
+  locate: (point: Point | undefined) => void;
   onError: (message: string) => void;
   onExport: () => void;
   onHide: () => void;
@@ -30,7 +30,8 @@ type Props = {
 export function Material3DPanel({ doc, settings, sessionKey, tile, selectTile, paintKey, paint, locate, onError, onExport, onHide }: Props) {
   const [expanded, setExpanded] = useState(false);
   const channel = materialChannel(doc) ?? "base";
-  const result = useMemo(() => tryMakeMaterial3DMaps(doc, settings), [doc, settings]);
+  const readMaps = useMemo(createMaterial3DPreviewMaps, []);
+  const result = useMemo(() => readMaps(doc, settings), [readMaps, doc, settings]);
   if (!result.ok) return <section className="mat3d-pane" aria-label={label("3D 材质", "3D material")}>
     <div className="mat3d-model">
       <p className="field-error" role="alert">{toUserMessage(result.error)}</p>

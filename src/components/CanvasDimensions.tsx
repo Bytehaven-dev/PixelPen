@@ -5,8 +5,8 @@ import { compositeFrame } from "../core/compositor";
 import { croppedFrameCount, frameContentBounds, reframeOffset, validSide } from "../core/canvasSize";
 import { MAX_SIDE } from "../core/types";
 import type { PixelDocument, Point } from "../core/types";
-import { computeScrubValue } from "../core/uiControlMath";
 import { label } from "../ui";
+import { useNumberScrub } from "./ui/Controls";
 import "./canvasDimensions.css";
 
 // Typed dimensions are live drafts. Never coerce a bad value on blur before a destructive submit.
@@ -15,12 +15,21 @@ export function PixelInput({ name, axis, value, change, disabled, min = 1, max =
   disabled?: boolean; min?: number; max?: number;
   pair?: { w: number; h: number; change: (w: number, h: number) => void };
 }) {
-  const drag = useRef<{ x: number; start: number } | null>(null);
-  const input = useRef<HTMLInputElement>(null);
   const original = useRef({ value, w: pair?.w, h: pair?.h });
   const invalid = !Number.isInteger(value) || value < min || value > max;
+  const scrub = useNumberScrub({
+    startValue: invalid ? NaN : value, min, max, disabled, change,
+    cancel(_, start) {
+      const before = original.current;
+      if (start === undefined && Object.is(value, before.value) && Object.is(pair?.w, before.w) && Object.is(pair?.h, before.h)) return false;
+      // Undo both sides directly. Rounding the inverse ratio can change the other side.
+      if (pair && before.w !== undefined && before.h !== undefined) pair.change(before.w, before.h);
+      else change(before.value);
+      return true;
+    },
+  });
   useEffect(() => {
-    const field = input.current!;
+    const field = scrub.input.current!;
     const wheel = (event: WheelEvent) => {
       if (disabled || document.activeElement !== field || !event.deltaY) return;
       event.preventDefault();
@@ -28,37 +37,13 @@ export function PixelInput({ name, axis, value, change, disabled, min = 1, max =
     };
     field.addEventListener("wheel", wheel, { passive: false });
     return () => field.removeEventListener("wheel", wheel);
-  }, [change, disabled, invalid, max, min, value]);
-  return <span className={"pp-scrub pp-pixel-input" + (disabled ? " is-disabled" : "")}>
-    {axis && <span className="pp-scrub-handle"
-      onPointerDown={e => {
-        if (disabled || e.button !== 0 || invalid) return;
-        e.preventDefault();
-        e.currentTarget.setPointerCapture(e.pointerId);
-        drag.current = { x: e.clientX, start: value };
-      }}
-      onPointerMove={e => {
-        const from = drag.current;
-        if (!from || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
-        change(computeScrubValue(from.start, e.clientX - from.x, min, max, 1, e.shiftKey ? 2 : e.altKey ? 14 : 6));
-      }}
-      onLostPointerCapture={() => { drag.current = null; }}>{axis}</span>}
-    <input ref={input} type="number" className="pp-scrub-input mono" aria-label={name} aria-invalid={invalid} required
+  }, [change, disabled, invalid, max, min, value, scrub.input]);
+  return <span {...scrub.container} className={"pp-scrub pp-pixel-input" + (disabled ? " is-disabled" : "")}>
+    {axis && <span className="pp-scrub-handle" {...scrub.handle}>{axis}</span>}
+    <input ref={scrub.input} type="number" className="pp-scrub-input mono" aria-label={name} aria-invalid={invalid} required
       min={min} max={max} step={1} disabled={disabled} value={Number.isFinite(value) ? value : ""}
       onFocus={() => { original.current = { value, w: pair?.w, h: pair?.h }; }} onChange={e => change(e.currentTarget.valueAsNumber)}
-      onKeyDown={e => {
-        const before = original.current;
-        if (e.key === "Escape" && Object.is(value, before.value) && Object.is(pair?.w, before.w) && Object.is(pair?.h, before.h)) return;
-        if (e.key === "Enter" || e.key === "Escape") {
-          e.preventDefault();
-          if (e.key === "Escape") {
-            // Undo both sides directly. Rounding the inverse ratio can change the other side.
-            if (pair && before.w !== undefined && before.h !== undefined) pair.change(before.w, before.h);
-            else change(before.value);
-          }
-          e.currentTarget.blur();
-        }
-      }} />
+      onBlur={scrub.onBlur} onKeyDown={scrub.onKeyDown} />
     <span className="pp-scrub-unit mono" aria-hidden="true">px</span>
   </span>;
 }

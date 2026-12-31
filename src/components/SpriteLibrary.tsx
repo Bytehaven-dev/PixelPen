@@ -271,7 +271,7 @@ export default function SpriteLibrary(props: Props) {
     });
   }
 
-  return <Dialog className="pp-dialog sprite-library" icon={Grid2X2} title={t("多帧素材库", "Sprite library")} close={close}>
+  return <Dialog className="pp-dialog sprite-library" icon={Grid2X2} title={t("多帧素材库", "Sprite library")} close={close} closeDisabled={busy}>
     <div className="sl-layout">
       <aside>
         <div className="sl-line">

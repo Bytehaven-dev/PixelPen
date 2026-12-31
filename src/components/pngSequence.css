@@ -1,19 +1,28 @@
-.dialog.png-sequence { width: min(750px, calc(100vw - 24px)); }
+.dialog.png-sequence {
+  width: min(750px, calc(100vw - 24px));
+  --png-editor-height: clamp(254px, 55vh, 408px);
+}
 .png-summary, .png-tools, .png-playback, .png-read-error, .png-reading {
   display: flex; align-items: center; gap: var(--space-md);
 }
 .png-summary { flex-wrap: wrap; gap: 4px 16px; color: var(--muted); font-size: var(--font-control); }
 .png-summary strong { color: var(--text); font-size: var(--font-heading); font-weight: var(--weight-heading); }
 .png-transparent { color: var(--accent-text); }
-.png-reading { justify-content: center; min-height: 112px; color: var(--muted); flex-wrap: wrap; }
+/* Reserve the editor and its summary row without moving the footer as frames arrive. */
+.png-sequence .dialog-form:has(> :is(.png-reading, .png-read-error):first-child) { grid-template-rows: minmax(112px, 1fr) auto; }
+.png-reading, .png-read-error:first-child {
+  height: calc(var(--png-editor-height) + 1lh + 11px); max-height: 100%;
+  font-size: var(--font-heading);
+}
+.png-reading { justify-content: center; color: var(--muted); flex-wrap: wrap; }
 .png-reading progress { accent-color: var(--accent); }
-.png-read-error { justify-content: space-between; }
+.png-read-error { justify-content: space-between; overflow: auto; }
 .png-read-error p, .png-gaps { overflow-wrap: anywhere; }
 .png-read-error p { margin: 0; }
 .png-gaps { color: var(--warning); font-size: var(--font-control); }
 .png-editor {
   display: grid; gap: 16px; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-  height: clamp(254px, 55vh, 408px);
+  height: var(--png-editor-height);
 }
 .png-order, .png-options {
   display: grid; gap: var(--space-md); grid-template-columns: minmax(0, 1fr); min-height: 0;
@@ -35,6 +44,8 @@
   grid-template-columns: 14px max-content 32px minmax(0, 1fr) auto auto;
   padding: 4px 6px 4px 3px; border-radius: var(--radius-xs); color: var(--text-soft);
   font-size: var(--font-control); cursor: grab; touch-action: none;
+  /* The inset shadow marks a single drop target, even during fast drags. */
+  transition-property: background-color, border-color, color, transform;
 }
 .png-entry .mono, .png-entry > svg, .png-hint { color: var(--muted); }
 .png-entry .mono { text-align: end; font-size: var(--font-control); line-height: var(--line-control); white-space: nowrap; }
@@ -56,6 +67,7 @@
 .png-playback span, .png-hint { font-size: var(--font-control); }
 .png-playback span { white-space: nowrap; }
 @media (max-width: 630px) {
+  .dialog.png-sequence { --png-editor-height: 520px; }
   .png-editor { grid-template-columns: minmax(0, 1fr); height: auto; }
   .png-order { height: 244px; }
   .png-options { grid-template-rows: 144px auto auto auto; }

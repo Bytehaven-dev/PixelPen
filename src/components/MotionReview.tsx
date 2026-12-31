@@ -26,10 +26,19 @@ export function MotionReview({ original, preview, variant, back, apply }: Motion
     : request.kind === "smear" ? { from: request.to, to: request.to } : { from: 0, to: doc.frames.length - 1 };
   const [view, setView] = useState<"before" | "after">("after");
   const [frame, setFrame] = useState(frameIndex);
-  const [playing, setPlaying] = useState(() => from < to && !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    && !(request.kind === "secondary" && request.options.effect.kind === "hitShake"));
+  const reduced = useMemo(() => window.matchMedia("(prefers-reduced-motion: reduce)"), []);
+  const [playing, setPlaying] = useState<"auto" | "manual" | false>(() =>
+    from < to && !reduced.matches && !(request.kind === "secondary" && request.options.effect.kind === "hitShake")
+      ? "auto" : false);
   const step = useRef(frameIndex - from);
   const plan = useMemo(() => createPlaybackPlan(doc.frames, { from, to, loop: true, direction: "forward" }), [doc.frames, from, to]);
+  useEffect(() => {
+    if (playing !== "auto") return;
+    const stopPreview = () => { if (reduced.matches) setPlaying(false); };
+    stopPreview();
+    reduced.addEventListener("change", stopPreview);
+    return () => reduced.removeEventListener("change", stopPreview);
+  }, [reduced, playing]);
   useEffect(() => {
     if (!playing) return;
     return startPlayback(plan, {
@@ -56,7 +65,7 @@ export function MotionReview({ original, preview, variant, back, apply }: Motion
       <Artwork pixels={pixels} width={doc.width} height={doc.height} label={label(`第 ${frame + 1} 帧`, `Frame ${frame + 1}`)} />
     </div>
     {from !== to && <div className="motion-review-player">
-      <button type="button" className="pp-icon" aria-label={playbackLabel} onClick={() => setPlaying(!playing)}>
+      <button type="button" className="pp-icon" aria-label={playbackLabel} onClick={() => setPlaying(playing ? false : "manual")}>
         {playing ? <Pause /> : <Play />}
       </button>
       <button type="button" className="pp-icon" aria-label={label("上一帧", "Previous frame")}

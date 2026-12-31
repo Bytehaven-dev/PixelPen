@@ -19,7 +19,7 @@
 .pp-size-dialog .pp-template-icon { background: none; border: 0; width: 32px; height: 32px; }
 .pp-size-dialog .pp-template-copy strong { white-space: normal; }
 .pp-size-dialog .pp-template-copy small { white-space: pre-line; line-height: 1.45; }
-.pp-size-dialog .pp-template-card[aria-pressed="true"], .pp-size-dialog .presets button[aria-pressed="true"] {
+.pp-size-dialog :is(.pp-template-card, .presets button, .anchors button)[aria-pressed="true"] {
   background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text);
 }
 .pp-size-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
@@ -27,6 +27,11 @@
 .pp-size-dialog span.pp-section-caption, .pixelate-dialog span.pp-section-caption { font-size: var(--font-heading); }
 .pixelate-size { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
 .pixelate-size small { grid-column: 1 / -1; }
+.pixelate-dialog .two-fields { min-height: calc(1lh + var(--space-xs) + var(--control-md)); }
+.pixelate-dialog .dialog-art {
+  height: min(152px, 18dvh);
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
 .sheet-slice-output { grid-area: output; display: grid; gap: 6px; overflow-wrap: anywhere; text-wrap: balance; }
 .sheet-pick-btn small { flex: none; margin-left: auto; color: var(--muted); }
 .sheet-slice-preview .sheet-remainder { fill: var(--warning); opacity: 0.4; }

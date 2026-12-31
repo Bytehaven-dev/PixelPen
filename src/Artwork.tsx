@@ -23,6 +23,7 @@ function scratchSurface(pixels: Pixels, width: number, height: number) {
 
 type ArtworkProps = {
   width: number; height: number; pixels: Pixels | null; maxSide?: number; integerUpscale?: boolean;
+  suspended?: boolean;
   className?: string; label?: string; style?: CSSProperties; tint?: string; patch?: ArtworkPatch;
   canvasRef?: MutableRefObject<HTMLCanvasElement | null>;
   mirrors?: MutableRefObject<Set<HTMLCanvasElement>>;
@@ -85,7 +86,7 @@ export const WrapMirror = memo(function WrapMirror({
   return <canvas ref={ref} width={width} height={height} className={className} aria-hidden />;
 });
 
-export const Artwork = memo(function Artwork({ width, height, pixels, maxSide, integerUpscale, className, label, style, tint, patch, canvasRef, mirrors }: ArtworkProps) {
+export const Artwork = memo(function Artwork({ width, height, pixels, maxSide, integerUpscale, className, label, style, tint, patch, canvasRef, mirrors, suspended }: ArtworkProps) {
   const ref = useRef<HTMLCanvasElement>(null);
   const written = useRef<{ pixels: Pixels | null; w: number; h: number; tint?: string }>(null);
   const { w, h } = displaySize(width, height, maxSide, integerUpscale);
@@ -94,6 +95,11 @@ export const Artwork = memo(function Artwork({ width, height, pixels, maxSide, i
     return () => { if (canvasRef && canvasRef.current === ref.current) canvasRef.current = null; };
   }, [canvasRef]);
   useLayoutEffect(() => {
+    if (suspended) {
+      // Keep the last image through collapse. Resizing the canvas clears it.
+      if (written.current?.w !== w || written.current.h !== h) written.current = { pixels: null, w, h };
+      return;
+    }
     function syncMirrors() {
       const src = ref.current;
       if (!src || !mirrors?.current.size) return;
@@ -136,7 +142,7 @@ export const Artwork = memo(function Artwork({ width, height, pixels, maxSide, i
       const frame = requestAnimationFrame(paint);
       return () => cancelAnimationFrame(frame);
     }
-  }, [width, height, w, h, pixels, tint, patch, mirrors]);
+  }, [width, height, w, h, pixels, tint, patch, mirrors, suspended]);
   return <canvas ref={ref} width={w} height={h} className={className} style={style} role={label ? "img" : undefined}
     aria-label={label} aria-hidden={label ? undefined : true} />;
 });

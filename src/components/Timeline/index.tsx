@@ -412,6 +412,12 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
     else if (!props.loop && selection?.kind === "current") setSelection(null);
   }, [playing, props.loop]);
 
+  function syncViewport(scroll: HTMLElement) {
+    const left = scroll.scrollLeft, width = scroll.clientWidth, top = scroll.scrollTop, height = scroll.clientHeight;
+    setViewport(prev => prev.left === left && prev.width === width && prev.top === top && prev.height === height
+      ? prev : { left, width, top, height });
+  }
+
   useLayoutEffect(() => {
     if (collapsed) return;
     const scroll = scroller.current!;
@@ -438,7 +444,7 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
       }
       previousWidth = width;
       previousHeight = height;
-      setViewport({ left: scroll.scrollLeft, width, top: scroll.scrollTop, height });
+      syncViewport(scroll);
     };
     const observer = new ResizeObserver(measure);
     observer.observe(scroll);
@@ -465,10 +471,13 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
     if (collapsed) return;
     const scroll = scroller.current!;
     const left = frameIndex * column;
-    if (left < scroll.scrollLeft) scroll.scrollLeft = left;
-    else if (left + gutter + column > scroll.scrollLeft + scroll.clientWidth) {
+    const start = scroll.scrollLeft;
+    if (left < start) scroll.scrollLeft = left;
+    else if (left + gutter + column > start + scroll.clientWidth) {
       scroll.scrollLeft = left + gutter + column - scroll.clientWidth;
-    }
+    } else return;
+    // A jump past the one-column overscan needs new ticks and cards before paint.
+    if (Math.abs(scroll.scrollLeft - start) > column) syncViewport(scroll);
   }, [column, frameIndex, gutter, collapsed]);
 
   useLayoutEffect(() => {
@@ -858,8 +867,9 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
 
   function dropSlot(drag: Extract<Gesture, { kind: "frame" }>): number {
     const scroll = scroller.current!;
-    const ghostLeft = drag.x - drag.offsetX - scroll.getBoundingClientRect().left + scroll.scrollLeft - gutter;
-    return computeReorderSlot(frameMetrics, drag.from, ghostLeft);
+    // The grab offset starts at the inset card, but insertion uses full columns.
+    const columnLeft = drag.x - drag.offsetX - frameInset - scroll.getBoundingClientRect().left + scroll.scrollLeft - gutter;
+    return computeReorderSlot(frameMetrics, drag.from, columnLeft);
   }
 
   function track(drag: Gesture) {
@@ -876,24 +886,33 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
 
   useEffect(() => {
     if (!dragging) return;
+    const scroll = scroller.current!;
     let requestId = 0;
-    function scrollWhileDragging() {
-      const drag = gesture.current;
-      const scroll = scroller.current;
-      if (drag?.moved && scroll) {
-        const rect = scroll.getBoundingClientRect();
-        const dx = drag.x < rect.left + gutter + 16 ? -9 : drag.x > rect.right - 16 ? 9 : 0;
-        const dy = drag.kind === "cell" && Math.abs(drag.y - drag.originY) >= 4
-          ? drag.y < rect.top + 16 ? -7 : drag.y > rect.bottom - 16 ? 7 : 0 : 0;
-        const { scrollLeft, scrollTop } = scroll;
-        if (dx) scroll.scrollLeft += dx;
-        if (dy) scroll.scrollTop += dy;
-        if (scroll.scrollLeft !== scrollLeft || scroll.scrollTop !== scrollTop) track(drag);
-      }
-      requestId = requestAnimationFrame(scrollWhileDragging);
+    function queueScroll() {
+      if (!requestId) requestId = requestAnimationFrame(scrollWhileDragging);
     }
-    requestId = requestAnimationFrame(scrollWhileDragging);
-    return () => cancelAnimationFrame(requestId);
+    function scrollWhileDragging() {
+      requestId = 0;
+      const drag = gesture.current;
+      if (!drag?.moved) return;
+      const rect = scroll.getBoundingClientRect();
+      const dx = drag.x < rect.left + gutter + 16 ? -9 : drag.x > rect.right - 16 ? 9 : 0;
+      const dy = drag.kind === "cell" && Math.abs(drag.y - drag.originY) >= 4
+        ? drag.y < rect.top + 16 ? -7 : drag.y > rect.bottom - 16 ? 7 : 0 : 0;
+      const { scrollLeft, scrollTop } = scroll;
+      if (dx) scroll.scrollLeft += dx;
+      if (dy) scroll.scrollTop += dy;
+      if (scroll.scrollLeft !== scrollLeft || scroll.scrollTop !== scrollTop) {
+        track(drag);
+        queueScroll();
+      }
+    }
+    scroll.addEventListener("pointermove", queueScroll);
+    queueScroll();
+    return () => {
+      scroll.removeEventListener("pointermove", queueScroll);
+      cancelAnimationFrame(requestId);
+    };
   }, [dragging, column, gutter, structure]);
 
   function move(event: PointerEvent<HTMLDivElement>) {
@@ -970,7 +989,8 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
   }
 
   function keyboard(event: KeyboardEvent<HTMLElement>) {
-    if (event.defaultPrevented || menu || markerIndex !== null || tagEditor || fpsEditor || durationEditor || tweenEditor || (event.target as Element).closest("input, select, textarea, [contenteditable]")) return;
+    if (event.defaultPrevented || menu || markerIndex !== null || tagEditor || fpsEditor || durationEditor || tweenEditor
+      || (event.target as Element).closest("input, select, textarea, [contenteditable], [data-shortcuts-local], [role=listbox]")) return;
     // Resolve the same commands as the canvas, including remaps. A frame header or
     // numeric control must not edit a stale selection or fall through to canvas pixels.
     const chord = eventChord(event.nativeEvent);
@@ -1003,7 +1023,8 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
     if (event.key === "Escape" && selection) {
       event.preventDefault();
       event.stopPropagation();
-      clearSelection();
+      // Closing an overlay can restore focus here while Escape is still held.
+      if (!event.repeat) clearSelection();
       return;
     }
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
@@ -1219,12 +1240,9 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
       {feedback && <span className="pp-timeline-feedback" role="status">{feedback}</span>}
     </header>
 
-    <div id="timeline-frames" hidden={collapsed} className="pp-timeline-scroll" ref={scroller} onScroll={(event) => {
-      const scroll = event.currentTarget;
-      const left = scroll.scrollLeft, width = scroll.clientWidth, top = scroll.scrollTop, height = scroll.clientHeight;
-      setViewport(prev => prev.left === left && prev.width === width && prev.top === top && prev.height === height
-        ? prev : { left, width, top, height });
-    }} onPointerMove={move} onPointerUp={(event) => end(event)} onPointerCancel={(event) => end(event, true)}
+    <div id="timeline-frames" hidden={collapsed} className="pp-timeline-scroll" ref={scroller}
+      onScroll={event => syncViewport(event.currentTarget)}
+      onPointerMove={move} onPointerUp={(event) => end(event)} onPointerCancel={(event) => end(event, true)}
       onLostPointerCapture={(event) => end(event, true)}>
       <div style={{ width: contentWidth }}>
         <FrameRuler frames={doc.frames} frame={frameIndex} agentFrame={pen?.frameIndex} columns={columns} gutter={gutter} column={column}
@@ -1247,7 +1265,8 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
             ])}>{tag.name}</button>)}
         </div>}
 
-        <div className={"pp-timeline-frame-row" + (matrix ? " matrix" : "")} data-narrow={sharedDurationUnit || undefined}>
+        <div className={"pp-timeline-frame-row" + (matrix ? " matrix" : "")} data-narrow={sharedDurationUnit || undefined}
+          data-playing={playing || undefined}>
           {matrix && <span className="pp-timeline-layer" style={{ width: gutter, padding: "6px 5px" }}>
             {sharedDurationUnit ? uiLabel("图层 · 时长 (ms)", "Layers · ms") : uiLabel("图层", "Layers")}
           </span>}
@@ -1288,9 +1307,9 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
                     from: index,
                     shift: event.shiftKey,
                     toggle: event.ctrlKey || event.metaKey,
-                    offsetX: card ? event.clientX - card.left : column / 2,
+                    offsetX: card ? event.clientX - card.left : column / 2 - frameInset,
                     offsetY: card ? event.clientY - card.top : 36,
-                    width: card ? card.width : column - 4,
+                    width: card ? card.width : column - frameInset * 2,
                     height: card ? card.height : 75,
                   });
                 }}
@@ -1389,7 +1408,7 @@ export const Timeline = memo(function Timeline(props: TimelineProps) {
         edit(base => setFrameMarker(base, markerIndex, note), uiLabel("编辑帧标记", "Edit frame marker"));
         setMarkerIndex(null);
       }} />}
-    {menu && <ContextMenu menu={menu} dismiss={dismissMenu} />}
+    <ContextMenu menu={menu} dismiss={dismissMenu} />
     {tagEditor && <TagForm tag={tagEditor.tag} selected={tagEditor.selected} frameCount={total} close={() => setTagEditor(null)} apply={(draft) => {
       edit((base) => saveTag(base, draft), draft.id ? uiLabel("编辑动画 Tag", "Edit animation tag") : uiLabel("新建动画 Tag", "New animation tag"));
       setTagEditor(null);

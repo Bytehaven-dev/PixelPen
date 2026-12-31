@@ -25,8 +25,10 @@
   grid-template-columns: 36px minmax(0, 1fr) auto; gap: 7px; padding: 5px;
   flex: 1; min-width: 0; height: auto; white-space: normal;
 }
+.asset-rows .pp-asset[aria-current="true"]:enabled:is(:hover, :active) { background-color: var(--accent-soft-hover); }
 .asset-rows .pp-asset-details small { color: var(--muted); line-height: 1.26; font-size: var(--font-control); }
-.asset-browser .asset-star[aria-pressed="true"] { color: var(--warning); }
+.asset-browser .asset-star[aria-pressed="true"],
+.asset-browser .asset-star[aria-pressed="true"]:enabled:is(:hover, :active) { color: var(--warning); }
 .asset-browser .asset-star[aria-pressed="true"] svg { fill: currentColor; }
 .asset-state { font-size: var(--font-control); color: var(--muted); white-space: nowrap; }
 .asset-browser [data-state="stale"], .asset-browser [data-state="dirty"] { color: var(--warning); }

@@ -110,7 +110,7 @@ export default function RestorePoints({ doc, tabId, path, pending, onRecover, on
     });
   }
 
-  return <Dialog className="pp-dialog restore-center" icon={Bookmark} title={t("工程还原点", "Restore points")} close={close}>
+  return <Dialog className="pp-dialog restore-center" icon={Bookmark} title={t("工程还原点", "Restore points")} close={close} closeDisabled={working}>
     {doc && <div className="point-create">
       <b title={path ?? project}>{project}</b>
       <input maxLength={64} aria-label={t("还原点名称", "Restore point name")} placeholder={t("还原点名称", "Restore point name")}
@@ -128,7 +128,11 @@ export default function RestorePoints({ doc, tabId, path, pending, onRecover, on
         </div>
         <div className="restore-rows" ref={list}>
           {filtered.map((item) => <button className="point-item" key={item.id} disabled={blocked} aria-pressed={item.id === point?.id}
-            title={item.sourcePath ?? item.projectName} onClick={() => { select(item.id); setError(""); }}>
+            title={item.sourcePath ?? item.projectName} onClick={() => {
+              if (item === point) preview?.retry?.();
+              select(item.id);
+              setError("");
+            }}>
             <Bookmark size={15} /><span>
               <b>{item.label}</b>
               <span>{item.sourcePath ? [folders.get(item.sourcePath), basename(item.sourcePath)].filter(Boolean).join(" · ") : item.projectName}</span>

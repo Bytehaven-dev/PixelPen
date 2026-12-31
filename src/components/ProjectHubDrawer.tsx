@@ -90,7 +90,7 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
     setLintError(null);
   }, [rootDir]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
     const element = panel.current;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -100,7 +100,7 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
         if (!element || event.ctrlKey || event.metaKey || event.altKey) return;
         const target = event.target;
         if (!(target instanceof HTMLElement) || (target !== document.body && !element.contains(target))) return;
-        if (element.closest("[inert]") || document.querySelector("dialog[open], .popup, .pp-palette-backdrop")) return;
+        if (element.closest("[inert]") || document.querySelector("dialog[open], .popup:not([inert]), .pp-palette-backdrop")) return;
         const controls = [...element.querySelectorAll<HTMLElement>("button, input, select, textarea, summary, [tabindex]")]
           .filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length);
         const edge = event.shiftKey ? controls[0] : controls.at(-1);
@@ -112,7 +112,7 @@ export function ProjectHubDrawer(props: ProjectHubDrawerProps) {
         return;
       }
       if (event.key !== "Escape" || event.repeat) return;
-      if (document.querySelector("dialog[open], .popup, .pp-select-popover, .pp-palette-backdrop")) return;
+      if (document.querySelector("dialog[open], .popup:not([inert]), .pp-select-popover:not([inert]), .pp-palette-backdrop")) return;
       event.preventDefault();
       event.stopPropagation();
       latestClose.current();

@@ -51,8 +51,11 @@
   align-items: center; border-radius: var(--radius-sm); gap: 6px; box-shadow: none;
 }
 .ac-checks button { min-width: 0; justify-content: center; flex-direction: column; padding: 6px 3px; gap: 2px; }
-.ac-checks button[aria-pressed=true], .ac-colors button[aria-pressed=true] { border-color: var(--accent); color: var(--accent-text); }
-.ac-checks button:not(:disabled):hover, .ac-colors button:not(:disabled):hover { background: var(--raised); border-color: var(--accent-border); }
+:is(.ac-checks, .ac-colors) button[aria-pressed=false]:enabled:hover { background: var(--raised); border-color: var(--accent-border); }
+:is(.ac-checks, .ac-colors) button[aria-pressed=true],
+:is(.ac-checks, .ac-colors) button[aria-pressed=true]:enabled:is(:hover, :active) {
+  background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text);
+}
 .ac-report .ac-colors { flex: 1 0 125px; min-height: 125px; overflow-y: auto; padding: 1px; }
 .ac-colors p { color: var(--muted); text-align: center; padding: 15px; }
 .ac-colors button { position: relative; width: 100%; padding: 7px; margin-bottom: 4px; font-size: var(--font-control); line-height: var(--line-control); font-variant-numeric: tabular-nums; }
